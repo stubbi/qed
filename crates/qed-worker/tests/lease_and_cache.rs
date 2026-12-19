@@ -253,6 +253,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         elastic_classes: None,
         lease_secs,
         shutdown_grace_secs: 1,
+        adopt_secs: 0,
         room_wait_secs: 21_600,
         head_interval_secs: 3_600,
         fast_signing_cadence: false,
@@ -440,7 +441,7 @@ async fn a_slow_module_cache_never_costs_a_completed_run_its_verdict() {
         let (pool, stop, released) = (h.pool.clone(), stop.clone(), released.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                if let Ok(n) = jobs::release_expired(&pool).await {
+                if let Ok(n) = jobs::release_expired(&pool, false).await {
                     released.fetch_add(n as usize, Ordering::SeqCst);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -756,7 +757,7 @@ async fn seal_library(
         mode: "per-module",
     };
     let run = Uuid::new_v4();
-    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60)
+    qed_core::db::library_replay::claim(&h.pool, &root, run, "w", 60, 0)
         .await
         .unwrap()
         .unwrap();

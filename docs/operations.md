@@ -118,7 +118,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
-| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), deletes their runs' Jobs and volumes, and removes their work directories, which takes at most 25 seconds more. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 25 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
+| `QED_ADOPT_SECS` | 1800 | With the Kubernetes executor, how long the run of a job whose worker stopped (told to, or killed, once its lease ran out) waits to be taken up with its step Jobs and volume (ADR 0053). The next worker that claims the job resumes the run under its id: each attempt of a step that ended is read from the run's journal, and each step Job that still runs is followed and used if it exits 0, when its identity matches the attempt a fresh run would make; anything else runs again. Kept step Jobs stay `QED_ADOPT_SECS` after they end, besides the ordinary time to live. A suspended run that nobody took up is abandoned after this long, and the reaper removes what it left. 0 turns adoption off: a stop deletes its runs' Jobs and volumes as before. At most 86400 |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
 | `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
@@ -240,6 +241,8 @@ an evidence table revokes the worker's writes.
 | `qed_modules_recorded_total` | counter | `visibility` |
 | `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
+| `qed_runs_taken_up_total` | counter | `outcome`: `resumed` (the run of a job or library replay root whose worker stopped went on under its id, with the step Jobs it left), `abandoned` (the job's claim could not take it up: too late, another environment, inputs that changed, or Jobs that could not be read) or `expired` (housekeeping abandoned a suspended run after `QED_ADOPT_SECS`) (ADR 0053) |
+| `qed_step_attempts_adopted_total` | counter | `from`: `journal` (an attempt of a run taken up read from its journal instead of running again), `job` (a step Job a stopped worker left, followed to its end) or `orphan` (such a Job no step took up, deleted). Every label is exposed at zero from start-up (ADR 0053) |
 | `qed_pair_group_members_total` | counter | Members that started in a pair group (ADR 0046) |
 | `qed_pair_group_reruns_alone_total` | counter | Members of pair groups that went back to the queue to run alone because a batch sharing a sandbox gave one of their commands no outcome of their own (ADR 0046); over `qed_pair_group_members_total`, the share that ran again alone |
 | `qed_elastic_borrowed_claims_total` | counter | Small verification leases that borrowed a slot on this worker |
@@ -427,6 +430,16 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `qed_worker_loop_progress_timestamp_seconds{loop="housekeeping"}` when housekeeping last passed.
   `loop_failed` names the loop and what it said in the log line before the stop. A new pod each
   time (`first`) is an eviction, a preemption or a release.
+- **A release or restart and its runs.** With `QED_ADOPT_SECS` above 0, the runs a stopping
+  worker held are `suspended` and keep their step Jobs and volumes (ADR 0053):
+  `kubectl -n qed-verify get jobs -l qed.so/run=<run>` lists them, with their identity in the
+  `qed.so/identity` annotation. The next claim of the job takes the run up;
+  `qed_runs_taken_up_total` says how many went on, and `qed_step_attempts_adopted_total` how many
+  attempts it did not run again. A run taken up starts its steps from the first, so its run page
+  starts again too. Runs that are still `suspended` after `QED_ADOPT_SECS` are abandoned by
+  housekeeping, and the reaper removes their Jobs and volumes. A release that moves
+  `QED_VERIFY_IMAGE` changes every step Job's identity: its runs are taken up, but each step runs
+  again.
 - **Jobs interrupted again and again.** `jobs.interruptions` counts the runs of a job cut off
   because its worker stopped: told to (a deploy) or killed, when the lease ran out. The first 20
   lease expiries of a job use no attempt; after that each uses one, and the job ends `failed` with

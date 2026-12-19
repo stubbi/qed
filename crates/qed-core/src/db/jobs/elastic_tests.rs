@@ -225,7 +225,7 @@ async fn elastic_never_borrows_for_larger_or_other_job_kinds_and_fences_lease_re
             .is_none(),
         "expired leases count until released"
     );
-    assert_eq!(release_expired(&pool).await.unwrap(), 1);
+    assert_eq!(release_expired(&pool, false).await.unwrap(), 1);
     sqlx::query("update jobs set run_after=now() where id=$1")
         .bind(small)
         .execute(&pool)

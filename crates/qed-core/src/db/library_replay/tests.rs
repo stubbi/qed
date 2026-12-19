@@ -81,7 +81,7 @@ async fn claim(
     worker: &str,
     lease_secs: i64,
 ) -> anyhow::Result<Option<i32>> {
-    Ok(super::claim(pool, root, run, worker, lease_secs)
+    Ok(super::claim(pool, root, run, worker, lease_secs, 0)
         .await?
         .map(|c| c.attempt))
 }
@@ -725,10 +725,14 @@ async fn a_retry_without_room_uses_an_interruption() {
     let a = Planned::new("A", &["A"]);
     let run = Uuid::new_v4();
     assert_eq!(
-        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        super::claim(&pool, &a.row(), run, "w", 60, 0)
+            .await
+            .unwrap(),
         Some(Claim {
             attempt: 1,
-            interruptions: 0
+            interruptions: 0,
+            run_id: run,
+            resumes: 0,
         })
     );
     assert!(
@@ -744,10 +748,14 @@ async fn a_retry_without_room_uses_an_interruption() {
     );
     let run = Uuid::new_v4();
     assert_eq!(
-        super::claim(&pool, &a.row(), run, "w", 60).await.unwrap(),
+        super::claim(&pool, &a.row(), run, "w", 60, 0)
+            .await
+            .unwrap(),
         Some(Claim {
             attempt: 1,
-            interruptions: 1
+            interruptions: 1,
+            run_id: run,
+            resumes: 0,
         })
     );
     sqlx::query("update library_replays set interruptions = $1")
@@ -838,7 +846,7 @@ async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
     };
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
-    super::claim(&pool, &a.row(), Uuid::new_v4(), "new", 60)
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "new", 60, 0)
         .await
         .unwrap()
         .unwrap();
@@ -857,7 +865,8 @@ async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
         1
     );
     run_after_now(&pool).await;
-    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "new-again", 60)
+    let again_run = Uuid::new_v4();
+    let again = super::claim(&pool, &a.row(), again_run, "new-again", 60, 0)
         .await
         .unwrap()
         .unwrap();
@@ -865,7 +874,9 @@ async fn a_stop_seen_under_other_kernels_uses_no_attempt() {
         again,
         Claim {
             attempt: 1,
-            interruptions: 1
+            interruptions: 1,
+            run_id: again_run,
+            resumes: 0,
         }
     );
 }
@@ -881,7 +892,7 @@ async fn interruptions_seen_under_other_kernels_still_end_in_a_recorded_fault() 
     };
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
-    super::claim(&pool, &a.row(), Uuid::new_v4(), "w", 60)
+    super::claim(&pool, &a.row(), Uuid::new_v4(), "w", 60, 0)
         .await
         .unwrap()
         .unwrap();
@@ -982,6 +993,69 @@ async fn end_abandoned_leaves_settled_and_waiting_rows_of_other_keys() {
     assert_eq!(snapshot().await, before);
 }
 
+/// Within `adopt_secs` of a stop the next claim keeps the stopped run, whose Jobs and volume the
+/// reaper keeps until then, and counts it taken up; a lease that ran out within it does the same.
+/// Without a window the root runs under a run of its own (ADR 0053).
+#[tokio::test]
+async fn a_root_put_back_by_a_stop_keeps_its_run_within_the_window() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    environment(&pool, ENV).await;
+    let a = Planned::new("A", &["A"]);
+    let running = || async {
+        sqlx::query_scalar::<_, String>(crate::db::runs::RUNNING_SQL)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let run = Uuid::new_v4();
+    super::claim(&pool, &a.row(), run, "w", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        put_back_stopped(&pool, run, "w", "the worker stopped", 1800)
+            .await
+            .unwrap()
+    );
+    assert!(running().await.contains(&run.to_string()), "its Jobs stay");
+    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (again.run_id, again.resumes, again.interruptions),
+        (run, 1, 1)
+    );
+    sqlx::query("update library_replays set lease_expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let third = super::claim(&pool, &a.row(), Uuid::new_v4(), "w3", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (third.run_id, third.resumes),
+        (run, 2),
+        "a lease that ran out"
+    );
+    assert!(
+        put_back_stopped(&pool, run, "w3", "the worker stopped", 0)
+            .await
+            .unwrap()
+    );
+    assert!(!running().await.contains(&run.to_string()), "the reaper's");
+    let fresh = Uuid::new_v4();
+    let fourth = super::claim(&pool, &a.row(), fresh, "w4", 60, 1800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((fourth.run_id, fourth.resumes), (fresh, 0));
+}
+
 /// A worker told to stop puts its root back (`run_root`'s `cancel`). That run was cut off without
 /// a record, so it counts as an interruption, and it uses no attempt. From the round-2 security
 /// review of stubbi/qed#279.
@@ -994,16 +1068,17 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
     environment(&pool, ENV).await;
     let a = Planned::new("A", &["A"]);
     let run = Uuid::new_v4();
-    super::claim(&pool, &a.row(), run, "w", 60)
+    super::claim(&pool, &a.row(), run, "w", 60, 0)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        put_back_stopped(&pool, run, "w", "the worker stopped")
+        put_back_stopped(&pool, run, "w", "the worker stopped", 0)
             .await
             .unwrap()
     );
-    let again = super::claim(&pool, &a.row(), Uuid::new_v4(), "w2", 60)
+    let again_run = Uuid::new_v4();
+    let again = super::claim(&pool, &a.row(), again_run, "w2", 60, 0)
         .await
         .unwrap()
         .unwrap();
@@ -1011,7 +1086,9 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
         again,
         Claim {
             attempt: 1,
-            interruptions: 1
+            interruptions: 1,
+            run_id: again_run,
+            resumes: 0,
         },
         "the first run was cut off when its worker stopped"
     );
@@ -1029,7 +1106,7 @@ async fn a_stopped_worker_that_puts_its_root_back_counts_an_interruption() {
         .await
         .unwrap();
     assert!(
-        put_back_stopped(&pool, run, "w2", "the worker stopped")
+        put_back_stopped(&pool, run, "w2", "the worker stopped", 0)
             .await
             .unwrap()
     );

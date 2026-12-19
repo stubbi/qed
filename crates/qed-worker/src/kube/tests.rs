@@ -6,6 +6,7 @@
 //! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
 //! using the verifier image's filesystem (ADR 0006).
 
+mod adopt;
 mod batch;
 mod library_root;
 mod runsc;
@@ -137,6 +138,19 @@ struct FakeCluster {
     /// Programs, each with a count of the step Jobs naming it in their command that end with
     /// [`ended_with_128`] and no reason after they ran.
     ends_128: Mutex<Vec<(String, usize)>>,
+    /// Step Jobs kept after they end ([`Cluster::run_kept_job`]), until they are deleted. With
+    /// [`FakeCluster::simulate`] each runs in a task of its own, which outlives the executor that
+    /// made it, as a pod outlives its worker.
+    kept: Mutex<BTreeMap<String, KeptRun>>,
+    /// Programs, by the end of their path, whose kept step Jobs wait to run while they are listed.
+    held: tokio::sync::watch::Sender<Vec<String>>,
+}
+
+/// A kept step Job: its spec and, once it ended, its exit code and log.
+struct KeptRun {
+    job: Job,
+    ended: tokio::sync::watch::Receiver<Option<(i32, String)>>,
+    task: tokio::task::AbortHandle,
 }
 
 impl FakeCluster {
@@ -298,7 +312,7 @@ impl Cluster for FakeCluster {
                 }
                 (code, text)
             } else if let Some(step) = self.simulate {
-                (step(&vol), String::new())
+                (step(&vol), String::from("the step ran\n"))
             } else {
                 self.run_step(&vol, pod)
             };
@@ -338,8 +352,123 @@ impl Cluster for FakeCluster {
         })
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
+        // A Job deleted while its pod runs stops it.
+        if let Some(k) = self.kept.lock().unwrap().remove(name) {
+            k.task.abort();
+        }
         self.deleted.lock().unwrap().push(name.into());
         Ok(())
+    }
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let Some(step) = self.simulate else {
+            return self.run_job(job, wait, log, fast_terminal_poll).await;
+        };
+        self.jobs.lock().unwrap().push(job.clone());
+        let name = job.metadata.name.clone().unwrap();
+        let j = Self::job_value(job);
+        let pod = &j["spec"]["template"]["spec"];
+        let claim = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+            .unwrap();
+        let vol = self.volumes.join(claim);
+        anyhow::ensure!(vol.is_dir(), "no volume {claim}");
+        let command: Vec<String> = pod["containers"][0]["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut held = self.held.subscribe();
+        let text = String::from("the step ran\n");
+        let task = tokio::spawn(async move {
+            let _ = held
+                .wait_for(|h| {
+                    !command
+                        .iter()
+                        .any(|a| h.iter().any(|p| a.ends_with(p.as_str())))
+                })
+                .await;
+            let code = tokio::task::spawn_blocking(move || step(&vol))
+                .await
+                .unwrap();
+            let _ = tx.send(Some((code, text)));
+            // The Job stays until it is deleted.
+            std::future::pending::<()>().await;
+        });
+        self.kept.lock().unwrap().insert(
+            name.clone(),
+            KeptRun {
+                job: job.clone(),
+                ended: rx,
+                task: task.abort_handle(),
+            },
+        );
+        self.follow_job(&name, wait, log, fast_terminal_poll).await
+    }
+    async fn follow_job(
+        &self,
+        name: &str,
+        _wait: Duration,
+        log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let mut ended = self
+            .kept
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|k| k.ended.clone())
+            .ok_or_else(|| anyhow::anyhow!("no Job {name}"))?;
+        let (code, text) = ended
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow::anyhow!("the Job {name} was deleted"))?
+            .clone()
+            .unwrap();
+        let _ = log.send(text.into_bytes()).await;
+        Ok(Ran {
+            outcome: Outcome {
+                exit_code: Some(code),
+                ..Default::default()
+            },
+            node: None,
+        })
+    }
+    async fn jobs_of_run(&self, run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        Ok(self
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, k)| k.job.metadata.labels.as_ref().unwrap()["qed.so/run"] == run)
+            .map(|(name, k)| KeptJob {
+                name: name.clone(),
+                annotations: k.job.metadata.annotations.clone().unwrap_or_default(),
+                node: Some("node-a".into()),
+                ended: k.ended.borrow().is_some(),
+            })
+            .collect())
+    }
+    async fn remove_job(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_job(name).await
+    }
+    async fn job_ended(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .kept
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_none_or(|k| k.ended.borrow().is_some()))
     }
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
@@ -392,6 +521,8 @@ fn setup_with(
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -439,6 +570,8 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         simulate: Some(step),
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -2928,6 +3061,8 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        kept: Mutex::default(),
+        held: tokio::sync::watch::channel(vec![]).0,
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {

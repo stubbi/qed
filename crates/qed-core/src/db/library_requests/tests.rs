@@ -162,9 +162,9 @@ async fn pending_requests_do_not_enter_the_ordinary_queue() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.id, verify);
-    assert_eq!(jobs::release_expired(&worker).await.unwrap(), 0);
+    assert_eq!(jobs::release_expired(&worker, false).await.unwrap(), 0);
     assert_eq!(
-        jobs::release_held(&worker, "w", "fixture shutdown", &[])
+        jobs::release_held(&worker, "w", "fixture shutdown", &[], false)
             .await
             .unwrap(),
         1

@@ -83,7 +83,8 @@ impl SentAlone {
 /// it until the replay ends, and no follower is claimed only to be held.
 pub async fn lead(app: &App, job: &jobs::Job) -> Option<GroupKey> {
     let s = &app.config.pair_groups;
-    if s.size <= 1 || job.kind != "verify" || job.attempts != 1 {
+    // A job that takes up a suspended run runs it alone (ADR 0053).
+    if s.size <= 1 || job.kind != "verify" || job.attempts != 1 || job.resume_run.is_some() {
         return None;
     }
     match jobs::group_key(&app.pool, &app.config.worker_id, job).await {

@@ -103,7 +103,7 @@ const ELASTIC_CLAIM: &str = "
         order by reserved.run_after, reserved.priority, reserved.id
         limit 1
     )
-    returning id, kind, payload, attempts, max_attempts";
+    returning id, kind, payload, attempts, max_attempts, resume_run";
 
 /// Running runs per class: the members of a pair group are one run.
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
@@ -184,7 +184,25 @@ pub async fn claim_elastic(
         })
         .map(|(class, _)| class.clone())
         .collect();
-    let claim = if let Some(job) = take(&mut tx, worker, &eligible, &reserved, lease_secs).await? {
+    // A job that takes up a suspended run goes first, within its class's reservation and no room
+    // budget: the run's pods hold their room already (ADR 0053).
+    let resumed = if reserved.is_empty() {
+        None
+    } else {
+        sqlx::query(super::CLAIM_RESUME)
+            .bind(worker)
+            .bind(kinds)
+            .bind(lease_secs as f64)
+            .bind(&reserved)
+            .fetch_optional(&mut *tx)
+            .await?
+    };
+    let claim = if let Some(job) = super::claimed_job(resumed)? {
+        Some(ElasticClaim {
+            job,
+            borrowed: false,
+        })
+    } else if let Some(job) = take(&mut tx, worker, &eligible, &reserved, lease_secs).await? {
         Some(ElasticClaim {
             job,
             borrowed: false,

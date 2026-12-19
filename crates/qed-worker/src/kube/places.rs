@@ -58,14 +58,38 @@ impl Steps {
         }
     }
 
+    fn mib_of(&self, bytes: u64) -> u32 {
+        u32::try_from(bytes.div_ceil(1 << 20))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.mib)
+    }
+
     /// Wait until the run has `bytes` of memory free and take it. A step that asks for more than
     /// the run has takes all of it, and so runs alone.
     pub(super) async fn memory(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
-        let mib = u32::try_from(bytes.div_ceil(1 << 20))
-            .unwrap_or(u32::MAX)
-            .clamp(1, self.mib);
         // The semaphore is never closed.
-        self.memory.acquire_many(mib).await.ok()
+        self.memory.acquire_many(self.mib_of(bytes)).await.ok()
+    }
+
+    /// [`Steps::memory`] when the run has `bytes` free now.
+    pub(super) fn try_memory(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
+        self.memory.try_acquire_many(self.mib_of(bytes)).ok()
+    }
+
+    /// Take `bytes` of the run's memory, if it is free now, for a pod no step of this worker
+    /// started: a step Job a stopped worker left running (ADR 0053). Returns the MiB to give back
+    /// with [`Steps::give_back`].
+    pub(super) fn hold(&self, bytes: u64) -> Option<u32> {
+        let mib = self.mib_of(bytes);
+        self.memory.try_acquire_many(mib).ok().map(|p| {
+            p.forget();
+            mib
+        })
+    }
+
+    /// Give back memory taken with [`Steps::hold`].
+    pub(super) fn give_back(&self, mib: u32) {
+        self.memory.add_permits(mib as usize);
     }
 
     /// Wait until no step of the run writes what this one reads or writes, or reads what it
@@ -186,6 +210,34 @@ impl Placement {
         }
     }
 
+    /// Count a live pod of the run that is placed on `node` and that no step of this worker started:
+    /// a step Job a stopped worker left running (ADR 0053). Returns false, counting nothing, when
+    /// the run's live pods are on another node. [`Placement::leave`] ends it.
+    pub(super) fn hold(&self, node: &str) -> bool {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        match &live.node {
+            Some(n) if n != node => return false,
+            None if live.pods > 0 => return false,
+            _ => {}
+        }
+        live.pods += 1;
+        live.node = Some(node.to_string());
+        drop(live);
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// A pod counted with [`Placement::hold`] ended.
+    pub(super) fn leave(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.pods = live.pods.saturating_sub(1);
+        if live.pods == 0 {
+            live.node = None;
+        }
+        drop(live);
+        self.changed.notify_waiters();
+    }
+
     /// A live pod of the run was placed on `node`.
     pub(super) fn placed(&self, node: &str) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,17 +256,7 @@ pub(super) struct Entered<'a> {
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        let mut live = self
-            .placement
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        live.pods = live.pods.saturating_sub(1);
-        if live.pods == 0 {
-            live.node = None;
-        }
-        drop(live);
-        self.placement.changed.notify_waiters();
+        self.placement.leave();
     }
 }
 

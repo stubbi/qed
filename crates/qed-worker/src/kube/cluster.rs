@@ -40,6 +40,17 @@ pub struct RunPod {
     pub counts: BTreeMap<String, i64>,
 }
 
+/// A Job of a run as a worker that takes the run up finds it (ADR 0053).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptJob {
+    pub name: String,
+    pub annotations: BTreeMap<String, String>,
+    /// The node of its pod, once the pod is placed.
+    pub node: Option<String>,
+    /// Its pod ended: `Succeeded` or `Failed`.
+    pub ended: bool,
+}
+
 /// How a Job's container ended, and the node its pod ran on when it was placed.
 #[derive(Debug, Clone, Default)]
 pub struct Ran {
@@ -64,6 +75,43 @@ pub trait Cluster: Send + Sync {
         fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
+    /// [`Cluster::run_job`], keeping the Job and its pod after it ends, for the caller to delete:
+    /// a step Job stays until its attempt is in the run's journal (ADR 0053). A cluster that
+    /// cannot keep it deletes it as `run_job` does.
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        self.run_job(job, wait, log, fast_terminal_poll).await
+    }
+    /// Follow the Job `name` that exists already, as [`Cluster::run_job`] does once it made its
+    /// Job: send its pod's log to `log` from the start the API keeps, wait at most `wait`, and
+    /// return how it ended. The Job is kept.
+    async fn follow_job(
+        &self,
+        _name: &str,
+        _wait: Duration,
+        _log: &Sender<Vec<u8>>,
+        _fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        anyhow::bail!("this cluster cannot follow a Job another worker made")
+    }
+    /// The Jobs labelled with the run `run`, with their annotations and their pods' nodes.
+    async fn jobs_of_run(&self, _run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        anyhow::bail!("this cluster cannot list a run's Jobs")
+    }
+    /// Delete the Job and wait until neither it nor its pod is left, so that nothing it runs still
+    /// reads or writes the run's volume.
+    async fn remove_job(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_job(name).await
+    }
+    /// Whether the pod of the Job `name` ended or is gone.
+    async fn job_ended(&self, _name: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
     /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
     /// the run's other pods can go there too; `None` where the cluster cannot say.
     async fn node_of(&self, _job: &str) -> anyhow::Result<Option<String>> {
@@ -926,6 +974,118 @@ impl Cluster for KubeCluster {
         Ok(Ran {
             outcome: out?,
             node,
+        })
+    }
+
+    async fn run_kept_job(
+        &self,
+        job: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        // A strict dependency readback deletes its Job by UID; it is never adopted.
+        if super::strict_dependency::selected(job) {
+            return self.run_job(job, wait, log, fast_terminal_poll).await;
+        }
+        let name = job
+            .metadata
+            .name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
+        let created = self
+            .jobs
+            .create(&PostParams::default(), job)
+            .await
+            .map_err(|e| refused(e, "the step's Job"))?;
+        let out = self
+            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .await;
+        let node = self.node_of(&name).await.unwrap_or_else(|e| {
+            tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
+            None
+        });
+        Ok(Ran {
+            outcome: out?,
+            node,
+        })
+    }
+
+    async fn follow_job(
+        &self,
+        name: &str,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let out = self.wait(name, wait, log, None, fast_terminal_poll).await;
+        let node = self.node_of(name).await.unwrap_or_else(|e| {
+            tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
+            None
+        });
+        Ok(Ran {
+            outcome: out?,
+            node,
+        })
+    }
+
+    async fn jobs_of_run(&self, run: &str) -> anyhow::Result<Vec<KeptJob>> {
+        let lp = ListParams::default().labels(&format!("qed.so/run={run}"));
+        let mut out = Vec::new();
+        for j in self.jobs.list(&lp).await?.items {
+            let name = j.metadata.name.clone().unwrap_or_default();
+            let pod = self.the_pod(&name).await?;
+            let phase = pod
+                .as_ref()
+                .and_then(|p| p.status.as_ref())
+                .and_then(|s| s.phase.clone())
+                .unwrap_or_default();
+            out.push(KeptJob {
+                annotations: j.metadata.annotations.clone().unwrap_or_default(),
+                node: pod.and_then(|p| p.spec).and_then(|s| s.node_name),
+                ended: phase == "Succeeded" || phase == "Failed",
+                name,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn remove_job(&self, name: &str) -> anyhow::Result<()> {
+        let dp = DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Foreground),
+            ..Default::default()
+        };
+        match self.jobs.delete(name, &dp).await {
+            Ok(_) => {}
+            Err(e) if gone(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A pod deleted with its Job may run until its grace period ends.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let job_left = match self.jobs.get(name).await {
+                Ok(_) => true,
+                Err(e) if gone(&e) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if !job_left && self.the_pod(name).await?.is_none() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the Job {name} and its pod were not gone 3 minutes after their deletion"
+            );
+            tokio::time::sleep(self.patience.poll).await;
+        }
+    }
+
+    async fn job_ended(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(match self.the_pod(name).await? {
+            None => true,
+            Some(p) => {
+                let phase = p.status.and_then(|s| s.phase).unwrap_or_default();
+                phase == "Succeeded" || phase == "Failed"
+            }
         })
     }
 

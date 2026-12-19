@@ -69,7 +69,7 @@ macro_rules! follower_ids {
             $class,
             " and j.priority = ",
             $priority,
-            " and j.state = 'queued' and j.attempts = 0
+            " and j.state = 'queued' and j.attempts = 0 and j.resume_run is null
                and j.run_after <= statement_timestamp() and ",
             groupable!(),
             " order by j.run_after, j.id
@@ -88,7 +88,7 @@ const FOLLOWERS: &str = concat!(
      where id = any(array(",
     follower_ids!("$4", "$5", "$6", "$7", "$8"),
     "))
-     returning id, kind, payload, attempts, max_attempts"
+     returning id, kind, payload, attempts, max_attempts, resume_run"
 );
 
 #[cfg(test)]

@@ -39,6 +39,16 @@ pub struct App {
 }
 
 impl App {
+    /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
+    /// 0053); 0 when this worker does not adopt step Jobs, which only the Kubernetes executor does.
+    pub fn adopt_secs(&self) -> i64 {
+        if self.kube.is_some() {
+            self.config.adopt_secs
+        } else {
+            0
+        }
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<App> {
         let kube_executor = config.executor == "kube";
         let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
@@ -109,7 +119,14 @@ impl App {
                 Arc::new(LocalExecutor::new(sandbox))
             }
             "kube" => {
-                let k = Arc::new(crate::kube::KubeExecutor::new(&config).await?);
+                let mut k = crate::kube::KubeExecutor::new(&config).await?;
+                if config.adopt_secs > 0 {
+                    k = k.with_journal(
+                        Arc::new(crate::kube::PgJournal(pool.clone())),
+                        config.adopt_secs,
+                    );
+                }
+                let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
             }
@@ -359,10 +376,22 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
 }
 
 /// Put back every job this worker holds, without using their attempts (`jobs::release_held`). A
-/// member that a pair group sent to run alone goes back with its mark (ADR 0046).
+/// member that a pair group sent to run alone goes back with its mark (ADR 0046). When the worker
+/// adopts, the runs of the jobs are suspended for the next worker to take up (ADR 0053), and this
+/// worker changes nothing of theirs in the cluster from here on.
 pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
     let alone = app.sent_alone.held();
-    jobs::release_held(&app.pool, &app.config.worker_id, why, &alone).await
+    if let Some(k) = &app.kube {
+        k.revoke_fences();
+    }
+    jobs::release_held(
+        &app.pool,
+        &app.config.worker_id,
+        why,
+        &alone,
+        app.adopt_secs() > 0,
+    )
+    .await
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
@@ -728,7 +757,10 @@ pub(crate) async fn keep_house(
             break;
         }
         keeper.progress();
-        match keeper.bounded(jobs::release_expired(&app.pool)).await {
+        match keeper
+            .bounded(jobs::release_expired(&app.pool, app.adopt_secs() > 0))
+            .await
+        {
             Some(Ok(n)) if n > 0 => {
                 tracing::info!(released = n, "released jobs whose lease ran out")
             }
@@ -771,6 +803,35 @@ pub(crate) async fn keep_house(
         }
         if last_reap.elapsed() >= REAP_INTERVAL {
             last_reap = std::time::Instant::now();
+            // Suspended runs nobody can take up any more go to the reaper (ADR 0053).
+            match keeper
+                .bounded(qed_core::db::runs::expire_suspended(
+                    &app.pool,
+                    app.adopt_secs(),
+                ))
+                .await
+            {
+                Some(Ok(n)) if n > 0 => {
+                    tracing::info!(abandoned = n, "abandoned suspended runs nobody took up");
+                    crate::metrics::runs_taken_up("expired", n);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "abandoning expired suspended runs failed")
+                }
+                None => tracing::warn!("abandoning expired suspended runs took too long"),
+            }
+            match keeper
+                .bounded(qed_core::db::runs::forget_journals(&app.pool))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "deleting the journals of ended runs failed")
+                }
+                None => tracing::warn!("deleting the journals of ended runs took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
@@ -1334,7 +1395,7 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(
-            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[])
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[], false)
                 .await
                 .unwrap(),
             4
@@ -1907,7 +1968,7 @@ mod tests {
         let _ = cancel.send(true);
         house.abort();
         while loops.join_next().await.is_some() {}
-        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[])
+        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[], false)
             .await
             .unwrap();
         assert!(stamped.is_ok(), "housekeeping stamped no progress");

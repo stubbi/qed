@@ -7,12 +7,137 @@ use crate::run::{StepKind, StepRecord};
 
 /// The executor runs that are running, by id as text: verification runs, the roots of a library
 /// replay (ADR 0048), whose step Jobs and volumes are labelled with their run id too, and the
-/// running pair groups, whose volume is named after the group (ADR 0046). The worker's reaper
-/// keeps their Jobs and volumes, and its reading of the room counts them.
+/// running pair groups, whose volume is named after the group (ADR 0046). A suspended run and a
+/// root put back by a stop until `adopt_until` count too: the next worker may adopt their Jobs
+/// (ADR 0053). The worker's reaper keeps their Jobs and volumes, and its reading of the room
+/// counts them.
 pub const RUNNING_SQL: &str = "select id::text from runs where state = 'running'
+     union all select id::text from runs where state = 'suspended'
      union all select run_id::text from library_replays where state = 'running'
+     union all select run_id::text from library_replays
+         where adopt_until is not null and state = 'waiting' and adopt_until > now()
      union all select distinct run_group::text from jobs
          where state = 'running' and run_group is not null";
+
+/// Take up the suspended run `run` that the claimed job `job` names (ADR 0053): resume it under its
+/// own id when it was suspended less than `window_secs` ago and its environment is `environment`,
+/// and abandon it otherwise. The job names it no more either way. A resumed run starts its live
+/// record again, since its steps are recorded again from the first. Returns how often the run was
+/// resumed, this time included, or `None` when it was abandoned.
+pub async fn take_up(
+    pool: &PgPool,
+    job: Uuid,
+    run: Uuid,
+    environment: &str,
+    window_secs: i64,
+) -> anyhow::Result<Option<i32>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
+        .bind(job)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    let resumed: Option<i32> = sqlx::query_scalar(
+        "update runs set state = 'running', suspended_at = null, resumes = resumes + 1,
+                updated_at = now()
+         where id = $1 and job_id = $2 and state = 'suspended' and environment_id = $3
+           and suspended_at > now() - make_interval(secs => $4)
+         returning resumes",
+    )
+    .bind(run)
+    .bind(job)
+    .bind(environment)
+    .bind(window_secs as f64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if resumed.is_some() {
+        sqlx::query("delete from run_log_chunks where run_id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from run_steps where run_id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            "update runs set state = 'abandoned', suspended_at = null, finished_at = now(),
+                    updated_at = now()
+             where id = $1 and state = 'suspended'",
+        )
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(resumed)
+}
+
+/// Abandon the suspended runs nobody can take up any more (ADR 0053): suspended at least
+/// `window_secs` ago, or whose job no longer names them. Their Jobs and volumes are then the
+/// reaper's. Returns how many.
+pub async fn expire_suspended(pool: &PgPool, window_secs: i64) -> anyhow::Result<u64> {
+    let r = sqlx::query(
+        "update runs r set state = 'abandoned', suspended_at = null, finished_at = now(),
+                updated_at = now()
+         where r.state = 'suspended'
+           and (r.suspended_at is null
+                or r.suspended_at <= now() - make_interval(secs => $1)
+                or not exists (select 1 from jobs j where j.id = r.job_id and j.resume_run = r.id))",
+    )
+    .bind(window_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// The journal entry of an attempt of a step of `run` whose Job had the identity `identity_sha256`
+/// (ADR 0053, decision 5).
+pub async fn journal_entry(
+    pool: &PgPool,
+    run: Uuid,
+    identity_sha256: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(
+        "select entry from run_step_journal where run_id = $1 and identity_sha256 = $2",
+    )
+    .bind(run)
+    .bind(identity_sha256)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Record an attempt in the journal. An attempt with the same identity keeps its first entry: the
+/// same Job on the same inputs, which either may stand for.
+pub async fn journal(
+    pool: &PgPool,
+    run: Uuid,
+    identity_sha256: &str,
+    entry: &serde_json::Value,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into run_step_journal (run_id, identity_sha256, entry) values ($1, $2, $3)
+         on conflict (run_id, identity_sha256) do nothing",
+    )
+    .bind(run)
+    .bind(identity_sha256)
+    .bind(entry)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Delete the journal entries of runs that no longer run ([`RUNNING_SQL`]). Returns how many.
+pub async fn forget_journals(pool: &PgPool) -> anyhow::Result<u64> {
+    let r = sqlx::query(&format!(
+        "delete from run_step_journal j
+         where not exists (select 1 from ({RUNNING_SQL}) as running(id)
+                           where running.id = j.run_id::text)"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
 
 pub async fn create_run(
     pool: &PgPool,

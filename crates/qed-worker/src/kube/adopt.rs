@@ -1,0 +1,699 @@
+//! Taking up the step Jobs of a run whose worker stopped (ADR 0053).
+//!
+//! Each step Job carries its identity: the SHA-256 of its pod spec and deadline, with the step dir
+//! numbered 0, and of the digest of its inputs as staged. Each attempt that ended and whose
+//! outputs were copied back and checked is written to the run's journal, with the digests of its
+//! log and its archive in the staging bucket, before its Job is deleted. A worker that takes the
+//! run up starts its pipeline from the first step. For each attempt it computes the identity the
+//! Job would have, and uses the journal's entry, or follows a step Job of the run that is still in
+//! the cluster, only when the identities match: the attempt is the one a fresh run would make.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use k8s_openapi::api::batch::v1::Job;
+use qed_verify::collect::Index;
+use qed_verify::local::{Command, Outcome};
+use qed_verify::telemetry::{KubernetesAttemptTiming, KubernetesPodTiming};
+use qed_verify::transfer::Item;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{KubeExecutor, Run, places, spec};
+
+pub(super) const IDENTITY: &str = "qed.so/identity";
+pub(super) const INPUTS: &str = "qed.so/inputs-sha256";
+pub(super) const SEQ: &str = "qed.so/seq";
+pub(super) const PATHS: &str = "qed.so/paths";
+pub(super) const RESERVATION: &str = "qed.so/reservation";
+
+/// The most log of one attempt the journal keeps. An attempt with more is not journaled, and a
+/// worker that takes up its run runs it again.
+pub(super) const LOG_CAP: usize = 16 << 20;
+
+/// How often a step that waits for memory held by a step Job of a stopped worker asks whether the
+/// Job ended.
+const ORPHAN_POLL: Duration = Duration::from_secs(10);
+
+/// Where a run's journal is kept: PostgreSQL in the worker (`run_step_journal`).
+#[async_trait]
+pub trait Journal: Send + Sync {
+    async fn get(&self, run: &str, identity: &str) -> anyhow::Result<Option<serde_json::Value>>;
+    async fn put(&self, run: &str, identity: &str, entry: &serde_json::Value)
+    -> anyhow::Result<()>;
+}
+
+/// The journal in PostgreSQL.
+pub struct PgJournal(pub sqlx::PgPool);
+
+#[async_trait]
+impl Journal for PgJournal {
+    async fn get(&self, run: &str, identity: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        qed_core::db::runs::journal_entry(&self.0, Uuid::parse_str(run)?, identity).await
+    }
+
+    async fn put(
+        &self,
+        run: &str,
+        identity: &str,
+        entry: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        qed_core::db::runs::journal(&self.0, Uuid::parse_str(run)?, identity, entry).await
+    }
+}
+
+/// A journal in memory, for tests.
+#[derive(Default)]
+pub struct MemoryJournal(pub Mutex<BTreeMap<(String, String), serde_json::Value>>);
+
+#[async_trait]
+impl Journal for MemoryJournal {
+    async fn get(&self, run: &str, identity: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(run.to_string(), identity.to_string()))
+            .cloned())
+    }
+
+    async fn put(
+        &self,
+        run: &str,
+        identity: &str,
+        entry: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((run.to_string(), identity.to_string()))
+            .or_insert_with(|| entry.clone());
+        Ok(())
+    }
+}
+
+/// While the worker may still change a run's Jobs and volume: until three quarters of the lease
+/// after its last renewal, by the worker's own clock. A worker whose lease ran out makes no Job,
+/// copy or deletion, so that the next worker, which may have taken the run up, is alone on its
+/// volume (ADR 0053, decision 10).
+#[derive(Clone)]
+pub struct Fence(Arc<FenceState>);
+
+struct FenceState {
+    until: Mutex<Instant>,
+    margin: Duration,
+    revoked: AtomicBool,
+}
+
+impl Fence {
+    /// A fence for a lease of `lease_secs` that was renewed just now.
+    pub fn new(lease_secs: i64) -> Fence {
+        let margin = Duration::from_secs(u64::try_from(lease_secs).unwrap_or(0) * 3 / 4);
+        Fence(Arc::new(FenceState {
+            until: Mutex::new(Instant::now() + margin),
+            margin,
+            revoked: AtomicBool::new(false),
+        }))
+    }
+
+    /// The lease was renewed by a request sent at `at`.
+    pub fn renewed(&self, at: Instant) {
+        let mut until = self.0.until.lock().unwrap_or_else(|e| e.into_inner());
+        *until = (*until).max(at + self.0.margin);
+    }
+
+    /// The lease is lost or the worker put the job back: nothing more.
+    pub fn revoke(&self) {
+        self.0.revoked.store(true, Ordering::SeqCst);
+    }
+
+    pub fn holds(&self) -> bool {
+        !self.0.revoked.load(Ordering::SeqCst)
+            && Instant::now() < *self.0.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The SHA-256 of the canonical JSON of `items`: what a step's mounts hold.
+pub(super) fn inputs_sha256(items: &BTreeMap<String, Item>) -> anyhow::Result<String> {
+    Ok(qed_core::canonical::sha256_of(&serde_json::to_value(
+        items,
+    )?)?)
+}
+
+/// The identity of a step Job: its spec, from `template` (the Job as [`spec::step_job`] makes it
+/// with the step dir numbered 0 and before any placement), and the digest of its inputs.
+pub(super) fn identity(template: &Job, inputs_sha256: &str) -> anyhow::Result<String> {
+    Ok(qed_core::canonical::sha256_of(&serde_json::json!({
+        "format": "qed.step-job/v1",
+        "spec": template.spec,
+        "inputs_sha256": inputs_sha256,
+    }))?)
+}
+
+/// Whether the journal and adoption may stand for an attempt of `cmd`. A counted replay retry's
+/// deadline depends on when it is submitted, and a strict dependency readback deletes its Job by
+/// UID: neither is the same Job twice. A step with network (a fetch) reads what it fetched from
+/// its own log, which a Job followed late may not have whole, and costs little to run again.
+pub(super) fn adoptable(job: &Job, cmd: &Command) -> bool {
+    cmd.replay_retry_deadline.is_none() && !cmd.network && !super::strict_dependency::selected(job)
+}
+
+/// What the journal keeps of an attempt (ADR 0053, decision 5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub format: String,
+    pub identity_sha256: String,
+    /// The step Job that ran the attempt.
+    pub job: String,
+    pub seq: u32,
+    pub outcome: Ended,
+    pub timing: KubernetesAttemptTiming,
+    pub log: Logged,
+    /// What the attempt's copy back brought, when it made one.
+    pub out: Option<CopiedOut>,
+}
+
+pub(super) const ENTRY_FORMAT: &str = "qed.step-journal/v1";
+
+/// The log of an attempt, in the staging bucket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Logged {
+    pub key: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// An attempt's copy back: the `collect` Job's name, under which its archive is staged, the paths
+/// it brought, the checked index, and the special files among them, relative to the run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CopiedOut {
+    pub name: String,
+    pub paths: Vec<String>,
+    pub index: Index,
+    pub special_files: Vec<String>,
+}
+
+/// How an attempt's Job ended: the fields of its [`Outcome`] that come from the cluster.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Ended {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub wall_ms: u64,
+    pub cpu_ms: u64,
+    pub peak_memory_bytes: u64,
+    pub log_incomplete: bool,
+    pub log_transport_interrupted: bool,
+    pub out_of_memory: Option<u64>,
+    pub runtime_error_exit: bool,
+    pub container_wall_ms: Option<u64>,
+    pub kubernetes_pod_timing: Option<KubernetesPodTiming>,
+}
+
+impl Ended {
+    pub fn of(o: &Outcome) -> Ended {
+        Ended {
+            exit_code: o.exit_code,
+            signal: o.signal,
+            timed_out: o.timed_out,
+            wall_ms: o.wall_ms,
+            cpu_ms: o.cpu_ms,
+            peak_memory_bytes: o.peak_memory_bytes,
+            log_incomplete: o.log_incomplete,
+            log_transport_interrupted: o.log_transport_interrupted,
+            out_of_memory: o.out_of_memory,
+            runtime_error_exit: o.runtime_error_exit,
+            container_wall_ms: o.container_wall_ms,
+            kubernetes_pod_timing: o.kubernetes_pod_timing.clone(),
+        }
+    }
+
+    pub fn outcome(self, dir: &Path, special_files: &[String]) -> Outcome {
+        Outcome {
+            exit_code: self.exit_code,
+            signal: self.signal,
+            timed_out: self.timed_out,
+            wall_ms: self.wall_ms,
+            cpu_ms: self.cpu_ms,
+            peak_memory_bytes: self.peak_memory_bytes,
+            log_incomplete: self.log_incomplete,
+            log_transport_interrupted: self.log_transport_interrupted,
+            out_of_memory: self.out_of_memory,
+            runtime_error_exit: self.runtime_error_exit,
+            container_wall_ms: self.container_wall_ms,
+            kubernetes_pod_timing: self.kubernetes_pod_timing,
+            special_files: special_files.iter().map(|p| dir.join(p)).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// A step Job of a run that a stopped worker left in the cluster, placed on a node.
+#[derive(Debug)]
+pub(super) struct Orphan {
+    pub name: String,
+    pub identity: String,
+    pub seq: u32,
+    /// What its step mounts and writes, relative to the run.
+    pub paths: Vec<String>,
+    pub reservation: u64,
+    pub node: String,
+    pub ended: bool,
+    /// The run's memory held for it while it runs.
+    pub held_mib: Option<u32>,
+    /// It counts as a live pod of the run.
+    pub live: bool,
+}
+
+impl Orphan {
+    /// The orphan a listed Job is, when it is a step Job with every annotation and a node.
+    fn of(job: &super::cluster::KeptJob) -> Option<Orphan> {
+        if !job.name.ends_with("-step") {
+            return None;
+        }
+        let a = &job.annotations;
+        let identity = a.get(IDENTITY)?.clone();
+        if identity.len() != 64 || !identity.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let paths: Vec<String> = serde_json::from_str(a.get(PATHS)?).ok()?;
+        if paths
+            .iter()
+            .any(|p| qed_verify::transfer::check_rel(p).is_err())
+        {
+            return None;
+        }
+        Some(Orphan {
+            name: job.name.clone(),
+            identity,
+            seq: a.get(SEQ)?.parse().ok()?,
+            paths,
+            reservation: a.get(RESERVATION)?.parse().ok()?,
+            node: job.node.clone()?,
+            ended: job.ended,
+            held_mib: None,
+            live: false,
+        })
+    }
+
+    fn overlaps(&self, paths: &[String]) -> bool {
+        self.paths
+            .iter()
+            .any(|a| paths.iter().any(|b| places::overlaps(a, b)))
+    }
+}
+
+/// What [`KubeExecutor::adopt`] found of a run, until the run's first step makes its state.
+pub(super) struct Pending {
+    pub generation: u32,
+    pub orphans: Vec<Orphan>,
+}
+
+/// What a run taken up keeps of its earlier worker (ADR 0053).
+pub(super) struct Adoption {
+    pub orphans: Mutex<Vec<Orphan>>,
+}
+
+/// A step's share of its run's memory: a permit it waited for, or what a step Job it adopted held.
+pub(super) enum StepMemory<'a> {
+    None,
+    Permit(#[allow(dead_code)] Option<tokio::sync::SemaphorePermit<'a>>),
+    Held(&'a places::Steps, u32),
+}
+
+impl Drop for StepMemory<'_> {
+    fn drop(&mut self) {
+        if let StepMemory::Held(steps, mib) = self {
+            steps.give_back(*mib);
+        }
+    }
+}
+
+/// What [`KubeExecutor::adopt`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Adopted {
+    /// Step Jobs kept, to be followed when a step of the run matches them.
+    pub kept: usize,
+    /// Jobs deleted: copies, steps without a node or without an identity.
+    pub removed: usize,
+}
+
+impl Run {
+    pub(super) fn resumed(&self) -> bool {
+        self.adoption.is_some()
+    }
+
+    /// Take the orphan with identity `identity` out of the run's orphans.
+    pub(super) fn take_orphan(&self, identity: &str) -> Option<Orphan> {
+        let adoption = self.adoption.as_ref()?;
+        let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        let i = orphans.iter().position(|o| o.identity == identity)?;
+        Some(orphans.remove(i))
+    }
+
+    /// Give back what `orphan` held of the run's memory and placement.
+    pub(super) fn release(&self, orphan: &mut Orphan) {
+        if let Some(mib) = orphan.held_mib.take() {
+            self.steps.give_back(mib);
+        }
+        if std::mem::take(&mut orphan.live) {
+            self.placement.leave();
+        }
+    }
+
+    fn holds_for_orphans(&self) -> bool {
+        self.adoption.as_ref().is_some_and(|a| {
+            a.orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|o| o.held_mib.is_some())
+        })
+    }
+}
+
+impl KubeExecutor {
+    /// Use `journal` for the journal of each run's attempts (ADR 0053). Without one, no attempt is
+    /// journaled and no Job is adopted.
+    pub fn with_journal(mut self, journal: Arc<dyn Journal>, adopt_secs: i64) -> KubeExecutor {
+        self.journal = Some(journal);
+        self.step_ttl = Duration::from_secs(u64::try_from(adopt_secs).unwrap_or(0))
+            + self.settings.ttl_after_finished;
+        self
+    }
+
+    /// Make the run in `dir` fenced by `fence`: once it no longer holds, the executor makes no Job
+    /// or copy for the run and deletes nothing of it.
+    pub fn fence(&self, dir: &Path, fence: Fence) {
+        if let Some(id) = run_of(dir) {
+            self.fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, fence);
+        }
+    }
+
+    /// Revoke every fence: the worker puts its jobs back.
+    pub fn revoke_fences(&self) {
+        for f in self
+            .fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            f.revoke();
+        }
+    }
+
+    /// Fails once the fence of `run` no longer holds.
+    pub(super) fn fenced(&self, run: &str) -> anyhow::Result<()> {
+        let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        match fences.get(run) {
+            Some(f) if !f.holds() => anyhow::bail!(
+                "the lease of run {run} may have run out; another worker may have taken it up"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Take up the run in `dir`, of the `generation`th worker to run it, before its first step:
+    /// keep the step Jobs an earlier worker left in the cluster that have an identity and a node,
+    /// to be followed by the steps they match, and delete the run's other Jobs and wait until
+    /// they are gone. Its steps then treat what the volume holds as unknown until they copy it
+    /// (ADR 0053, decisions 3 and 7). An error leaves the run to be abandoned.
+    pub async fn adopt(&self, dir: &Path, generation: u32) -> anyhow::Result<Adopted> {
+        anyhow::ensure!(self.journal.is_some(), "this executor keeps no journal");
+        let run = run_of(dir)
+            .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?;
+        self.fenced(&run)?;
+        anyhow::ensure!(
+            !self
+                .runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(dir),
+            "the run in {} has started already",
+            dir.display()
+        );
+        let mut adopted = Adopted::default();
+        let mut orphans = Vec::new();
+        for job in self.cluster.jobs_of_run(&run).await? {
+            match Orphan::of(&job) {
+                Some(o) => orphans.push(o),
+                None => {
+                    self.cluster.remove_job(&job.name).await?;
+                    adopted.removed += 1;
+                }
+            }
+        }
+        adopted.kept = orphans.len();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                dir.to_path_buf(),
+                Pending {
+                    generation,
+                    orphans,
+                },
+            );
+        Ok(adopted)
+    }
+
+    /// Hold the run's memory and placement for the orphans that still run, and delete those for
+    /// which it has no room or that run on another node than the others.
+    pub(super) async fn hold_orphans(&self, run: &Run) -> anyhow::Result<()> {
+        let Some(adoption) = &run.adoption else {
+            return Ok(());
+        };
+        let mut dropped = Vec::new();
+        let node = {
+            let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < orphans.len() {
+                let o = &mut orphans[i];
+                if !o.ended {
+                    o.held_mib = run.steps.hold(o.reservation);
+                    o.live = o.held_mib.is_some() && run.placement.hold(&o.node);
+                    if !o.live {
+                        let mut o = orphans.remove(i);
+                        run.release(&mut o);
+                        dropped.push(o);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            orphans
+                .iter()
+                .find(|o| o.live)
+                .or(orphans.first())
+                .map(|o| o.node.clone())
+        };
+        if node.is_some() {
+            run.volume.lock().await.node = node;
+        }
+        for o in dropped {
+            self.drop_orphan(run, o).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete an orphan no step takes up, and give back what it held once it is gone.
+    pub(super) async fn drop_orphan(&self, run: &Run, mut o: Orphan) -> anyhow::Result<()> {
+        self.fenced(&run.id)?;
+        let removed = self.cluster.remove_job(&o.name).await;
+        if removed.is_ok() {
+            run.release(&mut o);
+        }
+        crate::metrics::step_adopted("orphan");
+        removed
+    }
+
+    /// Delete the orphans of `run` whose step used one of `paths`: a step that copies them or runs
+    /// on them would change what the orphan reads or writes (ADR 0053, decision 8).
+    pub(super) async fn drop_conflicting(&self, run: &Run, paths: &[String]) -> anyhow::Result<()> {
+        let Some(adoption) = &run.adoption else {
+            return Ok(());
+        };
+        let conflicting: Vec<Orphan> = {
+            let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            let (out, keep): (Vec<_>, Vec<_>) = orphans.drain(..).partition(|o| o.overlaps(paths));
+            *orphans = keep;
+            out
+        };
+        for o in conflicting {
+            self.drop_orphan(run, o).await?;
+        }
+        Ok(())
+    }
+
+    /// The run's memory for a step: at once when it is free, and otherwise once it is, asking now
+    /// and then whether the orphans that hold some of it have ended.
+    pub(super) async fn memory_for<'a>(&self, run: &'a Run, bytes: u64) -> StepMemory<'a> {
+        loop {
+            if let Some(p) = run.steps.try_memory(bytes) {
+                return StepMemory::Permit(Some(p));
+            }
+            if !run.holds_for_orphans() {
+                return StepMemory::Permit(run.steps.memory(bytes).await);
+            }
+            tokio::select! {
+                p = run.steps.memory(bytes) => return StepMemory::Permit(p),
+                () = tokio::time::sleep(ORPHAN_POLL) => self.release_ended(run).await,
+            }
+        }
+    }
+
+    async fn release_ended(&self, run: &Run) {
+        let Some(adoption) = &run.adoption else {
+            return;
+        };
+        let running: Vec<String> = adoption
+            .orphans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|o| o.held_mib.is_some())
+            .map(|o| o.name.clone())
+            .collect();
+        for name in running {
+            if self.cluster.job_ended(&name).await.unwrap_or(false) {
+                let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(o) = orphans.iter_mut().find(|o| o.name == name) {
+                    o.ended = true;
+                    run.release(o);
+                }
+            }
+        }
+    }
+
+    /// The journal's entry for `identity` in `run`, when it is one this worker can read.
+    pub(super) async fn journaled(&self, run: &Run, identity: &str) -> Option<Entry> {
+        let journal = self.journal.as_ref()?;
+        match journal.get(&run.id, identity).await {
+            Ok(Some(v)) => match serde_json::from_value::<Entry>(v) {
+                Ok(e) if e.format == ENTRY_FORMAT && e.identity_sha256 == identity => Some(e),
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(run = %run.id, %error, "a journal entry cannot be read; the attempt runs again");
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(run = %run.id, %error, "the journal cannot be read; the attempt runs again");
+                None
+            }
+        }
+    }
+
+    /// Write an attempt to the journal: its log to the staging bucket, then its entry.
+    pub(super) async fn journal_attempt(&self, run: &Run, mut entry: Entry, log: Vec<u8>) {
+        let Some(journal) = &self.journal else { return };
+        let key = format!("{}/journal/{}.log", run.id, entry.identity_sha256);
+        entry.log = Logged {
+            key: key.clone(),
+            bytes: log.len() as u64,
+            sha256: hex::encode(Sha256::digest(&log)),
+        };
+        let written = async {
+            self.staging.put_bytes(&key, log).await?;
+            journal
+                .put(
+                    &run.id,
+                    &entry.identity_sha256,
+                    &serde_json::to_value(&entry)?,
+                )
+                .await
+        }
+        .await;
+        if let Err(error) = written {
+            tracing::warn!(run = %run.id, job = %entry.job, error = %format!("{error:#}"),
+                "the attempt is not in the journal; a worker that takes up the run runs it again");
+        }
+    }
+
+    /// The step Job template of `cmd` for its identity, when the journal may stand for it.
+    pub(super) fn identity_template(
+        &self,
+        run: &Run,
+        dir: &Path,
+        cmd: &Command,
+    ) -> anyhow::Result<Option<Job>> {
+        if self.journal.is_none() {
+            return Ok(None);
+        }
+        let template = spec::step_job(
+            &self.settings,
+            "qed-identity",
+            &run.id,
+            &run.claim,
+            dir,
+            0,
+            cmd,
+        )?;
+        Ok(adoptable(&template, cmd).then_some(template))
+    }
+}
+
+/// Annotate a step Job with what a worker that takes up its run needs to match it to a step.
+pub(super) fn annotate(
+    job: &mut Job,
+    identity: &str,
+    inputs_sha256: &str,
+    seq: u32,
+    paths: &[String],
+    reservation: u64,
+) -> anyhow::Result<()> {
+    let a = job.metadata.annotations.get_or_insert_with(BTreeMap::new);
+    a.insert(IDENTITY.into(), identity.into());
+    a.insert(INPUTS.into(), inputs_sha256.into());
+    a.insert(SEQ.into(), seq.to_string());
+    a.insert(PATHS.into(), serde_json::to_string(paths)?);
+    a.insert(RESERVATION.into(), reservation.to_string());
+    Ok(())
+}
+
+/// The run id of a run directory, as its Jobs' `qed.so/run` label has it.
+pub(super) fn run_of(dir: &Path) -> Option<String> {
+    let claim = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.starts_with("qed-run-") && n.len() <= 63)?
+        .to_ascii_lowercase();
+    Some(claim.trim_start_matches("qed-run-").to_string())
+}
+
+/// Forward `rx` to `log`, when there is one, while `job` runs, keeping up to `cap` bytes of it,
+/// and return the job's result with what was kept; `None` when there was more.
+pub(super) async fn teed<T>(
+    log: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    cap: usize,
+    job: impl std::future::Future<Output = T>,
+) -> (T, Option<Vec<u8>>) {
+    let mut kept = Some(Vec::new());
+    let forward = async {
+        while let Some(chunk) = rx.recv().await {
+            if let Some(k) = &mut kept {
+                if k.len() + chunk.len() > cap {
+                    kept = None;
+                } else {
+                    k.extend_from_slice(&chunk);
+                }
+            }
+            // A receiver that is gone still lets the job run to its end.
+            if let Some(log) = log {
+                let _ = log.send(chunk).await;
+            }
+        }
+    };
+    let (out, ()) = tokio::join!(job, forward);
+    (out, kept)
+}

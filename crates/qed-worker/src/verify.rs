@@ -178,7 +178,15 @@ pub(crate) async fn prepare<'a>(
 ) -> anyhow::Result<Option<Prepared<'a>>> {
     match inspect(app, job).await? {
         Some(inspected) => create(app, job, inspected).await,
-        None => Ok(None),
+        None => {
+            // The suspended run this job named will not be taken up (ADR 0053).
+            if let Some(suspended) = job.resume_run {
+                // With no window, `take_up` abandons it whatever the environment.
+                runs::take_up(&app.pool, job.id, suspended, "", 0).await?;
+                crate::metrics::runs_taken_up("abandoned", 1);
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -336,24 +344,67 @@ pub(crate) async fn create<'a>(
         .await?
         .is_none()
     {
+        if let Some(suspended) = job.resume_run {
+            runs::take_up(&app.pool, job.id, suspended, &env.id, 0).await?;
+            crate::metrics::runs_taken_up("abandoned", 1);
+        }
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(None);
     }
-    let run_id = Uuid::new_v4();
-    let kind = match spec {
-        Spec::Pair(_) => "pair",
-        Spec::Project(_) | Spec::Source(_) => "project",
+    // A job whose worker stopped takes up the run it left, when it may, with the step Jobs that
+    // worker left (ADR 0053). When they cannot be read the run is abandoned, and the reaper
+    // removes them; the job then runs under a run of its own.
+    let resumed = match job.resume_run {
+        Some(suspended) => {
+            match runs::take_up(&app.pool, job.id, suspended, &env.id, app.adopt_secs()).await? {
+                Some(n) => {
+                    let resumes = u32::try_from(n).unwrap_or(u32::MAX);
+                    match adopt_jobs(app, suspended, resumes).await {
+                        Ok(()) => Some((suspended, resumes)),
+                        Err(error) => {
+                            tracing::warn!(run = %suspended, error = %format!("{error:#}"),
+                                "the step Jobs of the run taken up cannot be adopted; it is abandoned");
+                            runs::abandon(&app.pool, suspended).await?;
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        }
+        None => None,
     };
-    runs::create_run(
-        &app.pool,
-        run_id,
-        Some(input.id),
-        Some(job.id),
-        kind,
-        "qed",
-        &env.id,
-    )
-    .await?;
+    if job.resume_run.is_some() {
+        crate::metrics::runs_taken_up(
+            if resumed.is_some() {
+                "resumed"
+            } else {
+                "abandoned"
+            },
+            1,
+        );
+    }
+    let run_id = match resumed {
+        Some((run_id, _)) => run_id,
+        None => {
+            let run_id = Uuid::new_v4();
+            let kind = match spec {
+                Spec::Pair(_) => "pair",
+                Spec::Project(_) | Spec::Source(_) => "project",
+            };
+            runs::create_run(
+                &app.pool,
+                run_id,
+                Some(input.id),
+                Some(job.id),
+                kind,
+                "qed",
+                &env.id,
+            )
+            .await?;
+            run_id
+        }
+    };
     Ok(Some(Prepared {
         input,
         project_id,
@@ -364,6 +415,19 @@ pub(crate) async fn create<'a>(
         reference_sha256,
         run_id,
     }))
+}
+
+/// Adopt the step Jobs that the worker that ran `run` left in the cluster, for its
+/// `resumes`th taking up.
+async fn adopt_jobs(app: &App, run: Uuid, resumes: u32) -> anyhow::Result<()> {
+    let Some(k) = &app.kube else {
+        anyhow::bail!("only the Kubernetes executor adopts step Jobs");
+    };
+    let dir = app.config.work_root.join(format!("qed-run-{run}"));
+    let adopted = k.adopt(&dir, resumes).await?;
+    tracing::info!(%run, resumes, kept = adopted.kept, removed = adopted.removed,
+        "run taken up with the step Jobs its worker left");
+    Ok(())
 }
 
 pub(crate) async fn run_created(
@@ -384,6 +448,10 @@ pub(crate) async fn run_created(
     // Renew the lease until the run's record is written; if it is lost, nothing is written. Every
     // way out of this function stops the renewal, a panic included.
     let lease = Leases::renew(app, &[job.id]);
+    // Once the lease may have run out, the executor changes nothing of the run (ADR 0053).
+    if let Some(k) = &app.kube {
+        k.fence(&work, lease.fence(0));
+    }
     let observer = DbObserver {
         pool: app.pool.clone(),
         run: run_id,
@@ -756,7 +824,14 @@ pub(crate) async fn record_run(
 pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
+    /// A run's directory, empty: a run taken up from a stopped worker in the same pod finds the
+    /// one it left (ADR 0053), and starts from its first step.
     pub(crate) fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         std::fs::create_dir_all(&path)?;
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok(WorkDir(path))
@@ -781,6 +856,7 @@ impl Drop for WorkDir {
 pub(crate) struct Leases {
     renewing: Arc<Mutex<Vec<Option<Uuid>>>>,
     lost: Vec<Arc<AtomicBool>>,
+    fences: Vec<crate::kube::Fence>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -794,9 +870,14 @@ impl Leases {
         let pool = app.pool.clone();
         let worker = app.config.worker_id.clone();
         let lease = app.config.lease_secs;
+        let fences: Vec<crate::kube::Fence> = held
+            .iter()
+            .map(|_| crate::kube::Fence::new(lease))
+            .collect();
         let task = {
             let renewing = renewing.clone();
             let lost = lost.clone();
+            let fences = fences.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs((lease / 3).max(1) as u64)).await;
@@ -807,9 +888,13 @@ impl Leases {
                         if lost[k].load(Ordering::SeqCst) {
                             continue;
                         }
+                        let sent = std::time::Instant::now();
                         match jobs::heartbeat(&pool, id, &worker, lease).await {
-                            Ok(true) => {}
-                            Ok(false) => lost[k].store(true, Ordering::SeqCst),
+                            Ok(true) => fences[k].renewed(sent),
+                            Ok(false) => {
+                                fences[k].revoke();
+                                lost[k].store(true, Ordering::SeqCst)
+                            }
                             Err(e) => {
                                 tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
                             }
@@ -821,8 +906,14 @@ impl Leases {
         Leases {
             renewing,
             lost,
+            fences,
             task,
         }
+    }
+
+    /// While job `k`'s lease may not have run out (ADR 0053, decision 10).
+    pub(crate) fn fence(&self, k: usize) -> crate::kube::Fence {
+        self.fences[k].clone()
     }
 
     /// Whether job `k`'s lease was lost: another worker may hold the job.
@@ -1149,7 +1240,7 @@ mod tests {
         };
         assert!(ran.await.unwrap_err().is_panic());
         tokio::time::sleep(Duration::from_secs(5)).await;
-        assert_eq!(jobs::release_expired(&pool).await.unwrap(), 1);
+        assert_eq!(jobs::release_expired(&pool, false).await.unwrap(), 1);
         let (state, attempts, interruptions): (String, i32, i32) =
             sqlx::query_as("select state, attempts, interruptions from jobs where id = $1")
                 .bind(id)

@@ -63,6 +63,9 @@ pub struct Job {
     pub payload: Value,
     pub attempts: i32,
     pub max_attempts: i32,
+    /// The suspended run this job takes up (ADR 0053): its worker stopped, and the next worker
+    /// may adopt the step Jobs it left. The claimant resumes it or abandons it ([`super::runs::take_up`]).
+    pub resume_run: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,13 +170,17 @@ macro_rules! claim_sql {
             " order by priority, cost_class, run_after
                  for update skip locked
                  limit 1)
-             returning id, kind, payload, attempts, max_attempts"
+             returning id, kind, payload, attempts, max_attempts, resume_run"
         )
     };
 }
 
 const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
+/// A job that takes up a suspended run. It goes before every other job, within no budget: its run
+/// still holds its room in the cluster, which counts it as running ([`super::runs::RUNNING_SQL`]),
+/// and it can be adopted only until `QED_ADOPT_SECS` after its worker stopped (ADR 0053).
+pub(crate) const CLAIM_RESUME: &str = claim_sql!("and resume_run is not null");
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
@@ -189,6 +196,17 @@ pub async fn claim_within(
     let mut tx = pool.begin().await?;
     // An unbounded fixed-class claim also participates in the shared lock.
     lock_claim(&mut tx).await?;
+    if let Some(row) = sqlx::query(CLAIM_RESUME)
+        .bind(worker)
+        .bind(kinds)
+        .bind(lease_secs as f64)
+        .bind(classes)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        tx.commit().await?;
+        return claimed_job(Some(row));
+    }
     let statement = if let Some(budget) = verify_budget {
         // Read the count after the lock, so it sees every claim committed under it.
         let within: bool = sqlx::query_scalar(
@@ -225,6 +243,7 @@ fn claimed_job(row: Option<sqlx::postgres::PgRow>) -> anyhow::Result<Option<Job>
             payload: r.try_get("payload")?,
             attempts: r.try_get("attempts")?,
             max_attempts: r.try_get("max_attempts")?,
+            resume_run: r.try_get("resume_run")?,
         })
     })
     .transpose()
@@ -406,6 +425,24 @@ pub async fn fail(pool: &PgPool, id: Uuid, worker: &str, error: &str) -> anyhow:
 /// (`library_replay::MAX_INTERRUPTIONS`), so one such job cannot make a root use an attempt.
 pub const MAX_INTERRUPTIONS: i32 = 20;
 
+/// The runs a released job leaves: suspended when the release named the run for the job to take
+/// up (`released.resume_run`), and abandoned otherwise. A part of a `with` statement whose
+/// `released` part returns the jobs' `id` and new `resume_run`.
+macro_rules! left_behind {
+    () => {
+        "update runs r set
+                state = case when r.id in (select resume_run from released) then 'suspended'
+                             else 'abandoned' end,
+                suspended_at = case when r.id in (select resume_run from released) then now() end,
+                finished_at = case when r.id in (select resume_run from released) then null
+                                   else now() end,
+                updated_at = now()
+            where r.state = 'running' and r.job_id in (select id from released)
+            returning r.id
+         ),"
+    };
+}
+
 /// The reason a job whose lease ran out, and its candidate, show.
 const LEASE_RAN_OUT: &str = "the worker stopped renewing its lease";
 
@@ -414,6 +451,11 @@ const RELEASE_EXPIRED_SQL: &str = concat!(
         update jobs j set
             state = case when j.interruptions >= $1 and j.attempts >= j.max_attempts
                          then 'failed' else 'queued' end,
+            resume_run = case when $3 and j.run_group is null
+                               and not (j.interruptions >= $1 and j.attempts >= j.max_attempts)
+                              then (select r.id from runs r where r.job_id = j.id
+                                      and r.state = 'running' order by r.started_at desc limit 1)
+                         end,
             attempts = case when j.interruptions < $1 then greatest(j.attempts - 1, 0)
                             else j.attempts end,
             interruptions = j.interruptions + 1,
@@ -422,12 +464,10 @@ const RELEASE_EXPIRED_SQL: &str = concat!(
             last_error = $2, locked_by = null, lease_expires_at = null, run_after = now(),
             updated_at = now()
         where j.state = 'running' and j.lease_expires_at < now()
-        returning j.id, j.state, j.payload
-     ), left_behind as (
-        update runs set state = 'abandoned', finished_at = now(), updated_at = now()
-        where state = 'running' and job_id in (select id from released)
-        returning id
-     ), candidates_left as (
+        returning j.id, j.state, j.payload, j.resume_run
+     ), left_behind as (",
+    left_behind!(),
+    " candidates_left as (
         -- Every part of one statement reads the same snapshot, so the job's new state comes
         -- from `released`, never from `jobs` (COR2-04).
         update candidates c set
@@ -442,14 +482,17 @@ const RELEASE_EXPIRED_SQL: &str = concat!(
      select count(*) from released"
 );
 
-/// Put jobs whose lease ran out back in the queue, and abandon the runs their workers left behind.
-/// Each counts an interruption, and uses no attempt while the job has interruptions left
-/// ([`MAX_INTERRUPTIONS`]); after that it uses one, and a job on its last attempt is `failed` and
-/// its candidate a `fault`. Returns how many were released.
-pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
+/// Put jobs whose lease ran out back in the queue, and abandon the runs their workers left behind,
+/// or, with `suspend`, suspend those the next worker may take up (ADR 0053): the run of a job that
+/// goes back to the queue and ran in no pair group. Each counts an interruption, and uses no
+/// attempt while the job has interruptions left ([`MAX_INTERRUPTIONS`]); after that it uses one,
+/// and a job on its last attempt is `failed`, its run abandoned and its candidate a `fault`.
+/// Returns how many were released.
+pub async fn release_expired(pool: &PgPool, suspend: bool) -> anyhow::Result<u64> {
     let n: i64 = sqlx::query_scalar(RELEASE_EXPIRED_SQL)
         .bind(MAX_INTERRUPTIONS)
         .bind(LEASE_RAN_OUT)
+        .bind(suspend)
         .fetch_one(pool)
         .await?;
     Ok(n as u64)
@@ -620,17 +663,20 @@ fn span(secs: i64) -> String {
 
 const RELEASE_HELD_SQL: &str = concat!(
     "with released as (
-            update jobs set state = 'queued', attempts = greatest(attempts - 1, 0), run_after = now(),
+            update jobs j set state = 'queued', attempts = greatest(attempts - 1, 0), run_after = now(),
                    interruptions = interruptions + 1,
                    locked_by = null, lease_expires_at = null, last_error = $2,
-                   alone_only = alone_only or id = any($3), updated_at = now()
+                   alone_only = alone_only or id = any($3), updated_at = now(),
+                   resume_run = case when $4 and j.run_group is null
+                                     then (select r.id from runs r where r.job_id = j.id
+                                             and r.state = 'running'
+                                           order by r.started_at desc limit 1)
+                                end
             where locked_by = $1 and state = 'running'
-            returning id, payload
-         ), left_behind as (
-            update runs set state = 'abandoned', finished_at = now(), updated_at = now()
-            where state = 'running' and job_id in (select id from released)
-            returning id
-         ), candidates_left as (
+            returning id, payload, resume_run
+         ), left_behind as (",
+    left_behind!(),
+    " candidates_left as (
             update candidates c set state = 'queued', reason = $2, updated_at = now()
             from released r
             where ",
@@ -643,7 +689,8 @@ const RELEASE_HELD_SQL: &str = concat!(
 
 /// Put back every job `worker` holds, without counting the attempts they were claimed for: the
 /// worker is stopping, and its runs did not end. Each counts an interruption, with or without
-/// interruptions left ([`MAX_INTERRUPTIONS`]): the stop is not the job's. Their runs are abandoned
+/// interruptions left ([`MAX_INTERRUPTIONS`]): the stop is not the job's. Their runs are abandoned,
+/// or with `suspend` those outside pair groups suspended for the next worker to take up (ADR 0053),
 /// and their candidates queued again with `why`. The jobs in `alone`, members a pair group sent to
 /// run alone, go back marked so, and no job loses that mark (ADR 0046). Returns how many jobs went
 /// back.
@@ -652,11 +699,13 @@ pub async fn release_held(
     worker: &str,
     why: &str,
     alone: &[Uuid],
+    suspend: bool,
 ) -> anyhow::Result<u64> {
     let n: i64 = sqlx::query_scalar(RELEASE_HELD_SQL)
         .bind(worker)
         .bind(why)
         .bind(alone)
+        .bind(suspend)
         .fetch_one(pool)
         .await?;
     Ok(n as u64)
@@ -826,7 +875,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert_eq!(release_expired(&pool).await.unwrap(), 1);
+        assert_eq!(release_expired(&pool, false).await.unwrap(), 1);
         let state: String = sqlx::query_scalar("select state from jobs where id = $1")
             .bind(a)
             .fetch_one(&pool)
@@ -986,7 +1035,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-            assert_eq!(release_expired(&pool).await.unwrap(), 1);
+            assert_eq!(release_expired(&pool, false).await.unwrap(), 1);
             let (job, cand): (String, String) = sqlx::query_as(
                 "select j.state, c.state from jobs j, candidates c where j.id = $1 and c.id = $2",
             )
@@ -1047,7 +1096,7 @@ mod tests {
                 .bind(job)
                 .execute(&pool)
                 .await?;
-                assert_eq!(release_expired(&pool).await?, 1);
+                assert_eq!(release_expired(&pool, false).await?, 1);
             } else {
                 fail(&pool, job, "w", "old inputs failed").await?;
             }
@@ -1124,6 +1173,219 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    /// A worker that stops puts its jobs back with their running runs suspended when its executor
+    /// can adopt their Jobs (ADR 0053), and abandons them otherwise. The next claims take those
+    /// jobs first. A claim takes up the run it names within the window and under the same
+    /// environment, and abandons it otherwise; a run suspended for longer expires, and the
+    /// journal of a run that no longer runs goes.
+    #[tokio::test]
+    async fn a_stopped_workers_runs_are_suspended_and_taken_up_first() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let jobs = verify_jobs(&pool, &["old", "a", "b", "c"]).await;
+        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+        // `old` waits longest, so that a plain claim takes it first.
+        sqlx::query("update jobs set run_after = now() + interval '1 hour' where id <> $1")
+            .bind(jobs[0].1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update jobs set run_after = now() - interval '1 hour' where id = $1")
+            .bind(jobs[0].1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, i32, bool)>(
+                    "select state, resumes, suspended_at is not null from runs where id = $1",
+                )
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let mut runs = Vec::new();
+        for &(candidate, job) in &jobs[1..] {
+            ready(&pool, job).await;
+            let claimed = claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.id, job);
+            let run = Uuid::new_v4();
+            crate::db::runs::create_run(&pool, run, Some(candidate), Some(job), "pair", "qed", "e")
+                .await
+                .unwrap();
+            runs.push(run);
+        }
+        assert_eq!(
+            release_held(&pool, "w", "the worker stopped", &[], true)
+                .await
+                .unwrap(),
+            3
+        );
+        for &run in &runs {
+            assert_eq!(state(run).await, ("suspended".into(), 0, true));
+        }
+        let running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            runs.iter().all(|r| running.contains(&r.to_string())),
+            "the reaper keeps them"
+        );
+
+        // The jobs that resume are claimed before `old`.
+        let a = claim(&pool, "w2", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.resume_run, Some(runs[a_index(&jobs, a.id)]));
+        let ra = a.resume_run.unwrap();
+        assert_eq!(
+            crate::db::runs::take_up(&pool, a.id, ra, "e", 1800)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(state(ra).await, ("running".into(), 1, false));
+
+        let b = claim(&pool, "w2", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let rb = b.resume_run.expect("the second run resumes too");
+        assert_eq!(
+            crate::db::runs::take_up(&pool, b.id, rb, "another", 1800)
+                .await
+                .unwrap(),
+            None,
+            "another environment"
+        );
+        assert_eq!(state(rb).await.0, "abandoned");
+
+        // The third waits too long.
+        let rc = *runs.iter().find(|r| **r != ra && **r != rb).unwrap();
+        sqlx::query("update runs set suspended_at = now() - interval '2 hours' where id = $1")
+            .bind(rc)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::db::runs::expire_suspended(&pool, 1800)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(state(rc).await.0, "abandoned");
+        let c = claim(&pool, "w2", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.resume_run, Some(rc), "the job still names it");
+        assert_eq!(
+            crate::db::runs::take_up(&pool, c.id, rc, "e", 1800)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            claim(&pool, "w2", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            jobs[0].1,
+            "then the others"
+        );
+
+        // The journal keeps an attempt's first entry, while the run runs.
+        let id = "a".repeat(64);
+        for n in [1, 2] {
+            crate::db::runs::journal(&pool, ra, &id, &json!({ "n": n }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            crate::db::runs::journal_entry(&pool, ra, &id)
+                .await
+                .unwrap(),
+            Some(json!({"n": 1}))
+        );
+        crate::db::runs::journal(&pool, rb, &id, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(crate::db::runs::forget_journals(&pool).await.unwrap(), 1);
+        assert!(
+            crate::db::runs::journal_entry(&pool, ra, &id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Without adoption a stop abandons the run, as before.
+        let a_again = release_held(&pool, "w2", "the worker stopped", &[], false)
+            .await
+            .unwrap();
+        assert!(a_again >= 1);
+        assert_eq!(state(ra).await.0, "abandoned");
+        let resumes: Vec<Option<Uuid>> =
+            sqlx::query_scalar("select resume_run from jobs where state = 'queued'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(resumes.iter().all(Option::is_none), "{resumes:?}");
+    }
+
+    /// The index in `jobs[1..]`, as the runs were made, of the job `id`.
+    fn a_index(jobs: &[(Uuid, Uuid)], id: Uuid) -> usize {
+        jobs[1..].iter().position(|(_, j)| *j == id).unwrap()
+    }
+
+    /// A lease that ran out suspends the job's run the same way, when the worker that notices can
+    /// adopt.
+    #[tokio::test]
+    async fn a_lease_that_ran_out_suspends_its_run() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let [(candidate, id)] = verify_jobs(&pool, &["pair"]).await[..] else {
+            unreachable!()
+        };
+        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+        ready(&pool, id).await;
+        claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = Uuid::new_v4();
+        crate::db::runs::create_run(&pool, run, Some(candidate), Some(id), "pair", "qed", "e")
+            .await
+            .unwrap();
+        sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(release_expired(&pool, true).await.unwrap(), 1);
+        let (state, resume): (String, Option<Uuid>) = sqlx::query_as(
+            "select r.state, j.resume_run from runs r join jobs j on j.id = r.job_id
+             where r.id = $1",
+        )
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), resume), ("suspended", Some(run)));
     }
 
     const QUOTA: &str = "persistentvolumeclaims \"qed-run-1\" is forbidden: exceeded quota: \
@@ -1385,7 +1647,10 @@ mod tests {
             .execute(&pool)
             .await?;
         }
-        assert_eq!(release_held(&pool, "w", "worker stopped", &[]).await?, 2);
+        assert_eq!(
+            release_held(&pool, "w", "worker stopped", &[], false).await?,
+            2
+        );
         assert_eq!(candidate_row(&pool, candidate).await.0, "running");
         Ok(())
     }
@@ -1489,7 +1754,7 @@ mod tests {
         assert_eq!(wait(pool.clone()).await, (None, 0, 0), "fail");
 
         refuse(pool.clone()).await;
-        release_held(&pool, "w", "the worker stopped", &[])
+        release_held(&pool, "w", "the worker stopped", &[], false)
             .await
             .unwrap();
         assert_eq!(wait(pool.clone()).await, (None, 0, 0), "release_held");
@@ -1500,7 +1765,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(release_expired(&pool).await.unwrap(), 1);
+        assert_eq!(release_expired(&pool, false).await.unwrap(), 1);
         assert_eq!(wait(pool.clone()).await, (None, 0, 0), "release_expired");
 
         // Every end ends the wait, so a retry from the end, as learn's of a faulted draft, starts
@@ -1876,7 +2141,10 @@ mod tests {
         let why = "the worker stopped before the run ended";
         // The first job's member was sent to run alone; the third is another worker's.
         let alone = [runs[0].2, runs[2].2];
-        assert_eq!(release_held(&pool, "w1", why, &alone).await.unwrap(), 2);
+        assert_eq!(
+            release_held(&pool, "w1", why, &alone, false).await.unwrap(),
+            2
+        );
         for (k, (worker, c, job, run)) in runs.into_iter().enumerate() {
             let alone_only: bool = sqlx::query_scalar("select alone_only from jobs where id = $1")
                 .bind(job)
@@ -1927,7 +2195,7 @@ mod tests {
             .await
             .unwrap();
         set(pool, id, "lease_expires_at = now() - interval '1 second'").await;
-        assert_eq!(release_expired(pool).await.unwrap(), 1);
+        assert_eq!(release_expired(pool, false).await.unwrap(), 1);
         let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
             .bind(run)
             .fetch_one(pool)
@@ -1998,7 +2266,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((job.id, job.attempts), (id, 1));
-        assert_eq!(release_held(&pool, "w", "stopped", &[]).await.unwrap(), 1);
+        assert_eq!(
+            release_held(&pool, "w", "stopped", &[], false)
+                .await
+                .unwrap(),
+            1
+        );
         let (state, attempts, _, _) = job_row(&pool, id).await;
         assert_eq!((state.as_str(), attempts), ("queued", 0));
         assert_eq!(interruptions(&pool, id).await, MAX_INTERRUPTIONS + 1);
@@ -2036,7 +2309,7 @@ mod tests {
             id
         );
         set(&pool, id, "lease_expires_at = now() - interval '1 second'").await;
-        assert_eq!(release_expired(&pool).await?, 1);
+        assert_eq!(release_expired(&pool, false).await?, 1);
         assert_eq!(
             claim(&pool, "w2", &kinds, &classes, 60).await?.unwrap().id,
             id

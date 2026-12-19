@@ -1491,7 +1491,7 @@ mod tests {
             mode: "per-module",
         };
         let run = Uuid::new_v4();
-        crate::db::library_replay::claim(pool, &root, run, "w", 60)
+        crate::db::library_replay::claim(pool, &root, run, "w", 60, 0)
             .await
             .unwrap()
             .unwrap();

@@ -435,9 +435,13 @@ impl KubeExecutor {
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
         let special = match staged.map_err(failed("copy_out"))? {
-            Ok((size, special)) => {
-                timing.stage_out_archive = Some(size);
-                special
+            Ok(copied) => {
+                timing.stage_out_archive = Some(copied.size);
+                copied
+                    .special
+                    .iter()
+                    .map(|rel| dir.join(rel))
+                    .collect::<Vec<_>>()
             }
             Err(why) => {
                 let cause = match why.cause {

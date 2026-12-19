@@ -66,7 +66,16 @@ const CLAIM: &str = "insert into library_replays as r
         attempts = r.attempts
             + case when r.state = 'running' and r.interruptions < $13 then 0 else 1 end,
         interruptions = r.interruptions + case when r.state = 'running' then 1 else 0 end,
-        run_id = excluded.run_id,
+        -- A root a stopped worker left keeps its run id, and the claimant adopts its Jobs (ADR
+        -- 0053): one put back by a stop until `adopt_until`, or one whose lease ran out less than
+        -- `$14` seconds ago.
+        run_id = case when (r.state = 'waiting' and r.adopt_until > now())
+                        or (r.state = 'running' and r.lease_expires_at > now() - make_interval(secs => $14))
+                      then r.run_id else excluded.run_id end,
+        resumes = case when (r.state = 'waiting' and r.adopt_until > now())
+                         or (r.state = 'running' and r.lease_expires_at > now() - make_interval(secs => $14))
+                       then r.resumes + 1 else 0 end,
+        adopt_until = null,
         worker = excluded.worker, lease_expires_at = excluded.lease_expires_at,
         mode = excluded.mode, reason = null,
         previous_record_sha256 = coalesce(r.record_sha256, r.previous_record_sha256),
@@ -76,18 +85,23 @@ const CLAIM: &str = "insert into library_replays as r
        and ((r.state in ('waiting', 'fault') and r.attempts < $12)
             or (r.state = 'running' and r.lease_expires_at < now()
                 and (r.interruptions < $13 or r.attempts < $12)))
-     returning r.attempts, r.interruptions";
+     returning r.attempts, r.interruptions, r.run_id, r.resumes";
 
-/// A claimed root: the attempt it runs, and how many of its runs were cut off before this one.
+/// A claimed root: the attempt it runs, how many of its runs were cut off before this one, and the
+/// run it runs under: the one the claimant named, or the one a stopped worker left (`resumes` > 0,
+/// how often it was taken up, this time included; ADR 0053).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claim {
     pub attempt: i32,
     pub interruptions: i32,
+    pub run_id: Uuid,
+    pub resumes: i32,
 }
 
 /// Claim `root` for `worker` under `run_id`: a new row, or one that waits, faulted with attempts
 /// left, or whose worker stopped renewing its lease. A takeover keeps the stopped run's attempt
-/// while the root has interruptions left ([`MAX_INTERRUPTIONS`]), and uses one after that.
+/// while the root has interruptions left ([`MAX_INTERRUPTIONS`]), and uses one after that. Within
+/// `adopt_secs` of its worker's stop it keeps the stopped run too ([`Claim::run_id`]).
 /// Returns `None` when the root is not this worker's to run now.
 pub async fn claim(
     pool: &PgPool,
@@ -95,8 +109,9 @@ pub async fn claim(
     run_id: Uuid,
     worker: &str,
     lease_secs: i64,
+    adopt_secs: i64,
 ) -> anyhow::Result<Option<Claim>> {
-    let claimed: Option<(i32, i32)> = sqlx::query_as(CLAIM)
+    let claimed: Option<(i32, i32, Uuid, i32)> = sqlx::query_as(CLAIM)
         .bind(root.image_sha256)
         .bind(root.kernels_sha256)
         .bind(root.root)
@@ -110,12 +125,17 @@ pub async fn claim(
         .bind(lease_secs as f64)
         .bind(MAX_ATTEMPTS)
         .bind(MAX_INTERRUPTIONS)
+        .bind(adopt_secs as f64)
         .fetch_optional(pool)
         .await?;
-    Ok(claimed.map(|(attempt, interruptions)| Claim {
-        attempt,
-        interruptions,
-    }))
+    Ok(
+        claimed.map(|(attempt, interruptions, run_id, resumes)| Claim {
+            attempt,
+            interruptions,
+            run_id,
+            resumes,
+        }),
+    )
 }
 
 /// Renew the lease of a running root. False when it is no longer this worker's.
@@ -232,24 +252,28 @@ pub async fn put_back_interrupted(
 /// Put back a running root whose worker was told to stop (a deploy, SIGTERM) before the root
 /// ended. The run is cut off without a record, so it counts as an interruption and uses no
 /// attempt, with or without interruptions left: the stop is not the root's, and the run cannot be
-/// recorded. It may be claimed again at once. False when the root is no longer this worker's.
+/// recorded. It may be claimed again at once, within `adopt_secs` under the same run, whose Jobs
+/// the claimant adopts (ADR 0053). False when the root is no longer this worker's.
 pub async fn put_back_stopped(
     pool: &PgPool,
     run_id: Uuid,
     worker: &str,
     why: &str,
+    adopt_secs: i64,
 ) -> anyhow::Result<bool> {
     let why: String = why.chars().take(4000).collect();
     let r = sqlx::query(
         "update library_replays set state = 'waiting', attempts = greatest(attempts - 1, 0),
                 interruptions = interruptions + 1,
                 reason = $3, worker = null, lease_expires_at = null,
+                adopt_until = case when $4 > 0 then now() + make_interval(secs => $4) end,
                 run_after = now(), updated_at = now()
          where run_id = $1 and worker = $2 and state = 'running'",
     )
     .bind(run_id)
     .bind(worker)
     .bind(&why)
+    .bind(adopt_secs as f64)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)

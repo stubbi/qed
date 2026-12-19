@@ -133,9 +133,10 @@ pub async fn reused_modules(pool: &PgPool, id: Uuid) -> Result<Vec<ReusedModule>
     .await
 }
 
-/// A run the engine has not sealed yet (running, or abandoned by a worker that stopped), in the
-/// shape of a verification so that the run page can follow it. `result` is `running` or `fault`,
-/// and it has no attestation or log entry. A sealed run has a verification of its own.
+/// A run the engine has not sealed yet (running, suspended until the next worker takes it up, or
+/// abandoned by a worker that stopped), in the shape of a verification so that the run page can
+/// follow it. `result` is `running` or `fault`, and it has no attestation or log entry. A sealed
+/// run has a verification of its own.
 pub async fn unsealed_run(
     pool: &PgPool,
     run_id: Uuid,
@@ -143,7 +144,7 @@ pub async fn unsealed_run(
     sqlx::query_as(
         "select r.id, r.candidate_id, null::uuid as build_id, '' as verifier_version, r.started_at,
                 coalesce(r.finished_at, r.updated_at) as finished_at,
-                case when r.state = 'running' then 'running' else 'fault' end as result,
+                case when r.state in ('running', 'suspended') then 'running' else 'fault' end as result,
                 case when r.state = 'abandoned'
                      then 'The worker stopped before this run finished. QED runs the candidate again.' end as reason,
                 '[]'::jsonb as kernels, '{}'::jsonb as stats, '{}'::jsonb as attestation,

@@ -347,10 +347,19 @@ async fn next(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
-        if let Some(claim) =
-            db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await?
+        if let Some(claim) = db::claim(
+            &app.pool,
+            &row,
+            run_id,
+            &app.config.worker_id,
+            lease,
+            app.adopt_secs(),
+        )
+        .await?
         {
             let attempt = claim.attempt;
+            // Under the run of the worker that stopped, when it is taken up (ADR 0053).
+            let run_id = claim.run_id;
             // A running row is claimable only once its worker stopped renewing the lease.
             if by_key
                 .get(&(root.root.as_str(), sha.as_str()))
@@ -409,17 +418,24 @@ async fn run_root(
     let work_dir =
         crate::verify::WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let lost = Arc::new(AtomicBool::new(false));
+    let fence = crate::kube::Fence::new(app.config.lease_secs);
+    if let Some(k) = &app.kube {
+        k.fence(work_dir.path(), fence.clone());
+    }
     let hb = {
         let pool = app.pool.clone();
         let worker = worker.clone();
         let lease = app.config.lease_secs;
         let lost = lost.clone();
+        let fence = fence.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs((lease / 3).max(1) as u64)).await;
+                let sent = std::time::Instant::now();
                 match db::heartbeat(&pool, run_id, &worker, lease).await {
-                    Ok(true) => {}
+                    Ok(true) => fence.renewed(sent),
                     Ok(false) => {
+                        fence.revoke();
                         lost.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -430,6 +446,41 @@ async fn run_root(
             }
         })
     };
+    // A root taken up from a stopped worker adopts the step Jobs it left (ADR 0053). When they
+    // cannot be read, the root goes back to run under a run of its own.
+    if claim.resumes > 0
+        && let Some(k) = &app.kube
+    {
+        match k
+            .adopt(
+                work_dir.path(),
+                u32::try_from(claim.resumes).unwrap_or(u32::MAX),
+            )
+            .await
+        {
+            Ok(adopted) => {
+                crate::metrics::runs_taken_up("resumed", 1);
+                tracing::info!(root = %root.root, run = %run_id, resumes = claim.resumes,
+                    kept = adopted.kept, removed = adopted.removed,
+                    "library replay root taken up with the Jobs its worker left");
+            }
+            Err(error) => {
+                hb.abort();
+                fence.revoke();
+                tracing::warn!(root = %root.root, run = %run_id, error = %format!("{error:#}"),
+                    "the Jobs a stopped worker left cannot be adopted; the root goes back");
+                db::put_back_stopped(
+                    &app.pool,
+                    run_id,
+                    &worker,
+                    "its Jobs could not be adopted",
+                    0,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let ctx = Context {
         env,
@@ -458,11 +509,17 @@ async fn run_root(
         _ = cancel.changed() => None,
     };
     hb.abort();
-    app.executor.finish(work_dir.path()).await;
     let Some(ran) = ran else {
-        db::put_back_stopped(&app.pool, run_id, &worker, "the worker stopped").await?;
+        // The next worker may take the root up with the Jobs it has in the cluster (ADR 0053).
+        let adopt_secs = app.adopt_secs();
+        fence.revoke();
+        if adopt_secs == 0 {
+            app.executor.finish(work_dir.path()).await;
+        }
+        db::put_back_stopped(&app.pool, run_id, &worker, "the worker stopped", adopt_secs).await?;
         return Ok(());
     };
+    app.executor.finish(work_dir.path()).await;
     if let Some(refusal) = executor.refused() {
         let why = format!("waiting for room in QED's cluster: {}", refusal.why);
         tracing::info!(root = %root.root, %why, "library replay root waits for room");
