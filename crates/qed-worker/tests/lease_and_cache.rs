@@ -251,6 +251,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         work_root,
         classes: BTreeMap::from([("M".to_string(), 1)]),
         elastic_classes: None,
+        interactive: Default::default(),
         lease_secs,
         shutdown_grace_secs: 1,
         room_wait_secs: 21_600,

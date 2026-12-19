@@ -23,7 +23,10 @@ pub async fn pool() -> Option<PgPool> {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
+    // The schema names the pool's connections too, so that a test finds its own in
+    // `pg_stat_activity`.
+    let url =
+        format!("{url}{sep}options=-csearch_path%3D{schema},public&application_name={schema}");
     let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
     qed_core::db::migrate(&pool).await.unwrap();
     Some(pool)
@@ -93,6 +96,21 @@ pub fn app(
 /// A queued pair candidate in environment `room-test` with a verify job; returns the candidate
 /// and the job.
 pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    queued(pool, name, jobs::NewJob::new("verify", json!({}))).await
+}
+
+/// A pair candidate as [`pair`] whose verify job is a check a person waits for: small, and in the
+/// interactive band (`jobs::INTERACTIVE_PRIORITY`).
+pub async fn check(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let job = jobs::NewJob {
+        priority: jobs::INTERACTIVE_PRIORITY,
+        cost_class: "S",
+        ..jobs::NewJob::new("verify", json!({}))
+    };
+    queued(pool, name, job).await
+}
+
+async fn queued(pool: &PgPool, name: &str, mut job: jobs::NewJob<'_>) -> (Uuid, Uuid) {
     sqlx::query(
         "insert into sources (id, name, kind) values ('s', 's', 'library') on conflict do nothing",
     )
@@ -112,11 +130,30 @@ pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
     .fetch_one(pool)
     .await
     .unwrap();
-    let job = jobs::enqueue(
-        pool,
-        jobs::NewJob::new("verify", json!({"candidate": candidate})),
-    )
-    .await
-    .unwrap();
+    job.payload = json!({"candidate": candidate});
+    let job = jobs::enqueue(pool, job).await.unwrap();
     (candidate, job)
+}
+
+/// A standalone source of `lean` for `toolchain`, as a site sends it: the revision is the SHA-256 of
+/// the compact JSON of the source with its fields in schema order (`qed.source/v1`, crate
+/// `qed-source`). Built from that encoding, so the worker needs no dependency for its tests.
+pub fn source_spec(toolchain: &str, lean: &str) -> qed_verify::spec::SourceSpec {
+    use sha2::Digest;
+    #[derive(serde::Serialize)]
+    struct Source<'a> {
+        schema: &'a str,
+        toolchain: &'a str,
+        lean: &'a str,
+        citation: Option<()>,
+    }
+    let source = Source {
+        schema: "qed.source/v1",
+        toolchain,
+        lean,
+        citation: None,
+    };
+    let revision = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&source).unwrap()));
+    serde_json::from_value(json!({"revision": {"revision": revision, "source": source}}))
+        .expect("a valid source")
 }

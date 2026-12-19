@@ -1726,6 +1726,139 @@ fn step_name(name: &str) -> String {
     name.replace('_', " ")
 }
 
+/// `GET /learn/{course}/checks/{id}/events`: the check as server-sent events (ADR 0055). Each
+/// `check` event carries what the check's JSON carries, once at first and again whenever that
+/// changes; the stream ends with the event of a check that is done. It reads the check when the
+/// database announces a change of its candidates, and every 2 s while the check is queued, for
+/// where it stands. A browser or account without the check gets the JSON's 404. Opening a stream
+/// counts against the address's API reads (`ratelimit::READ`); a learner has at most
+/// `live::PER_FOLLOWER` streams open, and the stream ends when its session ends or its guest is
+/// gone (`live::RECHECK_READS`). A refused stream leaves the page to poll.
+pub async fn check_events(
+    State(st): State<Shared>,
+    Path((slug, id)): Path<(String, Uuid)>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+) -> Response {
+    let not_found = |st: &AppState| {
+        fail(
+            st,
+            &headers,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "This browser has no such check.",
+            "Checks belong to the browser or account that sent them.",
+        )
+    };
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let read_limit = st.limiter.hit(ratelimit::READ, &ip);
+    if !read_limit.allowed {
+        let mut r = fail(
+            &st,
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            &format!("That's {} reads from here this minute.", read_limit.limit),
+            "The page asks for the check by itself meanwhile.",
+        );
+        for (k, v) in read_limit.headers() {
+            if let Ok(v) = HeaderValue::from_str(&v) {
+                r.headers_mut().insert(k, v);
+            }
+        }
+        return r;
+    }
+    let l = match learner(&st, &headers, None).await {
+        Ok(Some(l)) if slug == st.course.slug => l,
+        Ok(_) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let candidates = match learn::check_candidates(&st.db, l.id, id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let slot = match st.changes.open(&format!("learner:{}", l.id)) {
+        Ok(slot) => slot,
+        Err(refused) => {
+            let (status, code, message) = match refused {
+                crate::live::Refused::Follower => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_streams",
+                    format!(
+                        "This browser follows {} checks already.",
+                        crate::live::PER_FOLLOWER
+                    ),
+                ),
+                crate::live::Refused::Process | crate::live::Refused::Stopping => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "QED follows as many checks as it can right now.".to_string(),
+                ),
+            };
+            let mut r = fail(
+                &st,
+                &headers,
+                status,
+                code,
+                &message,
+                "The page asks for the check by itself meanwhile.",
+            );
+            r.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(crate::live::RETRY_AFTER),
+            );
+            return r;
+        }
+    };
+    let (reader, checker, learner_id) = (st.clone(), st.clone(), l.id);
+    let (asked, account) = (headers.clone(), l.account.as_ref().map(|a| a.id));
+    let allowed = move || {
+        let (st, headers) = (checker.clone(), asked.clone());
+        async move { still_learner(&st, &headers, learner_id, account).await }
+    };
+    let read = move || {
+        let st = reader.clone();
+        async move {
+            let c = learn::check(&st.db, st.blobs.as_deref(), learner_id, id).await?;
+            Ok(c.map(|c| crate::live::Read {
+                data: check_json(&st, &c),
+                last: c.state == "done",
+                every: if c.state == "queued" {
+                    crate::live::QUEUED_EVERY
+                } else {
+                    crate::live::RUNNING_EVERY
+                },
+            }))
+        }
+    };
+    let events = crate::live::follow(&st.changes, slot, candidates, "check", read, allowed);
+    with_guest(&st, crate::live::respond(events), &l)
+}
+
+/// Whether the request's cookies still name learner `id`: the account's session has not ended, or
+/// the guest is still that guest. `None` when the database did not answer.
+async fn still_learner(
+    st: &AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+    account: Option<Uuid>,
+) -> Option<bool> {
+    match account {
+        Some(account) => crate::workspace::account(st, headers)
+            .await
+            .ok()
+            .map(|a| a.is_some_and(|a| a.id == account)),
+        None => match guest_digest(st, headers) {
+            Some(digest) => learn::for_guest(&st.db, &digest, false)
+                .await
+                .ok()
+                .map(|guest| guest == Some(id)),
+            None => Some(false),
+        },
+    }
+}
+
 /// The check page's query: `refresh=0` stops the page reloading itself.
 #[derive(Deserialize)]
 pub struct CheckQuery {

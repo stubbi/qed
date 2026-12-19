@@ -530,6 +530,24 @@ pub async fn check(
     describe(pool, blobs, &row).await.map(Some)
 }
 
+/// The candidates whose changes a learner's check follows: its draft and, for a task that checks
+/// a statement, the reference. `None` when the learner has no such check. A stream of the check
+/// reads it again when the database announces one of them (`jobs::CHECK_CHANNEL`).
+pub async fn check_candidates(
+    pool: &PgPool,
+    learner: Uuid,
+    id: Uuid,
+) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select candidate_id, reference_id from learner_checks where id = $1 and learner_id = $2",
+    )
+    .bind(id)
+    .bind(learner)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(draft, reference)| std::iter::once(draft).chain(reference).collect()))
+}
+
 /// Settle every open check of a learner whose verification has finished.
 pub async fn settle(
     pool: &PgPool,

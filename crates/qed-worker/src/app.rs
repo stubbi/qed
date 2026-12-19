@@ -202,6 +202,7 @@ async fn job_loop(
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 ) {
     let slots = match &policy {
         ClaimPolicy::Fixed { slots, .. } => *slots,
@@ -237,26 +238,30 @@ async fn job_loop(
         if *stop.borrow() {
             break;
         }
-        let budget = room.borrow().budget();
+        // Room held for checks is never batch work's (`lane::split`).
+        let (budget, for_checks) =
+            crate::lane::split(*room.borrow(), app.config.interactive.reserved);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
-            ClaimPolicy::Fixed { class, .. } => jobs::claim_within(
+            ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 std::slice::from_ref(class),
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|job| job.map(|job| (job, false))),
-            ClaimPolicy::Elastic(classes) => jobs::claim_elastic(
+            ClaimPolicy::Elastic(classes) => jobs::claim_elastic_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 classes,
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
@@ -283,10 +288,18 @@ async fn job_loop(
                 std::future::pending::<()>().await;
             }
         };
+        // A new check wakes the loop; the delay is the fallback.
+        let woken = async {
+            match &wake {
+                Some(wake) => wake.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = room_changed => {}
+            _ = woken => {}
             Some(result) = running.join_next(), if matches!(policy, ClaimPolicy::Elastic(_)) && !running.is_empty() => report_job_exit(result),
             _ = tokio::time::sleep(delay) => {}
         }
@@ -419,6 +432,7 @@ fn take_jobs_reading(
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
+    crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(
@@ -430,6 +444,13 @@ fn take_jobs_reading(
             stop.clone(),
         ));
     }
+    // Each job loop claims verify jobs, so a new check wakes each (ADR 0055, decision 1).
+    let mut wakes = vec![];
+    let mut wake = || {
+        let w = Arc::new(tokio::sync::Notify::new());
+        wakes.push(w.clone());
+        Some(w)
+    };
     if let Some(classes) = &app.config.elastic_classes {
         if classes.total_slots() > 0 {
             loops.spawn(job_loop(
@@ -438,6 +459,7 @@ fn take_jobs_reading(
                 stop.clone(),
                 cancel.clone(),
                 rooms.clone(),
+                wake(),
             ));
         }
     } else {
@@ -452,9 +474,15 @@ fn take_jobs_reading(
                     stop.clone(),
                     cancel.clone(),
                     rooms.clone(),
+                    wake(),
                 ));
             }
         }
+    }
+    // One listener per worker wakes them.
+    if !wakes.is_empty() {
+        crate::lane::describe_metrics();
+        loops.spawn(crate::lane::listen(app.pool.clone(), wakes, stop.clone()));
     }
     if let Some(rt) = &app.library_replay {
         loops.spawn(crate::library_replay::replay_loop(
@@ -465,7 +493,8 @@ fn take_jobs_reading(
         ));
     }
     loops.spawn(release_other_holds(app.clone()));
-    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
+    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(),
+        reserved_for_checks = app.config.interactive.reserved, "taking jobs");
     loops
 }
 
@@ -1377,6 +1406,242 @@ mod tests {
             .await
             .unwrap();
         assert!(attempts.iter().all(|n| *n == 0));
+    }
+
+    /// A worker with the elastic claim of production on a quota of `runs` volumes whose steps never
+    /// finish, `held` runs held for checks, `batch` queued batch pairs (class M) and `classes`.
+    /// Waits until batch work runs `fills` runs.
+    async fn lane_fixture(
+        pool: &sqlx::PgPool,
+        root: &Path,
+        runs: i64,
+        held: u32,
+        batch: usize,
+        classes: &str,
+        fills: i64,
+    ) -> (
+        Arc<App>,
+        JoinSet<()>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let quota = Quota {
+            hard: [("persistentvolumeclaims".into(), runs)].into(),
+            used: [("persistentvolumeclaims".into(), 0)].into(),
+        };
+        let settings = crate::kube::spec::test_settings(&root.join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        let mut app = crate::testing::app(
+            pool,
+            root,
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            classes,
+        );
+        app.config.elastic_classes = Some(jobs::ElasticClasses::new(&app.config.classes).unwrap());
+        app.config.interactive.reserved = held;
+        let app = Arc::new(app);
+        for n in 0..batch {
+            crate::testing::pair(pool, &format!("batch:{n}")).await;
+        }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let loops = take_jobs(&app, stopped, cancelled);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running_in(pool, "priority >= 0").await < fills {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("batch work fills its part of the room");
+        // The listener has started; 200 ms let it LISTEN before the first check.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (app, loops, stop, cancel)
+    }
+
+    async fn running_in(pool: &sqlx::PgPool, band: &str) -> i64 {
+        sqlx::query_scalar(&format!(
+            "select count(*) from jobs where kind='verify' and state='running' and {band}"
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// How long a check queued now waits for a claim, up to `within`.
+    async fn claimed_after(pool: &sqlx::PgPool, name: &str, within: Duration) -> Option<Duration> {
+        let queued = std::time::Instant::now();
+        let (_, job) = crate::testing::check(pool, name).await;
+        while queued.elapsed() < within {
+            let state: String = sqlx::query_scalar("select state from jobs where id=$1")
+                .bind(job)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if state == "running" {
+                return Some(queued.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
+
+    async fn stop_fixture(
+        pool: &sqlx::PgPool,
+        app: &App,
+        mut loops: JoinSet<()>,
+        stop: tokio::sync::watch::Sender<bool>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    ) {
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        jobs::release_held(pool, &app.config.worker_id, "fixture stopped", &[])
+            .await
+            .unwrap();
+    }
+
+    /// Checks queued one by one, away from the 2 s poll's phase, and how long each waited for its
+    /// claim; the median.
+    async fn checks_claimed(pool: &sqlx::PgPool, n: usize) -> (Vec<Duration>, Duration) {
+        let mut waits = vec![];
+        for i in 0..n {
+            let waited = claimed_after(pool, &format!("check:{i}"), Duration::from_secs(5))
+                .await
+                .expect("a free run takes a check");
+            waits.push(waited);
+            tokio::time::sleep(Duration::from_millis(330)).await;
+        }
+        let mut sorted = waits.clone();
+        sorted.sort();
+        let median = sorted[sorted.len() / 2];
+        (waits, median)
+    }
+
+    /// ADR 0055, decision 1, with no room held (the default): checks borrow the slots batch work
+    /// leaves, as #319 decided, and the listener wakes the loop for each, well before the 2 s poll
+    /// that claimed them before. Once the room is full, a check waits for a run to end.
+    #[tokio::test]
+    async fn a_free_run_takes_a_check_within_milliseconds() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        // Batch work's class reservation of 4 leaves 6 of the 10 runs free.
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let (waits, median) = checks_claimed(&pool, 6).await;
+        eprintln!("no room held, free runs: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 4);
+        assert_eq!(running_in(&pool, "priority < 0").await, 6);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None,
+            "no run ended"
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// The backend of this test's interactive listener other than `not`, within 10 s.
+    async fn listener_backend(pool: &sqlx::PgPool, not: Option<i32>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity
+                     where application_name = current_setting('application_name')
+                       and query ilike 'listen%' and pid <> pg_backend_pid()
+                       and pid is distinct from $1
+                     order by backend_start desc limit 1",
+                )
+                .bind(not)
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker listens")
+    }
+
+    /// The listener's connection ended by the server, as a failover or a restart of Postgres ends
+    /// it: the listener connects again, and a check is claimed within milliseconds once more.
+    #[tokio::test]
+    async fn after_its_connection_is_ended_the_listener_wakes_the_loops_again() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let first = listener_backend(&pool, None).await;
+        let ended: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(ended);
+        let ended_at = std::time::Instant::now();
+        let second = listener_backend(&pool, Some(first)).await;
+        eprintln!(
+            "listener backend {first} ended; {second} listens {:?} later",
+            ended_at.elapsed()
+        );
+        let (waits, median) = checks_claimed(&pool, 3).await;
+        eprintln!("after the listener connected again: checks claimed after {waits:?}");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// With room held for checks, batch work fills only the rest, and a check takes a held run at
+    /// once. Without, batch work fills the room and a check waits for a batch run to end: no slot
+    /// is kept empty for checks (#319).
+    #[tokio::test]
+    async fn held_room_takes_a_check_while_batch_work_fills_the_rest() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2", 5).await;
+        let waited = claimed_after(&pool, "check:unheld", Duration::from_secs(3)).await;
+        eprintln!("no room held, batch work fills the room: check claimed after {waited:?}");
+        assert_eq!(waited, None, "no batch run ended");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 5);
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let pool = crate::testing::pool().await.unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2", 3).await;
+        let (waits, median) = checks_claimed(&pool, 2).await;
+        eprintln!("2 of 5 runs held: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 3);
+        assert_eq!(running_in(&pool, "priority < 0").await, 2);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
     }
 
     /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
