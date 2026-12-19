@@ -162,7 +162,7 @@ class SmokeVerify(unittest.TestCase):
                           "/opt/qed-export/v4.35.0/bin/qed-export", "/opt/qed-export/v4.36.0/bin/qed-export",
                           "/opt/qed-export/v4.37.1/bin/qed-export",
                           "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
-                          "/opt/lean4lean/v4.35.0/bin/lean4lean", "/opt/con-leche/v4.35.0/bin/con-leche"])
+                          "/opt/lean4lean/v4.35.0/bin/lean4lean", "/opt/qed-export/v4.35.0/bin/con-leche"])
 
     def test_the_kernels_qed_builds_have_the_hash_their_build_checks(self):
         # The build stops unless the binary has the pinned SHA-256, and the smoke test checks the
@@ -171,7 +171,7 @@ class SmokeVerify(unittest.TestCase):
         keyed = {path: sum for sum, path in (line.split("  ") for line in
                  (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())}
         for pin, path in [("LEAN4LEAN_V4_35_0_SHA256", "/opt/lean4lean/v4.35.0/bin/lean4lean"),
-                          ("CON_LECHE_V4_35_0_SHA256", "/opt/con-leche/v4.35.0/bin/con-leche")]:
+                          ("CON_LECHE_V4_35_0_SHA256", "/opt/qed-export/v4.35.0/bin/con-leche")]:
             value = re.search(rf"^ARG {pin}=([0-9a-f]{{64}})$", dockerfile, re.M)
             self.assertIsNotNone(value, pin)
             self.assertEqual(keyed[path], value.group(1), path)

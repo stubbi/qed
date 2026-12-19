@@ -144,7 +144,10 @@ RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build lean4lean; \
 # b399852, written for v4.36.0; both are advisory there (docs/verification.md, "Kernels per
 # toolchain"). con-leche requires no package, so the build runs without a network after the
 # fetch, and stops unless the binary has the SHA-256 measured when a pin moved
-# (deploy/verify/keyed-binaries.sha256 names it too). The source is removed after the build.
+# (deploy/verify/keyed-binaries.sha256 names it too). The source is removed after the build. The
+# binary goes in /opt/qed-export/v4.35.0/bin with QED's other builds for the release: the cloud
+# worker mounts each top-level directory of /opt on its own, and a new one needs a mount there first
+# (scripts/tests/test_library_recipe.py, CLOUD_WORKER_OPT_DIRS).
 ARG CON_LECHE_V4_35_0_COMMIT=c11cd433a330e1e397172454553b684d471e725d
 ARG CON_LECHE_V4_35_0_SHA256=2be093a3cc3f821a618376eedee603e4c8d57abad2744a3f4ede3bd4239be2ad
 WORKDIR /src/con-leche
@@ -153,10 +156,10 @@ RUN git clone --quiet https://github.com/leanprover/con-leche .; \
     test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0; \
     test "$(tr -d ' \n' < lake-manifest.json | grep -o '"packages":\[[^]]*\]')" = '"packages":[]'
 RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build con-leche; \
-    install -D -m 0755 .lake/build/bin/con-leche /opt/con-leche/v4.35.0/bin/con-leche; \
-    echo "${CON_LECHE_V4_35_0_SHA256}  /opt/con-leche/v4.35.0/bin/con-leche" | sha256sum -c -; \
+    install -D -m 0755 .lake/build/bin/con-leche /opt/qed-export/v4.35.0/bin/con-leche; \
+    echo "${CON_LECHE_V4_35_0_SHA256}  /opt/qed-export/v4.35.0/bin/con-leche" | sha256sum -c -; \
     rm -rf /src/con-leche
-WORKDIR /opt/con-leche/v4.35.0
+WORKDIR /opt/qed-export/v4.35.0
 
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
@@ -214,7 +217,7 @@ COPY --from=lean /opt/qed-export/v4.37.1/bin/qed-modcheck /opt/qed-export/v4.37.
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=lean /opt/lean4lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean
-COPY --from=lean /opt/con-leche/v4.35.0/bin/con-leche /opt/con-leche/v4.35.0/bin/con-leche
+COPY --from=lean /opt/qed-export/v4.35.0/bin/con-leche /opt/qed-export/v4.35.0/bin/con-leche
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify

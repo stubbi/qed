@@ -875,12 +875,11 @@ mod tests {
             assert!(e.lean_path.is_empty() && e.packages.is_empty() && e.packages_dir.is_none());
             assert_eq!(e.roots, CORE_ROOTS.map(String::from).to_vec());
             assert!(e.kernels.iter().any(|k| k.counts && k.own));
-            // The toolchains, lean4lean, con-leche, and QED's own builds of a checker (ADR 0022).
+            // The toolchains, lean4lean, and QED's own builds of a checker (ADR 0022).
             for k in &e.kernels {
                 assert!(
                     k.argv[0].starts_with("/opt/lean/v")
                         || k.argv[0].starts_with("/opt/lean4lean/")
-                        || k.argv[0].starts_with(&format!("/opt/con-leche/v{version}/bin/"))
                         || k.argv[0].starts_with(&format!("/opt/qed-export/v{version}/bin/")),
                     "{id}: {}",
                     k.argv[0]

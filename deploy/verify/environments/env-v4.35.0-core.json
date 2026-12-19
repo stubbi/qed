@@ -89,7 +89,7 @@
    "name": "con-leche",
    "input": "export",
    "argv": [
-    "/opt/con-leche/v4.35.0/bin/con-leche",
+    "/opt/qed-export/v4.35.0/bin/con-leche",
     "--jobs=2",
     "{export}"
    ],

@@ -113,12 +113,12 @@ done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/lean4lean/v4.35.0/bin/lean4lean
-test -x /opt/con-leche/v4.35.0/bin/con-leche
+test -x /opt/qed-export/v4.35.0/bin/con-leche
 for v in 4.33.1 4.35.0 4.36.0 4.37.1; do
   echo "built-by: lean $v $(/opt/lean/v$v/bin/lean --githash)"
 done
 for b in /opt/lean/v4.35.0/bin/con-leche /opt/lean/v4.36.0/bin/con-leche /opt/lean/v4.37.1/bin/con-leche \
-    /opt/con-leche/v4.35.0/bin/con-leche /opt/lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean; do
+    /opt/qed-export/v4.35.0/bin/con-leche /opt/lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean; do
   commits="$(grep -aoE "[0-9a-f]{40,}" "$b" | grep -xE "[0-9a-f]{40}" | sort -u | head -n 8 | tr "\n" " ")"
   names="$(grep -aoE "nightly-20[0-9]{2}-[0-9]{2}-[0-9]{2}|v4\.[0-9]{2}\.[0-9]+(-rc[0-9]+)?" "$b" | sort -u | head -n 8 | tr "\n" " ")"
   echo "built-by: $b commits: $commits names: $names"
