@@ -38,13 +38,7 @@ pub(crate) async fn authenticate(
     headers: Option<&HeaderMap>,
     ip: &str,
 ) -> Result<native::Account, ApiError> {
-    let token = headers
-        .and_then(|headers| headers.get(header::AUTHORIZATION))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-        .map(|(_, token)| token)
-        .ok_or_else(unauthenticated)?;
+    let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
     let limit = state
         .limiter
         .hit(ratelimit::READ, &format!("native-auth:{ip}"));
@@ -58,6 +52,16 @@ pub(crate) async fn authenticate(
         .await
         .map_err(api_error)?
         .ok_or_else(unauthenticated)
+}
+
+/// The token of an `Authorization: Bearer` header.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, token)| token)
 }
 
 fn unauthenticated() -> ApiError {
@@ -203,23 +207,65 @@ pub(crate) async fn status(
     ))
 }
 
-/// A draft that changes no more by itself: verified, failed, a fault, or skipped.
+/// A draft that changes no more by itself: verified, failed, a fault or skipped; or new or parked,
+/// which change only when its owner sends it again or a sweep queues it, hours later at the
+/// soonest.
 fn settled(state: &str) -> bool {
-    matches!(state, "verified" | "failed" | "fault" | "skipped")
+    matches!(
+        state,
+        "verified" | "failed" | "fault" | "skipped" | "new" | "parked"
+    )
+}
+
+/// The answer to a stream QED does not open: the client polls `GET /api/v1/native/drafts/{id}`.
+fn stream_refused(refused: crate::live::Refused) -> ApiError {
+    let mut error = match refused {
+        crate::live::Refused::Follower => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_streams",
+            format!(
+                "This account follows {} drafts already.",
+                crate::live::PER_FOLLOWER
+            ),
+            "Close a stream, or poll GET /api/v1/native/drafts/{id} meanwhile.",
+        ),
+        crate::live::Refused::Process | crate::live::Refused::Stopping => ApiError::unavailable(
+            "QED follows as many drafts as it can right now.",
+            "Poll GET /api/v1/native/drafts/{id} meanwhile, and open the stream again later.",
+        ),
+    };
+    error.header("retry-after", crate::live::RETRY_AFTER.into());
+    error
 }
 
 /// `GET /api/v1/native/drafts/{id}/events`: the draft's status as server-sent events (ADR 0055).
 /// Each `draft` event carries what `GET /api/v1/native/drafts/{id}` answers, once at first and
-/// again whenever that changes; the stream ends with the event of a settled draft. A draft
-/// another account owns, or none, is the same 404 as there.
+/// again whenever that changes; the stream ends with the event of a settled draft, and when the
+/// token is revoked or expires (`live::RECHECK_READS`). A draft another account owns, or none, is
+/// the same 404 as there. An account has at most `live::PER_FOLLOWER` streams open.
 pub(crate) async fn events(
     State(state): State<Shared>,
     Owner(owner): Owner,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     draft_reply(&state, owner.id, id).await?;
-    let (reader, owner) = (state.clone(), owner.id);
-    let events = crate::live::follow(&state.changes, vec![id], "draft", move || {
+    let slot = state
+        .changes
+        .open(&format!("owner:{}", owner.id))
+        .map_err(stream_refused)?;
+    let token = bearer(&headers).unwrap_or_default().to_string();
+    let (reader, checker, owner) = (state.clone(), state.clone(), owner.id);
+    let allowed = move || {
+        let (st, token) = (checker.clone(), token.clone());
+        async move {
+            native::authenticate(&st.db, &token)
+                .await
+                .ok()
+                .map(|account| account.is_some_and(|a| a.id == owner))
+        }
+    };
+    let read = move || {
         let st = reader.clone();
         async move {
             match native::draft(&st.db, owner, id).await {
@@ -243,7 +289,8 @@ pub(crate) async fn events(
                 }
             }
         }
-    });
+    };
+    let events = crate::live::follow(&state.changes, slot, vec![id], "draft", read, allowed);
     Ok(crate::live::respond(events))
 }
 
