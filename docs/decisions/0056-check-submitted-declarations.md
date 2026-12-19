@@ -619,6 +619,14 @@ runs through this path and must end non-pass.
   ADR. Search quality therefore matters for agents: on MathlibQR's 388 queries whose answer QED
   lists, the right statement in the top 10 rose from 12.4% to 33.2% with #317's ranking by
   statement constants (`docs/research/search-evaluation.md`).
+- Registry search can stand in for the lemma search that `exact?`, `apply?`, `rw?` and `simp`
+  without a lemma list run inside a compile. ADR 0057 (proposed) decides how: the agent asks QED
+  for the verified lemmas that fit its goal and for the imports they need, names those lemmas in its
+  proof, compiles with the environment's Lean release, and sends the export to this path, which
+  checks it as it checks any other. A light compile step that fetches only the cited theorems and
+  their instances from the registry stays open in ADR 0057 (decision 8). Lean loads an environment
+  by whole modules, and instance search needs every instance in scope, so that step would need
+  changes to how Lean loads an environment.
 
 ## Work
 
