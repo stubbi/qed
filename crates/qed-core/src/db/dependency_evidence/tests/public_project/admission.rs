@@ -1335,7 +1335,6 @@ async fn durable_pending_capture_recovers_interrupted_marker_without_rebuild() -
     let profile = RetryProfile {
         policy: &policy,
         profile_sha256: &f.profile.digest()?,
-        verifier: &"e".repeat(64),
     };
     let mut conn = worker.acquire().await?;
     let marker = retry::record_attempt(

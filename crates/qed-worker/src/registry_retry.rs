@@ -34,13 +34,11 @@ pub async fn authorized(
         return Ok(false);
     };
     let digest = runtime.profile().build.digest()?;
-    let verifier = crate::refusal::verifier(app);
     package_capture_retry::authorized_job(
         &app.pool,
         RetryProfile {
             policy: &runtime.policy,
             profile_sha256: &digest,
-            verifier: &verifier,
         },
         id,
         job.id,
@@ -51,12 +49,9 @@ pub async fn authorized(
     .await
 }
 
-/// Record the capture marker of a passing run in `tx`. A capture the capture policy refused is
-/// recorded under `verifier`, the verifier this worker runs (`crate::refusal::verifier`).
 pub async fn record_marker(
     tx: &mut Transaction<'_, Postgres>,
     runtime: &RegistryRuntime,
-    verifier: &str,
     attempt: CaptureAttempt<'_>,
 ) -> Option<Uuid> {
     let materializing = attempt.materializing;
@@ -70,7 +65,6 @@ pub async fn record_marker(
             RetryProfile {
                 policy: &runtime.policy,
                 profile_sha256: &digest,
-                verifier,
             },
             attempt,
         )
@@ -135,11 +129,9 @@ pub async fn retry_loop(app: Arc<App>, mut stop: watch::Receiver<bool>) {
             return;
         }
     };
-    let verifier = crate::refusal::verifier(&app);
     let profile = RetryProfile {
         policy: &runtime.policy,
         profile_sha256: &digest,
-        verifier: &verifier,
     };
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

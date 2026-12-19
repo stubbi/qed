@@ -103,7 +103,6 @@ async fn capture_storage_fault_is_recovered_only_twice_without_touching_original
     let profile = RetryProfile {
         policy: &policy,
         profile_sha256: &"d".repeat(64),
-        verifier: &"e".repeat(64),
     };
     let mut conn = worker.acquire().await?;
     let id = retry::record_attempt(&mut conn, profile, attempt(&f, &policy.sources[0], true))
@@ -234,7 +233,6 @@ async fn recapture_refuses_scope_generation_and_policy_changes() -> anyhow::Resu
     let profile = RetryProfile {
         policy: &policy,
         profile_sha256: &"d".repeat(64),
-        verifier: &"e".repeat(64),
     };
     let mut conn = worker.acquire().await?;
     assert!(
@@ -332,7 +330,6 @@ async fn interrupted_materialization_is_recovered_after_grace_period() -> anyhow
     let profile = RetryProfile {
         policy: &policy,
         profile_sha256: &"d".repeat(64),
-        verifier: &"e".repeat(64),
     };
     let mut conn = worker.acquire().await?;
     let id = retry::record_attempt(&mut conn, profile, attempt(&f, &policy.sources[0], true))
@@ -351,25 +348,16 @@ async fn interrupted_materialization_is_recovered_after_grace_period() -> anyhow
     Ok(())
 }
 
-async fn refused_under(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar(
-            "select refused_under from registry_package_capture_retries where id=$1",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await?,
-    )
-}
-
 /// The import-observation refusal of #254: the proof passed, and the capture policy refused the
 /// package's import views ("ordinary package import role or relative order differs"). The same
-/// source, inputs and build profile are refused again, so no recapture is scheduled under the
-/// verifier that refused it, however often the ledger is read. Another verifier gets one
-/// recapture, outside the retry budget; refused again, it waits for the next verifier. A
-/// transient capture fault stays retried (`recapture_refuses_scope_generation_and_policy_changes`).
+/// source, inputs and build profile are refused again, so the row ends `refused` for good: no
+/// recapture is scheduled, however often the ledger is read. The profile names the verify image,
+/// which holds the policy, so a release that changes the policy comes with a new profile, and a new
+/// verifier with it (`qed_worker::refusal`). The old profile's rows are not its own: a passing run
+/// under the new profile records its capture in a row of its own. A transient capture fault stays
+/// retried (`recapture_refuses_scope_generation_and_policy_changes`).
 #[tokio::test]
-async fn a_refused_capture_is_recaptured_once_per_verifier() -> anyhow::Result<()> {
+async fn a_refused_capture_is_final_for_its_profile() -> anyhow::Result<()> {
     let Some(pool) = testdb::pool().await else {
         return Ok(());
     };
@@ -384,105 +372,62 @@ async fn a_refused_capture_is_recaptured_once_per_verifier() -> anyhow::Result<(
     let first = RetryProfile {
         policy: &policy,
         profile_sha256: &"d".repeat(64),
-        verifier: &"e".repeat(64),
     };
+    // A new verify image: another profile.
     let second = RetryProfile {
-        verifier: &"f".repeat(64),
+        profile_sha256: &"c".repeat(64),
         ..first
     };
-    let refused = CaptureAttempt {
+    let refused = || CaptureAttempt {
         refused: true,
         ..attempt(&f, &policy.sources[0], false)
     };
     let mut conn = worker.acquire().await?;
-    let id = retry::record_attempt(&mut conn, first, refused)
+    let id = retry::record_attempt(&mut conn, first, refused())
         .await?
         .unwrap();
     assert!(
-        retry::record_attempt(
-            &mut conn,
-            first,
-            CaptureAttempt {
-                refused: true,
-                ..attempt(&f, &policy.sources[0], false)
-            }
-        )
-        .await?
-        .is_none(),
+        retry::record_attempt(&mut conn, first, refused())
+            .await?
+            .is_none(),
         "the same run again changes nothing"
     );
+    assert!(
+        retry::record_attempt(&mut conn, first, attempt(&f, &policy.sources[0], false))
+            .await?
+            .is_none(),
+        "nor does a transient fault reported for it"
+    );
     drop(conn);
-    assert_eq!(
-        row(&pool, id).await?,
-        ("refused".into(), "refused".into(), 0, None)
-    );
-    assert_eq!(
-        refused_under(&pool, id).await?.as_deref(),
-        Some(first.verifier)
-    );
+    let final_row = ("refused".into(), "refused".into(), 0, None);
+    assert_eq!(row(&pool, id).await?, final_row);
     due(&pool, id).await?;
-    for _ in 0..2 {
+    for profile in [first, first, second] {
         assert_eq!(
-            retry::schedule(&worker, first).await?,
+            retry::schedule(&worker, profile).await?,
             retry::RetryTick::default(),
-            "not under the verifier that refused it"
+            "no recapture, under its profile or another"
         );
     }
-    let tick = retry::schedule(&worker, second).await?;
-    assert_eq!(tick.queued, 1);
-    let (state, outcome, tries, job) = row(&pool, id).await?;
-    assert_eq!(
-        (state.as_str(), outcome.as_str(), tries),
-        ("recapture_queued", "refused", 0),
-        "outside the retry budget"
-    );
-    let job = job.unwrap();
-    let key: String = sqlx::query_scalar("select idempotency_key from jobs where id=$1")
-        .bind(job)
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(
-        key,
-        format!("registry-recapture:{id}:refused:{}", second.verifier)
-    );
-    assert_eq!(retry::schedule(&worker, second).await?.queued, 0);
-    // The recapture's run is refused again, under the second verifier.
-    sqlx::query("update runs set job_id=$1 where verification_id=$2")
-        .bind(job)
-        .bind(f.verification)
-        .execute(&pool)
-        .await?;
+    assert_eq!(row(&pool, id).await?, final_row);
+    // A passing run under the new profile whose capture the policy refuses too.
     let mut conn = worker.acquire().await?;
-    assert_eq!(
-        retry::record_attempt(
-            &mut conn,
-            second,
-            CaptureAttempt {
-                refused: true,
-                job_id: job,
-                ..attempt(&f, &policy.sources[0], false)
-            }
-        )
-        .await?,
-        Some(id)
-    );
+    let own = retry::record_attempt(&mut conn, second, refused())
+        .await?
+        .unwrap();
     drop(conn);
-    sqlx::query("update jobs set state='done' where id=$1")
-        .bind(job)
-        .execute(&pool)
-        .await?;
-    assert_eq!(
-        row(&pool, id).await?,
-        ("refused".into(), "refused".into(), 0, None)
-    );
-    assert_eq!(
-        refused_under(&pool, id).await?.as_deref(),
-        Some(second.verifier)
-    );
+    assert_ne!(own, id, "a row of its own");
+    assert_eq!(row(&pool, own).await?, final_row);
     assert_eq!(
         retry::schedule(&worker, second).await?,
         retry::RetryTick::default()
     );
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from jobs where idempotency_key like 'registry-recapture:%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(jobs, 0);
     let verdict: String = sqlx::query_scalar("select result from verifications where id=$1")
         .bind(f.verification)
         .fetch_one(&pool)

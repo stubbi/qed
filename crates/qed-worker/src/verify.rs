@@ -701,8 +701,6 @@ pub(crate) async fn record_run(
         }
         (None, false) => {}
     }
-    // A refusal, of the run or of its capture, is recorded under the verifier this worker runs.
-    let verifier = crate::refusal::verifier(app);
     // A durable marker commits with the ordinary proof. A savepoint isolates
     // any capture bookkeeping error from the proof verdict itself.
     let marker = match registry_source {
@@ -721,7 +719,6 @@ pub(crate) async fn record_run(
                     crate::registry_retry::record_marker(
                         &mut tx,
                         runtime,
-                        &verifier,
                         package_capture_retry::CaptureAttempt {
                             input,
                             verification_id: recorded.verification_id,
@@ -739,7 +736,8 @@ pub(crate) async fn record_run(
         }
         _ => None,
     };
-    // A refusal ends the job at once; any other fault is tried again while attempts remain.
+    // A refusal ends the job at once, recorded under the verifier this worker runs; any other
+    // fault is tried again while attempts remain.
     let finished = qed_core::db::refusals::finish_job(
         &mut tx,
         job.id,
@@ -747,7 +745,7 @@ pub(crate) async fn record_run(
         input,
         recorded.verification_id,
         att,
-        &verifier,
+        &crate::refusal::verifier(app),
     )
     .await?;
     if !finished {

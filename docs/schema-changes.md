@@ -10,11 +10,10 @@ A refusal is a fault that QED's own policy decided from a run's inputs alone (do
 `input_generation`), policy and verifier, with the verification that was refused. The worker writes
 it in the transaction that records the run, and ends the job instead of trying it again. The fault
 sweep leaves out a candidate whose current inputs have a row under the input policy and its own
-verifier. On `registry_package_capture_retries`, the new state and outcome `refused` and the new
-column `refused_under` (the verifier, required in that state): the ledger schedules a recapture of
-a refused row only under another verifier, once. Writer: worker. No verdict, run, candidate or
-attestation changes. The previous binary reads neither and runs refused candidates again, as
-before.
+verifier. On `registry_package_capture_retries`, the new state and outcome `refused`: a capture
+the capture policy refused, final for its row, which is never scheduled again. Writer: worker. No
+verdict, run, candidate or attestation changes. The previous binary reads neither and runs refused
+candidates again, as before.
 
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 

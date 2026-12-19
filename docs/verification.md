@@ -441,8 +441,7 @@ without using an attempt ("Waiting for room" below).
 A refusal is a fault that QED's own policy decided from a run's inputs alone (`qed_core::refusal`).
 It is no pass and no fail, since QED did not check the proof, and the candidate shows the fault
 with its reason. The same inputs under the same policy and verifier are refused again, so the step
-that refuses names the policy and its version in its output `refusal_policy`, and the worker
-records the refusal with the verifier it ran:
+that refuses names the policy and its version in its output `refusal_policy`:
 
 | `refusal_policy` | Step | What it refuses |
 | --- | --- | --- |
@@ -453,14 +452,10 @@ A run is refused when its first counted fault is a refusal at a fetch step. Its 
 whatever attempts it has left (`jobs::finish_refused`), and `input_refusals` records the
 candidate's inputs (its id and input generation), the policy, the verifier and the verification.
 The fault sweep leaves out each candidate whose current inputs have a row under the input policy
-and the sweeping worker's verifier ("Re-verification"). Under another verifier the candidate runs
-once more, and a second refusal adds the row that the later sweeps read. A run that faulted for
-another reason before the scan, such as a fetch that lost the network, records no refusal.
-
-A capture refusal leaves the proof's pass as it is. Its row in the capture ledger
-(`registry_package_capture_retries`) ends `refused`, with the verifier in `refused_under`. The
-ledger schedules no recapture of it under that verifier. Under another it schedules one, outside the
-budget of two recaptures that transient capture faults have.
+and the sweeping worker's verifier, in its list and again under the candidate's lock
+("Re-verification"). Under another verifier the candidate runs once more, and a second refusal
+adds the row that the later sweeps read. A run that faulted for another reason before the scan,
+such as a fetch that lost the network, records no refusal.
 
 The verifier (`qed_worker::refusal::verifier`) is the SHA-256 of the worker's verify image
 (`QED_VERIFY_IMAGE`), its default environment, and each environment it serves with that
@@ -469,6 +464,25 @@ the two policies included (docs/deployment.md, "Verifier inputs"). So a relaxed 
 every candidate it refused, once. An environment added, changed or removed gives a new verifier
 too: a candidate may then take another environment, or link a package it fetched before. The
 workers of a deployment serve the same environments, so they share one verifier.
+
+A new verify image is a new verifier whatever changed in it, so refused candidates do not wait
+for a change to the policy. In December 2026 the verify image changed in 64 of 131 releases,
+several times a day. A refused candidate therefore still runs about four times a day: once at
+each release with a new verify image. Before, it ran at every six-hourly sweep and every release,
+about twelve times a day, and its job spent every attempt each time.
+
+Which environment a candidate takes is the worker's own code (`Environments::choose`), and is not
+part of the verifier. A release that routes a candidate to another environment, such as one that
+provides a package the candidate fetched and the scan refused, reaches the candidates refused
+before only at the next release with a new verify image. To run them sooner, delete their rows
+from `input_refusals` (docs/operations.md, "Refused inputs").
+
+A capture refusal leaves the proof's pass as it is. Its row in the capture ledger
+(`registry_package_capture_retries`) ends `refused`, for good: the ledger schedules no recapture of
+it. The ledger keys its rows by the registry build profile, which names the verify image
+(`RegistryBuildProfile`), so a release that changes the capture policy is a new profile. A row of
+an earlier profile is no longer read, as before for every state. The next passing run of the
+candidate under the new profile records its capture in a row of its own.
 
 Every other fault is retried as before: a scan that could not read a directory, a linked package
 the fetch step replaced, a toolchain or a package revision the environment does not have, a time
@@ -1405,7 +1419,7 @@ hours, and once when a new worker or verifier starts, one more attempt for each 
 last run ended in a fault: a fault is no verdict, so a candidate gets one once the infrastructure
 works again. A candidate whose current inputs were refused under the input policy and the
 sweeping worker's verifier is left out, since its inputs would be refused again ("Refusals"); a
-new verifier runs it once more. Idempotency keys make each sweep
+new verify image runs it once more. Idempotency keys make each sweep
 happen once however many workers run, and queue each candidate once per sweep.
 
 A run of inputs that QED already gave a verdict, pass or fail, builds every challenge module from

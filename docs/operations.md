@@ -514,11 +514,10 @@ limit, and starts with reason `killed`, mean the limit is too low.
 - **Refused inputs.** A fault whose step has the output `refusal_policy` is a refusal: QED's input
   policy decided it from the inputs alone, and the same inputs under the same verifier are refused
   again (docs/verification.md, "Refusals"). Its job ends at its first attempt, and the fault sweep
-  leaves its candidate out until the verifier changes. Projects that pin ProofWidgets are refused
-  at `fetch:dependencies` for `widget/package-lock.json.trace`. A refusal is no outage, and needs a
-  change to the policy or to the project. A release that changes the policy ships a new verify
-  image, so the next sweep runs each refused candidate once more. The refusals under the input
-  policy:
+  leaves its candidate out until the verifier changes, which every release with a new verify image
+  does. Projects that pin ProofWidgets are refused at `fetch:dependencies` for
+  `widget/package-lock.json.trace`. A refusal is no outage, and needs a change to the policy, to the
+  environments or to the project. The refusals under the input policy:
 
   ```sql
   select r.verifier, count(*), max(r.recorded_at) from input_refusals r
@@ -526,9 +525,14 @@ limit, and starts with reason `killed`, mean the limit is too low.
   where c.state = 'fault' group by r.verifier;
   ```
 
+  A change that only routes candidates to another environment (`Environments::choose`) is no new
+  verifier. To run the candidates it fixes before the next verify image, delete their rows from
+  `input_refusals`. The next fault sweep runs them once.
+
   A capture the capture policy refused ends `refused` in `registry_package_capture_retries`, and
-  `qed_registry_capture_outcomes_total{outcome="refused"}` counts it. The proof's pass stands. A new
-  verifier schedules one more capture of it.
+  `qed_registry_capture_outcomes_total{outcome="refused"}` counts it. The proof's pass stands, and
+  no recapture follows. A release that changes the capture policy is a new build profile, and the
+  next passing run of the candidate captures under it.
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". The alert counts `cause="storage"` of

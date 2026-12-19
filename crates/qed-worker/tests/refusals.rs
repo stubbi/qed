@@ -165,3 +165,77 @@ async fn the_fault_sweep_runs_a_refused_candidate_once_per_verifier() {
         "new inputs are not the refused ones"
     );
 }
+
+/// The sweep lists the faulted candidates first, then takes each one's lock and checks it again.
+/// A candidate refused in between, by a run that ended while the sweep worked through the list, is
+/// left out at that check. The test holds the first candidate's lock until the second is refused.
+#[tokio::test]
+async fn the_sweep_leaves_out_a_candidate_refused_after_it_was_listed() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL is not set: skipping");
+        return;
+    };
+    sqlx::query("insert into sources (id, name, kind) values ('t', 'T', 'submissions')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (name, age) in [("first", 2), ("second", 1)] {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, state, updated_at)
+             values ('t', $1, 'build', 'fault', now() - make_interval(mins => $2)) returning id",
+        )
+        .bind(name)
+        .bind(age)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let (first, second) = (ids[0], ids[1]);
+    let verifier = "a".repeat(64);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("select 1 from candidates where id = $1 for update")
+        .bind(first)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let sweep = tokio::spawn({
+        let (pool, verifier) = (pool.clone(), verifier.clone());
+        async move {
+            retry_faults_under(&pool, "sweep-listed", 200, Some(&verifier))
+                .await
+                .unwrap()
+        }
+    });
+    // The sweep has listed both and waits for the first one's lock.
+    let mut waits = 0;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'
+               and query like '%input_refusals%' and query like '%for update%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting == 1 {
+            break;
+        }
+        waits += 1;
+        assert!(
+            waits < 200,
+            "the sweep never waited for the first candidate"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    refuse(&pool, second, 0, &verifier).await;
+    held.rollback().await.unwrap();
+    assert_eq!(sweep.await.unwrap(), 1);
+    assert_eq!(runs_of(&pool, first).await, 1);
+    assert_eq!(
+        runs_of(&pool, second).await,
+        0,
+        "refused after it was listed"
+    );
+}

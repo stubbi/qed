@@ -4,10 +4,11 @@
 //! A refusal is a fault. It is never a pass or a fail, since QED did not check the proof. The same
 //! inputs under the same policy and verifier are refused again, so running them again costs a run
 //! and changes nothing. The refusing step names the policy and its version in its output
-//! [`OUTPUT`]. The worker records each refusal with the verifier it ran under: a run's in
-//! `input_refusals`, a registry capture's in `registry_package_capture_retries`. Neither a job's
-//! retries nor a sweep runs those inputs again until the policy or the verifier changes; then they
-//! run once more. Every other fault is retried as before.
+//! [`OUTPUT`]. The worker records a run's refusal in `input_refusals` with the verifier it ran
+//! under. Neither the job's retries nor the fault sweep runs those inputs again under that policy
+//! and verifier; under a new one they run once more. A registry capture's refusal ends its row in
+//! `registry_package_capture_retries` for good, since the row's build profile names the verify
+//! image. Every other fault is retried as before.
 
 use crate::run::{StepRecord, StepVerdict};
 
