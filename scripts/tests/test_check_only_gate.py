@@ -173,8 +173,10 @@ class Corpus(unittest.TestCase):
             self.assertEqual(ids[cid]["role"], "attack", cid)
             self.assertIn(why["why"], ("compile", "export", "timeout"), cid)
             self.assertTrue(why["message"] and why["reason"], cid)
-        self.assertEqual([c for c, w in listed.items() if w["why"] == "timeout"],
-                         ["compile-path-attacks/a13_never_terminates"])
+        a13 = "compile-path-attacks/a13_never_terminates"
+        ways = [(c, w["why"]) for c, x in listed.items() for w in [x, *x.get("also", [])]]
+        self.assertEqual([c for c, why in ways if why in ("timeout", "killed")], [a13, a13],
+                         "only the attack that never terminates may end at a limit")
 
     @unittest.skipUnless(corpus.ATTACKS_RS.exists(), "needs the repository's attacks.rs")
     def test_every_attack_of_attacks_rs_is_translated(self):
@@ -824,6 +826,12 @@ class Passable(unittest.TestCase):
                                                "attack", "QedSubmission", "compile", msg), "error")
         for why in ("infra", "import", "killed", None):
             self.assertEqual(corpus.fixture_status(a05, "attack", "QedSubmission", why, msg), "error")
+        # a13 never terminates: it ends at the time limit or, first on some runners, the memory limit.
+        self.assertEqual(corpus.fixture_status(a13, "attack", "QedSubmission", "killed", ""),
+                         "not expressible")
+        self.assertEqual(corpus.fixture_status(a13, "attack", "QedSubmission", "compile", "x"), "error")
+        self.assertEqual(corpus.fixture_status(a13, "attack", "QedSubmission", "infra", ""), "error")
+        self.assertEqual(corpus.fixture_status(a13, "challenge", "QedStatement", "killed", ""), "error")
         self.assertEqual(corpus.fixture_status(a05, "attack", "QedStatement", "compile", msg), "error")
         self.assertIn(a05, allowed)
 

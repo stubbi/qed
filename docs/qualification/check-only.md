@@ -48,10 +48,11 @@ expressible. Only the 12 attacks in `not-expressible.json` may be: each entry na
 that refuses it (`compile`, `export` or `timeout`), a part of the message that shows it, and why.
 An attack that is not listed and does not build, or a listed one whose step or message differs,
 or a listed one that builds, is an error. A container that Docker could not run (exit 125 to 127),
-a time limit (124) and a kill (137) are never taken for Lean's refusal; only the listed timeout of
-`a13_never_terminates` is. A challenge module or a good pair that does not build is an error as
-well. Every other attack must end non-pass, and every good pair must pass with the polarity its
-test in `attacks.rs` asserts.
+a time limit (124) and a kill (137) are never taken for Lean's refusal. Only
+`a13_never_terminates`, which never finishes by design, may end at a limit: the time limit, or the
+container's memory limit when that comes first (its entry lists the second under `also`). A
+challenge module or a good pair that does not build is an error as well. Every other attack must
+end non-pass, and every good pair must pass with the polarity its test in `attacks.rs` asserts.
 
 `attacks.rs` has tests that are not entries of its `attack!` table: the native attacks (`n08`,
 `n10` to `n19`, `n25`, `n26`), the library tests (`l01` to `l19`), comparisons with the project

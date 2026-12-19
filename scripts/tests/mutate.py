@@ -72,7 +72,7 @@ MUTATIONS = [
     ("the check-only gate sends the token to any origin", "scripts/qualification/check-only/gate.py",
      '        if origin(url) != self.origin:', '        if False:', "test_check_only_gate"),
     ("the check-only corpus calls an attack not listed as not expressible not expressible", "scripts/qualification/check-only/corpus.py",
-     '    if role == "attack" and module == "QedSubmission" and want and want["why"] == why \\\n', '    if role == "attack" and module == "QedSubmission" and why in ("compile", "export", "timeout") \\\n', "test_check_only_gate"),
+     '            and any(w["why"] == why and w["message"] in (error or "") for w in ways):\n', '            and why in ("compile", "export", "timeout", "killed"):\n', "test_check_only_gate"),
     ("the check-only corpus takes a timeout for Lean's refusal", "scripts/qualification/check-only/corpus.py",
      '    if code == TIMEOUT_EXIT:\n        return "timeout"\n', '', "test_check_only_gate"),
     ("the repack ignores the old library signature", "scripts/build-library-image.sh",

@@ -1454,13 +1454,15 @@ def load_not_expressible():
 
 def fixture_status(case_id, role, module, why, error, allowed=None):
     """The corpus status of an attacks.rs fixture that did not export: `not expressible` only for
-    an attack's solution that corpus/not-expressible.json lists, failing for the reason and with
-    the message it lists. A timeout or a kill of any other, a container that did not run, a
-    challenge or a good pair that did not build, is an error the gate cannot pass with."""
+    an attack's solution that corpus/not-expressible.json lists, failing for a reason and with the
+    message it lists (`why` and `message`, or one of `also`). A timeout or a kill of any other, a
+    container that did not run, a challenge or a good pair that did not build, is an error the gate
+    cannot pass with."""
     allowed = load_not_expressible() if allowed is None else allowed
     want = allowed.get(case_id)
-    if role == "attack" and module == "QedSubmission" and want and want["why"] == why \
-            and want["message"] in (error or ""):
+    ways = [want, *want.get("also", [])] if want else []
+    if role == "attack" and module == "QedSubmission" \
+            and any(w["why"] == why and w["message"] in (error or "") for w in ways):
         return "not expressible"
     return "error"
 
