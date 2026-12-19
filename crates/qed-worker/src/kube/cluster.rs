@@ -862,7 +862,7 @@ fn no_node(p: &Pod) -> Option<(String, bool)> {
 }
 
 /// What one ResourceQuota allows and counts, from its status: what the API server enforces.
-fn quota_of(q: &ResourceQuota) -> Option<Quota> {
+pub(crate) fn quota_of(q: &ResourceQuota) -> Option<Quota> {
     let amounts = |m: &BTreeMap<String, Quantity>| {
         m.iter()
             .filter_map(|(k, v)| Some((k.clone(), amount(k, &v.0)?)))
