@@ -57,6 +57,11 @@ pub const DEFAULT_AT_ONCE: usize = 1;
 /// The largest reply the parent reads. A pair's report is a few KiB.
 const MAX_REPLY_BYTES: usize = 16 << 20;
 
+/// The largest reading the parent reads: a statement for each declaration, up to
+/// [`delta::MAX_STATEMENT_BYTES`] in all, and a few hundred bytes of hashes for each of up to
+/// [`delta::MAX_DECLARATIONS`].
+const MAX_READING_BYTES: usize = 64 << 20;
+
 /// How much of what a child wrote to standard error a fault quotes: the end, where a panic's message
 /// or Rust's "memory allocation of … failed" is.
 const STDERR_TAIL: usize = 4096;
@@ -70,11 +75,15 @@ pub struct Analyzer {
 /// ([`super::EXPORT_READS`]).
 pub static IN_PROCESS: Analyzer = Analyzer::in_process();
 
-/// Children of one program, each with a limited address space, a fixed number at once.
+/// Children of one program, each with a limited address space, a fixed number at once. Readings
+/// of delta exports have their own turns and address space, so that an interactive reading never
+/// waits for a pair analysis, and a hostile export holds only a reading's turn.
 struct Child {
     program: PathBuf,
     memory_bytes: u64,
     turns: tokio::sync::Semaphore,
+    delta_memory_bytes: u64,
+    delta_turns: tokio::sync::Semaphore,
 }
 
 impl Analyzer {
@@ -97,8 +106,18 @@ impl Analyzer {
                 program,
                 memory_bytes,
                 turns: tokio::sync::Semaphore::new(at_once.max(1)),
+                delta_memory_bytes: delta::CHILD_MEMORY_BYTES,
+                delta_turns: tokio::sync::Semaphore::new(delta::CHILD_AT_ONCE),
             }),
         }
+    }
+
+    /// The same analyzer, with `bytes` of address space for each reading of a delta export.
+    pub fn with_delta_memory(mut self, bytes: u64) -> Analyzer {
+        if let Some(c) = &mut self.child {
+            c.delta_memory_bytes = bytes;
+        }
+        self
     }
 
     /// The pair analysis of `request`, and what it used.
@@ -110,7 +129,7 @@ impl Analyzer {
         let Some(child) = &self.child else {
             return in_process(|turn| pair(request, turn)).await;
         };
-        match child.ask(Ask::Pair(request), timeout).await {
+        match child.ask(Ask::Pair(request), timeout, Turns::Pairs).await {
             Ok((Answer::Pair(report), usage)) => (*report, usage),
             Ok((Answer::Restrict(_) | Answer::Delta(_), usage)) => (
                 PairReport::fault("the analysis answered another request".into()),
@@ -129,7 +148,10 @@ impl Analyzer {
         let Some(child) = &self.child else {
             return in_process(|turn| request.run(turn)).await.0;
         };
-        match child.ask(Ask::Restrict(request), timeout).await {
+        match child
+            .ask(Ask::Restrict(request), timeout, Turns::Pairs)
+            .await
+        {
             Ok((Answer::Restrict(checked), _)) => checked,
             Ok((Answer::Pair(_) | Answer::Delta(_), _)) => {
                 Err("the analysis answered another request".into())
@@ -138,23 +160,37 @@ impl Analyzer {
         }
     }
 
-    /// The reading of a submitted delta export (ADR 0056, Work 3), and what it used. In a child
-    /// the reader also holds itself to [`delta::CPU_SECONDS`] of CPU; a child that reaches its
-    /// memory or CPU, or does not finish in `timeout`, gives no reading and `Err` says why. The
-    /// request carries the registry modules of the submission's closure.
+    /// The reading of a submitted delta export (ADR 0056, Work 3), and what it used. It runs only
+    /// in a child, which holds itself to [`delta::CPU_SECONDS`] of CPU and its own address space,
+    /// in turns of its own; under `QED_ANALYSIS=in-process` nothing would limit it, so there is no
+    /// reading. A child that reaches its memory or CPU, or does not finish in `timeout`, gives no
+    /// reading and `Err` says why. The table must have the request's `name_table_sha256`, which
+    /// this process checks once for each table file. The request carries the registry modules of
+    /// the submission's closure.
     pub async fn delta(
         &self,
         request: &DeltaRequest,
         timeout: Duration,
     ) -> (Result<delta::Outcome, String>, Usage) {
         let Some(child) = &self.child else {
-            let (out, usage) = in_process(|_| {
-                delta::read(request, &InMemoryRegistry::new(request.registry.clone()))
-            })
-            .await;
-            return (Ok(out), usage);
+            return (
+                Err("a delta export is read only in an analysis child, and QED_ANALYSIS is in-process".into()),
+                Usage::default(),
+            );
         };
-        match child.ask(Ask::Delta(request), timeout).await {
+        let table = request.table.clone();
+        let sha = request.name_table_sha256.clone();
+        let checked =
+            tokio::task::spawn_blocking(move || crate::name_table::check_sha256(&table, &sha))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = checked {
+            return (Err(e), Usage::default());
+        }
+        match child
+            .ask(Ask::Delta(request), timeout, Turns::Readings)
+            .await
+        {
             Ok((Answer::Delta(outcome), usage)) => (Ok(*outcome), usage),
             Ok((_, usage)) => (Err("the analysis answered another request".into()), usage),
             Err((reason, usage)) => (Err(reason), usage),
@@ -444,16 +480,32 @@ enum Answer {
     Delta(Box<delta::Outcome>),
 }
 
+/// Whose turns a child takes.
+#[derive(Clone, Copy)]
+enum Turns {
+    Pairs,
+    Readings,
+}
+
 impl Child {
-    /// Ask a child, in one of this analyzer's turns. `Err` says why there is no answer.
+    /// Ask a child, in one of this analyzer's turns of `turns`. `Err` says why there is no answer.
     async fn ask(
         &self,
         ask: Ask<'_>,
         timeout: Duration,
+        turns: Turns,
     ) -> Result<(Answer, Usage), (String, Usage)> {
+        let (memory, semaphore, max_reply) = match turns {
+            Turns::Pairs => (self.memory_bytes, &self.turns, MAX_REPLY_BYTES),
+            Turns::Readings => (
+                self.delta_memory_bytes,
+                &self.delta_turns,
+                MAX_READING_BYTES,
+            ),
+        };
         let body = serde_json::to_vec(&Envelope {
             schema: SCHEMA,
-            address_space: self.memory_bytes,
+            address_space: memory,
             ask,
         })
         .map_err(|e| {
@@ -462,9 +514,9 @@ impl Child {
                 Usage::default(),
             )
         })?;
-        let _turn = self.turns.acquire().await.ok();
+        let _turn = semaphore.acquire().await.ok();
         let started = Instant::now();
-        let reply = tokio::time::timeout(timeout, self.run(&body)).await;
+        let reply = tokio::time::timeout(timeout, self.run(&body, memory, max_reply)).await;
         let wall_ms = ms(started.elapsed());
         let failed = |reason: String| {
             Err((
@@ -493,7 +545,7 @@ impl Child {
 
     /// Start a child, give it `body` and read its reply. A child still running when this future
     /// is dropped (the timeout) is killed.
-    async fn run(&self, body: &[u8]) -> Result<Reply, String> {
+    async fn run(&self, body: &[u8], memory: u64, max_reply: usize) -> Result<Reply, String> {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.arg(SUBCOMMAND)
             .env_clear()
@@ -517,7 +569,7 @@ impl Child {
         };
         let (_, out, err, status) = tokio::join!(
             write,
-            read_bounded(stdout, MAX_REPLY_BYTES),
+            read_bounded(stdout, max_reply),
             read_tail(stderr, STDERR_TAIL),
             child.wait()
         );
@@ -525,7 +577,7 @@ impl Child {
         let err = err.unwrap_or_default();
         let said = String::from_utf8_lossy(&err);
         if !status.success() {
-            return Err(stopped(status, said.trim(), self.memory_bytes));
+            return Err(stopped(status, said.trim(), memory));
         }
         let out = out.map_err(|e| format!("the analysis's answer could not be read: {e}"))?;
         let reply: Reply = serde_json::from_slice(&out)
@@ -706,10 +758,16 @@ fn answer_one(
     let address_space = received
         .address_space
         .ok_or_else(|| anyhow::anyhow!("the request names no address space"))?;
-    let asked: Asked = serde_json::from_value(received.ask)?;
-    let cpu = matches!(asked, Asked::Delta(_)).then_some(delta::CPU_SECONDS);
-    limit(address_space, cpu)
+    // The limits hold before the request is read into its type, as they did before readings of
+    // delta exports, which the kind names.
+    let delta = received.ask.get("kind").and_then(Value::as_str) == Some("delta");
+    limit(address_space, delta.then_some(delta::CPU_SECONDS))
         .map_err(|e| anyhow::anyhow!("the analysis could not limit its memory: {e}"))?;
+    let asked: Asked = serde_json::from_value(received.ask)?;
+    anyhow::ensure!(
+        delta == matches!(asked, Asked::Delta(_)),
+        "the request's kind does not match it"
+    );
     // The child holds only its own memory, so its parse waits for no other run.
     let turn = ExportReads::own_process();
     let started = Instant::now();
@@ -856,6 +914,7 @@ mod tests {
         let req = DeltaRequest {
             export: "/nonexistent/export.ndjson".into(),
             table: "/nonexistent/table".into(),
+            name_table_sha256: "0".repeat(64),
             image: "img".into(),
             environment: "env".into(),
             lean_version: "4.33.1".into(),
@@ -864,7 +923,9 @@ mod tests {
             registry: vec![],
             statements: vec![],
             target: None,
+            namespace: BTreeMap::new(),
             canonical_out: None,
+            entries_out: None,
         };
         let body = serde_json::to_vec(&Envelope {
             schema: SCHEMA,
@@ -888,6 +949,34 @@ mod tests {
             matches!(*outcome, delta::Outcome::Fault { .. }),
             "{outcome:?}"
         );
+        // The limits hold before the request is read into its type, for a pair as before: a
+        // request of no known kind is limited first, then refused.
+        let mut limited = None;
+        let unknown = format!(
+            r#"{{"schema":"{SCHEMA}","address_space":268435456,"ask":{{"kind":"other","request":{{}}}}}}"#
+        );
+        let err = answer_one(unknown.as_bytes(), Vec::new(), |m, c| {
+            limited = Some((m, c));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(limited, Some((256 << 20, None)), "{err}");
+        // A worker that analyses in process reads no delta export: nothing would limit it.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (out, _) = rt.block_on(Analyzer::in_process().delta(&req, Duration::from_secs(5)));
+        assert!(out.unwrap_err().contains("only in an analysis child"));
+        // A table whose bytes are not the ones the request names is no table to read: the worker
+        // checks it before any child starts (here, a child program that does not exist).
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("table");
+        std::fs::write(&table, b"a table").unwrap();
+        let req = DeltaRequest { table, ..req };
+        let child = Analyzer::child("/nonexistent/qed-verify".into(), 1 << 30, 1);
+        let (out, _) = rt.block_on(child.delta(&req, Duration::from_secs(5)));
+        let err = out.unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
     }
 
     /// A child that runs out of memory says so, with the limit, in the step's reason.

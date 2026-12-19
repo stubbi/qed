@@ -87,6 +87,10 @@ pub struct Decl {
     pub level_params: Vec<String>,
     /// The module's line number in the modules section.
     pub module: u32,
+    /// Whether its closure mentions `Lean.reduceBool` or `Lean.reduceNat` ([`Export::native`]);
+    /// absent when it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
     pub statement: String,
     #[serde(rename = "type")]
     pub ty: String,
@@ -101,6 +105,7 @@ impl Decl {
         Ok(ExternFacts {
             closure: unhex(&self.closure)?,
             axioms: self.axioms.clone(),
+            native: self.native,
         })
     }
 }
@@ -287,6 +292,7 @@ impl Builder {
                 kind: c.kind.as_str().to_string(),
                 level_params: c.level_params.clone(),
                 module: index,
+                native: e.native(i),
                 statement: hx(&e.statement_hash(i)),
                 ty: hx(&e.type_hash(c)),
                 value: e.value_hash(c).map(|v| hx(&v)),
@@ -652,6 +658,46 @@ pub fn compare_with_whole(delta: &Export, whole: &Export) -> Comparison {
         }
     }
     out
+}
+
+/// Check that the file at `path` has SHA-256 `expected`, the table's as the image's record gives
+/// it. A file this process has checked before, by path, size and modification time, is not read
+/// again: a reading runs in a child the worker starts for it, and the worker checks the table
+/// once.
+pub fn check_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::Digest;
+    use std::sync::{Mutex, OnceLock};
+    type Seen = HashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>;
+    static CHECKED: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mtime = meta.modified().map_err(|e| e.to_string())?;
+    let seen = CHECKED.get_or_init(|| Mutex::new(HashMap::new()));
+    let known = seen
+        .lock()
+        .ok()
+        .and_then(|m| m.get(path).cloned())
+        .filter(|(len, at, _)| *len == meta.len() && *at == mtime)
+        .map(|(_, _, sha)| sha);
+    let sha = match known {
+        Some(sha) => sha,
+        None => {
+            let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut h = sha2::Sha256::new();
+            std::io::copy(&mut file, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
+            let sha = hex::encode(h.finalize());
+            if let Ok(mut m) = seen.lock() {
+                m.insert(path.to_path_buf(), (meta.len(), mtime, sha.clone()));
+            }
+            sha
+        }
+    };
+    if sha != expected {
+        return Err(format!(
+            "the name table {} has SHA-256 {sha}, not {expected}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// A table on disk. [`Table::open`] reads its header, modules and index; a lookup reads one
@@ -1262,6 +1308,19 @@ mod tests {
     }
 
     #[test]
+    fn a_table_is_checked_against_its_sha256_and_again_when_it_changes() {
+        let (f, built) = build_table(&module_a()).unwrap();
+        check_sha256(f.path(), &built.sha256).unwrap();
+        let err = check_sha256(f.path(), &"0".repeat(64)).unwrap_err();
+        assert!(err.contains(&built.sha256), "{err}");
+        // Other bytes of another size: read again, not taken from the first check.
+        let mut bytes = std::fs::read(f.path()).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(f.path(), &bytes).unwrap();
+        assert!(check_sha256(f.path(), &built.sha256).is_err());
+    }
+
+    #[test]
     fn a_table_whose_index_is_out_of_order_or_short_does_not_open() {
         let mut w = W::delta("A", &[]);
         let one = w.succ(0);
@@ -1347,6 +1406,7 @@ mod tests {
                 kind: "theorem".into(),
                 level_params: vec!["u".into()],
                 module: (*k % MODULES as u64) as u32,
+                native: false,
                 statement: h(*k, 2),
                 ty: h(*k, 3),
                 value: Some(h(*k, 4)),

@@ -109,6 +109,13 @@ jobs:
           cargo build --locked --release -p qed-verify
           echo "$PWD/target/release" >>"$GITHUB_PATH"
 
+      # A made-up export at every limit of the reader at once, which the next step reads in an
+      # analysis child with the reader's limits.
+      - name: Write an export at the reader's limits
+        run: |
+          QED_DELTA_LIMITS_DIR="$RUNNER_TEMP/delta-check/limits" \
+            cargo test --locked --release -p qed-verify --lib at_the_limits -- --ignored --nocapture
+
       - name: Check the delta export against the whole export
         run: scripts/export-delta-check.sh "$RUNNER_TEMP/delta-check"
 

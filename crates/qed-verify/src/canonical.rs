@@ -26,6 +26,9 @@ pub struct Canonical {
     pub lines: u64,
     /// The constants it declares: every member of an inductive block counts.
     pub declarations: u64,
+    /// The constants it declares, by index in the export, in the order of its lines: what the
+    /// reader checks against the declarations its reading lists.
+    pub written: Vec<usize>,
 }
 
 /// A declaration of the canonical export: a constant, or an inductive block by its members.
@@ -66,6 +69,7 @@ struct Writer<'a> {
     x: &'a Export,
     out: Vec<u8>,
     lines: u64,
+    written: Vec<usize>,
     names: HashMap<(u32, NamePart), u32>,
     levels: HashMap<LevelKey, u32>,
     exprs: HashMap<ExprKey, u32>,
@@ -82,6 +86,7 @@ pub fn write(x: &Export, units: &[Unit], version: &str, githash: &str) -> Canoni
         x,
         out: Vec::new(),
         lines: 0,
+        written: Vec::new(),
         names: HashMap::new(),
         levels: HashMap::new(),
         exprs: HashMap::new(),
@@ -94,17 +99,10 @@ pub fn write(x: &Export, units: &[Unit], version: &str, githash: &str) -> Canoni
         string(githash),
         string(version)
     ));
-    let mut declarations = 0;
     for u in units {
         match *u {
-            Unit::Decl(i) => {
-                w.decl(i);
-                declarations += 1;
-            }
-            Unit::Block(b) => {
-                declarations += x.block(b).len() as u64;
-                w.block(b);
-            }
+            Unit::Decl(i) => w.decl(i),
+            Unit::Block(b) => w.block(b),
         }
     }
     let sha256 = hex::encode(Sha256::digest(&w.out));
@@ -112,7 +110,8 @@ pub fn write(x: &Export, units: &[Unit], version: &str, githash: &str) -> Canoni
         bytes: w.out,
         sha256,
         lines: w.lines,
-        declarations,
+        declarations: w.written.len() as u64,
+        written: w.written,
     }
 }
 
@@ -381,6 +380,7 @@ impl Writer<'_> {
             k => unreachable!("the reader refuses a {} line", k.as_str()),
         };
         self.line(line);
+        self.written.push(i);
     }
 
     /// An inductive block: types in the order of the first type's `all`, constructors type by
@@ -484,6 +484,8 @@ impl Writer<'_> {
             rj.join(","),
             tj.join(",")
         ));
+        self.written.extend(types.iter().chain(&ctors).copied());
+        self.written.extend(recs.iter().map(|&(_, r)| r));
     }
 }
 
@@ -605,7 +607,14 @@ mod tests {
         let b = build(true);
         let ca = write_in(&a, ["f", "g"]);
         let cb = write_in(&b, ["f", "g"]);
-        assert_eq!(ca, cb);
+        // The bytes are the same; `written` names each export's own indices.
+        assert_eq!(
+            (&ca.bytes, &ca.sha256, ca.lines),
+            (&cb.bytes, &cb.sha256, cb.lines)
+        );
+        let at = |x: &Export, n: &str| x.index_of(n).unwrap();
+        assert_eq!(ca.written, [at(&a, "f"), at(&a, "g")]);
+        assert_eq!(cb.written, [at(&b, "f"), at(&b, "g")]);
         let text = String::from_utf8(ca.bytes.clone()).unwrap();
         // `fun x => x` and `fun y => y` differ in a binder name: two lines. The arrow is one.
         assert_eq!(text.matches(r#""lam""#).count(), 2, "{text}");

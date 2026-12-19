@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{self, Unit};
-use crate::export::{Export, ExportError, ExternFacts, Kind, Limits, NamePart, hx};
+use crate::export::{
+    DeltaLimits, Export, ExportError, ExternFacts, Kind, Limits, NATIVE_CONSTANTS, NamePart, hx,
+};
 use crate::name_table::{Decl, Resolution, Table, resolve};
 use crate::pretty;
 
@@ -34,15 +36,30 @@ pub const MAX_REGISTRY_MODULES: usize = 256;
 /// The deepest expression the reader takes, chosen here: the printer stops at depth 400, and the
 /// reader's own walks are iterative, so this bounds only how much work one expression makes.
 pub const MAX_DEPTH: u64 = 10_000;
+/// The longest name, chosen as the registry's longest declaration name (#350).
+pub const MAX_NAME_BYTES: usize = 4096;
+/// The most expression nodes the walks for each declaration's references visit in all, chosen
+/// here ([`DeltaLimits::max_walk`]). CI reads a made-up export at every limit at once and reports
+/// how long it took (docs/export-format.md, "The reading").
+pub const MAX_WALK: u64 = 4_000_000;
+/// The most bytes the run's entries take, each written as a canonical export of its own, chosen
+/// here: four times the export's cap, for the expressions entries share in the export and each
+/// writes again.
+pub const MAX_ENTRY_BYTES: u64 = 4 * MAX_EXPORT_BYTES;
+/// The most bytes the printed statements of one reading take in all, chosen here: each is cut at
+/// 16,384 characters, and an export can give many declarations one long statement.
+pub const MAX_STATEMENT_BYTES: u64 = 8 << 20;
 /// The reader's CPU in the analysis child (ADR 0056, decision 1).
 pub const CPU_SECONDS: u64 = 5;
+/// The address space of the child that reads a delta export, apart from a pair analysis's.
+pub const CHILD_MEMORY_BYTES: u64 = 512 << 20;
+/// Readings at once in one worker, apart from pair analyses.
+pub const CHILD_AT_ONCE: usize = 2;
 
 /// The axioms a new declaration's closure may rest on (decision 4).
 pub const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 /// The axioms `native_decide` rests on before v4.36.
 const NATIVE_AXIOMS: [&str; 2] = ["Lean.ofReduceBool", "Lean.ofReduceNat"];
-/// Constants a declaration may not mention at all.
-const NATIVE_CONSTANTS: [&str; 2] = ["Lean.reduceBool", "Lean.reduceNat"];
 
 /// An entry of a registry module, as the reader needs it (ADR 0056, decision 6). The registry's
 /// own record (`qed.entry/v1`) has more; these are the fields the reader resolves, compares and
@@ -138,6 +155,10 @@ pub struct DeltaRequest {
     pub export: PathBuf,
     /// The library name table of the environment's image.
     pub table: PathBuf,
+    /// The table's SHA-256, as the image's record gives it. The caller checks the file against it
+    /// before the reading ([`crate::name_table::check_sha256`]; `Analyzer::delta` does), and the
+    /// reading reports it.
+    pub name_table_sha256: String,
     /// The image's digest and the environment, which the table's header must name.
     pub image: String,
     pub environment: String,
@@ -156,9 +177,17 @@ pub struct DeltaRequest {
     pub statements: Vec<String>,
     #[serde(default)]
     pub target: Option<Target>,
+    /// What the submission's namespace binds: each name to the `entry_sha256` of its entry. A new
+    /// name it binds to another entry is refused, and so is a new name that prints as one of its
+    /// names (ADR 0056, decision 2).
+    #[serde(default)]
+    pub namespace: BTreeMap<String, String>,
     /// Where to write the canonical export.
     #[serde(default)]
     pub canonical_out: Option<PathBuf>,
+    /// Where to write the run's entries, one `qed.entry/v1` record a line ([`EntryRecord`]).
+    #[serde(default)]
+    pub entries_out: Option<PathBuf>,
 }
 
 /// A refusal at intake (docs/export-format.md, "The reading").
@@ -168,6 +197,8 @@ pub struct Refusal {
     pub message: String,
     #[serde(default)]
     pub constant: Option<String>,
+    /// What the submitter can do ([`next_step`]).
+    pub next_step: String,
 }
 
 fn refuse(code: &str, message: impl Into<String>) -> Refusal {
@@ -175,6 +206,7 @@ fn refuse(code: &str, message: impl Into<String>) -> Refusal {
         code: code.into(),
         message: message.into(),
         constant: None,
+        next_step: next_step(code).into(),
     }
 }
 
@@ -183,6 +215,39 @@ fn refuse_at(code: &str, constant: &str, message: impl Into<String>) -> Refusal 
         code: code.into(),
         message: message.into(),
         constant: Some(constant.into()),
+        next_step: next_step(code).into(),
+    }
+}
+
+/// What a submitter refused with `code` can do next.
+pub fn next_step(code: &str) -> &'static str {
+    match code {
+        "export_malformed" => {
+            "Write the export again with qed-export --delta of the environment's Lean version."
+        }
+        "export_too_large" | "registry_closure_too_large" => {
+            "Split the module into smaller modules, or send the Lean source instead."
+        }
+        "wrong_environment" => {
+            "Export the module with the environment's Lean version, or check it in an environment of the version it was written with."
+        }
+        "unresolved_name" | "ambiguous_name" | "environment_mismatch" => {
+            "Build the module against the environment's library and the registry modules it imports, then export it again."
+        }
+        "name_taken" | "display_name_taken" | "private_name" => {
+            "Rename the declaration the refusal names."
+        }
+        "declaration_kind" | "unsafe_or_partial" => {
+            "Remove the declaration the refusal names, or send the Lean source instead."
+        }
+        "axiom_not_allowed" | "native_decide" => {
+            "Prove it without the axiom the refusal names: only propext, Classical.choice and Quot.sound are allowed."
+        }
+        "entry_not_counted" => {
+            "Import a registry module whose entries count in this environment, or wait for the entry's re-check."
+        }
+        "cyclic" => "Order the declarations so that none mentions one that comes after it.",
+        _ => "Send the Lean source instead.",
     }
 }
 
@@ -206,6 +271,103 @@ pub struct Declared {
     pub statement_entry: bool,
     /// The type as QED prints it, with trusted binder kinds.
     pub statement: String,
+    /// Its entry, by index in [`Reading::entries`]; `None` for a copy left out.
+    #[serde(default)]
+    pub entry: Option<u32>,
+}
+
+/// A run's entry: one declaration of the canonical export, or an inductive block, as its own
+/// canonical unit (ADR 0056, decision 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntrySummary {
+    /// The `qed.entry/v1` key the registry stores it under ([`EntryRecord::key`]).
+    pub entry_sha256: String,
+    /// Its names, the main one first, in the order of its lines.
+    pub names: Vec<String>,
+    /// Its unit: a canonical export of it alone, meta line first.
+    pub lines_sha256: String,
+    pub lines_bytes: u64,
+}
+
+/// A constant of an entry, as the registry keys it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryConstant {
+    pub name: String,
+    /// `definition`, `theorem`, `opaque`, `inductive`, `constructor` or `recursor`.
+    pub kind: String,
+    pub type_sha256: String,
+    pub value_sha256: Option<String>,
+    pub statement_sha256: Option<String>,
+}
+
+/// A library constant an entry mentions, as the reader resolved it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntryLibraryRef {
+    pub module: String,
+    pub name: String,
+    pub closure_sha256: String,
+}
+
+/// A line of [`DeltaRequest::entries_out`]: an entry with everything its key holds, in the fields
+/// of the registry's `Entry` (#350).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryRecord {
+    pub environment: String,
+    /// `definition`, `theorem`, `opaque` or `inductive`.
+    pub kind: String,
+    pub levels: Vec<String>,
+    pub constants: Vec<EntryConstant>,
+    pub form: String,
+    pub lines: String,
+    pub library: Vec<EntryLibraryRef>,
+    /// The keys of the entries it mentions: imported ones, and earlier ones of this run.
+    pub entries: Vec<String>,
+    pub closure_sha256: String,
+    pub axioms: Vec<String>,
+    pub statement: bool,
+    pub copy: bool,
+}
+
+impl EntryRecord {
+    /// `entry_sha256`: the SHA-256 of the canonical JSON of `qed.entry/v1`, as the registry
+    /// computes it (`registry_entries::Entry::key` of #350).
+    pub fn key(&self) -> String {
+        let mut library = self.library.clone();
+        library.sort_by(|a, b| a.name.cmp(&b.name).then(a.module.cmp(&b.module)));
+        let entries: std::collections::BTreeSet<&String> = self.entries.iter().collect();
+        let axioms: std::collections::BTreeSet<&String> = self.axioms.iter().collect();
+        let value = serde_json::json!({
+            "schema": "qed.entry/v1",
+            "environment": self.environment,
+            "kind": self.kind,
+            "levels": self.levels,
+            "constants": self.constants.iter().map(|c| serde_json::json!({
+                "name": c.name,
+                "kind": c.kind,
+                "type_sha256": c.type_sha256,
+                "value_sha256": c.value_sha256,
+                "statement_sha256": c.statement_sha256,
+            })).collect::<Vec<_>>(),
+            "form": self.form,
+            "lines_sha256": sha256_hex(self.lines.as_bytes()),
+            "closure_sha256": self.closure_sha256,
+            "axioms": axioms,
+            "statement": self.statement,
+            "copy": self.copy,
+            "library": library.iter().map(|r| serde_json::json!({
+                "module": r.module,
+                "name": r.name,
+                "closure_sha256": r.closure_sha256,
+            })).collect::<Vec<_>>(),
+            "entries": entries,
+        });
+        qed_core::canonical::sha256_of(&value).unwrap_or_default()
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 /// Whether the solution states the target (decision 3). A pin that does not hold fails the run.
@@ -234,17 +396,32 @@ pub struct CanonicalRef {
 pub struct Reading {
     pub schema: String,
     pub module: String,
+    /// The name table it read, as the request gave it.
+    pub name_table_sha256: String,
     /// The header's imports that are library modules, and the registry modules of the closure.
     pub library_imports: Vec<String>,
     pub registry_modules: Vec<String>,
     pub export_sha256: String,
     pub export_bytes: u64,
     pub canonical: CanonicalRef,
+    /// The submission's declarations in the canonical export's order, then the copies left out.
     pub declarations: Vec<Declared>,
+    /// The run's entries, in the canonical export's order.
+    pub entries: Vec<EntrySummary>,
     #[serde(default)]
     pub pin: Option<Pin>,
+    /// The library constant's `closure_sha256` or the statement entry's `entry_sha256` the
+    /// target resolved to.
+    #[serde(default)]
+    pub target_sha256: Option<String>,
     /// The deepest expression of the export.
     pub max_depth: u64,
+    /// The expression nodes the walks for references visited ([`MAX_WALK`]).
+    pub walked: u64,
+    /// The bytes of the printed statements ([`MAX_STATEMENT_BYTES`]).
+    pub statement_bytes: u64,
+    /// The bytes of the entries' units ([`MAX_ENTRY_BYTES`]).
+    pub entry_bytes: u64,
     /// The `_unsafe_rec` definitions Lean added for its compiler, left out of the canonical
     /// export.
     #[serde(default)]
@@ -309,6 +486,8 @@ impl Outside {
             Outside::Entry(e) => Ok(ExternFacts {
                 closure: unhex(&e.closure_sha256)?,
                 axioms: e.axioms.clone(),
+                // The reader refuses a declaration whose closure mentions them, so no entry's does.
+                native: false,
             }),
         }
     }
@@ -409,8 +588,28 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         max_bytes: MAX_EXPORT_BYTES,
         max_line_bytes: MAX_LINE_BYTES,
     };
-    let mut x = match Export::parse(file, limits) {
+    let delta_limits = DeltaLimits {
+        max_name_bytes: MAX_NAME_BYTES,
+        max_walk: MAX_WALK,
+    };
+    let mut x = match Export::parse_delta(file, limits, delta_limits) {
         Ok(x) => x,
+        Err(ExportError::NameTooLong { line, max }) => {
+            return Err(refuse(
+                "export_too_large",
+                format!("line {line} spells a name longer than {max} bytes"),
+            )
+            .into());
+        }
+        Err(ExportError::Walk(n)) => {
+            return Err(refuse(
+                "export_too_large",
+                format!(
+                    "finding what each declaration mentions visits more than {n} expressions: the declarations share too much"
+                ),
+            )
+            .into());
+        }
         Err(ExportError::TooLarge(_)) => {
             return Err(refuse(
                 "export_too_large",
@@ -438,6 +637,22 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
                 "the export was written by Lean {} ({}); the environment has {} ({})",
                 x.meta.lean_version, x.meta.lean_githash, req.lean_version, req.lean_githash
             ),
+        )
+        .into());
+    }
+    if header.imports.contains(&header.module) {
+        return Err(refuse_at(
+            "export_malformed",
+            &header.module,
+            format!("{} imports itself", header.module),
+        )
+        .into());
+    }
+    if table.module(&header.module).is_some() {
+        return Err(refuse_at(
+            "name_taken",
+            &header.module,
+            format!("the library image has a module {}", header.module),
         )
         .into());
     }
@@ -479,6 +694,14 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     let mut registry_roots: Vec<String> = Vec::new();
     for i in &header.imports {
         if let Some(hash) = req.registry_imports.get(i) {
+            if table.module(i).is_some() {
+                return Err(refuse_at(
+                    "ambiguous_name",
+                    i,
+                    format!("{i} names both a module of the library image and a registry module"),
+                )
+                .into());
+            }
             registry_roots.push(hash.clone());
             let Some(m) = registry.module(hash) else {
                 return Err(refuse_at(
@@ -526,6 +749,22 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             )
             .into());
         };
+        if table.module(&m.module).is_some() || m.module == header.module {
+            return Err(refuse_at(
+                "ambiguous_name",
+                &m.module,
+                format!(
+                    "registry module {h} is recorded as {}, which names {}",
+                    m.module,
+                    if m.module == header.module {
+                        "the submission's own module"
+                    } else {
+                        "a module of the library image"
+                    }
+                ),
+            )
+            .into());
+        }
         for l in &m.library_imports {
             match table.module(l) {
                 Some(k) => library_roots.push(k),
@@ -731,6 +970,10 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     let own_names: HashSet<&str> = own.iter().map(|&i| x.consts[i].name.as_str()).collect();
     let statements: HashSet<&str> = req.statements.iter().map(String::as_str).collect();
     let entry_displays: HashSet<String> = entries.keys().map(|n| pretty::display_name(n)).collect();
+    // Every module of the image: a realized private constant's mentions must each resolve to one
+    // declaration across all of it.
+    let everywhere = vec![true; table.modules.len()];
+    let mut own_displays: HashMap<String, &str> = HashMap::new();
     let mut copies: HashMap<usize, bool> = HashMap::new();
     for &i in &own {
         let c = &x.consts[i];
@@ -797,6 +1040,15 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             )
             .into());
         }
+        let display = pretty::display_name(&c.name);
+        if let Some(other) = own_displays.insert(display.clone(), &c.name) {
+            return Err(refuse_at(
+                "display_name_taken",
+                &c.name,
+                format!("{} and {other} would both print as {display}", c.name),
+            )
+            .into());
+        }
         if entries.contains_key(&c.name) {
             return Err(refuse_at(
                 "name_taken",
@@ -824,7 +1076,6 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             copies.insert(i, left_out);
         }
         if !copy {
-            let display = pretty::display_name(&c.name);
             // The library constants it would print as: a public one of that name, and private
             // ones of any module that print so.
             let mut clashing: Vec<Decl> = Vec::new();
@@ -844,7 +1095,9 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             // Lean realizes some private constants again in each module that needs them (a
             // match splitter, an equation lemma), under that module's private prefix. Such a
             // constant prints as the library's and is the same declaration, so the page says
-            // nothing false; any other clash is refused.
+            // nothing false; any other clash is refused. The hashes name the constants it
+            // mentions, so each of those must be a library constant that resolves to one
+            // declaration across the whole image (owner accepted 19 Dec 2026).
             let realized = display != c.name
                 && !clashing.is_empty()
                 && same_declaration(
@@ -853,7 +1106,8 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
                     &c.level_params,
                     &hx(&x.type_hash(c)),
                     x.value_hash(c).map(|v| hx(&v)).as_deref(),
-                );
+                )
+                && mentions_resolve_once(&x, i, &outside, &table, &everywhere)?;
             let taken = (!clashing.is_empty() && !realized) || entry_displays.contains(&display);
             if taken {
                 return Err(refuse_at(
@@ -901,6 +1155,17 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             continue;
         }
         let c = &x.consts[i];
+        if x.native(i) {
+            return Err(refuse_at(
+                "native_decide",
+                &c.name,
+                format!(
+                    "{} mentions Lean.reduceBool or Lean.reduceNat, itself or through a constant it mentions, which a kernel evaluates with compiled code",
+                    c.name
+                ),
+            )
+            .into());
+        }
         let axioms = x.axioms(i);
         if let Some(a) = axioms.iter().find(|a| NATIVE_AXIOMS.contains(&a.as_str())) {
             return Err(refuse_at(
@@ -938,6 +1203,157 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     // The order the kernels add the declarations in.
     let units = order(&x, &own, &copies)?;
     let canonical = canonical::write(&x, &units, &req.lean_version, &req.lean_githash);
+    // What the kernels read must be what the reading lists: every declaration kept, by name,
+    // kind and type, and nothing else.
+    let fact = |i: usize| {
+        (
+            x.consts[i].name.as_str(),
+            x.consts[i].kind,
+            x.type_hash(&x.consts[i]),
+        )
+    };
+    let mut listed: Vec<_> = own
+        .iter()
+        .copied()
+        .filter(|i| copies.get(i) != Some(&true))
+        .map(fact)
+        .collect();
+    let mut written: Vec<_> = canonical.written.iter().copied().map(fact).collect();
+    listed.sort();
+    written.sort();
+    if listed != written {
+        let missing = listed
+            .iter()
+            .find(|d| !written.contains(d))
+            .or_else(|| written.iter().find(|d| !listed.contains(d)))
+            .map_or("", |d| d.0);
+        return Err(refuse_at(
+            "export_malformed",
+            missing,
+            format!("the canonical export and the reading disagree on {missing}"),
+        )
+        .into());
+    }
+    if let Some(out) = &req.canonical_out {
+        std::fs::write(out, &canonical.bytes)
+            .map_err(|e| Stop::Fault(format!("writing {}: {e}", out.display())))?;
+    }
+
+    // The run's entries: each unit as a canonical export of its own, keyed as the registry keys it.
+    let mut entries_file = match &req.entries_out {
+        None => None,
+        Some(p) => Some(std::io::BufWriter::new(
+            std::fs::File::create(p)
+                .map_err(|e| Stop::Fault(format!("writing {}: {e}", p.display())))?,
+        )),
+    };
+    let mut summaries: Vec<EntrySummary> = Vec::with_capacity(units.len());
+    let mut entry_of: HashMap<usize, u32> = HashMap::new();
+    let mut unit_bytes: u64 = 0;
+    for u in &units {
+        let unit = canonical::write(
+            &x,
+            std::slice::from_ref(u),
+            &req.lean_version,
+            &req.lean_githash,
+        );
+        unit_bytes += unit.bytes.len() as u64;
+        if unit_bytes > MAX_ENTRY_BYTES {
+            return Err(refuse(
+                "export_too_large",
+                format!(
+                    "the entries, each written as a canonical export of its own, take more than {} MiB: the declarations share too much",
+                    MAX_ENTRY_BYTES >> 20
+                ),
+            )
+            .into());
+        }
+        let members = unit.written.clone();
+        let main = members[0];
+        let mut library: std::collections::BTreeSet<EntryLibraryRef> = Default::default();
+        let mut mentioned: std::collections::BTreeSet<String> = Default::default();
+        for &m in &members {
+            for r in x.refs(m) {
+                let rc = &x.consts[r];
+                if rc.kind == Kind::Extern {
+                    match &outside[&rc.name] {
+                        Outside::Library(d) => {
+                            library.insert(library_ref(&table, &rc.name, d));
+                        }
+                        Outside::Entry(e) => {
+                            mentioned.insert(e.entry_sha256.clone());
+                        }
+                    }
+                } else if copies.get(&r) == Some(&true) {
+                    // A copy left out is the library theorem the closure holds.
+                    if let Some(line) = table.lookup(&rc.name).map_err(Stop::Fault)?
+                        && let Resolution::One(d) = resolve(&line.decls, &closure)
+                    {
+                        library.insert(library_ref(&table, &rc.name, &d));
+                    }
+                } else if let Some(&k) = entry_of.get(&r) {
+                    mentioned.insert(summaries[k as usize].entry_sha256.clone());
+                }
+            }
+        }
+        let constants = members
+            .iter()
+            .map(|&m| {
+                let c = &x.consts[m];
+                EntryConstant {
+                    name: c.name.clone(),
+                    kind: constant_kind(c.kind).into(),
+                    type_sha256: hx(&x.type_hash(c)),
+                    value_sha256: x.value_hash(c).map(|v| hx(&v)),
+                    statement_sha256: (c.kind == Kind::Thm).then(|| hx(&x.statement_hash(m))),
+                }
+            })
+            .collect();
+        let mc = &x.consts[main];
+        let record = EntryRecord {
+            environment: req.environment.clone(),
+            kind: match mc.kind {
+                Kind::Inductive => "inductive",
+                k => constant_kind(k),
+            }
+            .into(),
+            levels: mc.level_params.clone(),
+            constants,
+            form: canonical::FORM.into(),
+            lines: String::from_utf8(unit.bytes).map_err(|e| Stop::Fault(e.to_string()))?,
+            library: library.into_iter().collect(),
+            entries: mentioned.into_iter().collect(),
+            closure_sha256: hx(&x.closure_hash(main)),
+            axioms: x.axioms(main),
+            statement: statements.contains(mc.name.as_str()),
+            copy: copies.contains_key(&main),
+        };
+        let key = record.key();
+        if let Some(f) = &mut entries_file {
+            use std::io::Write as _;
+            serde_json::to_writer(
+                &mut *f,
+                &serde_json::json!({"entry": &record, "entry_sha256": key}),
+            )
+            .and_then(|()| f.write_all(b"\n").map_err(serde_json::Error::io))
+            .map_err(|e| Stop::Fault(format!("writing the entries: {e}")))?;
+        }
+        let k = summaries.len() as u32;
+        for &m in &members {
+            entry_of.insert(m, k);
+        }
+        summaries.push(EntrySummary {
+            entry_sha256: key,
+            names: members.iter().map(|&m| x.consts[m].name.clone()).collect(),
+            lines_sha256: unit.sha256,
+            lines_bytes: record.lines.len() as u64,
+        });
+    }
+    if let Some(mut f) = entries_file {
+        use std::io::Write as _;
+        f.flush()
+            .map_err(|e| Stop::Fault(format!("writing the entries: {e}")))?;
+    }
     let closure_bytes: u64 =
         modules.iter().map(|m| m.bytes).sum::<u64>() + canonical.bytes.len() as u64;
     let closure_declarations: u64 =
@@ -952,9 +1368,38 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         )
         .into());
     }
-    if let Some(out) = &req.canonical_out {
-        std::fs::write(out, &canonical.bytes)
-            .map_err(|e| Stop::Fault(format!("writing {}: {e}", out.display())))?;
+
+    // What the namespace binds (decision 2): a name only to its own entry, and no name another
+    // prints as.
+    let bound_displays: HashMap<String, &str> = req
+        .namespace
+        .keys()
+        .map(|n| (pretty::display_name(n), n.as_str()))
+        .collect();
+    for e in &summaries {
+        for n in &e.names {
+            if let Some(bound) = req.namespace.get(n)
+                && *bound != e.entry_sha256
+            {
+                return Err(refuse_at(
+                    "name_taken",
+                    n,
+                    format!("the namespace already binds {n} to entry {bound}"),
+                )
+                .into());
+            }
+            let display = pretty::display_name(n);
+            if let Some(other) = bound_displays.get(&display)
+                && other != n
+            {
+                return Err(refuse_at(
+                    "display_name_taken",
+                    n,
+                    format!("{n} would print as {display}, which the namespace binds to {other}"),
+                )
+                .into());
+            }
+        }
     }
 
     // Statements, printed with the binder kinds QED holds for the constants outside.
@@ -970,9 +1415,30 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         .map(|n| n.to_string())
         .chain(entries.keys().cloned())
         .collect();
-    let mut declarations = Vec::with_capacity(own.len());
-    for &i in &own {
+    // The canonical export's order, then the copies left out.
+    let in_order: Vec<usize> = canonical
+        .written
+        .iter()
+        .copied()
+        .chain(own.iter().copied().filter(|i| copies.get(i) == Some(&true)))
+        .collect();
+    let mut declarations = Vec::with_capacity(in_order.len());
+    let mut statement_bytes: u64 = 0;
+    for i in in_order {
         let c = &x.consts[i];
+        let statement = pretty::type_text_trusted(&x, i, &run, &trusted);
+        statement_bytes += statement.len() as u64;
+        if statement_bytes > MAX_STATEMENT_BYTES {
+            return Err(refuse_at(
+                "export_too_large",
+                &c.name,
+                format!(
+                    "the statements print to more than {} MiB",
+                    MAX_STATEMENT_BYTES >> 20
+                ),
+            )
+            .into());
+        }
         declarations.push(Declared {
             name: c.name.clone(),
             display: pretty::display_name(&c.name),
@@ -985,18 +1451,23 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             copy: copies.contains_key(&i),
             left_out: copies.get(&i) == Some(&true),
             statement_entry: statements.contains(c.name.as_str()),
-            statement: pretty::type_text_trusted(&x, i, &run, &trusted),
+            statement,
+            entry: entry_of.get(&i).copied(),
         });
     }
 
-    let pin = match &req.target {
-        None => None,
-        Some(t) => Some(pin(&x, t, &entries, &table, &closure, &copies).map_err(Stop::Fault)?),
+    let (pin, target_sha256) = match &req.target {
+        None => (None, None),
+        Some(t) => {
+            let (p, sha) = pin(&x, t, &entries, &table, &closure, &copies).map_err(Stop::Fault)?;
+            (Some(p), sha)
+        }
     };
 
     Ok(Reading {
         schema: SCHEMA.into(),
         module: header.module.clone(),
+        name_table_sha256: req.name_table_sha256.clone(),
         library_imports,
         registry_modules: modules.iter().map(|m| m.hash.clone()).collect(),
         export_sha256: x.sha256.clone(),
@@ -1009,10 +1480,67 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             declarations: canonical.declarations,
         },
         declarations,
+        entries: summaries,
         pin,
+        target_sha256,
         max_depth,
+        walked: x.walked(),
+        statement_bytes,
+        entry_bytes: unit_bytes,
         left_out_unsafe,
     })
+}
+
+/// A library constant as an entry records it: the module of the declaration it resolved to.
+fn library_ref(table: &Table, name: &str, d: &Decl) -> EntryLibraryRef {
+    EntryLibraryRef {
+        module: table
+            .modules
+            .get(d.module as usize)
+            .map(|m| m.module.clone())
+            .unwrap_or_default(),
+        name: name.to_string(),
+        closure_sha256: d.closure.clone(),
+    }
+}
+
+/// The registry's name for a constant's kind.
+fn constant_kind(k: Kind) -> &'static str {
+    match k {
+        Kind::Def => "definition",
+        Kind::Thm => "theorem",
+        Kind::Opaque => "opaque",
+        Kind::Inductive => "inductive",
+        Kind::Ctor => "constructor",
+        Kind::Rec => "recursor",
+        _ => "other",
+    }
+}
+
+/// Whether every constant that constant `i` mentions is a library constant that resolves to one
+/// declaration across the whole image (`everywhere`).
+fn mentions_resolve_once(
+    x: &Export,
+    i: usize,
+    outside: &HashMap<String, Outside>,
+    table: &Table,
+    everywhere: &[bool],
+) -> Result<bool, Stop> {
+    for r in x.refs(i) {
+        let name = &x.consts[r].name;
+        if x.consts[r].kind != Kind::Extern
+            || !matches!(outside.get(name), Some(Outside::Library(_)))
+        {
+            return Ok(false);
+        }
+        let Some(line) = table.lookup(name).map_err(Stop::Fault)? else {
+            return Ok(false);
+        };
+        if !matches!(resolve(&line.decls, everywhere), Resolution::One(_)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The units of the canonical export: each after every unit of the submission it mentions; among
@@ -1109,7 +1637,7 @@ fn pin(
     table: &Table,
     closure: &[bool],
     copies: &HashMap<usize, bool>,
-) -> Result<Pin, String> {
+) -> Result<(Pin, Option<String>), String> {
     let fail = |declaration: Option<String>, reason: String| Pin {
         target: t.name.clone(),
         disproof: t.disproof,
@@ -1119,16 +1647,23 @@ fn pin(
     };
     // The target's statement and universe parameters, from the entry or the library, never from
     // the submission.
-    let (lps, statement) = match entries.get(&t.name) {
-        Some(e) => (e.level_params.clone(), e.statement_sha256.clone()),
+    let (lps, statement, target_sha256) = match entries.get(&t.name) {
+        Some(e) => (
+            e.level_params.clone(),
+            e.statement_sha256.clone(),
+            e.entry_sha256.clone(),
+        ),
         None => {
             let Some(line) = table.lookup(&t.name)? else {
-                return Ok(fail(
-                    None,
-                    format!(
-                        "{} is neither in the library image nor an imported entry",
-                        t.name
+                return Ok((
+                    fail(
+                        None,
+                        format!(
+                            "{} is neither in the library image nor an imported entry",
+                            t.name
+                        ),
                     ),
+                    None,
                 ));
             };
             let d = match resolve(&line.decls, closure) {
@@ -1136,30 +1671,40 @@ fn pin(
                 _ => match resolve(&line.decls, &vec![true; table.modules.len()]) {
                     Resolution::One(d) => d,
                     _ => {
-                        return Ok(fail(
+                        return Ok((
+                            fail(
+                                None,
+                                format!("the library image declares {} more than one way", t.name),
+                            ),
                             None,
-                            format!("the library image declares {} more than one way", t.name),
                         ));
                     }
                 },
             };
-            (d.level_params, d.statement)
+            (d.level_params, d.statement, d.closure)
         }
     };
+    let target = Some(target_sha256);
     let Some((name, i)) = t.expected.iter().find_map(|n| {
         x.index_of(n)
             .filter(|&i| x.consts[i].kind != Kind::Extern && copies.get(&i) != Some(&true))
             .map(|i| (n.clone(), i))
     }) else {
-        return Ok(fail(
-            None,
-            "the submission declares none of the expected names".into(),
+        return Ok((
+            fail(
+                None,
+                "the submission declares none of the expected names".into(),
+            ),
+            target,
         ));
     };
     if x.consts[i].kind != Kind::Thm {
-        return Ok(fail(
-            Some(name.clone()),
-            format!("{name} is a {}, not a theorem", x.consts[i].kind.as_str()),
+        return Ok((
+            fail(
+                Some(name.clone()),
+                format!("{name} is a {}, not a theorem", x.consts[i].kind.as_str()),
+            ),
+            target,
         ));
     }
     let found = if t.disproof {
@@ -1168,7 +1713,7 @@ fn pin(
         x.statement_hash_as(i, &lps)
     };
     let holds = found.is_some_and(|h| hx(&h) == statement);
-    Ok(Pin {
+    let pin = Pin {
         target: t.name.clone(),
         disproof: t.disproof,
         declaration: Some(name.clone()),
@@ -1180,7 +1725,8 @@ fn pin(
         } else {
             format!("{name} does not state what {} states", t.name)
         },
-    })
+    };
+    Ok((pin, target))
 }
 
 #[cfg(test)]
@@ -1189,6 +1735,8 @@ mod tests {
     use crate::export::testing::W;
 
     const IMAGE: &str = "ghcr.io/test/env@sha256:00";
+    /// A library constant whose name takes 4,000 bytes.
+    static LONG_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "L".repeat(4000));
     const ENV: &str = "v4.33.1-test";
 
     /// The library image: `Lib` declares the axioms, `P`, `Not`, `g`, `f`, theorems and a private
@@ -1223,6 +1771,22 @@ mod tests {
         w.thm("lib_thm", &[], p, propext);
         w.thm("conj", &[], p, propext);
         w.thm("_private.Lib.0.secret", &[], p, propext);
+        // Qm, a private theorem that mentions it, and a private definition, for the realized
+        // constants of departure 1; viaReduce, whose value mentions Lean.reduceBool.
+        w.def("Qm", &[], prop, p);
+        let q = w.c("Qm", &[]);
+        w.thm("_private.Lib.0.usesQm", &[], q, propext);
+        w.def("_private.Lib.0.helper", &[], prop, p);
+        let reduce = w.c("Lean.reduceBool", &[]);
+        w.def("viaReduce", &[], prop, reduce);
+        // h4 : Prop → Prop → Prop → Prop → Prop, and a constant with a long name, for long
+        // statements.
+        let mut h4_ty = prop;
+        for _ in 0..4 {
+            h4_ty = w.pi("a", "default", prop, h4_ty);
+        }
+        w.def("h4", &[], h4_ty, id);
+        w.def(&LONG_NAME, &[], prop, p);
         let _ = ty1;
         w
     }
@@ -1230,6 +1794,7 @@ mod tests {
     struct Setup {
         dir: tempfile::TempDir,
         table: PathBuf,
+        table_sha256: String,
     }
 
     fn setup(extra: &[String]) -> Setup {
@@ -1240,8 +1805,13 @@ mod tests {
             stream.push_str(e);
         }
         let f = std::fs::File::create(&table).unwrap();
-        crate::name_table::build(stream.as_bytes(), IMAGE, ENV, Limits::default(), f).unwrap();
-        Setup { dir, table }
+        let built =
+            crate::name_table::build(stream.as_bytes(), IMAGE, ENV, Limits::default(), f).unwrap();
+        Setup {
+            dir,
+            table,
+            table_sha256: built.sha256,
+        }
     }
 
     impl Setup {
@@ -1258,6 +1828,7 @@ mod tests {
             DeltaRequest {
                 export: path,
                 table: self.table.clone(),
+                name_table_sha256: self.table_sha256.clone(),
                 image: IMAGE.into(),
                 environment: ENV.into(),
                 lean_version: "4.33.1".into(),
@@ -1266,7 +1837,9 @@ mod tests {
                 registry: vec![],
                 statements: vec![],
                 target: None,
+                namespace: BTreeMap::new(),
                 canonical_out: Some(self.dir.path().join("canonical.ndjson")),
+                entries_out: Some(self.dir.path().join("entries.ndjson")),
             }
         }
 
@@ -1833,6 +2406,483 @@ mod tests {
         let r = w.c(uses, &[]);
         w.thm("sol", &[], p, r);
         w.finish()
+    }
+
+    /// The review's probe (H1): a block whose second type is not in the first type's `all`, with
+    /// a constructor of type `P`. The canonical export would have held `T` and `T.mk` alone while
+    /// the reading listed `U.cheat : P`. The parser refuses it for its order
+    /// (`export::tests::a_delta_block_is_taken_only_in_lean4exports_order`); this checks the reader
+    /// refuses it, and with the parser's check gone, the comparison of the canonical export with
+    /// the reading refuses it still.
+    #[test]
+    fn a_block_is_read_only_with_its_members_in_lean4exports_order() {
+        let s = setup(&[]);
+        let block = |types: &[(&str, &[&str], &[&str])], ctors: &[(&str, &str)], recs: &[&str]| {
+            let mut w = sub(&[]);
+            let prop = w.prop();
+            w.inductive(types, ctors, recs, prop);
+            w.finish()
+        };
+        let two = [
+            ("T", &["T", "U"][..], &["T.mk"][..]),
+            ("U", &["T", "U"], &["U.mk"]),
+        ];
+        let ctors = [("T.mk", "T"), ("U.mk", "U")];
+        // Lean's Name.quickCmp puts one of the two recursors first; the other order is refused.
+        let (fine, swapped) = (
+            block(&two, &ctors, &["T.rec", "U.rec"]),
+            block(&two, &ctors, &["U.rec", "T.rec"]),
+        );
+        let (good, bad, recs) = match s.read(&fine) {
+            Outcome::Read(_) => (fine, swapped, ["T.rec", "U.rec"]),
+            _ => (swapped, fine, ["U.rec", "T.rec"]),
+        };
+        assert_eq!(refused(&s.read(&bad)).0, "export_malformed");
+        // In order, every member is in the canonical export and in the reading, as one entry.
+        let r = reading(s.read(&good));
+        assert_eq!(r.canonical.declarations, 6);
+        assert_eq!(r.declarations.len(), 6);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].names[..4], ["T", "U", "T.mk", "U.mk"]);
+        assert!(r.declarations.iter().all(|d| d.entry == Some(0)));
+        // The probe.
+        let probe = block(
+            &[("T", &["T"], &["T.mk"]), ("U", &["T"], &["U.cheat"])],
+            &[("T.mk", "T"), ("U.cheat", "U")],
+            &["T.rec"],
+        );
+        assert_eq!(refused(&s.read(&probe)).0, "export_malformed");
+        // Each of these is `good` but for one thing.
+        let other_all = block(
+            &[("T", &["T", "U"], &["T.mk"]), ("U", &["U", "T"], &["U.mk"])],
+            &ctors,
+            &recs,
+        );
+        assert_eq!(refused(&s.read(&other_all)).0, "export_malformed");
+        let unlisted = block(
+            &[("T", &["T", "U"], &["T.mk"]), ("U", &["T", "U"], &[])],
+            &ctors,
+            &recs,
+        );
+        assert_eq!(refused(&s.read(&unlisted)).0, "export_malformed");
+        let crossed = block(&two, &[("T.mk", "U"), ("U.mk", "U")], &recs);
+        assert_eq!(refused(&s.read(&crossed)).0, "export_malformed");
+    }
+
+    /// Each entry is a canonical export of its own, keyed as the registry keys it; an entry that
+    /// mentions an earlier one names its key, and the declarations come in the canonical order.
+    #[test]
+    fn each_entry_is_a_unit_of_its_own_with_the_registrys_key() {
+        let s = setup(&[]);
+        let mut w = sub(&["propext"]);
+        let p = w.c("P", &[]);
+        let pe = w.c("propext", &[]);
+        w.thm("b_second", &[], p, pe);
+        let first = w.c("b_second", &[]);
+        w.thm("a_first", &[], p, first);
+        let req = s.request(&w.finish());
+        let r = reading(read(&req, &InMemoryRegistry::default()));
+        let names: Vec<&str> = r.declarations.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["b_second", "a_first"]);
+        assert_eq!(r.entries.len(), 2);
+        let text = std::fs::read_to_string(req.entries_out.as_ref().unwrap()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for (line, summary) in lines.iter().zip(&r.entries) {
+            let record: EntryRecord = serde_json::from_value(line["entry"].clone()).unwrap();
+            assert_eq!(record.key(), summary.entry_sha256);
+            assert_eq!(line["entry_sha256"], summary.entry_sha256.as_str());
+            assert!(record.lines.starts_with(r#"{"meta":"#));
+            assert_eq!(sha256_hex(record.lines.as_bytes()), summary.lines_sha256);
+            assert_eq!(record.library[0].module, "Lib");
+        }
+        let second: EntryRecord = serde_json::from_value(lines[1]["entry"].clone()).unwrap();
+        assert_eq!(second.entries, vec![r.entries[0].entry_sha256.clone()]);
+        assert_eq!(second.constants[0].kind, "theorem");
+        assert!(second.constants[0].statement_sha256.is_some());
+    }
+
+    #[test]
+    fn a_statement_entry_whose_statement_rests_on_sorry_is_refused() {
+        let s = setup(&[]);
+        let mut w = sub(&["sorryAx"]);
+        let prop = w.prop();
+        let g_ty = w.pi("n", "default", prop, prop);
+        w.ext("g", &[], g_ty);
+        let g = w.c("g", &[]);
+        let so = w.c("sorryAx", &[]);
+        let ty = w.e(format!(r#""app":{{"arg":{so},"fn":{g}}}"#));
+        w.thm("st", &[], ty, so);
+        let mut req = s.request(&w.finish());
+        req.statements = vec!["st".into()];
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::default())),
+            ("axiom_not_allowed", Some("st"))
+        );
+    }
+
+    #[test]
+    fn statement_entries_must_be_theorems_and_all_must_name_the_exports_own() {
+        let s = setup(&[]);
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("d", &[], prop, p);
+        let mut req = s.request(&w.finish());
+        req.statements = vec!["d".into()];
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::default())),
+            ("declaration_kind", Some("d"))
+        );
+        // A definition whose `all` names a constant the export does not declare.
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        let n = w.name("d");
+        let ghost = w.name("ghost");
+        w.raw(&format!(
+            r#"{{"def":{{"all":[{n},{ghost}],"hints":{{"regular":1}},"levelParams":[],"name":{n},"safety":"safe","type":{prop},"value":{p}}}}}"#
+        ));
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("export_malformed", Some("d"))
+        );
+    }
+
+    #[test]
+    fn imports_over_the_limit_or_of_the_modules_own_name_are_refused() {
+        let s = setup(&[]);
+        let many: Vec<String> = (0..=MAX_IMPORTS).map(|k| format!("M{k}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let w = W::delta("Sub", &many);
+        assert_eq!(refused(&s.read(&w.finish())).0, "export_too_large");
+        // A module that imports itself, and one named as a library module.
+        let w = W::delta("Sub", &["Lib", "Sub"]);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("export_malformed", Some("Sub"))
+        );
+        let w = W::delta("Lib", &["Lib"]);
+        assert_eq!(refused(&s.read(&w.finish())).0, "export_malformed");
+        let w = W::delta("Lib", &[]);
+        assert_eq!(refused(&s.read(&w.finish())), ("name_taken", Some("Lib")));
+        // A registry import that carries a library module's name.
+        let reg = InMemoryRegistry::new([registry_module(None)]);
+        let mut req = s.request(&W::delta("Sub", &["Lib"]).finish());
+        req.registry_imports.insert("Lib".into(), "h-r".into());
+        assert_eq!(refused(&read(&req, &reg)), ("ambiguous_name", Some("Lib")));
+    }
+
+    #[test]
+    fn an_extern_with_other_universe_parameters_is_an_environment_mismatch() {
+        let s = setup(&[]);
+        let mut w = W::delta("Sub", &["Lib"]);
+        let prop = w.prop();
+        // P's type is Prop either way; only its universe parameters differ.
+        w.ext("P", &["u"], prop);
+        let p = w.c("P", &[]);
+        w.def("d", &[], prop, p);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("environment_mismatch", Some("P"))
+        );
+    }
+
+    #[test]
+    fn names_longer_than_the_limit_are_refused() {
+        let s = setup(&[]);
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def(&"x".repeat(MAX_NAME_BYTES + 1), &[], prop, p);
+        assert_eq!(refused(&s.read(&w.finish())).0, "export_too_large");
+    }
+
+    #[test]
+    fn two_own_constants_that_print_alike_are_refused() {
+        let s = setup(&[]);
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("foo", &[], prop, p);
+        w.def("_private.Sub.0.foo", &[], prop, p);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("display_name_taken", Some("_private.Sub.0.foo"))
+        );
+    }
+
+    /// Departure 1, as the owner accepted it on 19 Dec 2026: a realized private constant reads
+    /// when it is the same declaration as the library constant it prints as, a definition too, and
+    /// every name it mentions resolves to one declaration across the whole image.
+    #[test]
+    fn a_realized_private_constant_must_be_the_same_declaration_over_names_that_resolve_once() {
+        let s = setup(&[]);
+        // A definition, the same as the library's private helper.
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("_private.Sub.0.helper", &[], prop, p);
+        let r = reading(s.read(&w.finish()));
+        assert_eq!(r.declarations[0].display, "helper");
+        // The same type and value as the library's theorem `secret`, as a definition: refused.
+        let mut w = sub(&["propext"]);
+        let p = w.c("P", &[]);
+        let pe = w.c("propext", &[]);
+        w.def("_private.Sub.0.secret", &[], p, pe);
+        assert_eq!(
+            refused(&s.read(&w.finish())),
+            ("display_name_taken", Some("_private.Sub.0.secret"))
+        );
+        // The same as the library's usesQm: read while Qm resolves once in the whole image.
+        let realize = || {
+            let mut w = sub(&["propext"]);
+            let prop = w.prop();
+            w.ext("Qm", &[], prop);
+            let q = w.c("Qm", &[]);
+            let pe = w.c("propext", &[]);
+            w.thm("_private.Sub.0.usesQm", &[], q, pe);
+            w.finish()
+        };
+        reading(s.read(&realize()));
+        // Another module of the image declares Qm otherwise. Sub's closure does not reach it, but
+        // the hashes name Qm, so the page could print a statement about the other Qm.
+        let mut other = W::delta("Lib2", &[]);
+        let prop = other.prop();
+        let b0 = other.bvar(0);
+        let id = other.lam("a", "default", prop, b0);
+        let arrow = other.pi("a", "default", prop, prop);
+        other.def("Qm", &[], arrow, id);
+        let s2 = setup(&[other.finish()]);
+        assert_eq!(
+            refused(&s2.read(&realize())),
+            ("display_name_taken", Some("_private.Sub.0.usesQm"))
+        );
+    }
+
+    #[test]
+    fn a_library_definition_that_mentions_reduce_bool_is_refused_where_it_is_used() {
+        let s = setup(&[]);
+        let mut w = sub(&["propext"]);
+        let prop = w.prop();
+        w.ext("viaReduce", &[], prop);
+        let v = w.c("viaReduce", &[]);
+        let pe = w.c("propext", &[]);
+        w.thm("t", &[], v, pe);
+        assert_eq!(refused(&s.read(&w.finish())), ("native_decide", Some("t")));
+    }
+
+    #[test]
+    fn names_the_namespace_binds_are_taken_unless_by_the_same_entry() {
+        let s = setup(&[]);
+        let mut w = sub(&["propext"]);
+        let p = w.c("P", &[]);
+        let pe = w.c("propext", &[]);
+        w.thm("sol", &[], p, pe);
+        let export = w.finish();
+        let key = reading(s.read(&export)).entries[0].entry_sha256.clone();
+        let mut req = s.request(&export);
+        req.namespace.insert("sol".into(), "0".repeat(64));
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::default())),
+            ("name_taken", Some("sol"))
+        );
+        // The same entry again: read.
+        req.namespace.insert("sol".into(), key);
+        reading(read(&req, &InMemoryRegistry::default()));
+        // A new name that prints as a name the namespace binds.
+        let mut w = sub(&["propext"]);
+        let p = w.c("P", &[]);
+        let pe = w.c("propext", &[]);
+        w.thm("_private.Sub.0.bound", &[], p, pe);
+        let mut req = s.request(&w.finish());
+        req.namespace.insert("bound".into(), "1".repeat(64));
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::default())),
+            ("display_name_taken", Some("_private.Sub.0.bound"))
+        );
+    }
+
+    #[test]
+    fn registry_closures_that_clash_or_reach_outside_the_image_are_refused() {
+        let s = setup(&[]);
+        // An imported entry that carries a library name, not as a copy.
+        let mut m = registry_module(None);
+        m.entries[0].name = "lib_thm".into();
+        let mut req = s.request(&sub_importing_r("open_q"));
+        req.registry_imports.insert("R".into(), "h-r".into());
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::new([m]))),
+            ("name_taken", Some("lib_thm"))
+        );
+        // Two registry modules that declare one name, not as copies alike.
+        let r = registry_module(None);
+        let mut r2 = registry_module(None);
+        r2.hash = "h-r2".into();
+        r2.module = "R2".into();
+        r2.entries[0].statement_sha256 = "f".repeat(64);
+        let mut w = W::delta("Sub", &["Lib", "R", "R2"]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.ext("P", &[], prop);
+        w.def("d", &[], prop, p);
+        let mut req = s.request(&w.finish());
+        req.registry_imports.insert("R".into(), "h-r".into());
+        req.registry_imports.insert("R2".into(), "h-r2".into());
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::new([r.clone(), r2]))),
+            ("ambiguous_name", Some("r_thm"))
+        );
+        // A registry module that imports a library module this image does not have.
+        let mut r3 = registry_module(None);
+        r3.library_imports.push("Nope".into());
+        let mut req = s.request(&sub_importing_r("r_thm"));
+        req.registry_imports.insert("R".into(), "h-r".into());
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::new([r3]))).0,
+            "environment_mismatch"
+        );
+        // A new private name that prints as an imported entry.
+        let mut w = W::delta("Sub", &["Lib", "R"]);
+        let prop = w.prop();
+        w.ext("P", &[], prop);
+        let p = w.c("P", &[]);
+        w.def("_private.Sub.0.r_thm", &[], prop, p);
+        let mut req = s.request(&w.finish());
+        req.registry_imports.insert("R".into(), "h-r".into());
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::new([r]))),
+            ("display_name_taken", Some("_private.Sub.0.r_thm"))
+        );
+    }
+
+    #[test]
+    fn statements_that_print_to_more_than_the_limit_are_refused() {
+        let s = setup(&[]);
+        let mut w = sub(&["propext"]);
+        let prop = w.prop();
+        let mut h4_ty = prop;
+        for _ in 0..4 {
+            h4_ty = w.pi("a", "default", prop, h4_ty);
+        }
+        w.ext("h4", &[], h4_ty);
+        w.ext(&LONG_NAME, &[], prop);
+        let long = w.c(&LONG_NAME, &[]);
+        let mut ty = w.c("h4", &[]);
+        for _ in 0..4 {
+            ty = w.e(format!(r#""app":{{"arg":{long},"fn":{ty}}}"#));
+        }
+        let pe = w.c("propext", &[]);
+        // Each prints to some 16,000 bytes; 600 of them to more than 8 MiB.
+        let n = (MAX_STATEMENT_BYTES / 16_000 + 75) as usize;
+        for k in 0..n {
+            w.thm(&format!("long{k:04}"), &[], ty, pe);
+        }
+        assert_eq!(refused(&s.read(&w.finish())).0, "export_too_large");
+    }
+
+    #[test]
+    fn a_registry_module_recorded_as_a_library_module_is_refused() {
+        let s = setup(&[]);
+        let mut r = registry_module(None);
+        r.registry_imports = vec!["h-x".into()];
+        let mut x = registry_module(None);
+        x.hash = "h-x".into();
+        x.module = "Lib".into();
+        x.entries.clear();
+        let mut req = s.request(&sub_importing_r("r_thm"));
+        req.registry_imports.insert("R".into(), "h-r".into());
+        assert_eq!(
+            refused(&read(&req, &InMemoryRegistry::new([r, x]))),
+            ("ambiguous_name", Some("Lib"))
+        );
+    }
+
+    /// A made-up export at the reader's limits at once, with `shared` applications in a proof
+    /// every declaration shares: 20,000 declarations, an export of some 16 MiB, statements of
+    /// some 8 MB, and one expression nested 9,999 deep.
+    fn at_the_limits(shared: usize) -> String {
+        let mut w = sub(&["propext"]);
+        let prop = w.prop();
+        let mut h4_ty = prop;
+        for _ in 0..4 {
+            h4_ty = w.pi("a", "default", prop, h4_ty);
+        }
+        w.ext("h4", &[], h4_ty);
+        let g_ty = w.pi("n", "default", prop, prop);
+        w.ext("g", &[], g_ty);
+        let g = w.c("g", &[]);
+        let p = w.c("P", &[]);
+        // A statement of some 400 bytes: h4 applied to four names of 96 bytes.
+        let names: Vec<String> = (0..4).map(|k| format!("{}{k}", "s".repeat(95))).collect();
+        let mut ty = w.c("h4", &[]);
+        for n in &names {
+            w.def(n, &[], prop, p);
+            let c = w.c(n, &[]);
+            ty = w.e(format!(r#""app":{{"arg":{c},"fn":{ty}}}"#));
+        }
+        let mut proof = w.c("propext", &[]);
+        for _ in 0..shared {
+            proof = w.e(format!(r#""app":{{"arg":{proof},"fn":{g}}}"#));
+        }
+        let declarations = MAX_DECLARATIONS as usize - names.len() - 1;
+        for k in 0..declarations {
+            // A distinct literal of 620 bytes in each proof fills the export's bytes.
+            let lit = w.e(format!(r#""strVal":"{k:0620}""#));
+            let v = w.e(format!(r#""app":{{"arg":{lit},"fn":{proof}}}"#));
+            w.thm(&format!("t{k:05}"), &[], ty, v);
+        }
+        let mut deep = p;
+        for _ in 0..(MAX_DEPTH - 2) {
+            deep = w.e(format!(r#""app":{{"arg":{deep},"fn":{g}}}"#));
+        }
+        w.thm("deep", &[], p, deep);
+        w.finish()
+    }
+
+    /// How long readings at the limits take in this process: one that reads, and one whose
+    /// declarations share so much that its entries go over [`MAX_ENTRY_BYTES`]. With
+    /// `QED_DELTA_LIMITS_DIR` set it leaves the table and the first export there, so that CI
+    /// reads it again in an analysis child with its limits (scripts/export-delta-check.sh). Run it
+    /// with `cargo test --release -p qed-verify --lib at_the_limits -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "writes exports of some 16 MiB; CI runs it to measure"]
+    fn a_reading_at_the_limits_stays_within_its_cpu() {
+        let s = setup(&[]);
+        let text = at_the_limits(30);
+        let req = s.request(&text);
+        let started = std::time::Instant::now();
+        let r = reading(read(&req, &InMemoryRegistry::default()));
+        let took = started.elapsed();
+        eprintln!(
+            "read in process in {took:?}: export {} bytes, {} declarations, walked {}, statements {} bytes, entries {} bytes, deepest {}, canonical {} bytes, reading {} bytes",
+            text.len(),
+            r.declarations.len(),
+            r.walked,
+            r.statement_bytes,
+            r.entry_bytes,
+            r.max_depth,
+            r.canonical.bytes,
+            serde_json::to_vec(&r).unwrap().len()
+        );
+        assert!(took.as_secs() < CPU_SECONDS, "{took:?}");
+        if let Ok(dir) = std::env::var("QED_DELTA_LIMITS_DIR") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(&s.table, dir.join("table")).unwrap();
+            std::fs::write(dir.join("export.ndjson"), &text).unwrap();
+            std::fs::write(dir.join("environment"), ENV).unwrap();
+        }
+        let shared = at_the_limits(150);
+        let started = std::time::Instant::now();
+        let o = s.read(&shared);
+        let took = started.elapsed();
+        eprintln!("refused in process in {took:?}: {o:?}");
+        assert_eq!(refused(&o).0, "export_too_large");
+        assert!(took.as_secs() < CPU_SECONDS, "{took:?}");
     }
 
     #[test]
