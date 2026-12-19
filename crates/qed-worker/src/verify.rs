@@ -1,8 +1,8 @@
 //! Running one verify job: candidate → run → steps → sealed attestation → recorded verdict.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -381,28 +381,9 @@ pub(crate) async fn run_created(
     );
     let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let work = work_dir.path().to_path_buf();
-    // Renew the lease while the run goes on; if it is lost, nothing is written.
-    let lost = Arc::new(AtomicBool::new(false));
-    let hb = {
-        let pool = app.pool.clone();
-        let worker = app.config.worker_id.clone();
-        let lease = app.config.lease_secs;
-        let lost = lost.clone();
-        let id = job.id;
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64)).await;
-                match jobs::heartbeat(&pool, id, &worker, lease).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        lost.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Err(e) => tracing::warn!(error = %e, "lease renewal failed; retrying"),
-                }
-            }
-        })
-    };
+    // Renew the lease until the run's record is written; if it is lost, nothing is written. Every
+    // way out of this function stops the renewal, a panic included.
+    let lease = Leases::renew(app, &[job.id]);
     let observer = DbObserver {
         pool: app.pool.clone(),
         run: run_id,
@@ -582,13 +563,12 @@ pub(crate) async fn run_created(
             Box::pin(pipeline::run_source(&ctx, s, course)).await
         }
     };
-    hb.abort();
     app.executor.finish(&work).await;
     if let Some(refusal) = executor.refused() {
         return wait_for_room(app, job, run_id, &refusal).await;
     }
     let out = out?;
-    if lost.load(Ordering::SeqCst) {
+    if lease.lost(0) {
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
     }
     let att = &out.attestation;
@@ -611,6 +591,8 @@ pub(crate) async fn run_created(
     };
     let (recorded, marker) =
         record_run(app, job, p, &out, record_intent, registry_source, started).await?;
+    // The job is done, or queued again after a fault and maybe claimed anew: renew it no more.
+    drop(lease);
     crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
     // The immutable registry capture is a separate post-verdict operation. No
     // storage or admission error changes a project's ordinary recorded result.
@@ -788,6 +770,82 @@ impl WorkDir {
 impl Drop for WorkDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The leases of jobs a worker runs, renewed every third of `QED_LEASE_SECS` until each job's own
+/// record is written or the job is back in the queue. A job whose lease is lost records nothing.
+/// Dropping it stops the renewal, on every way out of a run, a panic included: a job whose run
+/// ended without a record is then left to the lease expiry (`jobs::release_expired`), never held
+/// `running` by a renewal that outlives its run.
+pub(crate) struct Leases {
+    renewing: Arc<Mutex<Vec<Option<Uuid>>>>,
+    lost: Vec<Arc<AtomicBool>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Leases {
+    /// Renew the leases of the jobs `held`, from now on; job `k` is `held[k]`.
+    pub(crate) fn renew(app: &App, held: &[Uuid]) -> Leases {
+        let renewing = Arc::new(Mutex::new(
+            held.iter().copied().map(Some).collect::<Vec<_>>(),
+        ));
+        let lost: Vec<Arc<AtomicBool>> = held.iter().map(|_| Arc::default()).collect();
+        let pool = app.pool.clone();
+        let worker = app.config.worker_id.clone();
+        let lease = app.config.lease_secs;
+        let task = {
+            let renewing = renewing.clone();
+            let lost = lost.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs((lease / 3).max(1) as u64)).await;
+                    let ids: Vec<Option<Uuid>> =
+                        renewing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    for (k, id) in ids.into_iter().enumerate() {
+                        let Some(id) = id else { continue };
+                        if lost[k].load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match jobs::heartbeat(&pool, id, &worker, lease).await {
+                            Ok(true) => {}
+                            Ok(false) => lost[k].store(true, Ordering::SeqCst),
+                            Err(e) => {
+                                tracing::warn!(job = %id, error = %e, "lease renewal failed; retrying")
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        Leases {
+            renewing,
+            lost,
+            task,
+        }
+    }
+
+    /// Whether job `k`'s lease was lost: another worker may hold the job.
+    pub(crate) fn lost(&self, k: usize) -> bool {
+        self.lost[k].load(Ordering::SeqCst)
+    }
+
+    /// Job `k`'s record is written, or the job went back: its lease is no longer renewed.
+    pub(crate) fn done(&self, k: usize) {
+        if let Some(slot) = self
+            .renewing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(k)
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for Leases {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -1040,6 +1098,77 @@ mod tests {
         fn host(&self) -> String {
             "host".into()
         }
+    }
+
+    /// Panics in its first step, as a bug in the worker might.
+    struct Panics;
+
+    #[async_trait]
+    impl qed_verify::pipeline::Executor for Panics {
+        async fn run(
+            &self,
+            _cmd: Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Outcome> {
+            panic!("a step's executor panicked")
+        }
+        fn sandbox(&self) -> String {
+            "panics".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// A run that panics stops renewing its job's lease, so the job does not stay `running` while
+    /// the worker lives: the lease runs out, and the job goes back to the queue as an
+    /// interruption, its run abandoned and its candidate queued.
+    #[tokio::test]
+    async fn a_run_that_panics_lets_its_lease_run_out() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Panics), None, "M=1");
+        // Renewed every second, a lease of 3 s would never run out.
+        app.config.lease_secs = 3;
+        let app = Arc::new(app);
+        let (candidate, id) = crate::testing::pair(&pool, "pair").await;
+        let job = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.id, id);
+        let ran = {
+            let app = app.clone();
+            tokio::spawn(async move { run(&app, &job).await })
+        };
+        assert!(ran.await.unwrap_err().is_panic());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(jobs::release_expired(&pool).await.unwrap(), 1);
+        let (state, attempts, interruptions): (String, i32, i32) =
+            sqlx::query_as("select state, attempts, interruptions from jobs where id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((state.as_str(), attempts, interruptions), ("queued", 0, 1));
+        let runs: Vec<String> = sqlx::query_scalar("select state from runs where job_id = $1")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, ["abandoned"]);
+        let cand: String = sqlx::query_scalar("select state from candidates where id = $1")
+            .bind(candidate)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cand, "queued");
     }
 
     /// A run the cluster has no room for records no verdict and no fault: its job goes back to
