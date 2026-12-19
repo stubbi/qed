@@ -509,3 +509,191 @@ async fn every_link_uses_the_new_addresses() {
     );
     db.drop().await;
 }
+
+/// A public run of Mathlib with this id, a copy of its newest seeded run that finished just now.
+async fn run(pool: &PgPool, id: &str) -> Uuid {
+    let id = Uuid::parse_str(id).expect("a run id");
+    sqlx::query(
+        "insert into verifications (id, build_id, environment_id, verifier_version, started_at,
+                                    finished_at, result, reason, kernels, stats, attestation,
+                                    attestation_sha256)
+         select $1, v.build_id, v.environment_id, v.verifier_version,
+                now() - interval '95 seconds', now(), v.result, v.reason, v.kernels, v.stats,
+                v.attestation, md5($1::text)
+         from verifications v join builds b on b.id = v.build_id
+         join projects p on p.id = b.project_id
+         where p.slug = 'mathlib' and v.visibility = 'public' and v.result = 'pass'
+         order by v.finished_at desc limit 1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("insert run");
+    id
+}
+
+#[tokio::test]
+async fn runs_live_at_short_addresses() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let full = "d88c56c2-2f6f-4bf8-a475-a901e8673f15";
+    run(&db.pool, full).await;
+
+    let r = a.get("/runs/d88c56c2").await;
+    check_head("/runs/d88c56c2", &r, false);
+    assert_eq!(
+        attr(&r.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/runs/d88c56c2")
+    );
+    assert!(
+        r.body.contains("href=\"/runs/d88c56c2/attestation.json\""),
+        "the run page links its record at its own address"
+    );
+    assert!(!r.body.contains("/v/"), "the run page links no /v/ address");
+    // The full id, with or without hyphens and in any case, names the same run.
+    for path in [
+        format!("/runs/{full}"),
+        "/runs/D88C56C22F6F4BF8A475A901E8673F15".to_string(),
+        "/runs/d88c56c2/attestation.json".to_string(),
+    ] {
+        assert_eq!(a.get(&path).await.status, StatusCode::OK, "{path}");
+    }
+    // Too short, or not hex: no run.
+    for path in ["/runs/d88c56c", "/runs/zzzzzzzz", "/runs/00000000"] {
+        assert_eq!(a.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // The old addresses move to the new ones, with what follows the id.
+    for (from, to) in [
+        (format!("/v/{full}"), "/runs/d88c56c2"),
+        (
+            format!("/v/{full}/steps/1/log.txt"),
+            "/runs/d88c56c2/steps/1/log.txt",
+        ),
+        (
+            format!("/v/{full}/attestation.json"),
+            "/runs/d88c56c2/attestation.json",
+        ),
+        (format!("/v/{full}/events"), "/runs/d88c56c2/events"),
+    ] {
+        let r = a.get(&from).await;
+        assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "{from}");
+        assert_eq!(location(&r), to, "{from}");
+    }
+
+    // Two runs that share their first 8 hex digits: the short address lists both, each at the
+    // shortest address that tells them apart.
+    run(&db.pool, "d88c56c2-0000-4000-8000-000000000001").await;
+    let r = a.get("/runs/d88c56c2").await;
+    assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES, "{}", r.body);
+    assert!(r.body.contains("href=\"/runs/d88c56c22\""), "{}", r.body);
+    assert!(r.body.contains("href=\"/runs/d88c56c20\""), "{}", r.body);
+    let r = a.get("/runs/d88c56c2/steps/1/log.txt").await;
+    assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
+    assert!(r.body.contains("href=\"/runs/d88c56c22/steps/1/log.txt\""));
+    let r = a.get("/runs/d88c56c22").await;
+    check_head("/runs/d88c56c22", &r, false);
+    assert_eq!(
+        attr(&r.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/runs/d88c56c22")
+    );
+
+    // Lists link runs at their first 8 hex digits, which here lead to the list of both.
+    let path = "/leanprover-community/mathlib4/-/runs";
+    let r = a.get(path).await;
+    check_head(path, &r, false);
+    assert_eq!(
+        r.body.matches("href=\"/runs/d88c56c2\"").count(),
+        2,
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("/v/"), "{path} links a /v/ address");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn projects_have_pages() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    seed_addresses(&db.pool).await;
+    run(&db.pool, "d88c56c2-2f6f-4bf8-a475-a901e8673f15").await;
+    let name: String = sqlx::query_scalar(
+        "select t.name from theorems t join projects p on p.id = t.project_id
+         where p.slug = 'mathlib' and t.status = 'verified' and t.visibility = 'public'
+         order by t.first_verified_at desc, t.id desc limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a verified Mathlib theorem");
+
+    let path = "/leanprover-community/mathlib4";
+    let r = a.get(path).await;
+    check_head(path, &r, true);
+    assert_eq!(
+        attr(&r.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/leanprover-community/mathlib4")
+    );
+    assert!(
+        r.body.contains(&format!("href=\"{path}/{name}\"")),
+        "{path} lists {name}"
+    );
+    assert!(r.body.contains("\"SoftwareSourceCode\""), "{}", r.body);
+    assert!(
+        r.body
+            .contains("\"codeRepository\":\"https://github.com/leanprover-community/mathlib4\""),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains(&format!("href=\"{path}/-/runs\"")));
+    assert!(
+        r.body.contains("href=\"/runs/d88c56c2\""),
+        "the latest run bar links the newest run"
+    );
+    assert!(r.body.contains("href=\"/leanprover-community\""));
+
+    // The one link to the source is the project's repository.
+    let sources: Vec<String> = github_hrefs(&r.body)
+        .into_iter()
+        .filter(|t| !t.contains("href=\"https://github.com/stubbi/qed\""))
+        .collect();
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    assert!(sources[0].contains("data-source"), "{sources:?}");
+
+    // A repository with several Lake projects lists the others.
+    let r = a.get("/stubbi/qed-examples").await;
+    check_head("/stubbi/qed-examples", &r, true);
+    assert!(
+        r.body
+            .contains("href=\"/stubbi/qed-examples/Registry.total\"")
+    );
+    assert!(
+        r.body.contains("href=\"/stubbi/qed-examples/registry\""),
+        "{}",
+        r.body
+    );
+    let r = a.get("/stubbi/qed-examples/registry").await;
+    check_head("/stubbi/qed-examples/registry", &r, true);
+    assert!(r.body.contains("href=\"/stubbi/qed-examples\""));
+
+    // A project with no verified result is not indexed.
+    sqlx::query(
+        "insert into projects (slug, source_id, name, repo_key)
+         values ('stubbi.empty', (select source_id from projects where slug = 'mathlib'),
+                 'empty', 'github.com/stubbi/empty')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("insert project");
+    let r = a.get("/stubbi/empty").await;
+    check_head("/stubbi/empty", &r, false);
+    let r = a.get("/stubbi/empty/-/runs").await;
+    check_head("/stubbi/empty/-/runs", &r, false);
+    db.drop().await;
+}

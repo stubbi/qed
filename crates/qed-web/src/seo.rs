@@ -410,7 +410,8 @@ pub async fn indexnow_hook(
             Ok(found) => urls.extend(found.iter().map(|(_, address, name)| {
                 st.cfg.url(&qed_core::address::theorem_path(address, name))
             })),
-            Err(_) => {
+            Err(e) => {
+                tracing::error!(error = %e, "indexnow: the theorem addresses could not be read");
                 return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
             }
         }

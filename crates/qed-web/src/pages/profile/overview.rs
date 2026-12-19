@@ -299,7 +299,7 @@ pub(crate) fn event(e: &Event, name: &str, with_owner: bool) -> EventView {
                 "QED checked {} again{with}. {}",
                 project(
                     &project_name(owner, p, repo_url.as_deref(), with_owner),
-                    Some(&format!("/v/{run_id}"))
+                    Some(&qed_core::address::run_path(*run_id))
                 ),
                 if *passed {
                     "It passed."
@@ -432,9 +432,7 @@ mod tests {
         };
         assert_eq!(
             event(&e, "Ada", false).html,
-            format!(
-                "QED checked <a href=\"/v/{run}\">qed-examples</a> again with Lean 4.36.0. It did not pass."
-            )
+            "QED checked <a href=\"/runs/00000000\">qed-examples</a> again with Lean 4.36.0. It did not pass."
         );
         // On Home, where events come from many owners, the project is named with its owner.
         assert!(

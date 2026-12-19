@@ -1,0 +1,4 @@
+    <header class="rc-head qa-gutter">
+      {%- if !place.parts.is_empty() %}
+      <p class="qa-label rc-where">{% for p in place.parts %}{% if let Some(h) = p.1 %}<a href="{{ h }}">{{ p.0 }}</a>{% else %}{{ p.0 }}{% endif %}<span aria-hidden="true"> / </span>{% endfor %}</p>
+      {%- endif %}

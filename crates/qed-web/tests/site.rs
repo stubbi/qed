@@ -88,7 +88,7 @@ async fn the_site_the_api_and_mcp() {
         .fetch_all(&db.pool)
         .await
         .expect("verifications");
-    hidden.extend(runs.iter().map(|v| format!("/v/{v}")));
+    hidden.extend(runs.iter().map(|v| format!("/runs/{v}")));
     let unlisted: Vec<String> = sqlx::query_scalar(
         "select slug from theorems where status not in ('verified','conditional')",
     )
@@ -865,6 +865,44 @@ async fn the_site_the_api_and_mcp() {
             scanned.is_empty(),
             "Home's {what} scan {scanned:?}:\n{plan}"
         );
+    }
+    // Project pages: a run address is a range of the primary key (the seed has too few runs of
+    // the engine for the planner to show it on `runs` too); the Lake projects of a repository
+    // are read by the repository part of their key; a project's runs come from its builds and
+    // candidates, never from every run.
+    let (prefix, project_runs) = qed_core::read::verifications::plan_project_runs(&mut conn, pid)
+        .await
+        .expect("run plans");
+    let repository = qed_core::read::registry::plan_repository_projects(&mut conn, pid)
+        .await
+        .expect("repository plan");
+    for (what, plan, indexes) in [
+        ("a run address", prefix, vec!["verifications_pkey"]),
+        (
+            "a project's runs",
+            project_runs,
+            vec![
+                "web_builds_project_recent",
+                "web_candidates_project_recent",
+                "web_verifications_build_recent",
+                "verifications_candidate",
+            ],
+        ),
+        (
+            "a repository's projects",
+            repository,
+            vec!["projects_pkey", "web_projects_repository"],
+        ),
+    ] {
+        let scans = index_scans(&plan);
+        for index in indexes {
+            assert!(
+                scans.iter().any(|(i, _)| i == index),
+                "{what} does not use {index}: {scans:#?}"
+            );
+        }
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{what} scans {scanned:?}:\n{plan}");
     }
     use qed_core::db::follows::{Read as People, plan as people_plan};
     let people_plans = [

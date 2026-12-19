@@ -65,7 +65,7 @@ pub enum Event {
         first: Vec<TheoremRow>,
         at: DateTime<Utc>,
     },
-    /// QED ran `project` again in the run `run_id` (the verification, `/v/{run_id}`), which
+    /// QED ran `project` again in the run `run_id` (the verification, `/runs/{run_id}`), which
     /// passed or did not.
     CheckedAgain {
         owner: String,

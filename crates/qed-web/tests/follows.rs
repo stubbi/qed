@@ -331,7 +331,7 @@ async fn home_shows_your_projects_and_their_runs() {
     .unwrap();
     let home = get(&a, "/", &me).await;
     assert!(home.body.contains("<span class=\"hm-wait\">Running</span>"));
-    assert!(!home.body.contains(&format!("/v/{stray}")));
+    assert!(!home.body.contains(&qed_core::address::run_path(stray)));
 
     // An account whose own QED project has a passing run sees it in Your activity.
     let (author, cookie) = signed_in(&db, "author", "token-a").await;

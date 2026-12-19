@@ -12,6 +12,7 @@ pub mod keys;
 pub mod learn;
 pub mod press;
 pub mod profile;
+pub mod project;
 pub mod run;
 pub mod search;
 pub mod settings;
@@ -419,6 +420,12 @@ pub enum PageError {
         /// Places the reader may have meant, shown first.
         links: Vec<(String, String)>,
     },
+    /// The address names more than one page: a 300 that lists them.
+    Ambiguous {
+        what: String,
+        hint: String,
+        links: Vec<(String, String)>,
+    },
     BadRequest(String),
     Db(sqlx::Error),
 }
@@ -457,6 +464,10 @@ impl PageError {
             PageError::NotFound { what, hint, links } => {
                 near = links;
                 (StatusCode::NOT_FOUND, what, hint)
+            }
+            PageError::Ambiguous { what, hint, links } => {
+                near = links;
+                (StatusCode::MULTIPLE_CHOICES, what, hint)
             }
             PageError::BadRequest(m) => (
                 StatusCode::BAD_REQUEST,

@@ -178,6 +178,141 @@ pub async fn of_run(pool: &PgPool, run_id: Uuid) -> Result<Option<Uuid>, sqlx::E
     .await
 }
 
+/// A public run whose id starts with some hex digits: a verification, or a run of the engine
+/// (`runs`), which names its verification once it is sealed.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct RunMatch {
+    pub id: Uuid,
+    /// Whether it is a run of the engine rather than a verification.
+    pub engine: bool,
+    /// The verification a run of the engine was sealed as.
+    pub sealed_as: Option<Uuid>,
+    /// `pass`, `fail`, `fault` or `running`.
+    pub result: String,
+    pub started_at: DateTime<Utc>,
+    pub project_name: Option<String>,
+}
+
+/// The ids that start with `hex` (lower case hex digits, at most 32): the first and the last.
+fn prefix_range(hex: &str) -> Option<(Uuid, Uuid)> {
+    let low = Uuid::try_parse(&format!("{hex:0<32}")).ok()?;
+    let high = Uuid::try_parse(&format!("{hex:f<32}")).ok()?;
+    Some((low, high))
+}
+
+/// The public verifications and runs of the engine with ids from `$1` to `$2`.
+const WITH_PREFIX_SQL: &str =
+    "select v.id, false as engine, null::uuid as sealed_as, v.result, v.started_at,
+            p.name as project_name
+     from verifications v
+     left join builds b on b.id = v.build_id
+     left join candidates c on c.id = v.candidate_id
+     left join projects p on p.id = coalesce(b.project_id, c.project_id) and p.visibility = 'public'
+     where v.id between $1 and $2 and v.visibility = 'public'
+     union all
+     select r.id, true, r.verification_id,
+            coalesce(rv.result, case when r.state = 'running' then 'running' else 'fault' end),
+            r.started_at, p.name
+     from runs r
+     left join verifications rv on rv.id = r.verification_id and rv.visibility = 'public'
+     left join candidates c on c.id = r.candidate_id
+     left join projects p on p.id = c.project_id and p.visibility = 'public'
+     where r.id between $1 and $2 and r.visibility = 'public'
+     order by started_at desc limit 50";
+
+/// The public runs whose ids start with `hex`, newest first, each once: a run of the engine
+/// whose verification is among them is left out. Ids sort as their hex digits do, so each table
+/// is read with a range scan of its primary key.
+pub async fn with_prefix(pool: &PgPool, hex: &str) -> Result<Vec<RunMatch>, sqlx::Error> {
+    let Some((low, high)) = prefix_range(hex) else {
+        return Ok(vec![]);
+    };
+    let found: Vec<RunMatch> = sqlx::query_as(WITH_PREFIX_SQL)
+        .bind(low)
+        .bind(high)
+        .fetch_all(pool)
+        .await?;
+    Ok(once_each(found))
+}
+
+/// `found` without the runs of the engine whose id or verification is a verification in it.
+fn once_each(found: Vec<RunMatch>) -> Vec<RunMatch> {
+    let verifications: Vec<Uuid> = found.iter().filter(|m| !m.engine).map(|m| m.id).collect();
+    found
+        .into_iter()
+        .filter(|m| {
+            !m.engine
+                || !(verifications.contains(&m.id)
+                    || m.sealed_as.is_some_and(|v| verifications.contains(&v)))
+        })
+        .collect()
+}
+
+/// A sealed public QED run of a project, for its list of runs.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct ProjectRun {
+    pub id: Uuid,
+    pub result: String,
+    pub reason: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub kernels: serde_json::Value,
+    pub toolchain: Option<String>,
+    pub commit: Option<String>,
+}
+
+/// The sealed public QED runs of project `$1`, finished before `($2, $3)`, at most `$4`. Each
+/// build and candidate of the project reads at most `$4` of its runs, newest first, from its
+/// index, and only those are sorted.
+const OF_PROJECT_SQL: &str = "
+    with built as (
+        select v.*, b.commit, b.toolchain as build_toolchain, b.environment_id as build_environment
+        from builds b
+        cross join lateral (
+            select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels, v.environment_id
+            from verifications v
+            where v.build_id = b.id and v.visibility = 'public' and v.runner = 'qed'
+              and ($2::timestamptz is null or (v.finished_at, v.id) < ($2, $3::uuid))
+            order by v.finished_at desc limit $4) v
+        where b.project_id = $1 and b.visibility = 'public'),
+    by_candidate as (
+        select v.*, c.payload->>'commit' as commit, null::text as build_toolchain,
+               null::text as build_environment
+        from candidates c
+        cross join lateral (
+            select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels, v.environment_id
+            from verifications v
+            where v.candidate_id = c.id and v.build_id is null and v.visibility = 'public'
+              and v.runner = 'qed'
+              and ($2::timestamptz is null or (v.finished_at, v.id) < ($2, $3::uuid))
+            order by v.finished_at desc limit $4) v
+        where c.project_id = $1 and c.visibility = 'public'),
+    every as (select * from built union all select * from by_candidate)
+    select x.id, x.result, x.reason, x.started_at, x.finished_at, x.kernels,
+           coalesce(e.toolchain, x.build_toolchain) as toolchain, x.commit
+    from every x
+    left join environments e on e.id = coalesce(x.environment_id, x.build_environment)
+    order by x.finished_at desc, x.id desc limit $4";
+
+/// The sealed public QED runs of the project `project`, newest first, after the run that
+/// finished at `after` (time and id), at most `limit`. Reads the project's builds and candidates
+/// (`web_builds_project_recent`, `web_candidates_project_recent`) and the runs of each
+/// (`web_verifications_build_recent`, `verifications_candidate`).
+pub async fn of_project(
+    pool: &PgPool,
+    project: Uuid,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Vec<ProjectRun>, sqlx::Error> {
+    sqlx::query_as(OF_PROJECT_SQL)
+        .bind(project)
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
 /// A theorem that a verification produced, with the theorem's current status.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct ProducedTheorem {
@@ -223,7 +358,7 @@ pub async fn theorems(
 pub struct RecentRun {
     /// The verification, the running run, or else the candidate.
     pub id: Uuid,
-    /// The address `/v/{run}` can show: the verification or the running run. None for a candidate
+    /// The run whose page `/runs/{run}` shows: the verification or the running run. None for a candidate
     /// that has no run.
     pub run: Option<Uuid>,
     /// `pass`, `fail`, `fault`, `queued` or `running`.
@@ -356,6 +491,32 @@ pub async fn latest_of(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<RecentRun>, sq
         .await
 }
 
+/// The plans of [`with_prefix`] for 8 hex digits and of [`of_project`] for `project`, as JSON
+/// text, for the performance tests.
+pub async fn plan_project_runs(
+    conn: &mut sqlx::PgConnection,
+    project: Uuid,
+) -> Result<(String, String), sqlx::Error> {
+    let (low, high) = prefix_range("d88c56c2").unwrap_or_default();
+    let prefix = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {WITH_PREFIX_SQL}"
+    ))
+    .bind(low)
+    .bind(high)
+    .fetch_one(&mut *conn)
+    .await?;
+    let runs = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {OF_PROJECT_SQL}"
+    ))
+    .bind(project)
+    .bind(Some(Utc::now()))
+    .bind(Some(Uuid::nil()))
+    .bind(31_i64)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((prefix.to_string(), runs.to_string()))
+}
+
 /// The plans of [`recent_for`] for the owner `login` and the account `owner`, and of
 /// [`latest_of`] for six projects, as JSON text, for the performance tests.
 pub async fn plan_recent_for(
@@ -381,4 +542,43 @@ pub async fn plan_recent_for(
     .fetch_one(&mut *conn)
     .await?;
     Ok((recent.to_string(), latest.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(id: u128, engine: bool, sealed_as: Option<u128>) -> RunMatch {
+        RunMatch {
+            id: Uuid::from_u128(id),
+            engine,
+            sealed_as: sealed_as.map(Uuid::from_u128),
+            result: "pass".into(),
+            started_at: DateTime::<Utc>::UNIX_EPOCH,
+            project_name: None,
+        }
+    }
+
+    /// A run of the engine counts once: as its verification when that is among the matches.
+    #[test]
+    fn a_sealed_run_is_its_verification() {
+        let all = once_each(vec![
+            found(1, true, Some(2)),
+            found(2, false, None),
+            found(3, true, Some(3)),
+            found(3, false, None),
+            found(4, true, Some(9)),
+            found(5, true, None),
+        ]);
+        let ids: Vec<(u128, bool)> = all.iter().map(|m| (m.id.as_u128(), m.engine)).collect();
+        assert_eq!(ids, [(2, false), (3, false), (4, true), (5, true)]);
+    }
+
+    #[test]
+    fn a_prefix_is_a_range_of_ids() {
+        let (low, high) = prefix_range("d88c56c2").unwrap();
+        assert_eq!(low.to_string(), "d88c56c2-0000-0000-0000-000000000000");
+        assert_eq!(high.to_string(), "d88c56c2-ffff-ffff-ffff-ffffffffffff");
+        assert!(prefix_range("d88c56cz").is_none());
+    }
 }

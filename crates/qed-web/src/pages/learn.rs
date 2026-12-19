@@ -2536,13 +2536,24 @@ async fn page_slug(st: &AppState, path: &str) -> Result<Option<String>, sqlx::Er
     }
 }
 
-/// The ID of the run a learner names: the address of its page (`…/v/{id}`) or the ID itself.
-fn run_id(v: &str) -> &str {
+/// The hex digits of the run a learner names: the address of its page (`…/runs/{id}`, or the
+/// old `…/v/{id}`) or its ID. `None` when it names no run.
+fn run_hex(v: &str) -> Option<String> {
     let v = v.trim();
-    match v.rfind("/v/") {
-        Some(i) => v[i + 3..].split(['/', '?', '#']).next().unwrap_or(""),
+    let at = v
+        .rfind("/runs/")
+        .map(|i| i + "/runs/".len())
+        .or_else(|| v.rfind("/v/").map(|i| i + "/v/".len()));
+    let id = match at {
+        Some(i) => v[i..].split(['/', '?', '#']).next().unwrap_or(""),
         None => v,
-    }
+    };
+    qed_core::address::run_prefix(id)
+}
+
+/// Whether the address digits `hex` name the run `id`.
+fn names_run(hex: &str, id: Uuid) -> bool {
+    id.simple().to_string().starts_with(hex)
 }
 
 /// A status as a learner may write it: the word the entry page shows.
@@ -2564,19 +2575,23 @@ struct Record {
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// An earlier public run of the entry `t`, from the list its page shows, or `None` when `v` is
-/// not one of them.
+/// An earlier public run of the entry `t`, from the list its page shows, or `None` when the
+/// address digits `hex` name none of them, or more than one.
 async fn earlier_record(
     st: &AppState,
     t: &qed_core::read::theorems::TheoremDetail,
-    v: Uuid,
+    hex: &str,
 ) -> Result<Option<Record>, sqlx::Error> {
     use qed_core::read::theorems;
     let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
     let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
-    let Some(run) = runs.into_iter().find(|r| r.verification_id == v) else {
+    let mut named = runs
+        .into_iter()
+        .filter(|r| names_run(hex, r.verification_id));
+    let (Some(run), None) = (named.next(), named.next()) else {
         return Ok(None);
     };
+    let v = run.verification_id;
     let name = t.declaration_name.as_deref().unwrap_or(&t.name);
     let Some(r) = theorems::run_record(&st.db, v, name).await? else {
         return Ok(None);
@@ -2629,23 +2644,24 @@ async fn registry_finding(
     // status, and the kernels its strip draws as accepted, as the entry's page shows them. A
     // form that names the run it showed (`verification`) is compared with that run, as the
     // entry's list of runs shows it, so a later run cannot change the answer under the learner.
-    let shown = match field(fields, "verification").map(run_id) {
+    let shown = match field(fields, "verification").map(str::trim) {
         None | Some("") => None,
-        Some(v) => match v.parse::<Uuid>() {
-            Ok(v) => Some(v),
-            Err(_) => {
+        Some(v) => match run_hex(v) {
+            Some(hex) => Some(hex),
+            None => {
                 return fail(
                     st,
                     headers,
                     StatusCode::BAD_REQUEST,
                     "bad_verification",
-                    "The run named with the trace is not a verification ID.",
+                    "The run named with the trace is not the address of a run.",
                     "Send the trace again from the entry's page.",
                 );
             }
         },
     };
-    let record = match shown.filter(|v| Some(*v) != t.verification_id) {
+    let latest = |hex: &String| t.verification_id.is_some_and(|v| names_run(hex, v));
+    let record = match shown.filter(|hex| !latest(hex)) {
         None => Some(Record {
             verification_id: t.verification_id,
             axioms: t.axioms.clone().unwrap_or_default(),
@@ -2653,7 +2669,7 @@ async fn registry_finding(
             kernels: t.kernels.clone().unwrap_or(serde_json::Value::Null),
             finished_at: t.finished_at,
         }),
-        Some(v) => match earlier_record(st, &t, v).await {
+        Some(hex) => match earlier_record(st, &t, &hex).await {
             Ok(r) => r,
             Err(err) => return db_error(st, headers, err),
         },

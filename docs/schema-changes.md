@@ -3,6 +3,12 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0435_web_project_pages.sql (site, 19 Dec 2026)
+
+New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on
+`repo_key is not null`: a project page finds the other Lake projects of its repository with it.
+No new column, no writer. No verdict or attestation changes.
+
 ## 0434_project_addresses.sql (engine, 18 Dec 2026)
 
 New column `projects.address` (text, not null, unique index `projects_address`): the path a

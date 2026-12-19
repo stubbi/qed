@@ -452,7 +452,7 @@ async fn left(
         .iter()
         .take(RECENT)
         .map(|r| RunView {
-            href: r.run.map(|id| format!("/v/{id}")),
+            href: r.run.map(qed_core::address::run_path),
             label: run_label(r),
             outcome: outcome(r),
             day: util::day(&r.finished_at),

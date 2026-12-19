@@ -55,7 +55,7 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
                 .bind(&row.entry.subject)
                 .fetch_optional(&st.db)
                 .await?
-                .map(|v| format!("/v/{v}")),
+                .map(qed_core::address::run_path),
                 None => None,
             }
         }
@@ -71,7 +71,7 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
         .bind(&row.entry.subject)
         .fetch_optional(&st.db)
         .await?
-        .map(|v| format!("/v/{v}")),
+        .map(qed_core::address::run_path),
     };
     Ok(path)
 }

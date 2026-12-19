@@ -381,8 +381,9 @@ pub struct TaskLine {
     /// The log entry: of the learner's check for a Lean task, of the entry's own verification
     /// for a registry trace. Not shown for other kinds.
     pub log: Option<i64>,
-    /// What a registry trace or a pull request named, as a label and a link.
-    pub subject: Option<(String, String)>,
+    /// What a registry trace or a pull request named, as a label and a link. A traced entry
+    /// that QED no longer lists publicly keeps its name and has no link.
+    pub subject: Option<(String, Option<String>)>,
     /// For a pull request: what the task accepted, `opened`, `reviewed` or `opened or reviewed`.
     pub roles: String,
 }
@@ -446,12 +447,12 @@ pub fn task_line(c: &Course, s: &learn::Solved, paths: &HashMap<String, String>)
     let subject = s.subject.as_deref().and_then(|x| match kind {
         "registry" => {
             let name = x.split_once('/').map_or(x, |(_, n)| n);
-            paths.get(x).map(|path| (name.to_string(), path.clone()))
+            Some((name.to_string(), paths.get(x).cloned()))
         }
         "pull_request" => crate::pulls::parse_url(x).map(|(owner, repo, n)| {
             (
                 format!("{owner}/{repo}#{n}"),
-                format!("https://github.com/{owner}/{repo}/pull/{n}"),
+                Some(format!("https://github.com/{owner}/{repo}/pull/{n}")),
             )
         }),
         _ => None,

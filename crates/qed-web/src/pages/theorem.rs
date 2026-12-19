@@ -344,7 +344,7 @@ fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response 
             qed_core::address::project_path(&t.project_address),
         ),
         status,
-        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        run_href: t.verification_id.map(qed_core::address::run_path),
         run_date: t.finished_at.as_ref().map(util::when),
         reason: t.verification_reason.clone(),
     };
@@ -450,7 +450,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 };
             }
             RunRow {
-                href: format!("/v/{}", r.verification_id),
+                href: qed_core::address::run_path(r.verification_id),
                 date: util::when(&r.finished_at),
                 date_iso: util::rfc3339(&r.finished_at),
                 result: label.into(),
@@ -559,7 +559,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         (
             m.module,
             m.attestation_sha256.chars().take(12).collect(),
-            m.verification.map(|v| format!("/v/{v}")),
+            m.verification.map(qed_core::address::run_path),
         )
     })
     .collect();
@@ -760,7 +760,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "dateModified": t.last_verified_at.as_ref().map(util::rfc3339),
                 "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
                 "about": module_field.as_ref().map(|f| serde_json::json!({"@type": "Thing", "name": f.0})),
-                "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&format!("/v/{v}"))})),
+                "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&qed_core::address::run_path(v))})),
                 "identifier": doi.as_ref().map(|d| format!("https://doi.org/{d}")),
                 "isAccessibleForFree": true
             },
@@ -838,7 +838,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .map(|c| util::short(c, 12))
             .unwrap_or_default(),
         commit,
-        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        run_href: t.verification_id.map(qed_core::address::run_path),
         runs: run_rows,
         module: t.module.clone(),
         module_field,

@@ -129,7 +129,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         r.headers
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("/v/{vid}").as_str())
+        Some(qed_core::address::run_path(vid).as_str())
     );
     // SEC2-03: a newer passing run with a declaration of that name and statement counts only in
     // the theorem's own project, and only without `sorry`.
@@ -177,7 +177,7 @@ async fn dois_resolve_and_reviews_stay_opinions() {
             r.headers
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some(format!("/v/{vid}").as_str()),
+            Some(qed_core::address::run_path(vid).as_str()),
             "a decoy in the same project: {same_project}, axioms {axioms:?}"
         );
     }

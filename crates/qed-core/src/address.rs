@@ -62,10 +62,44 @@ pub fn theorem_path(address: &str, name: &str) -> String {
     format!("{}/{}", project_path(address), seg(name))
 }
 
-/// The path of a run's page: `/runs/` and the first 8 hex digits of its id.
+/// The fewest hex digits a run address has.
+pub const RUN_DIGITS: usize = 8;
+
+/// The path of a run's page: `/runs/` and the first 8 hex digits of its id. Two runs may share
+/// them; that address then lists both ([`run_path_among`]).
 pub fn run_path(id: Uuid) -> String {
+    run_path_among(id, &[])
+}
+
+/// The path of run `id` among `alike`, the runs whose ids start with the same 8 hex digits: the
+/// shortest prefix of at least 8 digits that none of the others starts with.
+pub fn run_path_among(id: Uuid, alike: &[Uuid]) -> String {
     let hex = id.simple().to_string();
-    format!("/runs/{}", &hex[..8])
+    let digits = alike
+        .iter()
+        .filter(|other| **other != id)
+        .map(|other| {
+            let shared = hex
+                .bytes()
+                .zip(other.simple().to_string().bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            shared + 1
+        })
+        .fold(RUN_DIGITS, usize::max)
+        .min(hex.len());
+    format!("/runs/{}", &hex[..digits])
+}
+
+/// The hex digits a run address names, in lower case: 8 to 32 of them, or a whole id with its
+/// hyphens. `None` for anything else.
+pub fn run_prefix(s: &str) -> Option<String> {
+    let hex = match Uuid::parse_str(s) {
+        Ok(id) if s.len() == 36 => id.simple().to_string(),
+        _ => s.to_ascii_lowercase(),
+    };
+    ((RUN_DIGITS..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(hex)
 }
 
 /// The path of the list of a project's runs.
@@ -149,6 +183,30 @@ mod tests {
     fn a_run_path_uses_eight_hex_digits() {
         let id = Uuid::parse_str("d88c56c2-2f6f-4bf8-a475-a901e8673f15").unwrap();
         assert_eq!(run_path(id), "/runs/d88c56c2");
+    }
+
+    #[test]
+    fn a_run_path_grows_until_it_is_unique() {
+        let id = Uuid::parse_str("d88c56c2-2f6f-4bf8-a475-a901e8673f15").unwrap();
+        let near = Uuid::parse_str("d88c56c2-0000-4000-8000-000000000001").unwrap();
+        let nearer = Uuid::parse_str("d88c56c2-2f60-4000-8000-000000000001").unwrap();
+        assert_eq!(run_path_among(id, &[id]), "/runs/d88c56c2");
+        assert_eq!(run_path_among(id, &[id, near]), "/runs/d88c56c22");
+        assert_eq!(run_path_among(near, &[id, near]), "/runs/d88c56c20");
+        assert_eq!(run_path_among(id, &[near, nearer]), "/runs/d88c56c22f6f");
+    }
+
+    #[test]
+    fn a_run_prefix_is_eight_to_thirty_two_hex_digits() {
+        assert_eq!(run_prefix("D88C56C2").as_deref(), Some("d88c56c2"));
+        assert_eq!(
+            run_prefix("d88c56c2-2f6f-4bf8-a475-a901e8673f15").as_deref(),
+            Some("d88c56c22f6f4bf8a475a901e8673f15")
+        );
+        assert_eq!(run_prefix("d88c56c"), None);
+        assert_eq!(run_prefix("d88c56c2-2f6f"), None);
+        assert_eq!(run_prefix("zzzzzzzz"), None);
+        assert_eq!(run_prefix(&"a".repeat(33)), None);
     }
 
     #[test]

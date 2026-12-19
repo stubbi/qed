@@ -633,7 +633,7 @@ fn reused_from_ref(
     r::ReusedFrom {
         attestation_sha256,
         verification,
-        url: verification.map(|v| st.cfg.url(&format!("/v/{v}"))),
+        url: verification.map(|v| st.cfg.url(&qed_core::address::run_path(v))),
         api_url: verification.map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
     }
 }
@@ -660,7 +660,7 @@ pub struct TheoremRef {
 pub fn verification_ref(st: &AppState, id: Uuid) -> VerificationRef {
     VerificationRef {
         id,
-        url: st.cfg.url(&format!("/v/{id}")),
+        url: st.cfg.url(&qed_core::address::run_path(id)),
         api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
     }
 }
@@ -962,7 +962,7 @@ pub async fn theorem_json(
             .collect(),
         verification: t.verification_id.map(|id| r::VerificationSummary {
             id,
-            url: st.cfg.url(&format!("/v/{id}")),
+            url: st.cfg.url(&qed_core::address::run_path(id)),
             api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
             result: t.verification_result.clone(),
             finished_at: t.finished_at.as_ref().map(util::rfc3339),
@@ -1161,7 +1161,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
     };
     Ok(r::VerificationRecord {
         id: v.id,
-        url: st.cfg.url(&format!("/v/{}", v.id)),
+        url: st.cfg.url(&qed_core::address::run_path(v.id)),
         result: v.result.clone(),
         reason: v.reason.clone(),
         fixture: v.fixture,
@@ -2245,6 +2245,9 @@ impl From<crate::pages::PageError> for ApiError {
         use crate::pages::PageError;
         match e {
             PageError::NotFound { what, hint, .. } => ApiError::not_found(what, hint),
+            PageError::Ambiguous { what, hint, .. } => {
+                ApiError::new(StatusCode::MULTIPLE_CHOICES, "ambiguous", what, hint)
+            }
             PageError::BadRequest(m) => {
                 ApiError::bad_request(m, "Check the request and send it again.")
             }

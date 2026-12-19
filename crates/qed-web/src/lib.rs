@@ -252,13 +252,18 @@ pub fn app(st: Shared) -> Router {
         .route("/og/learn/{file}", get(og::episode))
         .route("/explore", get(pages::explore::get))
         .route("/explore/searches", post(pages::explore::searched))
-        .route("/v/{id}", get(pages::run::get))
-        .route("/v/{id}/events", get(pages::run::events))
+        .route("/runs/{id}", get(pages::run::get))
+        .route("/runs/{id}/events", get(pages::run::events))
         .route(
-            "/v/{id}/attestation.json",
+            "/runs/{id}/attestation.json",
             get(pages::run::attestation_json),
         )
-        .route("/v/{id}/steps/{n}/log.txt", get(pages::run::step_log_txt))
+        .route(
+            "/runs/{id}/steps/{n}/log.txt",
+            get(pages::run::step_log_txt),
+        )
+        .route("/v/{id}", get(pages::run::moved))
+        .route("/v/{id}/{*rest}", get(pages::run::moved))
         .route("/log/key.pem", get(pages::keys::key_pem))
         .route("/log/keys/{file}", get(pages::keys::one_key_pem))
         .route("/connect", get(pages::docs::connect))
@@ -499,9 +504,17 @@ async fn resolved(
             address,
             name,
         } => pages::theorem::at_address(&st, project_id, &address, &name, headers).await,
-        // The project page and its run list come with the project page.
-        Resolved::Project { .. } | Resolved::ProjectRuns { .. } => {
-            fallback(State(st), uri.clone()).await
+        Resolved::Project { id, address } => {
+            let q = Query::<pages::project::PageQuery>::try_from_uri(uri)
+                .map(|q| q.0)
+                .unwrap_or_default();
+            pages::project::get(&st, id, &address, &q).await
+        }
+        Resolved::ProjectRuns { id, address } => {
+            let q = Query::<pages::project::PageQuery>::try_from_uri(uri)
+                .map(|q| q.0)
+                .unwrap_or_default();
+            pages::project::runs(&st, id, &address, &q).await
         }
     }
 }

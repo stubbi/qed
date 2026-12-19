@@ -473,7 +473,7 @@ async fn what_the_first_review_found() {
 
     // UX-9, UX-10, UX-11: a run in progress is followed without a timed refresh; log lines are
     // not tab stops; search as you type announces only a count.
-    let run = a.get(&format!("/v/{vid}")).await;
+    let run = a.get(&format!("/runs/{vid}")).await;
     assert!(!run.body.contains("http-equiv=\"refresh\""));
     assert!(
         !run.body.contains("<a href=\"#step-")

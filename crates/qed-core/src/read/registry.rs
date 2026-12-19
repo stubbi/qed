@@ -88,6 +88,47 @@ pub(crate) const PROJECT_SELECT: &str = "
     from projects p join sources s on s.id = p.source_id and p.visibility = 'public'
     left join web_project_stats ps on ps.project_id = p.id";
 
+/// The public project `id`.
+pub async fn project(pool: &PgPool, id: Uuid) -> Result<Option<Project>, sqlx::Error> {
+    sqlx::query_as(&format!("{PROJECT_SELECT} where p.id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The addresses of the public Lake projects in the repository of project `id`, itself
+/// included, in order: the repository's own project, then its directories (`repo_key`
+/// `{repository}//{dir}`). Empty for a project without a repository key. Reads
+/// `web_projects_repository`.
+pub async fn repository_projects(pool: &PgPool, id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    let mut found: Vec<String> = sqlx::query_scalar(REPOSITORY_PROJECTS_SQL)
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+    found.sort();
+    Ok(found)
+}
+
+const REPOSITORY_PROJECTS_SQL: &str = "
+    select p.address from projects me
+    join projects p on split_part(p.repo_key, '//', 1) = split_part(me.repo_key, '//', 1)
+    where me.id = $1 and me.repo_key is not null and p.repo_key is not null
+      and p.visibility = 'public'";
+
+/// The plan of [`repository_projects`] for project `id`, as JSON text, for the performance tests.
+pub async fn plan_repository_projects(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<String, sqlx::Error> {
+    let plan = sqlx::query_scalar::<_, serde_json::Value>(&format!(
+        "explain (format json) {REPOSITORY_PROJECTS_SQL}"
+    ))
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    Ok(plan.to_string())
+}
+
 /// The public project slug that `slug` names in any letter case, so that `Mathlib` finds `mathlib`.
 pub async fn project_any_case(pool: &PgPool, slug: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(

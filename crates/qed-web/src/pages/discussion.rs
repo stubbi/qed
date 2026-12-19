@@ -197,7 +197,11 @@ pub async fn start(State(st): State<Shared>, headers: HeaderMap, Form(f): Form<S
         // Back to the result's page, to write the title and the text.
         let back = match theorems::address_of_slug(&st.db, &f.theorem).await {
             Ok(Some((address, name))) => qed_core::address::theorem_path(&address, &name),
-            Ok(None) | Err(_) => "/explore".to_string(),
+            Ok(None) => "/explore".to_string(),
+            Err(e) => {
+                tracing::error!(error = %e, theorem = %f.theorem, "a discussion's result could not be read");
+                "/explore".to_string()
+            }
         };
         return private(Redirect::to(&back).into_response());
     };
