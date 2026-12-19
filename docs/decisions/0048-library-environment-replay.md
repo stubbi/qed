@@ -188,7 +188,10 @@ Three facts follow.
      the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
    - the cluster has no room for a step's retry with more memory than it asked for, which the
      root would meet again on its next run. Since 19 Dec 2026 a root's step asks for its attempt's
-     memory from the start (decision 2), so a refusal of it is a wait for room.
+     memory from the start (decision 2). A refusal of a step that asks for more than the step
+     memory is such an interruption, since no node may ever have that much free; once the root's
+     interruptions are used, the attempt ends as a fault for want of memory, with
+     `refused_memory_bytes` in its record, and a root of several targets is split (decision 8).
 
    Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
    (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
@@ -221,9 +224,10 @@ Three facts follow.
 
    Each wait for room since a root's last record doubles the one before, from a minute up to 15
    minutes (`db::library_replay::MAX_ROOM_WAIT_SECS`), and the record starts the waits again. A
-   wait uses no attempt however often it comes: a full cluster says nothing about the root, and
-   turning waits into faults would let a busy day make a root stuck for good. What bounds the
-   cost of waiting is decision 7: a replay in which no root ends for six hours holds no job.
+   wait at the step memory uses no attempt however often it comes: a full cluster says nothing
+   about the root, and turning waits into faults would let a busy day make a root stuck for good.
+   What bounds the cost of waiting is decision 7: a replay in which no root ends for six hours
+   holds no job, and holds room only for the roots that run (decision 9).
 
    A root that failed wrongly, by a fault in a kernel, in `qed-modcheck` or in QED's own rules,
    keeps its row and its record, which show what ran. No command changes a root's verdict or runs
@@ -256,8 +260,11 @@ Three facts follow.
    begins, without using an attempt (`db::library_replay::hold_job`). A run there would name no
    replay and list nothing, and would have to run again to list. The job and its queued candidate
    say why. When the set is sealed, a root fails or is stuck (decision 4), or the replay stalls
-   (no root ended with a record for six hours since the last did, or since the first row under the
-   key was written), the worker makes those jobs due at once (`release_holds`). A stalled replay
+   (no root ended with a record for six hours since the last did, since the first row of the plan
+   was written, and since the worker's loop began or last wrote a record), the worker makes those
+   jobs due at once (`release_holds`). The clock reads the rows of the plan's roots and of the
+   roots split into them, not another plan's under the same key; a `fail` of any plan under the
+   key stops the replay, since `seal` refuses a set while one exists. A stalled replay
    goes on, and holds jobs again once a root ends. A held job is claimed again after six hours at
    most and held again while the replay is pending. A worker that runs no replay of its
    environment lets it go when it starts. Jobs of other environments run as before.
@@ -283,7 +290,10 @@ Three facts follow.
    rows run under a lease than that many, counting its own tasks too, so one worker never runs
    more. The job loops leave the replay one run of room for each root that runs or could run now
    (no row yet, waiting for room, or a fault past its backoff), up to that many; none while every
-   root left waits out a fault's backoff, and none once a set is sealed or a root failed. At one
+   root left waits out a fault's backoff, and none once a set is sealed or a root failed. While
+   the replay has stalled (decision 7) only the roots that run hold room, so a root that waits for
+   a node with its memory free does not hold the queue's room for every environment. A root this
+   worker's task still runs is not claimed again by it, though its lease ran out. At one
    root at a time the replay of the pinned image takes 16 to 38 hours; with `k` roots at once it
    takes about `1/k` of that, while `k` runs' room is held back from the queue. A `k` at or above
    the runs the namespace's ResourceQuota admits leaves verify jobs of other environments no room

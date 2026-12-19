@@ -406,12 +406,61 @@ async fn each_step_of_a_library_root_asks_for_its_attempts_memory() {
     }
 }
 
+/// A library root's step that asks for more than the step memory needs a node with that much
+/// free. When the cluster has none, the refusal says what the step asked for, so that the worker
+/// counts it as an interruption, bounded by `MAX_INTERRUPTIONS`, and then as a fault of its
+/// attempt (ADR 0048, decision 4). A step at the step memory waits for room as any step does.
+#[tokio::test]
+async fn a_refused_library_root_step_above_the_step_memory_says_what_it_asked() {
+    for (memory, said) in [
+        (20u64 << 30, Some(20u64 << 30)),
+        (16 << 30, Some(16 << 30)),
+        (10 << 30, None),
+    ] {
+        let setup = production_memory();
+        // No node has more than 8 GiB free.
+        *setup.cluster.no_room_above.lock().unwrap() = Some(8 << 30);
+        let mut cmd = sh(&setup.dir, "true");
+        cmd.memory = Some(memory);
+        cmd.retry_memory = Some(memory);
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let error = setup.exec.run(cmd, log).await.unwrap_err();
+        let refusal = crate::room::no_room(&error).expect("a refusal for room");
+        assert_eq!(refusal.retry_memory, said, "{memory}");
+        assert_eq!(memory_of_steps(&setup).len(), 1, "one Job, no second run");
+    }
+}
+
+/// The memory limit of each step Job, in order.
+fn memory_of_steps(setup: &Setup) -> Vec<String> {
+    setup
+        .cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|j| serde_json::to_value(j).unwrap())
+        .filter(|j| j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect")
+        .map(|j| {
+            j["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
 /// A root's kernel step that ends with 128 at its attempt's memory is a fault, never a fail, and
-/// nothing says it ran out of memory. It ran once: the next attempt asks for more, and the worker
-/// reads exit code 128 as a possible memory kill (`qed_core::library_replay::Resource`).
+/// nothing says it ran out of memory. It ran once, also at less than the step memory: the next
+/// attempt asks for more, and the worker reads exit code 128 as a possible memory kill
+/// (`qed_core::library_replay::Resource`).
 #[tokio::test]
 async fn a_library_root_kernel_that_ends_with_128_is_a_fault() {
-    for (memory, asked) in [(10u64 << 30, "10240Mi"), (20 << 30, "20480Mi")] {
+    for (memory, asked) in [
+        (10u64 << 30, "10240Mi"),
+        (20 << 30, "20480Mi"),
+        (4 << 30, "4096Mi"),
+    ] {
         let (record, _, setup) = replay_on(
             production_memory(),
             true,

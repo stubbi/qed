@@ -45,6 +45,11 @@ pub struct LibraryReplayRecord {
     /// 0048, decision 2). The worker takes it from `QED_LIBRARY_REPLAY_MEMORY` by attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
+    /// The memory a step of this attempt asked for and the cluster had no room for, in bytes, when
+    /// the root had no interruption left to wait with (ADR 0048, decision 4). The worker sets it;
+    /// the attempt then ends as a fault for want of memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_memory_bytes: Option<u64>,
 }
 
 /// One line of `qed-modcheck --report`: what Lean's reader found in a module's `.olean` parts.
@@ -195,6 +200,7 @@ pub async fn run_library_root(
         attempt: None,
         interruptions: None,
         memory_bytes: Some(memory_bytes),
+        refused_memory_bytes: None,
     })
 }
 

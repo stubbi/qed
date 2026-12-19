@@ -238,6 +238,9 @@ pub struct RootEvidence {
     pub targets: Option<u64>,
     /// The most a step of the attempt could use (`memory_bytes`, version 3 on).
     pub memory_bytes: Option<u64>,
+    /// The memory a step asked for that the cluster had no room for, once the root had no
+    /// interruption left to wait with (`refused_memory_bytes`).
+    pub refused_memory_bytes: Option<u64>,
     /// The steps that ran, in order: every step but those skipped or not applicable.
     pub steps: Vec<StepEvidence>,
 }
@@ -325,16 +328,21 @@ impl RootEvidence {
             modules: count("modules"),
             targets: count("targets"),
             memory_bytes: u64_of(record, "memory_bytes"),
+            refused_memory_bytes: u64_of(record, "refused_memory_bytes"),
             steps,
         })
     }
 
     /// Whether the attempt faulted only for want of memory or time: a step faulted, and every step
-    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit. Fewer
-    /// modules in a step need less of both, so the worker may split such a root (ADR 0048,
-    /// decision 8). Any other fault, such as a kernel's exit 1 without a verdict, is not one, and
-    /// neither is an attempt in which a step rejected.
+    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit; or the
+    /// cluster had no room for the memory a step asked for (`refused_memory_bytes`), after which
+    /// every later step is refused too. Fewer modules in a step need less of both, so the worker
+    /// may split such a root (ADR 0048, decision 8). Any other fault, such as a kernel's exit 1
+    /// without a verdict, is not one, and neither is an attempt in which a step rejected.
     pub fn resource_fault(&self) -> bool {
+        if self.refused_memory_bytes.is_some() {
+            return self.steps.iter().all(|s| s.verdict != "rejected");
+        }
         let mut faults = self
             .steps
             .iter()

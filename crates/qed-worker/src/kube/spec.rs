@@ -138,13 +138,16 @@ impl JobSettings {
     }
 
     /// The most memory a step may use, after it used all it asked for: the step memory, or, for a
-    /// step whose command names more (`Command::retry_memory`), that much up to the run's memory,
-    /// which all steps of the run share on one node.
+    /// step whose command names its own (`Command::retry_memory`, a library replay root's attempt),
+    /// that much, at least `QED_STEP_MEMORY_MIN` and never more than the run's memory, which all
+    /// steps of the run share on one node. Such a step that asks for less than the step memory does not
+    /// run again with the step memory: its attempt's memory is all it has (ADR 0048, decision 2).
     pub fn most_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
-        let most = bytes(&self.step_memory)?;
         whole_mib(match cmd.retry_memory {
-            Some(more) => more.min(bytes(&self.run_memory)?).max(most),
-            None => most,
+            Some(own) => own
+                .max(bytes(&self.step_memory_min)?)
+                .min(bytes(&self.run_memory)?),
+            None => bytes(&self.step_memory)?,
         })
     }
 

@@ -797,6 +797,170 @@ async fn a_retry_without_room_puts_the_root_back_until_its_interruptions_are_use
     assert!(reason.contains("no node took the step's pod"), "{reason}");
 }
 
+/// Runs each step locally, except a kernel step of `kernel-a` that replays both `Other` and
+/// `Pkg`: no node has room for the memory it asks for, as for a 20 GiB step on a pool whose nodes
+/// have less free.
+struct NoRoomForWhole {
+    local: LocalExecutor,
+}
+
+#[async_trait::async_trait]
+impl qed_verify::pipeline::Executor for NoRoomForWhole {
+    async fn run(
+        &self,
+        cmd: qed_verify::local::Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        let names = |m: &str| cmd.argv.iter().any(|a| a == m);
+        if cmd.argv.iter().any(|a| a.ends_with("/kernel-a")) && names("Other") && names("Pkg") {
+            return Err(crate::room::NoRoom {
+                retry_memory: cmd.memory,
+                ..crate::room::NoRoom::new(
+                    "no node took the step's pod in time",
+                    std::time::Duration::ZERO,
+                )
+            }
+            .into());
+        }
+        self.local.run(cmd, log).await
+    }
+
+    fn sandbox(&self) -> String {
+        self.local.sandbox()
+    }
+
+    fn image(&self) -> String {
+        self.local.image()
+    }
+
+    fn host(&self) -> String {
+        self.local.host()
+    }
+}
+
+/// A root whose attempt asks for more memory than any node has free waits for room as an
+/// interruption. While it waits and no root ends for six hours, the replay has stalled and holds
+/// no room for the queue. Once its interruptions are used, the attempt is a fault for want of
+/// memory, the root is split into its halves, they pass, and the set is sealed.
+#[tokio::test]
+async fn a_root_the_cluster_has_no_room_for_is_split_after_its_interruptions() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = Arc::new(NoRoomForWhole {
+        local: LocalExecutor::new(Sandbox::None),
+    });
+    let tuning = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 1,
+    };
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor, tuning).await;
+    assert_eq!(rt.plan.len(), 1);
+    assert_eq!(rt.plan[0].root, "Other..Pkg");
+    let row = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, i32, i32)>(
+                "select state, attempts, interruptions from library_replays
+                 where root = 'Other..Pkg'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(next(&app, &rt).await, 1);
+    assert_eq!(row().await, ("waiting".to_string(), 0, 1));
+
+    // Six hours on, nothing ended: the replay has stalled and leaves the queue its room.
+    sqlx::query("update library_replays set created_at = now() - interval '7 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    *rt.floor.lock().unwrap() = chrono::Utc::now() - chrono::Duration::hours(7);
+    assert!(
+        claim_due(&app, &rt, 0).await.unwrap().is_empty(),
+        "it waits"
+    );
+    assert_eq!(plan_row(&pool, &rt).await.0, "stalled");
+    assert_eq!(rt.reserved(), 0);
+
+    sqlx::query("update library_replays set interruptions = $1, run_after = now()")
+        .bind(db::MAX_INTERRUPTIONS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(next(&app, &rt).await, 1);
+    assert_eq!(row().await, ("fault".to_string(), 1, db::MAX_INTERRUPTIONS));
+    let record: serde_json::Value =
+        sqlx::query_scalar("select record from library_replays where root = 'Other..Pkg'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(record["refused_memory_bytes"], 10u64 << 30);
+    run_all(&app, &rt).await;
+    let reason: String =
+        sqlx::query_scalar("select reason from library_replay_splits where root = 'Other..Pkg'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reason,
+        "Other..Pkg found no room in the cluster for 10240 MiB on attempt 1; split into Other (1 \
+         modules) and Pkg (6 modules)"
+    );
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(
+        named_set(&app, &env).await.is_some(),
+        "the halves seal the set"
+    );
+}
+
+/// With more than one root at a time, a root whose lease ran out while this worker's task still
+/// runs it is not claimed again by the same worker.
+#[tokio::test]
+async fn a_root_this_worker_still_runs_is_not_claimed_again() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let tuning = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 2,
+    };
+    let (app, rt) = app_tuned(
+        &pool,
+        t.path(),
+        2,
+        Arc::new(LocalExecutor::new(Sandbox::None)),
+        tuning,
+    )
+    .await;
+    assert!(rt.plan.len() >= 3);
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let mut first = claim_due(&app, &rt, 0).await.unwrap().into_iter();
+    let held = first.next().unwrap();
+    run_claimed(&app, &rt, first.next().unwrap(), cancel.clone())
+        .await
+        .unwrap();
+    // The held root's lease ran out, as when its renewal failed for a while.
+    sqlx::query(
+        "update library_replays set lease_expires_at = now() - interval '1 second'
+         where state = 'running'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let again = claim_due(&app, &rt, 1).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0].root.root, held.root.root);
+    drop(again);
+    drop(held);
+}
+
 /// A step's command, the memory it asks for, and the memory it may run with once more.
 type Asked = (Vec<String>, Option<u64>, Option<u64>);
 
@@ -1201,6 +1365,7 @@ async fn up_to_the_set_number_of_roots_run_at_once() {
     assert_eq!(claim_due(&app, &rt, 2).await.unwrap().len(), 1);
     assert_eq!(count("running").await, 3);
     // The workers of the other claims stopped: the room follows the roots left.
+    drop(first);
     sqlx::query(
         "update library_replays set lease_expires_at = now() - interval '1 second'
          where state = 'running'",
@@ -1367,6 +1532,24 @@ fn a_survey_splits_only_roots_that_ran_out_of_memory_or_time() {
          memory or time, so it is not split"
     );
     assert_eq!(state_of(&s, false, chrono::Utc::now()), "stuck");
+    // A fail under the key from another plan (another bound or mode) stops this one too, and the
+    // rows of another plan do not start this plan's clock.
+    let s = survey_of(&rt, vec![row(&one, "fail", 1, None)]);
+    assert!(s.failed);
+    assert_eq!(s.started_at, None);
+    // A refused attempt at the most memory splits too: the cluster has no node for it.
+    let mut refused = fault_record("other", 10);
+    refused["refused_memory_bytes"] = (20u64 << 30).into();
+    refused["memory_bytes"] = (20u64 << 30).into();
+    let s = survey_of(&rt, vec![row(&whole, "fault", 1, Some(refused))]);
+    assert_eq!(s.to_split.len(), 1);
+    assert!(
+        s.to_split[0]
+            .1
+            .contains("found no room in the cluster for 20480 MiB on attempt 1"),
+        "{:?}",
+        s.to_split
+    );
     // A root of one target with modules under it cannot be split.
     let rt = runtime(vec![one.clone()]);
     let s = survey_of(
@@ -1416,6 +1599,10 @@ fn a_replay_in_which_no_root_ends_for_six_hours_has_stalled() {
         "stalled",
         "nothing ended since it began"
     );
+    // A worker that began or last wrote a record within six hours gives the replay that long.
+    s.floor = ago(1);
+    assert_eq!(state_of(&s, false, now), "pending");
+    s.floor = None;
     s.started_at = ago(2);
     assert_eq!(state_of(&s, false, now), "pending");
     s.stuck.push(serde_json::json!({"root": "A"}));

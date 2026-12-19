@@ -143,6 +143,9 @@ struct FakeCluster {
     /// Programs, each with a count of the step Jobs naming it in their command that end with
     /// [`ended_with_128`] and no reason after they ran.
     ends_128: Mutex<Vec<(String, usize)>>,
+    /// The most memory a node has free: a step Job whose limit is above it is refused for room,
+    /// as when no node takes its pod in time.
+    no_room_above: Mutex<Option<u64>>,
 }
 
 impl FakeCluster {
@@ -286,6 +289,21 @@ impl Cluster for FakeCluster {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
         let pod = &j["spec"]["template"]["spec"];
+        let free = *self.no_room_above.lock().unwrap();
+        if let Some(free) = free
+            && j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] != "collect"
+            && spec::bytes(
+                pod["containers"][0]["resources"]["limits"]["memory"]
+                    .as_str()
+                    .unwrap_or("0"),
+            )? > free
+        {
+            return Err(crate::room::NoRoom::new(
+                "no node took the step's pod in time",
+                Duration::from_secs(600),
+            )
+            .into());
+        }
         let claim = pod["volumes"]
             .as_array()
             .unwrap()
@@ -402,6 +420,7 @@ fn setup_with(
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
@@ -450,6 +469,7 @@ fn setup_simulated_with(step: fn(&Path) -> i32, adjust: impl FnOnce(&mut JobSett
         simulate: Some(step),
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = 1 << 20;
@@ -2941,6 +2961,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         simulate: None,
         after_batch: None,
         ends_128: Mutex::default(),
+        no_room_above: Mutex::default(),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
     for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {

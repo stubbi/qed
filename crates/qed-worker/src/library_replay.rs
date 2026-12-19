@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -130,6 +130,13 @@ pub struct Runtime {
     reserve: AtomicU32,
     /// A set covers the image; nothing is left to seal.
     pub sealed: AtomicBool,
+    /// The roots, by name and modules, that this worker's tasks run now. The loop does not claim
+    /// one of them again, though its lease ran out while its task still runs.
+    mine: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// When this worker's loop began, or last wrote a root's record. A replay has not stalled
+    /// within [`STALL`] of it: a worker that starts after a long stop, or whose roots were claimed
+    /// again (which clears their end), gives the replay six hours from then.
+    floor: Mutex<DateTime<Utc>>,
 }
 
 impl Runtime {
@@ -173,6 +180,8 @@ impl Runtime {
             // Until the loop first looks, as much room as it may use.
             reserve: AtomicU32::new(tuning.runs),
             sealed: AtomicBool::new(false),
+            mine: Default::default(),
+            floor: Mutex::new(Utc::now()),
         }))
     }
 
@@ -205,12 +214,15 @@ impl Runtime {
             pending: AtomicBool::new(true),
             reserve: AtomicU32::new(1),
             sealed: AtomicBool::new(false),
+            mine: Default::default(),
+            floor: Mutex::new(Utc::now()),
         })
     }
 
     /// Runs of room the job loops leave to the replay: one for each root that runs or could run
     /// now, up to `QED_LIBRARY_REPLAY_RUNS`. None once a set is sealed or a root failed, and none
-    /// while every root left waits out the backoff after a fault.
+    /// while every root left waits out the backoff after a fault. While the replay has stalled,
+    /// only the roots that run now hold room.
     pub fn reserved(&self) -> u32 {
         self.reserve.load(Ordering::SeqCst)
     }
@@ -344,6 +356,22 @@ pub(crate) struct Claimed {
     root: Root,
     run_id: Uuid,
     claim: db::Claim,
+    _mine: Mine,
+}
+
+/// A root in [`Runtime::mine`] while its claim lives.
+struct Mine {
+    set: Arc<Mutex<BTreeSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 /// Where a replay stands, as [`survey`] reads it from the rows.
@@ -367,6 +395,9 @@ struct Survey {
     live: usize,
     started_at: Option<DateTime<Utc>>,
     progress_at: Option<DateTime<Utc>>,
+    /// When this worker's loop began or last wrote a record: the stall clock runs from no
+    /// earlier.
+    floor: Option<DateTime<Utc>>,
 }
 
 /// Why `row`, a fault of `root`, is split into the root's halves, or `None` when it is not: only
@@ -390,17 +421,17 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
     if !(row.attempts >= db::MAX_ATTEMPTS || most || timed) {
         return None;
     }
-    let what = if timed {
-        "reached its time limit"
-    } else {
-        "ran out of memory"
-    };
     let memory = evidence
         .memory_bytes
         .map(|m| format!(" with {} MiB", m >> 20))
         .unwrap_or_default();
+    let what = match evidence.refused_memory_bytes {
+        Some(m) => format!("found no room in the cluster for {} MiB", m >> 20),
+        None if timed => format!("reached its time limit{memory}"),
+        None => format!("ran out of memory{memory}"),
+    };
     Some(format!(
-        "{} {what}{memory} on attempt {}; split into {} ({} modules) and {} ({} modules)",
+        "{} {what} on attempt {}; split into {} ({} modules) and {} ({} modules)",
         root.root,
         row.attempts,
         a.root,
@@ -447,10 +478,25 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
             )
         })
         .collect();
+    let roots = expand(&rt.plan, splits);
+    // The clock reads the rows of this plan only: its roots and the roots split into them. Rows of
+    // another bound or mode under the same key are another plan's.
+    let planned: BTreeSet<(String, String)> = roots
+        .iter()
+        .map(|r| (r.root.clone(), r.modules_sha256()))
+        .chain(splits.iter().cloned())
+        .collect();
+    let ours: Vec<&db::RootRow> = rows
+        .iter()
+        .filter(|r| planned.contains(&(r.outcome.root.clone(), r.outcome.modules_sha256.clone())))
+        .collect();
     let mut s = Survey {
-        roots: expand(&rt.plan, splits),
-        started_at: rows.iter().map(|r| r.created_at).min(),
-        progress_at: rows.iter().filter_map(|r| r.finished_at).max(),
+        started_at: ours.iter().map(|r| r.created_at).min(),
+        progress_at: ours.iter().filter_map(|r| r.finished_at).max(),
+        // A fail under the key is final for every plan of it: `seal` refuses a set while one
+        // exists, whichever bound or mode wrote it.
+        failed: rows.iter().any(|r| r.outcome.state == "fail"),
+        roots,
         ..Default::default()
     };
     for root in &s.roots {
@@ -517,6 +563,7 @@ fn state_of(s: &Survey, sealed: bool, now: DateTime<Utc>) -> &'static str {
     } else if s
         .progress_at
         .or(s.started_at)
+        .max(s.floor)
         .is_some_and(|at| (now - at).num_seconds() > stall)
     {
         "stalled"
@@ -545,6 +592,8 @@ pub(crate) async fn claim_due(
     let mut rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut s = survey(rt, &rows, &splits);
+    let floor = *rt.floor.lock().unwrap_or_else(|e| e.into_inner());
+    s.floor = Some(floor);
     if !s.failed && !sealed && !s.to_split.is_empty() {
         for (root, why) in &s.to_split {
             db::split(
@@ -562,6 +611,7 @@ pub(crate) async fn claim_due(
         rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
         splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
         s = survey(rt, &rows, &splits);
+        s.floor = Some(floor);
     }
     let now = Utc::now();
     let state = state_of(&s, sealed, now);
@@ -570,6 +620,10 @@ pub(crate) async fn claim_due(
     let runs = rt.tuning.runs as usize;
     let reserve = if sealed || s.failed {
         0
+    } else if state == "stalled" {
+        // No root ended for six hours, as when a step's memory finds no node: the queue gets its
+        // room back, but for the roots that run now.
+        s.live.min(runs)
     } else {
         s.runnable.min(runs)
     };
@@ -647,14 +701,25 @@ pub(crate) async fn claim_due(
     if sealed || s.failed {
         return Ok(vec![]);
     }
+    let busy = busy.max(rt.mine.lock().unwrap_or_else(|e| e.into_inner()).len());
     let mut free = runs.saturating_sub(s.live.max(busy));
     let mut claimed = Vec::new();
     for root in s.due {
         if free == 0 {
             break;
         }
-        let run_id = Uuid::new_v4();
         let sha = root.modules_sha256();
+        let key = (root.root.clone(), sha.clone());
+        if rt
+            .mine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
+            // Its lease ran out while this worker's task still runs it.
+            continue;
+        }
+        let run_id = Uuid::new_v4();
         let row = db::Root {
             image_sha256: &id.image_sha256,
             kernels_sha256: &id.kernels_sha256,
@@ -666,9 +731,16 @@ pub(crate) async fn claim_due(
             mode: rt.mode.as_str(),
         };
         let lease = app.config.lease_secs;
-        let Some(claim) = db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await?
-        else {
-            continue;
+        let claim = match db::claim(&app.pool, &row, run_id, &app.config.worker_id, lease).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => continue,
+            // The roots claimed so far run: dropped, each would wait for its lease to run out.
+            Err(error) if !claimed.is_empty() => {
+                tracing::warn!(environment = %id.environment, root = %root.root,
+                    error = %format!("{error:#}"), "a library replay root could not be claimed");
+                break;
+            }
+            Err(error) => return Err(error),
         };
         // A running row is claimable only once its worker stopped renewing the lease.
         if rows.iter().any(|r| {
@@ -683,10 +755,18 @@ pub(crate) async fn claim_due(
         tracing::info!(environment = %id.environment, root = %root.root, attempt = claim.attempt,
             memory = rt.tuning.memory_for(claim.attempt), modules = root.modules.len(),
             run = %run_id, "library replay root claimed");
+        rt.mine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         claimed.push(Claimed {
             root,
             run_id,
             claim,
+            _mine: Mine {
+                set: rt.mine.clone(),
+                key,
+            },
         });
         free -= 1;
     }
@@ -805,13 +885,16 @@ async fn run_root(
             db::put_back(&app.pool, run_id, &worker, &why, ROOM_BACKOFF_SECS).await?;
             return Ok(());
         }
-        // A step that ran out of the step memory found no room to run again with more. The root
-        // would repeat that each time, so the wait counts as an interruption. With none left the
-        // run ends with its record, a fault, which uses the attempt.
+        // A step that asked for more than the step memory, its attempt's memory or a run once
+        // more after it used all of the step memory, found no node with that much free. No node
+        // may ever have that much, so the wait counts as an interruption. With none
+        // left the run ends with its record, a fault for want of memory, which uses the attempt
+        // and may split the root (ADR 0048, decisions 4 and 8).
         if db::put_back_interrupted(&app.pool, run_id, &worker, &why, ROOM_BACKOFF_SECS).await? {
             return Ok(());
         }
     }
+    let refused_memory = executor.refused().and_then(|r| r.retry_memory);
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the library replay root's lease was lost; another worker has it");
     }
@@ -819,6 +902,7 @@ async fn run_root(
         Ok(mut record) => {
             record.attempt = u32::try_from(claim.attempt).ok();
             record.interruptions = u32::try_from(claim.interruptions).ok();
+            record.refused_memory_bytes = refused_memory;
             let state = match record.result {
                 RunResult::Pass => "pass",
                 RunResult::Fail => "fail",
@@ -842,6 +926,7 @@ async fn run_root(
     if !db::finish(&app.pool, run_id, &worker, state, &reason, &sha, &record).await? {
         anyhow::bail!("the library replay root's lease was lost before its record was written");
     }
+    *rt.floor.lock().unwrap_or_else(|e| e.into_inner()) = Utc::now();
     tracing::info!(environment = %id.environment, root = %root.root, result = state, %reason,
         memory, record = %sha, "library replay root recorded");
     Ok(())

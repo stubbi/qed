@@ -944,6 +944,10 @@ pub struct LibraryReplayEvidence {
     pub targets: Option<u64>,
     /// The memory the attempt's steps asked for, in bytes; null in records before 19 Dec 2026.
     pub memory_bytes: Option<u64>,
+    /// The memory a step asked for that the cluster had no room for, in bytes, when the root had
+    /// no interruption left to wait with: the attempt ended as a fault for want of memory. Null
+    /// otherwise.
+    pub refused_memory_bytes: Option<u64>,
     /// Each step that ran, in order.
     pub steps: Vec<LibraryReplayStep>,
 }
