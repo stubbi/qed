@@ -12,7 +12,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 120
     env:
       VERIFY: ghcr.io/stubbi/qed-verify@sha256:2d769da48d24010aa266464c0761ae69e55c98726f996d48e829c5bce662207b
       ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
@@ -44,13 +44,13 @@ jobs:
           ls /mnt/b/env/$ENVID/lib/lean/FormalConjectures/ErdosProblems | wc -l
           du -sh /mnt/b/env/$ENVID
           df -h / /mnt
-      - name: Measure
+      - name: Check the Mathlib modules that redeclare an imported theorem
         run: |
           sudo apt-get install -y -qq time >/dev/null
-          sh scripts/bench/replay-memory/measure.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out 184 246
+          sh scripts/bench/replay-memory/check-modules.sh /mnt/b/opt /mnt/b/env/$ENVID /mnt/b/out Mathlib.Analysis.Normed.Operator.Mul Mathlib.CategoryTheory.Monoidal.Free.Coherence Mathlib.Data.Multiset.Functor Mathlib.GroupTheory.Coprod.Basic Mathlib.GroupTheory.Coset.Basic Mathlib.ModelTheory.DirectLimit Mathlib.RingTheory.Ideal.IsPrincipal Mathlib.Topology.Connected.Clopen
       - name: Keep results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: replay-memory
+          name: redeclared-modules
           path: /mnt/b/out
