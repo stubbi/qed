@@ -55,7 +55,8 @@ fn check(sha256: &str, namespace: &str) -> Value {
 
 struct Site {
     app: App,
-    blobs: tempfile::TempDir,
+    blobs: Arc<tempfile::TempDir>,
+    pool: sqlx::PgPool,
 }
 
 impl Site {
@@ -73,6 +74,19 @@ async fn site(pool: &sqlx::PgPool, on: bool) -> Site {
     site_with(pool, on, |_| {}).await
 }
 
+/// Another app on the same seeded database and blobs, its check settings changed by `f`.
+async fn reopen(site: &Site, f: impl FnOnce(&mut Checks)) -> Site {
+    let mut checks = site.checks();
+    f(&mut checks);
+    let pool = site.pool.clone();
+    let app = common::app_seeded(&pool, |st| st.checks = checks).await;
+    Site {
+        app,
+        blobs: site.blobs.clone(),
+        pool,
+    }
+}
+
 /// The site with checks on (or off), their settings changed by `f`.
 async fn site_with(pool: &sqlx::PgPool, on: bool, f: impl FnOnce(&mut Checks)) -> Site {
     let blobs = tempfile::tempdir().expect("a blob directory");
@@ -85,7 +99,11 @@ async fn site_with(pool: &sqlx::PgPool, on: bool, f: impl FnOnce(&mut Checks)) -
         }
     })
     .await;
-    Site { app, blobs }
+    Site {
+        app,
+        blobs: Arc::new(blobs),
+        pool: pool.clone(),
+    }
 }
 
 async fn token(pool: &sqlx::PgPool, name: &str, fill: &str) -> (String, Uuid) {
@@ -762,7 +780,8 @@ async fn batch_items_are_checks_on_the_batch_path() {
     let r = send(&site.app, &auth, &pending).await;
     let batch_id = Uuid::parse_str(body(&r)["id"].as_str().unwrap()).unwrap();
     sqlx::query(
-        "update verification_batch_checks set check_id = null, settled_at = null where batch_id = $1",
+        "update verification_batch_checks set check_id = null, settled_at = null,
+         claimed_at = now() - interval '1 hour' where batch_id = $1",
     )
     .bind(batch_id)
     .execute(&db.pool)
@@ -1058,10 +1077,7 @@ async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_dead
     );
 
     // A sender that stops sending loses its slot at the deadline, long before the idle timeout.
-    let site = site_with(&db.pool, true, |c| {
-        c.upload_deadline = Duration::from_millis(300)
-    })
-    .await;
+    let site = reopen(&site, |c| c.upload_deadline = Duration::from_millis(300)).await;
     let stuck = export("stuck").into_bytes();
     let (started, never) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -1474,6 +1490,7 @@ async fn an_accounts_checks_are_read_by_an_index() {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
+    common::seed(&db.pool).await;
     let def: Option<String> = sqlx::query_scalar(
         "select indexdef from pg_indexes where indexname = 'export_checks_owner_created'",
     )
