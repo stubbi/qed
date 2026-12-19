@@ -969,7 +969,9 @@ async fn a_check_whose_wait_for_room_ran_out_ends_no_room_not_in_flight_cap() {
     assert!(s.next_step.unwrap().contains("later"));
 }
 
-/// Each count the intake and the queue make reads its partial index.
+/// Each count the intake and the queue make reads its partial index. Over an empty table any
+/// partial index on the same state costs the planner the same, so the table first holds what a
+/// busy service holds: the checks of 200 accounts, queued, in flight and ended, with statistics.
 #[tokio::test]
 async fn the_counts_of_the_cap_read_their_partial_indexes() {
     let Some(pool) = pool().await else {
@@ -977,6 +979,41 @@ async fn the_counts_of_the_cap_read_their_partial_indexes() {
         return;
     };
     let owner = account(&pool).await;
+    let first = create(&pool, &serving(), &request(owner))
+        .await
+        .unwrap()
+        .id();
+    sqlx::query(
+        "with owners as (
+            insert into identities (kind, display_name)
+            select 'agent', 'checks ' || g from generate_series(1, 200) g
+            returning id
+         )
+         insert into export_checks (owner_id, environment_id, request, export_sha256, via,
+                                    kernel_time, visibility, state, path, deadline, job_id,
+                                    outcome, ended_at)
+         select o.id, t.environment_id, t.request, t.export_sha256, k.via, t.kernel_time,
+                t.visibility, k.state,
+                case when k.state = 'started' then k.path end,
+                case when k.state = 'queued' then now() + interval '1 hour' end,
+                case when k.state = 'started' then t.job_id end,
+                case when k.state = 'ended' then 'fault' end,
+                case when k.state = 'ended' then now() end
+         from owners o
+         cross join (select * from export_checks where id = $1) t
+         cross join (values ('rest', 'queued', 'lane'), ('rest', 'started', 'lane'),
+                            ('batch', 'started', 'batch'), ('rest', 'ended', 'lane'),
+                            ('batch', 'ended', 'batch')) k (via, state, path)
+         cross join generate_series(1, 3)",
+    )
+    .bind(first)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("analyze export_checks")
+        .execute(&pool)
+        .await
+        .unwrap();
     let literal = format!("'{owner}'::uuid");
     for (sql, index) in [
         (IN_FLIGHT_SQL, "export_checks_in_flight"),

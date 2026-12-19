@@ -1240,6 +1240,8 @@ pub async fn record(
 }
 
 /// How `jobs::wait_for_room_claimed` words the end of a job that waited for room past its limit.
+/// Only its last error tells: the trigger `jobs_room_wait_ends` (migration 0006) sets a job's
+/// `room_waits` back to 0 as the job fails.
 const ROOM_ENDED_LIKE: &str = "QED cannot retry within its limit of % spent waiting for room%";
 
 /// End, as faults, the started checks whose job ended without ending them: a job that failed after
@@ -1248,8 +1250,7 @@ const ROOM_ENDED_LIKE: &str = "QED cannot retry within its limit of % spent wait
 pub async fn end_lost(pool: &PgPool) -> anyhow::Result<u64> {
     let lost: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
         "select c.id, c.owner_id,
-                coalesce(j.room_waits > 0 and j.state = 'failed'
-                         and j.last_error like $1, false)
+                coalesce(j.state = 'failed' and j.last_error like $1, false)
          from export_checks c join jobs j on j.id = c.job_id
          where c.state = 'started' and j.state in ('done', 'failed')",
     )
