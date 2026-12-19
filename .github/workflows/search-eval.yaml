@@ -1,5 +1,6 @@
-# Measures the registry's search on MathlibQR and a statement set, on the pinned corpus
-# (scripts/search-eval.sh, docs/research/search-evaluation.md). It runs on a push to any branch that
+# Measures the registry's search on MathlibQR, a statement set and premise retrieval, on the
+# pinned corpus (scripts/search-eval.sh, docs/research/search-evaluation.md,
+# docs/research/premise-retrieval.md). It runs on a push to any branch that
 # changes search, the shapes or the benchmark, so a pull request that changes them carries before
 # and after numbers in the run's summary and artifact. It gates nothing: no merge waits for it,
 # so it has no pull_request trigger and the merge train does not read it.
@@ -96,6 +97,7 @@ jobs:
           path: |
             ${{ runner.temp }}/search-eval/report.md
             ${{ runner.temp }}/search-eval/records.jsonl
+            ${{ runner.temp }}/search-eval/premises.jsonl
             ${{ runner.temp }}/search-eval/NOTICE
           if-no-files-found: ignore
           retention-days: 30
