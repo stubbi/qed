@@ -901,10 +901,12 @@ pub struct LibraryReplayRoot {
     /// A fail is final and stops the replay. A fault is tried again after a backoff, up to 3
     /// attempts, with more memory each time. A root of several targets that ran out of memory or
     /// time is then split into halves; any other stays a fault, stuck, and no set can be sealed
-    /// under this key.
+    /// under this key, until an attempt may have more memory than the last one had: a root that
+    /// ran out of memory then gets one attempt more.
     #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
     pub state: String,
-    /// Attempts used, of 3.
+    /// Attempts used, of 3, and one more each time a root stuck for want of memory was given
+    /// another.
     pub attempts: i32,
     /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
     /// the cluster had no room for a step's retry with more memory. The first 40 use no attempt.

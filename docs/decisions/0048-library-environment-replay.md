@@ -23,6 +23,9 @@ step evidence and the worker's plan (decision 10). All under `RULES` 5 (decision
 same and refuse any other name its imports have, and lean4lean moves to `8a3735a`
 (stubbi/qed#176, stubbi/qed#298). Their binaries change, so `kernels_sha256` changes and the image
 is replayed again in full under the new key (decision 3, "What the replay takes as given").
+Amended a third time 19 Dec 2026: a root stuck for want of memory gets one attempt more when the
+most memory an attempt may have rises above what its last attempt had (decisions 4 and 11). Under
+`RULES` 5: no verdict changes, and the key stays.
 
 ## Context
 
@@ -183,7 +186,8 @@ Three facts follow.
    `shared` mode) is judged without its log, so a rejection found by the fallback reads as a
    fault.
 
-   A fault is tried again after a backoff, three attempts in all, and then stays. A root the
+   A fault is tried again after a backoff, three attempts in all, and then stays, unless it is
+   given one more for more memory (decision 11). A root the
    cluster had no room for waits without using an attempt. A run of a root can also be cut off
    without a record for a reason outside the root, an interruption:
    - its worker is told to stop (a deploy, SIGTERM) and puts the root back;
@@ -225,7 +229,7 @@ Three facts follow.
 
    A failed root stops the replay: no run in the image can list, no other root runs, and the job
    loops leave it no room. A root that faulted on each of its three attempts and is not split
-   (decision 8) is stuck: no set can cover the plan without it under this key, so the held verify
+   (decision 8), or given one more (decision 11), is stuck: no set can cover the plan without it under this key, so the held verify
    jobs run without one (decision 7). Since 19 Dec 2026 the other roots still run, so that one
    pass finds every root that does not pass instead of one per key; before, the replay ended
    there. Its rows stay, and a later plan whose roots coincide (another `N` or mode) reuses them.
@@ -328,6 +332,35 @@ Three facts follow.
     and how its container ended (`library_replay::RootEvidence`). No log, path, node or URL is
     shown. The gauges `qed_library_replay_stuck{environment,root}` and
     `qed_library_replay_pending_seconds{environment}` say the same to the alerts.
+11. **A root stuck for want of memory runs again when an attempt may have more** (19 Dec 2026).
+    The memory of each attempt is configuration (`QED_LIBRARY_REPLAY_MEMORY`), not part of the key,
+    so before this a root of one target that ran out of 20 GiB stayed stuck under the key even after
+    the configuration gave an attempt more; the way back was a new key and a replay of the whole
+    image. Now, when a stuck root's last attempt faulted only for want of memory (out of memory,
+    exit code 128, or no room for the memory it asked for; never a time limit, never a rejection:
+    `RootEvidence::resource_fault`) with less memory than the most an attempt may now have, the
+    worker gives it one attempt more (`db::library_replay::reopen`, column `reopened`,
+    `migrations/0443_library_replay_reopened.sql`). The attempt asks for the most, and runs with
+    the same kernels, rules and modules under the same key. The row stays a fault until the root
+    is claimed, and keeps its record. A root that faults again is stuck again, with its attempts
+    counted (`faulted on each of its 4 attempts`), until the most rises again: one attempt per
+    rise, so the configuration cannot make a root run without end. A root of several targets is
+    split as before (decision 8), its halves first.
+
+    This changes no verdict. A fault is no verdict (decision 4), so running a faulted root again is
+    what its first three attempts already did; a pass still needs exit 0 from both counted kernels
+    on every module, under the key, and a fail still stops the replay. A failed root is never
+    reopened: its way back stays a new key. `RULES` stays 5, as the records' meaning is unchanged.
+
+    The roots of 19 Dec 2026 that held `FormalConjectures.ErdosProblems.«231»` ended with exit code
+    128 at 10, 16 and 20 GiB, each kernel after the same 163 to 213 s, and the cluster reported no
+    memory kill. A runner with the production runsc build and flags replayed `«184»..«246»`,
+    `«214»..«231»` and `«231»` alone with at most 7.8 GiB of anonymous and sentry memory (13.6 GiB
+    with page cache), under both kernels, when the host allows a process 1,048,576 memory maps
+    (`vm.max_map_count`). At the kernel's default of 65,530, the sandbox died near the end of
+    `«231»` on each try, while `qed-leanchecker` alone, without gVisor, passed with 56,549 maps:
+    runsc's sentry maps each file the sandbox maps again, and needed about 72,000. More memory does
+    not lift that limit; the node's setting does (stubbi/cloud).
 
 ## What the replay takes as given
 

@@ -6,9 +6,10 @@
 //! a worker whose lease ran out writes nothing. A wait for room puts the row back without using an
 //! attempt, and so do the first [`MAX_INTERRUPTIONS`] runs of a root cut off for a reason outside
 //! it. A pass or a fail is final; a fault is tried again after a backoff until [`MAX_ATTEMPTS`]
-//! attempts ran. A root of several targets that ran out of memory or time is split into halves
-//! ([`split`], `migrations/0435_library_replay_resilience.sql`), and the worker writes what it
-//! plans for the image ([`write_plan`]) for the status.
+//! attempts ran, and once more each time the worker [`reopen`]s it for more memory. A root of
+//! several targets that ran out of memory or time is split into halves ([`split`],
+//! `migrations/0435_library_replay_resilience.sql`), and the worker writes what it plans for the
+//! image ([`write_plan`]) for the status.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -17,7 +18,9 @@ use uuid::Uuid;
 
 use crate::library_replay::{LibraryReplayRef, LibraryReplaySet, RootOutcome, SET_SCHEMA, cover};
 
-/// Attempts that reach a verdict or a fault before a root's fault stays.
+/// Attempts that reach a verdict or a fault before a root's fault stays, unless the worker
+/// [`reopen`]s the root for more memory: a root may be claimed while `attempts < MAX_ATTEMPTS +
+/// reopened`.
 pub const MAX_ATTEMPTS: i32 = 3;
 
 /// Runs of a root that use no attempt though they ended without a record. Its worker stopped:
@@ -76,9 +79,9 @@ const CLAIM: &str = "insert into library_replays as r
         record_sha256 = null, record = null, finished_at = null,
         started_at = now(), updated_at = now()
      where r.run_after <= now()
-       and ((r.state in ('waiting', 'fault') and r.attempts < $12)
+       and ((r.state in ('waiting', 'fault') and r.attempts < $12 + r.reopened)
             or (r.state = 'running' and r.lease_expires_at < now()
-                and (r.interruptions < $13 or r.attempts < $12)))
+                and (r.interruptions < $13 or r.attempts < $12 + r.reopened)))
      returning r.attempts, r.interruptions";
 
 /// A claimed root: the attempt it runs, and how many of its runs were cut off before this one.
@@ -301,7 +304,7 @@ pub async fn end_abandoned(
     let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
         "select run_id, root, modules_sha256, interruptions from library_replays
          where image_sha256 = $1 and kernels_sha256 = $2 and state = 'running'
-           and lease_expires_at < now() and attempts >= $3 and interruptions >= $4",
+           and lease_expires_at < now() and attempts >= $3 + reopened and interruptions >= $4",
     )
     .bind(image_sha256)
     .bind(kernels_sha256)
@@ -343,6 +346,8 @@ pub async fn end_abandoned(
 pub struct RootRow {
     pub outcome: RootOutcome,
     pub attempts: i32,
+    /// Attempts the root got beyond [`MAX_ATTEMPTS`], one for each [`reopen`].
+    pub reopened: i32,
     /// Runs of the root cut off without a record ([`MAX_INTERRUPTIONS`]).
     pub interruptions: i32,
     pub claimable: bool,
@@ -363,11 +368,12 @@ pub async fn roots(
     kernels_sha256: &str,
 ) -> anyhow::Result<Vec<RootRow>> {
     let rows = sqlx::query(
-        "select root, modules_sha256, modules, state, record_sha256, attempts, interruptions,
+        "select root, modules_sha256, modules, state, record_sha256, attempts, reopened,
+                interruptions,
                 run_after <= now()
-                  and ((state in ('waiting', 'fault') and attempts < $3)
+                  and ((state in ('waiting', 'fault') and attempts < $3 + reopened)
                        or (state = 'running' and lease_expires_at < now()
-                           and (interruptions < $4 or attempts < $3))) as claimable,
+                           and (interruptions < $4 or attempts < $3 + reopened))) as claimable,
                 state = 'running' and lease_expires_at >= now() as live,
                 room_waits, case when state = 'fault' then record end as fault_record,
                 created_at, finished_at
@@ -391,6 +397,7 @@ pub async fn roots(
                     record_sha256: r.try_get("record_sha256")?,
                 },
                 attempts: r.try_get("attempts")?,
+                reopened: r.try_get("reopened")?,
                 interruptions: r.try_get("interruptions")?,
                 claimable: r.try_get("claimable")?,
                 live: r.try_get("live")?,
@@ -428,6 +435,36 @@ pub async fn split(
     .bind(root)
     .bind(modules_sha256)
     .bind(&reason)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Give the faulted root `(root, modules_sha256)`, which has no attempt left, one more, due now
+/// (ADR 0048, decision 4): the worker does so when the root faulted for want of memory with
+/// `memory_bytes`, the memory its last attempt had, and an attempt may now have more. The row
+/// stays a fault until the root is claimed, and keeps its record. A second call for the same
+/// fault changes nothing: the root has an attempt left. Returns whether this call gave it.
+pub async fn reopen(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+    root: &str,
+    modules_sha256: &str,
+    memory_bytes: u64,
+) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "update library_replays set reopened = reopened + 1, run_after = now(), updated_at = now()
+         where image_sha256 = $1 and kernels_sha256 = $2 and root = $3 and modules_sha256 = $4
+           and state = 'fault' and attempts >= $5 + reopened
+           and (record->>'memory_bytes')::bigint = $6",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .bind(root)
+    .bind(modules_sha256)
+    .bind(MAX_ATTEMPTS)
+    .bind(i64::try_from(memory_bytes)?)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)

@@ -1403,6 +1403,59 @@ async fn a_root_out_of_memory_is_split_until_one_module_is_left() {
     assert_eq!(plan_row(&pool, &rt).await.0, "sealed");
 }
 
+/// A module stuck for want of memory at the most an attempt could have runs once more, under the
+/// same key, when `QED_LIBRARY_REPLAY_MEMORY` gives an attempt more. It passes with it, the set is
+/// sealed, and its record names the fourth attempt and its memory.
+#[tokio::test]
+async fn a_root_stuck_for_memory_runs_again_when_an_attempt_may_have_more() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let executor = heavy("Other", 13 << 30);
+    let ten = ReplayTuning {
+        memory: vec![10 << 30],
+        runs: 1,
+    };
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), ten.clone()).await;
+    for _ in 0..=db::MAX_ATTEMPTS {
+        run_all(&app, &rt).await;
+        past_backoff(&pool).await;
+    }
+    assert_eq!(states(&pool, &rt).await["Other"], "fault");
+    assert_eq!(plan_row(&pool, &rt).await.0, "stuck");
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(!rt.holds(&env));
+
+    // A worker with the same memory runs nothing more.
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), ten).await;
+    assert_eq!(run_all(&app, &rt).await, 0);
+    assert_eq!(plan_row(&pool, &rt).await.0, "stuck");
+
+    // A worker whose attempts may have 16 GiB gives `Other` one more attempt, at 16 GiB.
+    let more = ReplayTuning {
+        memory: vec![10 << 30, 16 << 30],
+        runs: 1,
+    };
+    let (app, rt) = app_tuned(&pool, t.path(), 7, executor.clone(), more.clone()).await;
+    assert_eq!(run_all(&app, &rt).await, 1);
+    assert_eq!(executor.asked.lock().unwrap().last(), Some(&(16 << 30)));
+    assert_eq!(states(&pool, &rt).await["Other"], "pass");
+    assert_eq!(plan_row(&pool, &rt).await.0, "sealed");
+    assert!(named_set(&app, &env).await.is_some());
+    let (record, attempts, reopened): (serde_json::Value, i32, i32) = sqlx::query_as(
+        "select record, attempts, reopened from library_replays where root = 'Other'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((attempts, reopened), (4, 1));
+    assert_eq!(record["attempt"], 4);
+    assert_eq!(record["memory_bytes"], 16u64 << 30);
+    assert_eq!(run_all(&app, &rt).await, 0);
+}
+
 /// Runs each step locally after a pause, so that roots overlap.
 struct Slow {
     local: LocalExecutor,
@@ -1562,6 +1615,7 @@ fn row(root: &Root, state: &str, attempts: i32, record: Option<serde_json::Value
             record_sha256: None,
         },
         attempts,
+        reopened: 0,
         interruptions: 0,
         claimable: state == "fault" && attempts < db::MAX_ATTEMPTS,
         live: state == "running",
@@ -1693,6 +1747,70 @@ fn a_survey_splits_only_roots_that_ran_out_of_memory_or_time() {
         None,
         "the split root is no root of the plan"
     );
+}
+
+/// A root that faulted for want of memory on each of its attempts and cannot be split runs once
+/// more when an attempt may have more memory than its last had; any other such fault stays stuck.
+#[test]
+fn a_survey_gives_a_root_stuck_for_memory_one_more_attempt_with_more() {
+    let modules: Vec<String> = ["A", "B"].map(String::from).to_vec();
+    let one = split(&modules, 1).remove(0);
+    assert_eq!((one.root.as_str(), one.modules.len()), ("A", 1));
+    let rt = runtime(vec![one.clone()]);
+    let none = BTreeSet::new();
+    let more = ReplayTuning {
+        memory: vec![10 << 30, 16 << 30, 28 << 30],
+        runs: 1,
+    };
+    let raised = Runtime {
+        tuning: more.clone(),
+        ..runtime(vec![one.clone()])
+    };
+    for how in ["memory", "128"] {
+        let rows = vec![row(&one, "fault", 3, Some(fault_record(how, 20)))];
+        // At the most memory (20 GiB by default): stuck.
+        let s = survey(&rt, &rows, &none);
+        assert!(s.to_reopen.is_empty(), "{how}");
+        assert_eq!(s.stuck.len(), 1, "{how}");
+        assert_eq!(state_of(&s, false, chrono::Utc::now()), "stuck");
+        // Once an attempt may have 28 GiB: one more attempt, and the replay still holds its jobs.
+        let s = survey(&raised, &rows, &none);
+        assert!(s.stuck.is_empty(), "{how}");
+        assert_eq!(s.to_reopen.len(), 1, "{how}");
+        assert_eq!(s.to_reopen[0].1, 20 << 30);
+        assert_eq!(
+            s.to_reopen[0].2,
+            "A faulted for want of memory on attempt 3 with 20480 MiB; an attempt may now have \
+             28672 MiB, so it runs once more"
+        );
+        assert_eq!((s.left, s.runnable), (1, 1));
+        assert_eq!(state_of(&s, false, chrono::Utc::now()), "pending");
+    }
+    // A fault more memory does not lift stays stuck, however much an attempt may have.
+    for how in ["time", "1"] {
+        let rows = vec![row(&one, "fault", 3, Some(fault_record(how, 20)))];
+        let s = survey(&raised, &rows, &none);
+        assert!(s.to_reopen.is_empty(), "{how}");
+        assert_eq!(s.stuck.len(), 1, "{how}");
+    }
+    // A reopened root that faults again at the most is stuck, with its four attempts.
+    let mut again = row(&one, "fault", 4, Some(fault_record("memory", 28)));
+    again.reopened = 1;
+    let s = survey(&raised, &[again], &none);
+    assert!(s.to_reopen.is_empty());
+    assert_eq!(
+        s.stuck[0]["why"],
+        "faulted on each of its 4 attempts, the last with 28672 MiB; its one module cannot be split"
+    );
+    // A root with attempts left waits for them, at the memory of each.
+    let s = survey(
+        &raised,
+        &[row(&one, "fault", 2, Some(fault_record("memory", 16)))],
+        &none,
+    );
+    assert!(s.to_reopen.is_empty() && s.stuck.is_empty());
+    assert_eq!(s.due.len(), 1);
+    assert_eq!(more.memory_for(4), 28 << 30);
 }
 
 /// A replay with roots left in which no root ended for six hours has stalled: its jobs no longer

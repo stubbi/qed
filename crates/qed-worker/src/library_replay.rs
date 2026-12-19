@@ -416,6 +416,9 @@ struct Survey {
     due: Vec<Root>,
     /// Roots of several targets that faulted for want of memory or time, with why.
     to_split: Vec<(Root, String)>,
+    /// Roots that faulted for want of memory on each of their attempts and cannot be split, now
+    /// that an attempt may have more: with the memory their last attempt had, and why.
+    to_reopen: Vec<(Root, u64, String)>,
     /// Roots that faulted for good and cannot be split: `{root, modules_sha256, why}`.
     stuck: Vec<serde_json::Value>,
     states: BTreeMap<&'static str, i64>,
@@ -451,7 +454,7 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
         .iter()
         .any(|s| s.resource == Some(Resource::Time));
     let most = evidence.memory_bytes.is_some_and(|m| m >= tuning.most());
-    if !(row.attempts >= db::MAX_ATTEMPTS || most || timed) {
+    if !(row.attempts >= db::MAX_ATTEMPTS + row.reopened || most || timed) {
         return None;
     }
     let memory = evidence
@@ -471,6 +474,38 @@ fn split_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option
         a.modules.len(),
         b.root,
         b.modules.len()
+    ))
+}
+
+/// The memory of `row`'s last attempt, and why the root gets one more attempt, or `None`: only a
+/// fault with no attempt left that the worker does not split, whose last attempt faulted for want
+/// of memory alone (out of memory, exit code 128, or no room in the cluster, never a time limit),
+/// with less memory than an attempt may have now (ADR 0048, decision 4). Each such attempt asks
+/// for the most (`ReplayTuning::memory_for`), so a root that faults again is stuck until the most
+/// rises again.
+fn reopen_reason(root: &Root, row: &db::RootRow, tuning: &ReplayTuning) -> Option<(u64, String)> {
+    if row.outcome.state != "fault" || row.live || row.attempts < db::MAX_ATTEMPTS + row.reopened {
+        return None;
+    }
+    let evidence = RootEvidence::of(row.fault_record.as_ref()?)?;
+    let memory = evidence.memory_bytes?;
+    let timed = evidence
+        .steps
+        .iter()
+        .any(|s| s.resource == Some(Resource::Time));
+    if !evidence.resource_fault() || timed || memory >= tuning.most() {
+        return None;
+    }
+    Some((
+        memory,
+        format!(
+            "{} faulted for want of memory on attempt {} with {} MiB; an attempt may now have \
+             {} MiB, so it runs once more",
+            root.root,
+            row.attempts,
+            memory >> 20,
+            tuning.most() >> 20
+        ),
     ))
 }
 
@@ -496,7 +531,7 @@ fn stuck_reason(root: &Root, row: &db::RootRow) -> String {
     };
     format!(
         "faulted on each of its {} attempts{memory}; {alone}",
-        db::MAX_ATTEMPTS
+        row.attempts
     )
 }
 
@@ -570,7 +605,11 @@ fn survey(rt: &Runtime, rows: &[db::RootRow], splits: &BTreeSet<(String, String)
                     s.left += 1;
                     s.runnable += 1;
                     s.due.push(root.clone());
-                } else if r.attempts >= db::MAX_ATTEMPTS {
+                } else if let Some((memory, why)) = reopen_reason(root, r, &rt.tuning) {
+                    s.left += 1;
+                    s.runnable += 1;
+                    s.to_reopen.push((root.clone(), memory, why));
+                } else if r.attempts >= db::MAX_ATTEMPTS + r.reopened {
                     s.stuck.push(serde_json::json!({
                         "root": root.root, "modules_sha256": sha, "why": stuck_reason(root, r),
                     }));
@@ -665,7 +704,22 @@ pub(crate) async fn claim_due(
     }
     let floor = *rt.floor.lock().unwrap_or_else(|e| e.into_inner());
     s.floor = Some(floor);
-    if !s.failed && !sealed && !s.to_split.is_empty() {
+    if !s.failed && !sealed && !(s.to_split.is_empty() && s.to_reopen.is_empty()) {
+        for (root, memory, why) in &s.to_reopen {
+            let given = db::reopen(
+                &app.pool,
+                &id.image_sha256,
+                &id.kernels_sha256,
+                &root.root,
+                &root.modules_sha256(),
+                *memory,
+            )
+            .await?;
+            if given {
+                tracing::warn!(environment = %id.environment, root = %root.root, %why,
+                    "library replay root gets one more attempt with more memory");
+            }
+        }
         for (root, why) in &s.to_split {
             db::split(
                 &app.pool,
