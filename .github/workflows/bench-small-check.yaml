@@ -32,13 +32,27 @@ jobs:
           timeout 300 git -C oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT"
           git -C oma update-ref refs/heads/bench FETCH_HEAD
           git -C oma symbolic-ref HEAD refs/heads/bench
-          git -C oma ls-tree -r --name-only HEAD | grep -E '^tools/' | head -80 || true
-          git -C oma show HEAD:tools/check.sh | grep -n -i -E 'OMAStatements|S_|statement|type_of|lean |lake |import|catalog|upstream' | head -120 || true
+          git -C oma ls-tree -d --name-only HEAD
+          git -C oma ls-tree --name-only HEAD statements/ | head -5 || true
+          git -C oma ls-tree --name-only HEAD statements/ | wc -l || true
+          git -C oma show HEAD:tools/oma_stage.lean | head -80 || true
+          git -C oma show HEAD:tools/check.sh | sed -n 75,135p || true
           git -C oma show HEAD:data/catalog.json > catalog.json
-          python3 -c "import json;d=json.load(open('catalog.json'));print(d.get('meta'));rows=d.get('problems') or d.get('items') or d;print(type(rows), list(d.keys())[:10] if isinstance(d,dict) else '')" || true
-          grep -o '.\{300\}mo-288037.\{600\}' catalog.json | head -3 || true
-          git -C oma show "HEAD:$OMA_PROOF" | head -40
-          git -C oma show "HEAD:$OMA_PROOF" | grep -n -E 'OMA\.|Upstream|S_mo|^theorem|^lemma' | head -20
+          python3 - <<'PY'
+          import json
+          d = json.load(open("catalog.json"))
+          ps = d["problems"]
+          print(len(ps), sorted(ps[0].keys()))
+          for p in ps:
+              if "288037" in json.dumps(p):
+                  print(json.dumps(p)[:3000])
+          imps = {}
+          for p in ps:
+              i = p.get("imports")
+              k = (i if isinstance(i, str) else json.dumps(i))[:40]
+              imps[k.split(".")[0]] = imps.get(k.split(".")[0], 0) + 1
+          print(imps)
+          PY
   core:
     if: ${{ !contains(github.event.head_commit.message, '[discover]') }}
     runs-on: ubuntu-24.04
