@@ -1,9 +1,12 @@
 //! Whether the worker is alive, for `/healthz`, and why it started (docs/operations.md, "Health").
 //!
 //! Liveness is the housekeeping loop: it stamps its progress at each step, every 15 seconds or so.
-//! `/healthz` answers 503 when the last stamp is older than [`STALE`], or when a loop of the worker
-//! panicked. A verification step, however long, stamps nothing here, so it never makes the worker
-//! unhealthy. The job loops and the room loop stamp their own progress for the metrics only.
+//! `/healthz` answers 503 when the last stamp is older than [`STALE`], or when one of the loops the
+//! worker cannot do without panicked (`wait_for_stop`): housekeeping, the job loops, the room loop
+//! and the library replay. A verification step, however long, stamps nothing here, so it never
+//! makes the worker unhealthy. The job loops and the room loop stamp their own progress for the
+//! metrics only. A side loop (metrics, registry, trust) that panics starts again after a backoff
+//! ([`respawning`]); `/healthz` shows it without failing.
 //!
 //! Why a worker started comes from a file in its work root, which outlives a restart of the
 //! container but not the pod: no file is a first start on this volume (a new pod), a file that
@@ -12,16 +15,19 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 /// How long the housekeeping loop may go without a stamp before `/healthz` answers 503. Each of
-/// its steps but signing gives up after a minute (`app::housekeeping`).
+/// its steps gives up after a minute, and signing runs in a task of its own (`app::housekeeping`).
 pub const STALE: Duration = Duration::from_secs(300);
 
 /// The file in `QED_WORK_ROOT` that says how the last worker on this volume ended.
@@ -56,7 +62,25 @@ pub struct Health {
     /// Milliseconds after `base` of the last housekeeping stamp.
     housekeeping_ms: AtomicU64,
     failed: Mutex<Option<String>>,
+    /// The marker and its file; held while the file is written, never by `/healthz`.
     record: Mutex<Option<Record>>,
+    /// What `/healthz` says of this start, set once by [`Health::begin`].
+    shown: OnceLock<Shown>,
+    /// Panics of side loops by loop, which `/healthz` shows.
+    side_panics: Mutex<BTreeMap<&'static str, SidePanic>>,
+}
+
+struct Shown {
+    worker: String,
+    reason: &'static str,
+    starts: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SidePanic {
+    count: u64,
+    last: String,
+    at: DateTime<Utc>,
 }
 
 /// How the worker that holds a work volume is doing, as [`MARKER`] keeps it.
@@ -82,7 +106,6 @@ pub struct Marker {
 struct Record {
     path: PathBuf,
     marker: Marker,
-    reason: &'static str,
 }
 
 /// What [`Health::begin`] found and recorded.
@@ -119,6 +142,8 @@ impl Health {
             housekeeping_ms: AtomicU64::new(0),
             failed: Mutex::new(None),
             record: Mutex::new(None),
+            shown: OnceLock::new(),
+            side_panics: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -145,6 +170,19 @@ impl Health {
         let ms = at.saturating_duration_since(self.base).as_millis();
         self.housekeeping_ms
             .fetch_max(u64::try_from(ms).unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// The side loop `name` panicked for `why`; it starts again, and the worker stays healthy.
+    fn side_panicked(&self, name: &'static str, why: &str) {
+        let mut panics = self.side_panics.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = panics.entry(name).or_insert_with(|| SidePanic {
+            count: 0,
+            last: String::new(),
+            at: Utc::now(),
+        });
+        entry.count += 1;
+        entry.last = why.to_string();
+        entry.at = Utc::now();
     }
 
     /// Unhealthy from now on, for `why`: the worker stops. The first reason stays.
@@ -220,11 +258,12 @@ impl Health {
             tracing::warn!(path = %path.display(), error = %format!("{e:#}"),
                 "the worker's marker cannot be written; the next start may give the wrong reason");
         }
-        *self.record.lock().unwrap_or_else(|e| e.into_inner()) = Some(Record {
-            path,
-            marker,
+        let _ = self.shown.set(Shown {
+            worker: worker.into(),
             reason,
+            starts: starts.values().sum(),
         });
+        *self.record.lock().unwrap_or_else(|e| e.into_inner()) = Some(Record { path, marker });
         Start {
             reason,
             previous: previous.flatten(),
@@ -247,6 +286,7 @@ impl Health {
         });
     }
 
+    /// Change the marker and write it. The lock keeps writes in order; `/healthz` never takes it.
     fn update(&self, change: impl FnOnce(&mut Marker)) {
         let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
         let Some(record) = record.as_mut() else {
@@ -322,18 +362,148 @@ pub fn router(health: &'static Health) -> axum::Router {
 
 impl Health {
     fn body(&self, check: &Check) -> serde_json::Value {
-        let record = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        let record = record.as_ref();
+        let shown = self.shown.get();
+        let side_panics = self
+            .side_panics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         serde_json::json!({
             "status": if check.healthy { "ok" } else { "unhealthy" },
             "why": check.why,
             "housekeeping_secs_ago": check.housekeeping_secs_ago,
             "started_at": self.started_at,
-            "worker": record.map(|r| r.marker.worker.as_str()),
-            "start_reason": record.map(|r| r.reason),
-            "starts_on_this_volume": record.map(|r| r.marker.starts.values().sum::<u64>()),
+            "worker": shown.map(|s| s.worker.as_str()),
+            "start_reason": shown.map(|s| s.reason),
+            "starts_on_this_volume": shown.map(|s| s.starts),
+            "loop_panics": side_panics,
         })
     }
+}
+
+/// The worker's side loops, which start again after a panic ([`respawning`]): the label of
+/// `qed_worker_task_panics_total` beside `job` and `loop`. `signing` is housekeeping's signing pass.
+pub const SIDE_LOOPS: [&str; 5] = [
+    "metrics",
+    "registry-publication",
+    "registry-retry",
+    "trust",
+    "signing",
+];
+
+/// The first wait before a side loop that panicked starts again; it doubles up to
+/// [`RESPAWN_MAX`].
+pub const RESPAWN_FIRST: Duration = Duration::from_secs(10);
+pub const RESPAWN_MAX: Duration = Duration::from_secs(600);
+
+/// Run the side loop `name`, which `make` makes, until it returns. When it panics, log it, count it
+/// (`qed_worker_task_panics_total{task=name}`), show it on `/healthz`, and make a new one after a
+/// wait that doubles from [`RESPAWN_FIRST`] to [`RESPAWN_MAX`], or end at `stop`. The worker stays
+/// healthy: metrics, publication and trust services are not what it is for, and a panic that
+/// repeats there must not stop verification.
+pub async fn respawning<F, Fut>(
+    health: &'static Health,
+    name: &'static str,
+    stop: tokio::sync::watch::Receiver<bool>,
+    make: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    respawning_after(health, name, stop, make, RESPAWN_FIRST, RESPAWN_MAX).await
+}
+
+async fn respawning_after<F, Fut>(
+    health: &Health,
+    name: &'static str,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut make: F,
+    first: Duration,
+    max: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut wait = first;
+    loop {
+        let began = Instant::now();
+        let Err(panic) = std::panic::AssertUnwindSafe(make()).catch_unwind().await else {
+            return;
+        };
+        let why = panic_message(&*panic);
+        // A loop that ran a long while before it panicked starts again soon.
+        if began.elapsed() > max {
+            wait = first;
+        }
+        crate::metrics::task_panicked(name);
+        health.side_panicked(name, &why);
+        tracing::error!(task = name, panic = %why, again_in_secs = wait.as_secs_f64(),
+            "a side loop of the worker panicked; it starts again");
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
+        wait = (wait * 2).min(max);
+    }
+}
+
+/// Why the worker stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// SIGTERM or SIGINT.
+    Signal(&'static str),
+    /// `qed-worker drain` found the queue empty.
+    Drained,
+    /// A loop the worker cannot do without panicked, with what it said.
+    LoopFailed(String),
+}
+
+impl Stop {
+    /// What the marker records as the stop.
+    pub fn marker(&self) -> &'static str {
+        match self {
+            Stop::Signal(signal) => signal,
+            Stop::Drained => "drained",
+            Stop::LoopFailed(_) => "loop_failed",
+        }
+    }
+
+    /// The process's exit status: 1 after a loop failed, for the kubelet to start it again.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Stop::LoopFailed(_) => 1,
+            Stop::Signal(_) | Stop::Drained => 0,
+        }
+    }
+}
+
+/// Wait for what stops the worker: `signal`, `drained`, or a panic in `job_loops` (the job loops,
+/// the room loop, the library replay) or `core` (housekeeping). After a panic `health` answers 503
+/// from then on, and the caller stops the worker as on a signal. An error of `drained` is returned.
+pub async fn wait_for_stop(
+    health: &Health,
+    signal: impl Future<Output = &'static str>,
+    job_loops: &mut JoinSet<()>,
+    core: &mut JoinSet<()>,
+    drained: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Stop> {
+    let stop = tokio::select! {
+        biased;
+        signal = signal => Stop::Signal(signal),
+        why = first_panic(job_loops) => Stop::LoopFailed(why),
+        why = first_panic(core) => Stop::LoopFailed(why),
+        result = drained => {
+            result?;
+            Stop::Drained
+        }
+    };
+    if let Stop::LoopFailed(why) = &stop {
+        crate::metrics::task_panicked("loop");
+        let why = format!("a loop of the worker panicked: {why}");
+        tracing::error!(%why, "the worker stops");
+        health.fail(why);
+    }
+    Ok(stop)
 }
 
 #[cfg(test)]
@@ -492,5 +662,125 @@ mod tests {
         assert_eq!(body["status"], "unhealthy");
         assert_eq!(body["why"], "the room loop panicked: boom");
         server.abort();
+    }
+
+    /// A side loop that panics starts again after a wait that doubles, is counted and shown on
+    /// `/healthz`, and leaves the worker healthy; one that returns is not started again.
+    #[tokio::test]
+    async fn a_side_loop_that_panics_starts_again_and_the_worker_stays_healthy() {
+        let health = Health::new();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let before = crate::metrics::task_panics("trust");
+        let started = Instant::now();
+        let made = runs.clone();
+        let respawned = respawning_after(
+            &health,
+            "trust",
+            stopped,
+            move || {
+                let n = made.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        panic!("trust service broke ({n})");
+                    }
+                }
+            },
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+        );
+        tokio::time::timeout(Duration::from_secs(5), respawned)
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "20 ms, then 30 ms"
+        );
+        assert!(crate::metrics::task_panics("trust") >= before + 2);
+        let check = health.check();
+        assert!(check.healthy);
+        let body = health.body(&check);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["loop_panics"]["trust"]["count"], 2);
+        assert_eq!(
+            body["loop_panics"]["trust"]["last"],
+            "trust service broke (1)"
+        );
+    }
+
+    /// A stop during the wait ends a side loop that keeps panicking.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_a_side_loop() {
+        let health = Health::new();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let respawned = respawning_after(
+            &health,
+            "metrics",
+            stopped,
+            || async { panic!("always") },
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+        );
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        };
+        let (ended, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), respawned),
+            stopper
+        );
+        assert!(ended.is_ok());
+        assert!(health.check().healthy);
+    }
+
+    /// A panic in a loop the worker cannot do without makes `/healthz` answer 503 and stops the
+    /// worker with exit status 1; a signal stops it with 0 and leaves it healthy.
+    #[tokio::test]
+    async fn a_core_loop_that_panics_stops_the_worker_with_status_1() {
+        let health = Health::new();
+        let mut job_loops = JoinSet::new();
+        job_loops.spawn(std::future::pending());
+        let mut core = JoinSet::new();
+        core.spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("housekeeping broke");
+        });
+        let stop = wait_for_stop(
+            &health,
+            std::future::pending(),
+            &mut job_loops,
+            &mut core,
+            std::future::pending(),
+        );
+        let stop = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop, Stop::LoopFailed("housekeeping broke".into()));
+        assert_eq!((stop.exit_code(), stop.marker()), (1, "loop_failed"));
+        let check = health.check();
+        assert!(!check.healthy);
+        assert_eq!(
+            check.why.as_deref(),
+            Some("a loop of the worker panicked: housekeeping broke")
+        );
+        job_loops.abort_all();
+
+        let health = Health::new();
+        let mut core = JoinSet::new();
+        core.spawn(std::future::pending());
+        let stop = wait_for_stop(
+            &health,
+            async { "SIGTERM" },
+            &mut job_loops,
+            &mut core,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((stop.exit_code(), stop.marker()), (0, "SIGTERM"));
+        assert!(health.check().healthy);
+        core.abort_all();
     }
 }

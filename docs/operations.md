@@ -255,7 +255,7 @@ an evidence table revokes the worker's writes.
 | `qed_worker_start_time_seconds` | gauge | When this worker process started |
 | `qed_worker_starts_total` | counter | `reason`: starts of a worker on this pod's work volume, this one included, by why it started (see "Health"). Every reason is exposed at zero from start-up |
 | `qed_worker_loop_progress_timestamp_seconds` | gauge | `loop`: when each loop last made a pass: `housekeeping`, `room`, and `jobs-<class>` or `jobs-elastic`. A job loop whose slots are all busy still passes every 30 seconds |
-| `qed_worker_task_panics_total` | counter | `task`: `job` (the job is recorded as failed with what the panic said, and uses its attempt) or `loop` (the worker stops) |
+| `qed_worker_task_panics_total` | counter | `task`: `job` (the job is recorded as failed with what the panic said, and uses its attempt), `loop` (a loop the worker cannot do without; the worker stops), or a side loop that starts again: `metrics`, `registry-publication`, `registry-retry`, `trust`, `signing` (see "Health"). Every task is exposed at zero from start-up |
 | `qed_worker_resident_memory_bytes` | gauge | `at`: `now` (`VmRSS`) or `peak` (`VmHWM`) of the worker process, read at each scrape (see "Memory") |
 | `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (a request to the staging bucket failed, the worker's own or the `collect` Job's), `outputs` (what the step left cannot be archived: a name that is not UTF-8, a file or outputs over the limit; the `collect` Job exits 4, or the worker refuses the archive), `volume` (the `collect` Job could not read or write the volume, exit 5), `collector` (the `collect` Job did not start, did not finish, or failed some other way) or `other` (an archive or index that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A submitted file can cause `outputs` and `volume`, for example with a file it names in bytes that are not UTF-8 or makes unreadable; only `storage` says the bucket is unwell. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
 | `qed_fast_path_inactive` | gauge | `setting`, `reason`: 1 for each configured fast path setting that the worker's own pins keep from every run. `verifier_mismatch` (`QED_COMPARATOR_DERIVE_CANARY` is not `QED_VERIFY_IMAGE`), `library_not_admitted` (the `QED_SHARED_MODULE_REPLAY` scope names a library that `QED_ENVIRONMENT_IMAGES` does not), `replay_selector_inactive` and `comparator_derive_inactive` (a setting that depends on one of those). Set at start; no series means none (ADR 0047) |
@@ -347,21 +347,25 @@ successful deliveries. The gauges `qed_registry_byte_cache_entries`,
 ## Health
 
 `/healthz` answers 200 while the worker's housekeeping makes progress, and 503 when its last step
-is more than five minutes old or a loop of the worker has panicked. Housekeeping stamps each step:
-releasing expired leases, signing, queueing sweeps, reaping and cleaning the work root. It runs
-every 15 seconds, and each step but signing gives up after a minute and is tried again, so a
-database or API server that does not answer does not make the worker unhealthy by itself.
-Verification steps stamp nothing here, so however long one runs it never fails the probe. The
-body is JSON: `status`, `why` when unhealthy, `housekeeping_secs_ago`, `started_at`, and for
-`qed-worker serve` the `worker`, its `start_reason` and `starts_on_this_volume`.
+is more than five minutes old or a loop the worker cannot do without has panicked. Housekeeping
+stamps each step: releasing expired leases, queueing sweeps, reaping and cleaning the work root.
+It runs every 15 seconds, and each step gives up after a minute and is tried again, so a database
+or API server that does not answer does not make the worker unhealthy by itself. Signing the log
+head runs in a task of its own, one pass at a time, and is never cut short. Verification steps
+stamp nothing here, so however long one runs it never fails the probe. The body is JSON:
+`status`, `why` when unhealthy, `housekeeping_secs_ago`, `started_at`, `loop_panics` (each side
+loop that panicked: how often, what it said last, when), and for `qed-worker serve` the `worker`,
+its `start_reason` and `starts_on_this_volume`.
 
 The health endpoints start before the database connection and the environments, and answer 200
 during start-up for five minutes. A start-up that takes longer fails the probe.
 
 A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
-and uses its attempt; its lease ends with it. A loop that panics (a job loop, the room loop,
-housekeeping, the metrics, registry or trust loops) stops the worker the way SIGTERM does, and
-the process exits with status 1 for the kubelet to start it again.
+and uses its attempt; its lease ends with it. A loop the worker cannot do without that panics
+(housekeeping, a job loop, the room loop, the library replay) stops the worker the way SIGTERM
+does, and the process exits with status 1 for the kubelet to start it again. A side loop that
+panics (metrics, registry publication and retry, trust services) starts again after 10 seconds,
+doubling to 10 minutes while it keeps panicking; the worker stays healthy and goes on verifying.
 
 `qed-worker serve` keeps `.qed-worker.json` in `QED_WORK_ROOT`, a volume that outlives a restart
 of the container but not the pod. At each start it reads why the last worker on the volume ended,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qed_core::shutdown::Shutdown;
-use qed_worker::health::{self, HEALTH};
+use qed_worker::health::{self, HEALTH, Stop};
 use qed_worker::{app, config, metrics, signer, trust};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -25,13 +25,6 @@ const CLEAN_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a job went back when its worker stopped.
 const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
-
-/// Why the worker stops.
-enum Stop {
-    Signal(&'static str),
-    Drained,
-    LoopFailed(String),
-}
 
 pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
@@ -71,12 +64,7 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     }
     let result = serve_until_stopped(config, serve, &mut shutdown).await;
     if serve {
-        match &result {
-            Ok(Stop::Signal(signal)) => HEALTH.stopped(signal),
-            Ok(Stop::Drained) => HEALTH.stopped("drained"),
-            Ok(Stop::LoopFailed(_)) => HEALTH.stopped("loop_failed"),
-            Err(_) => HEALTH.stopped("error"),
-        }
+        HEALTH.stopped(result.as_ref().map_or("error", Stop::marker));
     }
     servers.abort_all();
     match result? {
@@ -133,21 +121,36 @@ async fn serve_until_stopped(
     }
 
     let (stop, stopped) = watch::channel(false);
-    let mut background = JoinSet::new();
+    // Housekeeping is the worker's liveness: a panic there stops the worker (`health`).
+    let mut core = JoinSet::new();
+    core.spawn(app::housekeeping(app.clone(), stopped.clone(), serve));
+    // Side loops start again after a panic, and the worker goes on verifying.
+    let mut side = JoinSet::new();
     if app.config.metrics_addr.is_some() {
-        background.spawn(app::metrics_loop(app.clone(), stopped.clone()));
-    }
-    background.spawn(app::housekeeping(app.clone(), stopped.clone(), serve));
-    if app.registry_packages.is_some() {
-        background.spawn(qed_worker::registry_packages::publication_loop(
-            app.clone(),
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "metrics",
             stopped.clone(),
+            move || app::metrics_loop(app.clone(), stopped.clone()),
+        ));
+    }
+    if app.registry_packages.is_some() {
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "registry-publication",
+            stopped.clone(),
+            move || qed_worker::registry_packages::publication_loop(app.clone(), stopped.clone()),
         ));
     }
     if serve && app.registry_packages.is_some() {
-        background.spawn(qed_worker::registry_retry::retry_loop(
-            app.clone(),
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "registry-retry",
             stopped.clone(),
+            move || qed_worker::registry_retry::retry_loop(app.clone(), stopped.clone()),
         ));
     }
     tracing::info!(
@@ -156,47 +159,35 @@ async fn serve_until_stopped(
         "trust services"
     );
     if trust.any() {
-        background.spawn(trust::trust_loop(app.pool.clone(), trust, stopped.clone()));
+        let (pool, stopped) = (app.pool.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "trust",
+            stopped.clone(),
+            move || trust::trust_loop(pool.clone(), trust.clone(), stopped.clone()),
+        ));
     }
 
     let (cancel, cancelled) = watch::channel(false);
     let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
 
-    let why = {
-        let drained = async {
-            if serve {
-                std::future::pending().await
-            } else {
-                drain_queue(&app).await
-            }
-        };
-        tokio::select! {
-            biased;
-            signal = shutdown.wait() => Stop::Signal(signal),
-            why = health::first_panic(&mut job_loops) => Stop::LoopFailed(why),
-            why = health::first_panic(&mut background) => Stop::LoopFailed(why),
-            result = drained => {
-                result?;
-                Stop::Drained
-            }
+    let drained = async {
+        if serve {
+            std::future::pending().await
+        } else {
+            drain_queue(&app).await
         }
     };
+    let why =
+        health::wait_for_stop(&HEALTH, shutdown.wait(), &mut job_loops, &mut core, drained).await?;
     let _ = stop.send(true);
     if serve {
-        HEALTH.stopped(match &why {
-            Stop::Signal(signal) => signal,
-            Stop::LoopFailed(_) => "loop_failed",
-            Stop::Drained => "drained",
-        });
+        HEALTH.stopped(why.marker());
     }
     let grace_secs = app.config.shutdown_grace_secs;
     match &why {
         Stop::Signal(signal) => tracing::info!(signal, grace_secs, "waiting for running jobs"),
-        Stop::LoopFailed(why) => {
-            metrics::task_panicked("loop");
-            HEALTH.fail(why.clone());
-            tracing::error!(%why, grace_secs, "a loop of the worker panicked; the worker stops");
-        }
+        Stop::LoopFailed(_) => tracing::info!(grace_secs, "waiting for running jobs"),
         Stop::Drained => {}
     }
 
@@ -223,19 +214,13 @@ async fn serve_until_stopped(
         }
         // Tokio's runtime waits for blocking local verification steps on drop. Exit at the
         // deadline so they cannot hold the worker open.
-        let code = match &why {
-            Stop::LoopFailed(why) => {
-                HEALTH.stopped("loop_failed");
-                tracing::error!(%why, "stopped");
-                1
-            }
-            Stop::Signal(signal) => {
-                HEALTH.stopped(signal);
-                0
-            }
-            Stop::Drained => 0,
-        };
-        std::process::exit(code);
+        if serve {
+            HEALTH.stopped(why.marker());
+        }
+        if let Stop::LoopFailed(failed) = &why {
+            tracing::error!(why = %failed, "stopped");
+        }
+        std::process::exit(why.exit_code());
     }
     release(&app).await;
     if serve {

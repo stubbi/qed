@@ -399,13 +399,15 @@ static TASK_PANICS: LazyLock<IntCounterVec> = LazyLock::new(|| {
             Opts::new(
                 "qed_worker_task_panics_total",
                 "Tasks of the worker that panicked, by task: job (the job is recorded as \
-                 failed and tried again) or loop (the worker stops)",
+                 failed and tried again), loop (a loop the worker cannot do without; the worker \
+                 stops), or a side loop that starts again after a backoff: metrics, \
+                 registry-publication, registry-retry, trust or signing",
             ),
             &["task"],
         )
         .expect("valid metric"),
     );
-    for task in ["job", "loop"] {
+    for task in ["job", "loop"].into_iter().chain(crate::health::SIDE_LOOPS) {
         counter.with_label_values(&[task]);
     }
     counter

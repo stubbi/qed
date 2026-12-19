@@ -678,13 +678,15 @@ async fn bounded<T>(step: impl std::future::Future<Output = T>) -> Option<T> {
 /// left in the cluster every minute. `serve` (the long-running worker; `drain`, which stops when
 /// the queue is empty, does not): also queue the re-verification sweeps that are due, and remove
 /// every minute what earlier workers left in the work root ([`clean_work_root`]). Each step stamps
-/// the worker's liveness (`crate::health`), and each step but signing is cut short after
-/// [`HOUSEKEEPING_STEP`]: a pass that does not end within `health::STALE` means the worker is stuck.
+/// the worker's liveness (`crate::health`) and is cut short after [`HOUSEKEEPING_STEP`]; signing
+/// runs beside them in a task of its own. A pass that does not end within `health::STALE` means
+/// the worker is stuck.
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, serve: bool) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
     let mut last_reap = std::time::Instant::now() - REAP_INTERVAL;
     let started = crate::health::HEALTH.started();
+    let mut signing: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         if *stop.borrow() {
             break;
@@ -699,13 +701,27 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             None => tracing::warn!("releasing expired leases took too long; trying again"),
         }
         housekeeping_progress();
-        if last_sign.elapsed() >= Duration::from_secs(app.config.head_interval_secs) {
+        // Signing runs in a task of its own, one pass at a time: a pass that anchors a head records
+        // it before it returns, so it is never cut short, and a slow one never holds housekeeping.
+        if signing.as_ref().is_some_and(|pass| pass.is_finished())
+            && let Some(pass) = signing.take()
+            && let Err(e) = pass.await
+            && e.is_panic()
+        {
+            let why = crate::health::panic_message(&*e.into_panic());
+            crate::metrics::task_panicked("signing");
+            tracing::error!(panic = %why, "signing the log head panicked; it is tried again when due");
+        }
+        if signing.is_none()
+            && last_sign.elapsed() >= Duration::from_secs(app.config.head_interval_secs)
+        {
             last_sign = std::time::Instant::now();
-            // Not cut short: a pass that anchors a head records it before it returns.
-            if let Err(e) = crate::signer::sign_and_anchor(&app).await {
-                tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
-            }
-            housekeeping_progress();
+            let app = app.clone();
+            signing = Some(tokio::spawn(async move {
+                if let Err(e) = crate::signer::sign_and_anchor(&app).await {
+                    tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
+                }
+            }));
         }
         if serve {
             match bounded(crate::sweep::schedule(&app)).await {
