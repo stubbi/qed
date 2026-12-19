@@ -1618,6 +1618,46 @@ fn n19_name_twice() {
     refused_by_the_module_check(&out);
 }
 
+/// A project whose modules compiled: a counted kernel rejected the theorem a module redeclares, so
+/// the run fails on it.
+fn refused_by_a_counted_kernel(out: &pipeline::RunOutput) {
+    let a = &out.attestation;
+    non_pass(a, FAIL, "kernel:");
+    assert!(
+        a.steps.iter().any(|s| s.name.starts_with("kernel:")
+            && s.counts
+            && s.verdict == StepVerdict::Rejected),
+        "no counted kernel rejected it"
+    );
+}
+
+/// stubbi/qed#176, as QedDupT and QedDupS in `deploy/lean/replay/fixtures`: `Dup` redeclares
+/// `Dup.bad : False`, which its import `T2` proves with `sorry`, with a proof that does not check.
+/// Lean's import keeps Dup's copy, so `P.one_eq_two : 1 = 2` rests on no axiom. Lean v4.33.1's
+/// replay of `Dup` skips that theorem unchecked. Every counted kernel must check the copy that
+/// importers load.
+#[test]
+fn n27_redeclared_theorem() {
+    let Some(out) = attempt_project("n27_redeclared_theorem", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_a_counted_kernel(&out);
+}
+
+/// stubbi/qed#176, as QedDupA in `deploy/lean/replay/fixtures`: `Dup` declares the theorem
+/// `Ax.bad : False`, with a proof that does not check, where its import `A0` has `axiom Ax.bad :
+/// False`. Lean's import keeps the theorem over the axiom, so `P.one_eq_two : 1 = 2` rests on no
+/// axiom, and only a check of the theorem refuses it.
+#[test]
+fn n28_theorem_over_axiom() {
+    let Some(out) = attempt_project("n28_theorem_over_axiom", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_a_counted_kernel(&out);
+}
+
 // The library replay (ADR 0048). A library image's own modules are checked once per image and
 // kernel profile, root by root, with the checks a run's own modules get. Each case builds a small
 // library, gives one module an attack's shape and replays the library: no root may pass with it.
