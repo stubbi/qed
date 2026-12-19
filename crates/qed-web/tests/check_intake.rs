@@ -95,9 +95,9 @@ async fn client(pool: &sqlx::PgPool, fill: &str) -> (String, Uuid) {
         qed_core::db::verification_batches::Grant {
             owner,
             environments: &[ENV.to_string()],
-            items_per_hour: 100_000,
-            in_flight: 100_000,
-            bytes_per_hour: 1 << 40,
+            items_per_hour: 10_000,
+            in_flight: 10_000,
+            bytes_per_hour: 1 << 30,
         },
         &qed_core::sha256_hex(token.as_bytes()),
     )
