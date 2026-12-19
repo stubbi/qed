@@ -1,0 +1,134 @@
+name: Bench kernel export input
+
+# Iteration and measurement on this branch only (bench/kernel-export-input): builds the export
+# inputs of ADR 0056 Work 4 in the production verifier image and runs their checks, without the
+# 150-minute image build. Not for main.
+on:
+  push:
+    branches: [bench/kernel-export-input]
+
+permissions:
+  contents: read
+
+env:
+  # Production's pins on 19 Dec 2026 (stubbi/cloud deploy/apps/qed).
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:2d769da48d24010aa266464c0761ae69e55c98726f996d48e829c5bce662207b
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pull the verifier image
+        run: docker pull -q "$VERIFY"
+      - name: Restore the lean4lean build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/out/lean4lean/.lake
+          key: lean4lean-8a3735aa-v4.33.1-${{ github.run_id }}
+          restore-keys: lean4lean-8a3735aa-v4.33.1-
+      - name: Build and check the export inputs
+        run: |
+          mkdir -p "$RUNNER_TEMP/out/lean4lean"
+          docker run --rm -u 0 --entrypoint bash -v "$PWD:/src:ro" -v "$RUNNER_TEMP/out:/out" "$VERIFY" -euo pipefail -c '
+            export PATH=/opt/lean/v4.33.1/bin:$PATH
+            sh /src/deploy/lean/export-input/build.sh leanchecker /out/leanchecker
+            git config --global --add safe.directory "*"
+            cd /out/lean4lean
+            keep=$(mktemp -d)
+            if [ -d .lake ]; then mv .lake "$keep/"; fi
+            rm -rf .git
+            git init -q . && git remote add origin https://github.com/digama0/lean4lean
+            git fetch -q --depth 1 origin 8a3735aa0b6674445a04ec48a75fdbdd3343020a
+            git checkout -q -f FETCH_HEAD
+            if [ -d "$keep/.lake" ]; then mv "$keep/.lake" .; fi
+            cp /src/deploy/lean/replay/QedModules.lean QedModules.lean
+            printf "\n[[lean_lib]]\nname = \"QedModules\"\n" >> lakefile.toml
+            sh /src/deploy/lean/export-input/build.sh lean4lean /out/lean4lean /out/leanchecker
+          '
+      - name: Save the lean4lean build
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/out/lean4lean/.lake
+          key: lean4lean-8a3735aa-v4.33.1-${{ github.run_id }}
+      - name: Collect the binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          sudo cp "$RUNNER_TEMP/out/leanchecker/bin/qed-leanchecker-export" "$RUNNER_TEMP/out/leanchecker/bin/qed-canonical-dump" \
+            "$RUNNER_TEMP/out/lean4lean/bin/qed-lean4lean-export" "$RUNNER_TEMP/bin/"
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/bin"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: export-input-bin
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
+  parity:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+      ENVID: v4.33.1-fc-9097e2f9
+      OMA_COMMIT: c5b018afd2a6c6baf681fa5e05026e7411676a27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: export-input-bin
+          path: ${{ runner.temp }}/bin
+      - name: Free disk, the slot helper
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo mkdir -p /mnt/b/scratch /mnt/b/env && sudo chown -R "$(id -u)" /mnt/b
+          gcc -O2 -static -o "$RUNNER_TEMP/bin/slot" scripts/bench/kernel-export/slot.c
+          chmod 755 "$RUNNER_TEMP/bin" "$RUNNER_TEMP"/bin/*
+          { nproc; free -b; uname -a; } | tee "$RUNNER_TEMP/machine.txt"
+      - name: Pull the verifier and the library
+        run: |
+          set -eux
+          docker pull -q "$VERIFY"
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          chmod -R a+rX "/mnt/b/env/$ENVID"
+          df -h / /mnt
+      - name: Fetch the solutions
+        run: |
+          set -eux
+          export GIT_TERMINAL_PROMPT=0
+          git init -q /mnt/b/oma
+          git -C /mnt/b/oma remote add origin https://github.com/lefttosolve2/open-math-agents
+          for i in 1 2 3 4; do
+            timeout 300 git -C /mnt/b/oma fetch -q --depth 1 --filter=blob:none origin "$OMA_COMMIT" && break
+            sleep 15
+          done
+          git -C /mnt/b/oma update-ref refs/heads/bench FETCH_HEAD
+          git -C /mnt/b/oma symbolic-ref HEAD refs/heads/bench
+      - name: Verdict parity and cost per check
+        timeout-minutes: 170
+        run: python3 scripts/bench/kernel-export/parity.py parity --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --bin "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/out" --count 24 --budget 140
+      - name: Slot memory at 1, 8 and 32 slots
+        if: ${{ !cancelled() }}
+        timeout-minutes: 80
+        run: python3 scripts/bench/kernel-export/parity.py slots --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" --bin "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/out" --slots 1,8,32
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/bench/kernel-export/parity.py summary --out "$RUNNER_TEMP/out" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/machine.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: export-input-parity
+          path: ${{ runner.temp }}/out
+          retention-days: 14
