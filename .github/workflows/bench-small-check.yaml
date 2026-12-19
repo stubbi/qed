@@ -54,7 +54,7 @@ jobs:
           print(imps)
           PY
   core:
-    if: ${{ !contains(github.event.head_commit.message, '[discover]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[discover]') && !contains(github.event.head_commit.message, '[fc-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -164,10 +164,9 @@ jobs:
           print("statements:", len(st), "wanted:", key(proof), key(proof) in st)
           if key(proof) not in st:
               c = sorted(((hashlib.sha256(p.encode()).hexdigest(), p, o) for p, o in listing("proofs/")
-                          if key(p) in st))[:80]
-              print("proofs with a statement at the commit:", len(c))
-              git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "origin",
-                  *[o for _, _, o in c])
+                          if key(p) in st))[:40]
+              print("proofs with a statement at the commit (sample):", len(c))
+              # Each `cat-file -s` fetches its one blob on demand.
               sized = sorted((int(git("cat-file", "-s", o)), p) for _, p, o in c)
               print("sample sizes:", sized[:3], "...", sized[-3:])
               proof = next(p for n, p in sized if n >= 3000)
