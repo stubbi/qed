@@ -47,12 +47,12 @@ dependency or an exception for new closures.
      file the build can read, including those outside its subdirectory, by path, kind,
      mode, link target where allowed, size and SHA-256 where applicable. Other source
      schemes need a versioned immutable source identity;
-   - `toolchain_manifest_sha256`, the full `qed.toolchain-manifest/v1` digest, and
+   - `toolchain_manifest_sha256`, the full `qed.lean-toolchain/v1` digest, and
      `platform` (OS, architecture and variant). The toolchain manifest binds the Lean Git
      hash, exact Lean and Lake binaries, toolchain modules and parts, libraries and other
      build artifacts. A new Lake binary or toolchain artifact with the same Lean Git hash
      changes the identity;
-   - `build_profile_sha256`, the `qed.package-build-profile/v1` manifest digest, binding the
+   - `build_profile_sha256`, the `qed.registry-build-profile/v1` manifest digest, binding the
      build image, adapter and recipe versions and digests, compiler and build-tool
      identities, platform, flags and
      configuration that can affect output bytes, including the dependency mount/link policy
@@ -265,7 +265,10 @@ that path when the evidence and coverage gates pass.
 - **ADR 0019's builds** end once a registry environment replaces `v4.33.1-fc-9097e2f9`, after its
   last image is compared byte for byte with the registry's files; ADR 0008 and 0019 are amended.
 - **ADR 0020, #152** stays a benchmark-only departure; nothing in the registry comes from it.
-- **#158** is superseded by records keyed by content and named per kernel in each attestation.
+- **#158** is implemented by ADR 0048 as a bridge: it replays the one pinned legacy signed
+  library image root by root and lists on that record. Step 44 of #175 supersedes its listing
+  rule with records keyed by content and named per kernel in each attestation, and step 61
+  replaces the image.
 
 ## What a run takes as given
 
