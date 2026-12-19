@@ -952,8 +952,30 @@ pub async fn theorem_json_at(st: &AppState, path: &str) -> Result<r::TheoremReco
                 "/{path} is the page of the project {address}, not of a theorem."
             )))
         }
-        None => Err(not_found(format!("QED has no page at /{path}."))),
+        None => match native_release_at(st, &parts).await? {
+            // QED projects are private until a release is published, so the resolver does not
+            // find them; their theorems are read through the native release API.
+            Some(release) => Err(ApiError::not_found(
+                format!("/{path} is a theorem of a QED release, which the theorem records do not hold."),
+                format!("Read it with GET /api/v1/native/releases/{release}, or search with GET /api/v1/native/search?q=."),
+            )
+            .mcp(format!("Call search_native_proofs with the theorem's name, or read GET /api/v1/native/releases/{release}."))),
+            None => Err(not_found(format!("QED has no page at /{path}."))),
+        },
     }
+}
+
+/// The latest public release of the QED project that a theorem path `/{handle}/{project}/{name}`
+/// names, if it has one.
+async fn native_release_at(st: &AppState, parts: &[&str]) -> Result<Option<Uuid>, ApiError> {
+    let [first, project, _, ..] = parts else {
+        return Ok(None);
+    };
+    let Some(owner) = qed_core::address::address_of_path(first) else {
+        return Ok(None);
+    };
+    let address = format!("{owner}/{project}");
+    Ok(qed_core::db::native::release_at(&st.db, &address, None).await?)
 }
 
 /// The full JSON of theorem record `t`.

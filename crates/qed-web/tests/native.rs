@@ -227,6 +227,32 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         );
     }
 
+    // The theorem records hold no QED release, so by-path names the native tools instead.
+    let by_path = site
+        .get("/api/v1/theorems/by-path/alice/source-project/Discovery.fixtureProof")
+        .await;
+    assert_eq!(by_path.status, StatusCode::NOT_FOUND, "{}", by_path.body);
+    let error: Value = serde_json::from_str(&by_path.body)?;
+    assert!(
+        error["error"]["next"]
+            .as_str()
+            .is_some_and(|n| n.contains(&format!("/api/v1/native/releases/{release}"))),
+        "{error}"
+    );
+    let over_mcp = mcp_call(
+        &site,
+        &token,
+        "get_theorem",
+        json!({"path": "/alice/source-project/Discovery.fixtureProof"}),
+    )
+    .await?;
+    assert!(
+        over_mcp["error"]["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("search_native_proofs")),
+        "{over_mcp}"
+    );
+
     // The old addresses move there with 308, and the source stays where it was.
     for (old, new) in [
         (format!("/r/{release}"), release_path.clone()),
