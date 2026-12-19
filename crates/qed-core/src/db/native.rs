@@ -240,8 +240,13 @@ pub async fn enqueue_at(
         // Nothing of this attempt stays: roll the project and its name back, and keep only the
         // ask, so the toolchains page can show what people want served (ADR 0052).
         tx.rollback().await?;
-        crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), via)
-            .await?;
+        // A lost ask must not turn the refusal into a server error.
+        if let Err(e) =
+            crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), via)
+                .await
+        {
+            tracing::warn!(error = %e, toolchain = %revision.toolchain().trim(), "recording toolchain demand failed");
+        }
         return Err(Error::UnsupportedToolchain(
             revision.toolchain().trim().to_string(),
         ));
