@@ -56,7 +56,8 @@ pass with the polarity its test in `attacks.rs` asserts.
 - **library** (needs the library image as well, with `--env-dir`): the one case that uses a
   library theorem resting on `sorryAx` as a lemma. `corpus/lean/tools/FindNames.lean` takes the
   first Formal Conjectures module, in the order of its path, that has such a theorem without
-  universe parameters, and a module of the client's uses it. The workflow makes it in API mode.
+  universe parameters, and a module of the client's uses it. The workflow makes it when dispatched
+  with `library: true`.
 - **world** and **pending**: not made by `corpus.py`. `world` cases need a successor environment,
   a kernel defect record or a second account, which local mode will set up once Work 8 lands. The
   one `pending` case, lean4lean `ba5cc53`'s recursor, needs its Lean source reviewed into
@@ -124,27 +125,46 @@ Cases that need the test harness (planted entries, successor environments, defec
 budgets, forged kernel requests) run in local mode only. The cases of a second account need
 `QED_GATE_TOKEN_OTHER`. Cases that make a public listing run only with `QED_GATE_ALLOW_PUBLIC=1`.
 
-The workflow does this when dispatched with `mode: api`:
+Production qualification is not a job of the workflow. The repository's policy tests
+(`test_pipeline.Secrets`) let secrets reach only the jobs of `images.yaml` and the merge train, on
+main; a job that holds the gate account's token needs that policy changed first, which is the
+owner's decision. Until then it runs from a machine with Docker, the tokens in its environment,
+and the `check-only-corpus` and `check-only-gate-local` artifacts of a dispatch of the workflow
+with `library: true` on the commit under qualification:
 
-1. `gate.py baseline` reads the compile path's verdicts for the environment from the batches named
-   in `batches`, with the `qedv_` credential in `QED_VERIFICATION_TOKEN`. It reads each item's
-   sealed attestation, computes its digest again and leaves out an item whose digest differs.
-2. `gate.py cohort` draws the pairs from Left to Solve's repository at the cohort's commit: the
-   first 1,000 pairs, in the order of the SHA-256 of the salt `adr-0056-qualification`, a newline
-   and the proof's path, among the pairs whose compile path verdict is a pass or a fail. A pair
-   whose verdict was a fault has nothing to compare with and is skipped, and counted.
+```console
+$ gate=scripts/qualification/check-only/gate.py
+$ VERIFY=ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
+$ QED_VERIFICATION_TOKEN=qedv_... python3 $gate baseline --batch BATCH_ID [--batch ...] --out baseline.jsonl
+$ git clone https://github.com/lefttosolve2/open-math-agents oma
+$ git -C oma checkout 44812125158ab5f428fa97e5b8f7c693a711495a
+$ python3 $gate cohort --oma oma --commit 44812125158ab5f428fa97e5b8f7c693a711495a \
+    --baseline baseline.jsonl --out cohort.json
+$ python3 $gate prepare --cohort cohort.json --oma oma --image "$VERIFY" \
+    --env-dir env/v4.33.1-fc-9097e2f9 --out prepared [--shard 0/4]
+$ QED_GATE_TOKEN=... QED_GATE_TOKEN_OTHER=... QED_GATE_VERIFICATION_TOKEN=qedv_... \
+    python3 $gate run --mode api --project PROJECT --hardware cpx52 --corpus corpus \
+    --cohort cohort.json --prepared prepared --out api
+$ python3 $gate report --strict --corpus corpus --results local --results api --out api
+```
+
+1. `gate.py baseline` reads the compile path's verdicts for the environment from the batches named,
+   with the `qedv_` credential in `QED_VERIFICATION_TOKEN`. It reads each item's sealed
+   attestation, computes its digest again and leaves out an item whose digest differs.
+2. `gate.py cohort` draws the pairs from Left to Solve's repository at the cohort's commit, the one
+   of the 66,260-pair batch of ADR 0045: the first 1,000 pairs, in the order of the SHA-256 of the
+   salt `adr-0056-qualification`, a newline and the proof's path, among the pairs whose compile
+   path verdict is a pass or a fail. A pair whose verdict was a fault has nothing to compare with
+   and is skipped, and counted.
 3. `gate.py prepare` builds each pair's challenge modules and solution against the library image
-   and exports them, as Left to Solve's CI would, in four shards.
-4. The local job runs the corpus in local mode, as it does on every push.
-5. `gate.py run --mode api` sends the corpus, then each challenge module once with its statement
+   (its `/opt/env/v4.33.1-fc-9097e2f9` copied out to `env/`) and exports them, as Left to Solve's
+   CI would. `--shard i/n` splits the work.
+4. `gate.py run --mode api` sends the corpus, then each challenge module once with its statement
    entries, then each solution importing them, in the lane and then on the batch path. A request
    that fails (a connection error after three tries, a body that is not JSON, a rate limit past
    the deadline) is that check's error, recorded as incomplete; the run goes on.
-6. `gate.py report --strict` judges the local and the API results together. The job fails unless
-   the gate passed.
-
-The secrets live in the GitHub environment `check-only-gate`: `QED_GATE_TOKEN`,
-`QED_GATE_TOKEN_OTHER`, `QED_GATE_VERIFICATION_TOKEN` and `QED_VERIFICATION_TOKEN`.
+5. `gate.py report --strict` judges the local and the API results together and exits 1 unless the
+   gate passed.
 
 ## What counts as a pass
 
@@ -186,8 +206,8 @@ Each run writes `results.jsonl` (one line per check, with the request's case and
 pipeline or the API gave it), `run-<part>.json` (mode, deployment, environment, hardware, in-flight
 cap, the corpus index's SHA-256 and the commit), and the report as `report.json` and `report.md`.
 
-The workflow uploads them as artifacts: `check-only-corpus` (the exports and `index.json`, 30
-days), `check-only-gate-local` or `check-only-gate-api` (90 days), and in API mode
-`check-only-cohort` and `check-only-prepared-<shard>`. The report goes to the run's summary. The
-pull request that adds `v4.33.1-fc-9097e2f9` to `QED_EXPORT_CHECKS` links the API run whose report
-passed and quotes its `report.md`.
+The workflow uploads `check-only-corpus` (the exports and `index.json`, 30 days) and
+`check-only-gate-local` (90 days), and writes the report to the run's summary. A production run
+keeps its directory (`api` above) with the cohort, the baseline and the prepared exports. The pull
+request that adds `v4.33.1-fc-9097e2f9` to `QED_EXPORT_CHECKS` attaches that run's `report.json`
+and `run-<part>.json`, names the workflow run whose artifacts it used, and quotes its `report.md`.

@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1051,13 +1052,19 @@ class Toolchain:
                "--workdir", "/work", "-e", f"LEAN_PATH={':'.join(lp)}", "-e", f"LEAN_SYSROOT={TC}",
                "-e", f"LD_LIBRARY_PATH={TC}/lib/lean:{TC}/lib", "--memory", "12g", *mounts,
                "--entrypoint", argv[0], self.image, *argv[1:]]
-        with open(stdout, "wb") if stdout else open(os.devnull, "wb") as out:
+        # Lean writes its errors to stdout: without a file for it, its tail is the message.
+        with open(stdout, "wb") if stdout else tempfile.TemporaryFile() as out:
             try:
                 p = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, timeout=seconds)
             except subprocess.TimeoutExpired:
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True)
                 return 124, f"stopped after {seconds} s"
-        return p.returncode, p.stderr.decode(errors="replace")[-3000:]
+            said = b""
+            if not stdout:
+                end = out.seek(0, os.SEEK_END)
+                out.seek(max(0, end - 3000))
+                said = out.read()
+        return p.returncode, (said + p.stderr).decode(errors="replace")[-3000:]
 
     def githash(self):
         """Lean's commit, as the pinned toolchain reports it."""
