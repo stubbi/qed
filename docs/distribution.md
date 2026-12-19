@@ -49,7 +49,7 @@ The DNS check detects drift ([ADR 0003 in stubbi/cloud](https://github.com/stubb
 
 Search Console, IndexNow and the MCP Registry (`com.qedsquare/qed`, published
 6 Dec 2026) use `qedsquare.com`; the registry's DNS proof is the `v=MCPv1`
-record at its apex. Glama's optional legacy claim record stays at `_glama-claim.qed.so`.
+record at its apex. Glama lists the connector from the registry entry, as `com.qedsquare/qed`; the old claim record at `_glama-claim.qed.so` may go once no listing uses it.
 
 ### IndexNow
 
@@ -187,8 +187,8 @@ Sitemap: https://qedsquare.com/sitemap.xml
 | Name | Domain auth requires `com.example.*/*` style names from the reverse domain: **`com.qedsquare/qed`** (published 6 Dec 2026; `so.qed/qed` was planned for qed.so and never published). Pattern `^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`, 3–200 characters. | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx), `docs/reference/server-json/draft/server.schema.json` |
 | Required fields | `name`, `description` (≤ 100 characters), `version`; `title` ≤ 100 | same schema |
 | Remote only | A `remotes` entry with `streamable-http`; no `packages` needed, so no package ownership check. The URL "MUST be publicly accessible". The registry does not verify that the URL is on the domain. | [Remote servers](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/remote-servers.mdx) |
-| DNS proof | `openssl genpkey -algorithm Ed25519 -out key.pem`; TXT at the apex `v=MCPv1; k=ed25519; p=<base64 public key>`; then `MCP_PRIVATE_KEY=<hex> mcp-publisher login dns --domain qed.so` | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx) |
-| HTTP proof (alternative) | Serve the same line at `https://qed.so/.well-known/mcp-registry-auth`; `mcp-publisher login http --domain qed.so` | same |
+| DNS proof | `openssl genpkey -algorithm Ed25519 -out key.pem`; TXT at the apex `v=MCPv1; k=ed25519; p=<base64 public key>`; then `MCP_PRIVATE_KEY=<hex> mcp-publisher login dns --domain qedsquare.com` | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx) |
+| HTTP proof (alternative) | Serve the same line at `https://qedsquare.com/.well-known/mcp-registry-auth` (`QED_MCP_REGISTRY_AUTH`); `mcp-publisher login http --domain qedsquare.com` | same |
 | Publish | `mcp-publisher publish` from the directory holding `server.json`; can run in GitHub Actions with the key as a secret | [Quickstart](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/quickstart.mdx), [GitHub Actions](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/github-actions.mdx) |
 | Metadata | Only `_meta["io.modelcontextprotocol.registry/publisher-provided"]` is kept, ≤ 4 KB | [Requirements](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/server-json/official-registry-requirements.md) |
 
@@ -203,6 +203,7 @@ needs no DNS change.
   "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
   "version": "1.0.0",
   "websiteUrl": "https://qedsquare.com",
+  "repository": { "url": "https://github.com/stubbi/qed", "source": "github" },
   "remotes": [{ "type": "streamable-http", "url": "https://qedsquare.com/mcp" }]
 }
 ```
@@ -227,7 +228,7 @@ Entry for awesome-remote-mcp-servers (description ≤ 120 characters):
 
 ```markdown
 - [QED](https://qedsquare.com) `https://qedsquare.com/mcp`
-  [![QED MCP connector](https://glama.ai/mcp/connectors/so.qed/qed/badges/score.svg)](https://glama.ai/mcp/connectors/so.qed/qed)
+  [![QED MCP connector](https://glama.ai/mcp/connectors/com.qedsquare/qed/badges/score.svg)](https://glama.ai/mcp/connectors/com.qedsquare/qed)
   🔓 - Search Lean-verified theorems and read their statements, axioms and verification records.
 ```
 

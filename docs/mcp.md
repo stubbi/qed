@@ -170,7 +170,8 @@ Existing clients can keep using `https://qed.so/mcp` directly. New clients use
 `qed-web server-json` prints the record for the official MCP Registry, named `com.qedsquare/qed`,
 from `QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
 without the database or `QED_SECRET`. No workflow publishes the record: the owner publishes it with
-the registry's `mcp-publisher` tool. Version 1.0.0 was published on 6 Dec 2026.
+the registry's `mcp-publisher` tool. Version 1.0.0 was published on 6 Dec 2026; the next publish
+carries the build version that `server-json` prints, which sorts above it.
 `QED_MCP_REGISTRY_AUTH` serves the HTTP proof at `/.well-known/mcp-registry-auth` if the owner
 chooses that over the DNS record.
 
