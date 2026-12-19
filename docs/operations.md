@@ -580,21 +580,24 @@ The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparat
 (`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
 primitive fails there first.
 
-CI does this in the verify image for every core environment a pull request adds or changes, and
-for every one whose kernels a changed `ARG LEAN…` or `ARG CON_LECHE…` pin of
-`deploy/verify/Dockerfile` builds (`scripts/qualify-environments.sh`, in the job `image (verify)`).
-When a pull request changes another input of the verify image (`VERIFY_PATHS` in
+CI does this in the verify image (`scripts/qualify-environments.sh`, in the job `image (verify)`)
+for every core environment a pull request adds, edits, renames or copies, and for every one whose
+kernels a changed `ARG LEAN…` or `ARG CON_LECHE…` pin of `deploy/verify/Dockerfile` builds. When a
+pull request changes another input of the verify image (`VERIFY_PATHS` in
 `.github/workflows/ci.yaml`: the verifier and its corpora, the programs built against each
-toolchain, the Dockerfile), every other core environment runs both corpora too, without the
-replays: the corpus runs again on every serving profile when it grows or the verifier's trusted
-side changes (ADR 0052, decision 3). It also replays the release's own
+toolchain, the Dockerfile beyond its pins), it qualifies the newest core environment too, and
+every other one runs both corpora without the replays: the corpus runs again on every serving
+profile when it grows or the verifier's trusted side changes (ADR 0052, decision 3). After such a change lands, the workflow `qualify.yaml`
+qualifies every core environment of main, replays included; run it by hand with
+`gh workflow run qualify.yaml`. The qualification also replays the release's own
 `Init` and `Lean` with every kernel of the environment that reads the export, one replay at a time,
 since a kernel on `Lean` can need most of the runner's memory. Each counted one must accept both;
 an advisory one may reject or fault. The log gives each kernel's verdict, time and memory.
 v4.33.1's counted kernels replay a run's import closure, so it has no replay there, and the corpora
-check them. The corpora run each step in bubblewrap, so the attacks that check containment are real
-checks. `n10_dependency_adds_false` runs without it: its fetch step needs a network, which
-bubblewrap gives through slirp4netns, and the image does not carry slirp4netns.
+check them. The corpora run as user 65534 with no capabilities and put each step in a nested
+bubblewrap sandbox (`QED_TEST_SANDBOX=bwrap-userns`), so the attacks that check containment are
+real checks. `n10_dependency_adds_false` runs without a sandbox, because its fetch step needs a
+network (docs/verification.md, "Attacks").
 
 ### Add a Lean release
 

@@ -63,11 +63,12 @@ fi
 # user with HOME on the only writable path, and the binaries the environments name. The batch pod's
 # bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md).
 # qed-modcheck and the counted module kernels key the library replay
-# (docs/decisions/0048-library-environment-replay.md), and the counted kernels QED builds from
-# source are pinned by their SHA-256 (ADR 0052, decision 3): the image must have exactly the SHA-256
-# that deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too.
-# The Lean each bundled lean4lean and con-leche was built with is printed: the commits and release
-# names its binary holds, next to each toolchain's own commit.
+# (docs/decisions/0048-library-environment-replay.md), qed-export of each release that bundles
+# LeanExport writes the export every kernel reads, and the counted kernels QED builds from source
+# are pinned by their SHA-256 (ADR 0052, decision 3): the image must have exactly the SHA-256 that
+# deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too. The Lean
+# each bundled lean4lean and con-leche was built with is printed: the commits and release names its
+# binary holds, next to each toolchain's own commit.
 bubblewrap="$(sed -n 's/^ARG BUBBLEWRAP_VERSION=//p' deploy/verify/Dockerfile)"
 [[ -n "$bubblewrap" ]] || fail "deploy/verify/Dockerfile pins no BUBBLEWRAP_VERSION"
 keyed_file=deploy/verify/keyed-binaries.sha256

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 #
-# Qualifies each core environment that a change adds or edits, or whose kernels a changed pin of
-# deploy/verify/Dockerfile builds, in the verify image built from that change (docs/verification.md,
+# Qualifies core environments in the verify image built from a change (docs/verification.md,
 # "Kernels per toolchain"; ADR 0052, decision 3, steps 2, 4 and 5). In each one:
 #
 # - every counted kernel of the environment that reads an export must accept the release's own
@@ -12,24 +11,26 @@
 #   good pair passes with every counted kernel and the comparator;
 # - the statement corpus must pass (`crates/qed-verify/tests/statements.rs`).
 #
-# When the change touches an input of the verify image other than an environment file
-# (`VERIFY_PATHS` of .github/workflows/ci.yaml: the verifier and its corpora, the programs built
-# against each toolchain, the Dockerfile), every other core environment runs both corpora too,
-# without the replays. ADR 0052, decision 3: the corpus runs again on every serving profile when it
-# grows or the verifier's trusted side changes.
+# A change qualifies each core environment it adds, edits, renames or copies, and each one whose
+# kernels a changed pin of deploy/verify/Dockerfile builds. When it touches another input of the
+# verify image (`VERIFY_PATHS` of .github/workflows/ci.yaml: the verifier and its corpora, the
+# programs built against each toolchain, the Dockerfile beyond its pins), the newest core
+# environment is qualified too, and every other one runs both corpora without the replays: ADR 0052,
+# decision 3, runs the corpus again on every serving profile when it grows or the verifier's
+# trusted side changes. With the base `all`, or a base that is not a commit (the first push of a
+# branch), every core environment is qualified.
 #
 # Both corpora are built with the Rust image of the verify image's own build stage. Everything runs
-# in the verify image with no network and a read-only root. The replays run as the step user.
-# The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
-# check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
-# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The replays run one
-# at a time, and the corpora of the environments side by side; those of the environments that are
-# not replayed start with the replays. Run it from the repository's root:
+# in the verify image with no network, a read-only root, as user 65534 with no capabilities, the
+# identity of a production pod. The corpora run each step in a nested bubblewrap sandbox, as a batch
+# pod's members do (`QED_TEST_SANDBOX=bwrap-userns`, ADR 0046): several attacks check that the
+# sandbox contains what they write. The replays run one at a time, and the corpora of the
+# environments side by side; those of the environments that are not replayed start with the
+# replays. Run it from the repository's root:
 #
-#   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
+#   scripts/qualify-environments.sh <image reference> <base commit | all> <head commit>
 #
-# The core environments are deploy/verify/environments/env-v*-core.json. With a base that is not a
-# commit (the first push of a branch), every core environment is qualified.
+# The core environments are deploy/verify/environments/env-v*-core.json.
 
 set -euo pipefail
 
@@ -38,7 +39,7 @@ fail() {
   exit 1
 }
 
-[[ $# -eq 3 ]] || fail "usage: scripts/qualify-environments.sh <image reference> <base commit> <head commit>"
+[[ $# -eq 3 ]] || fail "usage: scripts/qualify-environments.sh <image reference> <base commit | all> <head commit>"
 ref="$1"
 base="$2"
 head="$3"
@@ -65,14 +66,22 @@ while IFS= read -r name; do
   grep -q "^$name " <<<"$pins" || fail "$dockerfile pins $name, and no core environment is named for it here"
 done < <(sed -En 's/^ARG ((LEAN|CON_LECHE)[A-Z0-9_]*)=.*/\1/p' "$dockerfile")
 
+# Every core environment, oldest release first.
+core() {
+  local path name
+  for path in "$dir"/env-v*-core.json; do
+    name="${path##*/env-}"
+    echo "${name%.json}"
+  done | sort -V
+}
+
 # The environments to replay and run the corpora in, and those to run the corpora in alone.
 envs=()
 corpus_only=()
 if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
-  # Without rename detection, a file renamed to an environment's name is added.
   while IFS= read -r path; do
     [[ "$path" =~ ^$dir/env-(v[0-9]+\.[0-9]+\.[0-9]+-core)\.json$ ]] && envs+=("${BASH_REMATCH[1]}")
-  done < <(git diff --no-renames --name-only --diff-filter=AM "$base" "$head" -- "$dir")
+  done < <(git diff --name-only --diff-filter=AMRC "$base" "$head" -- "$dir")
   while read -r name named; do
     [[ "$(pin "$name" "$base")" == "$(pin "$name" "$head")" ]] && continue
     for env in $named; do
@@ -84,22 +93,25 @@ if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/nu
   : "${VERIFY_PATHS:?set VERIFY_PATHS to the inputs of the verify image, as .github/workflows/ci.yaml does}"
   # shellcheck source=scripts/paths.sh
   source scripts/paths.sh
-  # An environment file is qualified on its own, above.
+  # Any other input of the verify image, deleted files included. An environment file is qualified
+  # on its own, above, and so is a Dockerfile that changed only in its pins.
+  others="$VERIFY_PATHS"$'\n'"!$dir/**"
+  unpinned() { git show "$1:$dockerfile" 2>/dev/null | sed -E '/^ARG (LEAN|CON_LECHE)[A-Z0-9_]*=/d'; }
+  [[ "$(unpinned "$base")" != "$(unpinned "$head")" ]] || others+=$'\n'"!$dockerfile"
   status=0
-  paths_changed "$VERIFY_PATHS"$'\n'"!$dir/**" "$base" "$head" || status=$?
+  paths_changed "$others" "$base" "$head" || status=$?
   ((status != 2)) || fail "git cannot compare $base and $head"
   if ((status == 0)); then
-    for path in "$dir"/env-v*-core.json; do
-      name="${path##*/env-}"
-      name="${name%.json}"
+    # The newest core environment is qualified in full, and every other one runs the corpora.
+    env="$(core | tail -n 1)"
+    echo "the verifier, its corpora or the verify image changed; it is qualified in the newest, $env"
+    [[ " ${envs[*]-} " == *" $env "* ]] || envs+=("$env")
+    while IFS= read -r name; do
       [[ " ${envs[*]-} " == *" $name "* ]] || corpus_only+=("$name")
-    done
+    done < <(core)
   fi
 else
-  for path in "$dir"/env-v*-core.json; do
-    name="${path##*/env-}"
-    envs+=("${name%.json}")
-  done
+  while IFS= read -r env; do envs+=("$env"); done < <(core)
 fi
 if ((${#envs[@]} + ${#corpus_only[@]} == 0)); then
   echo "no core environment and no input of the verify image changed; nothing to qualify"
@@ -137,22 +149,32 @@ confined() {
 as_step() {
   confined --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 "$@"
 }
-# Root with Docker's default capabilities, CAP_SYS_ADMIN, which bubblewrap needs to make the
-# namespaces and mounts of a sandbox, and CAP_NET_ADMIN, to bring up the loopback of its network
-# namespace. A fresh /proc cannot be mounted over Docker's masked paths.
-with_bwrap() {
-  confined --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt seccomp=unconfined \
-    --security-opt apparmor=unconfined --security-opt systempaths=unconfined "$@"
+# The step user, whose steps run in a nested bubblewrap sandbox: a user namespace of its own, uid
+# and gid 65534 inside, no capabilities. Docker's seccomp and AppArmor profiles refuse the user
+# namespace and its mounts, and Docker's masked /proc paths stop bubblewrap mounting a fresh /proc,
+# so those three are lifted. On Ubuntu the runner's AppArmor must also give /usr/bin/bwrap a user
+# namespace (`scripts/install-ci-tools.sh bubblewrap`).
+in_sandbox() {
+  as_step --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --security-opt systempaths=unconfined --env QED_TEST_SANDBOX=bwrap-userns "$@"
 }
-# Without a working bubblewrap the corpora would run their steps unconfined and fail for that, so
-# the sandbox a step gets must start first (the namespaces of `bwrap_argv` in
-# crates/qed-verify/src/local.rs).
-with_bwrap --entrypoint /usr/bin/bwrap "$ref" --unshare-pid --unshare-ipc --unshare-uts \
-  --unshare-cgroup-try --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev \
-  --proc /proc --tmpfs /tmp /bin/true || fail "bubblewrap does not start a sandbox in $ref"
+# Without a working sandbox the corpora would fail at their first step, so the sandbox a step gets
+# must start first (`sandbox_argv` for `Sandbox::Nested` in crates/qed-verify/src/local.rs).
+in_sandbox --entrypoint /usr/bin/bwrap "$ref" --unshare-user --uid 65534 --gid 65534 --disable-userns \
+  --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --unshare-net --die-with-parent \
+  --new-session --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp /bin/true ||
+  fail "bubblewrap does not start a sandbox in $ref"
+# Who runs the corpus, and who runs a step in its sandbox. The test fails unless a step is user
+# 65534 with no capabilities; a test that no longer exists would print nothing.
+in_sandbox --env "QED_TEST_ENV=/opt/qed/environments/env-${envs[0]:-${corpus_only[0]}}.json" --workdir /src/crates/qed-verify \
+  --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact step_identity --nocapture \
+  >"$work/identity.log" 2>&1 || { cat "$work/identity.log"; fail "the identity of a corpus step could not be read"; }
+grep '^identity of' "$work/identity.log"
+grep -q '^identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000,' \
+  "$work/identity.log" || fail "a corpus step does not run as user 65534 without capabilities"
 
-# Attacks with a fetch step. Bubblewrap gives a step a network through slirp4netns, which the image
-# does not carry (pods get theirs from Kubernetes), so these run without bubblewrap, as the step user.
+# Attacks with a fetch step. A nested sandbox gives a step no network (a pod gets its own from
+# Kubernetes), so these run without bubblewrap, as the step user.
 unsandboxed=(n10_dependency_adds_false)
 
 # The module roots each environment's kernels replay, with the release's qed-export: `Init`, then
@@ -195,7 +217,7 @@ corpora() {
   # Cargo runs a test binary in its crate's directory, and Lean names a module by its path from
   # there.
   local corpus=(--env "QED_TEST_ENV=/opt/qed/environments/env-$env.json" --workdir /src/crates/qed-verify)
-  with_bwrap "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
+  in_sandbox "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
     "${unsandboxed[@]/#/--skip=}" >>"$work/logs/$env.tests.log" 2>&1 || return 1
   as_step "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact \
     "${unsandboxed[@]}" >"$work/logs/$env.unsandboxed.log" 2>&1 || status=1
@@ -203,7 +225,7 @@ corpora() {
   # A name that no longer matches a test would run nothing and pass.
   grep -q "^test result: ok. ${#unsandboxed[@]} passed;" "$work/logs/$env.unsandboxed.log" || return 1
   ((status == 0)) || return 1
-  with_bwrap "${corpus[@]}" --entrypoint "/target/$statements" "$ref" --test-threads=1 \
+  in_sandbox "${corpus[@]}" --entrypoint "/target/$statements" "$ref" --test-threads=1 \
     >>"$work/logs/$env.tests.log" 2>&1 || return 1
 }
 

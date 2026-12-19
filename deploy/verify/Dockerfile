@@ -170,9 +170,13 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
     done; \
-    qed-verify toolchain-manifest --root /opt/lean/v4.33.1 \
-      --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
-      --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
+    for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.35.0:${LEAN_4_35_0_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}" \
+             "4.37.1:${LEAN_4_37_1_SHA256}"; do \
+      ver="${v%%:*}"; sum="${v##*:}"; \
+      qed-verify toolchain-manifest --root "/opt/lean/v${ver}" \
+        --release "leanprover/lean4:v${ver}" --distribution-sha256 "${sum}" \
+        --os linux --architecture amd64 --out "/opt/qed/environments/toolchain-v${ver}.json"; \
+    done
 
 FROM debian
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]

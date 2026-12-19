@@ -34,12 +34,18 @@ if [[ "$*" == *'cargo test'* ]]; then
 fi
 [[ "$*" == *'--network none'* && "$*" == *'--read-only'* ]] || exit 64
 file="${*: -1}"
+# Every container runs as the step user with no capabilities.
+[[ "$*" == *'--user 65534:65534'* && "$*" == *'--cap-drop ALL'* && "$*" == *'no-new-privileges'* ]] || exit 64
+[[ "$*" != *'--user 0:0'* && "$*" != *'--cap-add'* && "$*" != *'--privileged'* ]] || exit 64
+# A nested sandbox starts only with these lifted, and the corpora use it only when told to.
+sandbox=0
+[[ "$*" == *'seccomp=unconfined'* && "$*" == *'apparmor=unconfined'* && "$*" == *'systempaths=unconfined'* &&
+   "$*" == *'QED_TEST_SANDBOX=bwrap-userns'* ]] && sandbox=1
 if [[ "$*" == *'--entrypoint /usr/bin/bwrap'* ]]; then
-  [[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* && "${NO_BWRAP:-}" != 1 ]] || exit 1
+  [[ "$sandbox" == 1 && "$*" == *'--unshare-user --uid 65534 --gid 65534'* && "${NO_BWRAP:-}" != 1 ]] || exit 1
   exit 0
 fi
 if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
-  [[ "$*" == *'--user 65534:65534'* && "$*" == *'--cap-drop ALL'* && "$*" != *'SYS_ADMIN'* ]] || exit 64
   root="${*: -1}"
   file="${*: -2:1}"
   env="${file##*/env-}"; env="${env%.json}"
@@ -78,10 +84,20 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
 fi
 env="$(sed -n 's/.*QED_TEST_ENV=\/opt\/qed\/environments\/env-\([^ ]*\)\.json.*/\1/p' <<<"$*")"
 [[ -n "$env" && "$*" == *'--test-threads=1'* && "$*" == *'--workdir /src/crates/qed-verify'* ]] || exit 64
-# Without root and CAP_SYS_ADMIN the corpora would run without bubblewrap; only the attacks named
+if [[ "$*" == *' --exact step_identity --nocapture'* ]]; then
+  echo "running 1 test"
+  echo "identity of the corpus: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000, CapBnd: 0000000000000000, NoNewPrivs: 1"
+  if [[ "$sandbox" == 1 && "${RENAMED_IDENTITY:-}" != 1 ]]; then
+    echo "identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, Gid: 65534 65534 65534 65534, CapEff: 0000000000000000, CapBnd: 0000000000000000, NoNewPrivs: 1"
+    echo "test result: ok. 1 passed; 0 failed"
+  else
+    echo "test result: ok. 0 passed; 0 failed"
+  fi
+  exit 0
+fi
+# Without the nested sandbox the corpora would run their steps unconfined; only the attacks named
 # exactly run so.
-[[ "$*" == *'--user 0:0'* && "$*" == *'--cap-add SYS_ADMIN'* ]] || [[ "$*" == *' --exact '* ]] ||
-  { echo "test result: FAILED. no sandbox"; exit 101; }
+[[ "$sandbox" == 1 ]] || [[ "$*" == *' --exact '* ]] || { echo "test result: FAILED. no sandbox"; exit 101; }
 if [[ "$*" == *'/target/debug/deps/attacks-1'* && "$*" != *' --exact '* && "${FAIL_ATTACKS:-}" == "$env" ]]; then
   echo "test n01 ... FAILED"; echo "test result: FAILED. 59 passed; 1 failed"; exit 101
 fi
@@ -137,12 +153,12 @@ class QualifyEnvironments(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
 
     def commit(self, envs, remove=(), dockerfile=None, files=None):
-        for version, text in envs.items():
-            path = self.repo / ENVS / f"env-v{version}-core.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
         for name, text in (files or {}).items():
             path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        for version, text in envs.items():
+            path = self.repo / ENVS / f"env-v{version}-core.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         for version in remove:
@@ -189,13 +205,64 @@ class QualifyEnvironments(unittest.TestCase):
                 self.assertIn(f"replay log of {env} {root}", result.stdout)
             self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
         calls = self.calls.read_text()
-        self.assertIn("--user 0:0", next(c for c in calls.splitlines() if "--skip=n10_dependency_adds_false" in c))
-        self.assertIn("--user 65534:65534",
-                      next(c for c in calls.splitlines() if c.endswith("--exact n10_dependency_adds_false")))
+        self.assertIn("QED_TEST_SANDBOX=bwrap-userns",
+                      next(c for c in calls.splitlines() if "--skip=n10_dependency_adds_false" in c))
+        self.assertNotIn("QED_TEST_SANDBOX",
+                         next(c for c in calls.splitlines() if c.endswith("--exact n10_dependency_adds_false")))
+        self.assertIn("identity of a step in sandbox bwrap-userns: Uid: 65534 65534 65534 65534, "
+                      "Gid: 65534 65534 65534 65534, CapEff: 0000000000000000,", result.stdout)
         edited = self.commit({"4.36.0": environment("4.36.0", ("lean-default", "nanoda", "con-ron"))})
         result = self.qualify(head, edited)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.qualified(), ["v4.36.0-core"])
+
+    def test_a_renamed_or_copied_core_environment_is_qualified(self):
+        self.git("mv", f"{ENVS}/env-v4.36.0-core.json", f"{ENVS}/env-v4.36.1-core.json")
+        head = self.commit({})
+        result = self.qualify(self.base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.qualified(), ["v4.36.1-core"])
+
+    def test_a_change_to_the_verifier_or_its_image_qualifies_the_newest_core_environment(self):
+        # The newest is replayed; every other one runs the corpora alone.
+        older = self.commit({"4.9.0": environment("4.9.0")})
+        for path in ("crates/qed-verify/tests/fixtures/attacks/a99.lean", "crates/qed-verify/src/local.rs",
+                     "deploy/verify/keyed-binaries.sha256", "deploy/lean/build.sh"):
+            head = self.commit({}, files={path: f"changed in {path}\n"})
+            result = self.qualify(older, head)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.replayed(), ["v4.36.0-core"], path)
+            self.assertEqual(self.qualified(), ["v4.36.0-core", "v4.9.0-core"], path)
+            older = head
+        both = self.commit({"4.9.0": environment("4.9.0", ("lean-default",))},
+                           files={"deploy/lean/build.sh": "again\n"})
+        result = self.qualify(older, both)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.replayed(), ["v4.36.0-core", "v4.9.0-core"])
+        self.assertEqual(self.qualified(), ["v4.36.0-core", "v4.9.0-core"])
+        dockerfile = self.commit({}, dockerfile=lambda text: text + "# a comment\n")
+        result = self.qualify(both, dockerfile)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.replayed(), ["v4.36.0-core"])
+        self.assertEqual(self.qualified(), ["v4.36.0-core", "v4.9.0-core"])
+
+    def test_a_change_to_docs_or_other_code_qualifies_nothing(self):
+        head = self.commit({}, files={"crates/qed-verify/README.md": "words\n", "crates/qed-web/src/lib.rs": "x\n"})
+        result = self.qualify(self.base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nothing to qualify", result.stdout)
+
+    def test_qualifies_every_core_environment_with_the_base_all(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify("all", head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.qualified(), ["v4.35.0-core", "v4.36.0-core"])
+
+    def test_fails_when_the_identity_of_a_step_cannot_be_shown(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, RENAMED_IDENTITY="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("a corpus step does not run as user 65534 without capabilities", result.stderr)
 
     def test_qualifies_nothing_when_no_core_environment_was_added_or_changed(self):
         removed = self.commit({}, remove=("4.36.0",))
@@ -307,21 +374,21 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertIn("v4.35.0-core Lean kernel:nanoda: fault, counts true", result.stdout)
         self.assertIn("v4.35.0-core test result: ok. 60 passed; 0 failed", result.stdout)
 
-    def test_a_change_to_the_verifier_runs_the_corpora_alone_in_every_core_environment(self):
+    def test_a_change_to_the_verifier_runs_the_corpora_alone_in_every_other_core_environment(self):
         base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0")})
         for name in ("crates/qed-verify/tests/attacks.rs", "crates/qed-verify/src/kernel.rs",
                      "deploy/lean/replay/lean4lean.patch", "crates/qed-core/src/hash.rs"):
             head = self.commit({}, files={name: f"changed {name}"})
             result = self.qualify(base, head)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(self.replayed(), [], name)
+            self.assertEqual(self.replayed(), ["v4.36.0-core"], name)
             self.assertEqual(self.qualified(), ["v4.33.1-core", "v4.35.0-core", "v4.36.0-core"], name)
-            self.assertIn("the corpora alone run in: ", result.stdout)
-            for env in ("v4.33.1-core", "v4.35.0-core", "v4.36.0-core"):
+            self.assertIn("the corpora alone run in: v4.33.1-core v4.35.0-core\n", result.stdout)
+            for env in ("v4.33.1-core", "v4.35.0-core"):
                 self.assertIn(f"{env}: corpora alone, no replay", result.stdout)
+            for env in ("v4.33.1-core", "v4.35.0-core", "v4.36.0-core"):
                 self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
-            self.assertIn("ok: v4.33.1-core v4.35.0-core v4.36.0-core pass the attack and statement corpora",
-                          result.stdout)
+            self.assertIn("ok: v4.33.1-core v4.35.0-core pass the attack and statement corpora", result.stdout)
             base = head
 
     def test_an_added_environment_and_a_changed_verifier_replay_the_one_and_test_them_all(self):
@@ -340,10 +407,11 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertEqual(self.calls.read_text(), "")
 
     def test_a_failed_attack_in_an_environment_that_runs_the_corpora_alone_fails_the_qualification(self):
+        base = self.commit({"4.35.0": environment("4.35.0")})
         head = self.commit({}, files={"crates/qed-verify/tests/attacks.rs": "n29"})
-        result = self.qualify(self.base, head, FAIL_ATTACKS="v4.36.0-core")
+        result = self.qualify(base, head, FAIL_ATTACKS="v4.35.0-core")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("qualification failed in v4.36.0-core", result.stderr)
+        self.assertIn("qualification failed in v4.35.0-core", result.stderr)
         self.assertIn("test n01 ... FAILED", result.stdout)
 
     def test_needs_the_inputs_of_the_verify_image(self):
@@ -366,23 +434,30 @@ class QualifyEnvironments(unittest.TestCase):
     def test_qualifies_the_environments_whose_kernels_a_changed_pin_builds(self):
         base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0", "4.37.1")})
         every = ["v4.33.1-core", "v4.35.0-core", "v4.36.0-core", "v4.37.1-core"]
+        # A Dockerfile that changed only in its pins qualifies the environments they name.
         lean4lean = self.commit({}, dockerfile=repin("LEAN4LEAN_V4_35_0_COMMIT", "0" * 40))
         result = self.qualify(base, lean4lean)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.replayed(), ["v4.35.0-core"])
+        self.assertEqual(self.qualified(), ["v4.35.0-core"])
         self.assertIn("LEAN4LEAN_V4_35_0_COMMIT changed; it builds kernels of v4.35.0-core", result.stdout)
-        # The Dockerfile is an input of the verify image, so every environment runs its corpora.
-        self.assertEqual(self.qualified(), every)
         toolchain = self.commit({}, dockerfile=repin("LEAN_4_36_0_SHA256", "0" * 64))
         result = self.qualify(lean4lean, toolchain)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.replayed(), ["v4.33.1-core", "v4.36.0-core"])
-        self.assertEqual(self.qualified(), every)
+        self.assertEqual(self.qualified(), ["v4.33.1-core", "v4.36.0-core"])
         both = self.commit({"4.33.1": environment("4.33.1", ("lean-default", "nanoda", "con-ron"))},
                            dockerfile=repin("LEAN4LEAN_COMMIT", "1" * 40))
         result = self.qualify(toolchain, both)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.replayed(), ["v4.33.1-core"])
+        self.assertEqual(self.qualified(), ["v4.33.1-core"])
+        # A pin and anything else in the Dockerfile: the newest is qualified, and every one tested.
+        beyond = self.commit({}, dockerfile=lambda text: repin("CON_LECHE_V4_35_0_COMMIT", "2" * 40)(text)
+                             + "# a comment\n")
+        result = self.qualify(both, beyond)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.replayed(), ["v4.35.0-core", "v4.37.1-core"])
         self.assertEqual(self.qualified(), every)
 
     def test_a_pin_that_names_no_environment_fails_the_qualification(self):
@@ -426,6 +501,28 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertIn("crates/qed-verify/**", ci["env"]["VERIFY_PATHS"].splitlines())
         self.assertEqual(qualify["run"],
                          'scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"')
+        # The runner's AppArmor gives /usr/bin/bwrap a user namespace before the corpora run.
+        install = steps[names.index("Allow bubblewrap a user namespace")]
+        self.assertLess(names.index(install["name"]), names.index(qualify["name"]))
+        self.assertEqual(install["if"], qualify["if"])
+        self.assertEqual(install["run"], "scripts/install-ci-tools.sh bubblewrap")
+
+    def test_main_qualifies_every_core_environment_after_a_change_to_the_verifier(self):
+        flow = yaml.safe_load((ROOT / ".github/workflows/qualify.yaml").read_text())
+        on = flow[True]
+        self.assertEqual(on["push"]["branches"], ["main"])
+        for path in ("crates/qed-verify/**", "deploy/verify/**", "deploy/lean/**", "scripts/qualify-environments.sh"):
+            self.assertIn(path, on["push"]["paths"])
+        self.assertIn("workflow_dispatch", on)
+        job = flow["jobs"]["qualify"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        steps = job["steps"]
+        names = [s.get("name") for s in steps]
+        self.assertLess(names.index("Build the verify image"), names.index("Qualify every core environment"))
+        self.assertLess(names.index("Allow bubblewrap a user namespace"),
+                        names.index("Qualify every core environment"))
+        self.assertEqual(steps[names.index("Qualify every core environment")]["run"],
+                         'scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" all "$SHA"')
 
 
 if __name__ == "__main__":

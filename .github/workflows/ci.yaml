@@ -264,9 +264,15 @@ jobs:
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
 
       # A core environment that is added or changed, or whose kernels a changed pin of the
-      # Dockerfile builds, must accept its release's own Init and Lean with every counted kernel and
-      # pass the attack and statement corpora in the image just built. When another input of the
-      # verify image changed, every other core environment passes the corpora too.
+      # Dockerfile builds, and the newest one when another input of the verify image changes, must
+      # accept its release's own Init and Lean with every counted kernel and pass the attack and
+      # statement corpora in the image just built; every other core environment then passes the
+      # corpora. The corpora run as user 65534 and put each step in a nested bubblewrap sandbox,
+      # which Ubuntu's AppArmor allows only for a program it names.
+      - name: Allow bubblewrap a user namespace
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
+        run: scripts/install-ci-tools.sh bubblewrap
+
       - name: Qualify the changed core environments
         if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
         timeout-minutes: 120

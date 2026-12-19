@@ -8,6 +8,10 @@
 //! These tests need a Lean toolchain and an environment file: set `QED_TEST_ENV` to one (for example
 //! `env-test-v4.33.1-core.json`, see `docs/verification.md`). Without it they are skipped. They run
 //! one at a time, as each step uses a core.
+//!
+//! Steps run in bubblewrap where it works, and unconfined otherwise. `QED_TEST_SANDBOX` names the
+//! sandbox the steps must get, `bwrap` or `bwrap-userns` ([`Sandbox::short`]); a corpus that sets
+//! it fails when that sandbox does not start, so it never falls back to running steps unconfined.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -63,12 +67,95 @@ fn setup() -> Option<(Environment, Reference, String, Sandbox)> {
     let path = std::env::var_os("QED_TEST_ENV")?;
     let env = Environment::load(Path::new(&path)).expect("load QED_TEST_ENV");
     let (r, sha) = Reference::load(&env.reference).expect("load the QED_TEST_ENV reference table");
-    let sandbox = if Sandbox::available() {
-        Sandbox::Bwrap
-    } else {
-        Sandbox::None
-    };
+    let sandbox = sandbox();
     Some((env, r, sha, sandbox))
+}
+
+/// The sandbox the steps get: the one `QED_TEST_SANDBOX` names, which must start, or else
+/// bubblewrap where it works and no sandbox where it does not.
+fn sandbox() -> Sandbox {
+    match std::env::var("QED_TEST_SANDBOX").ok().as_deref() {
+        None | Some("") => {
+            if Sandbox::available() {
+                Sandbox::Bwrap
+            } else {
+                Sandbox::None
+            }
+        }
+        Some("bwrap") => {
+            assert!(
+                Sandbox::available(),
+                "QED_TEST_SANDBOX=bwrap, but bubblewrap does not start here (it needs root, bwrap and setpriv)"
+            );
+            Sandbox::Bwrap
+        }
+        Some("bwrap-userns") => {
+            assert!(
+                Sandbox::nested_available(),
+                "QED_TEST_SANDBOX=bwrap-userns, but bubblewrap does not start in a user namespace here"
+            );
+            Sandbox::Nested
+        }
+        Some(other) => panic!("QED_TEST_SANDBOX={other}: expected bwrap or bwrap-userns"),
+    }
+}
+
+/// Prints who runs the corpus and who runs a step in its sandbox: user and group, effective and
+/// bounding capabilities, and no_new_privs, from `/proc/self/status`. Under `QED_TEST_SANDBOX`
+/// a step must be user 65534 with no capabilities, as in a production pod.
+#[test]
+fn step_identity() {
+    let Some(_) = std::env::var_os("QED_TEST_ENV") else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let fields = |status: &str| -> Vec<String> {
+        status
+            .lines()
+            .filter(|l| {
+                ["Uid:", "Gid:", "CapEff:", "CapBnd:", "NoNewPrivs:"]
+                    .iter()
+                    .any(|f| l.starts_with(f))
+            })
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let harness = fields(&read(Path::new("/proc/self/status")));
+    println!("identity of the corpus: {}", harness.join(", "));
+    let sandbox = sandbox();
+    let cmd = qed_verify::local::Command {
+        argv: vec!["cat".into(), "/proc/self/status".into()],
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd: PathBuf::from("/"),
+        timeout: std::time::Duration::from_secs(20),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let o = qed_verify::local::run(sandbox, &cmd, &mut |b| out.extend_from_slice(b)).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(o.ok(), "{text}");
+    let step = fields(&text);
+    println!(
+        "identity of a step in sandbox {}: {}",
+        sandbox.short(),
+        step.join(", ")
+    );
+    if std::env::var_os("QED_TEST_SANDBOX").is_some() {
+        assert!(
+            step.iter()
+                .any(|l| l.starts_with("Uid: 65534 65534 65534 65534")),
+            "{step:?}"
+        );
+        assert!(
+            step.iter()
+                .any(|l| l.starts_with("Gid: 65534 65534 65534 65534")),
+            "{step:?}"
+        );
+        assert!(
+            step.contains(&"CapEff: 0000000000000000".to_string()),
+            "{step:?}"
+        );
+    }
 }
 
 fn read(p: &Path) -> String {
@@ -1735,11 +1822,7 @@ fn replay_library(
         export_sha256: String::new(),
         constants: BTreeMap::new(),
     };
-    let sandbox = if Sandbox::available() {
-        Sandbox::Bwrap
-    } else {
-        Sandbox::None
-    };
+    let sandbox = sandbox();
     let executor = LocalExecutor::new(sandbox);
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
