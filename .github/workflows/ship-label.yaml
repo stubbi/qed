@@ -1,6 +1,11 @@
 # Wakes the merge train when a pull request is labelled `ship`, or a `ship` pull request is marked
 # ready. This run does nothing else: its end starts the merge train on main through workflow_run
-# (merge-train.yaml), which judges every `ship` pull request with main's script.
+# (merge-train.yaml), which judges every `ship` pull request with main's script. It checks nothing,
+# so the train and the Images gate do not count its runs among a pull request's checks.
+#
+# GitHub runs no pull_request workflow while a pull request conflicts with main. A `ship` label on
+# such a pull request starts nothing: the train labels it `conflict` only when main moves or at its
+# next schedule. scripts/ship.sh therefore refuses to label a pull request that conflicts.
 #
 # The train cannot listen to these events itself. GitHub blocks pull_request_target in public
 # repositories unless an Actions event policy allows it (since 2 December 2026); every such run of

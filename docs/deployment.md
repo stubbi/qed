@@ -13,6 +13,10 @@ The deployment repository pins each image by digest.
    train on `main`; so does the end of CI on a new head. The merge train reads checks
    from the current pull request head. It has no `pull_request_target` trigger: GitHub
    blocks that event in public repositories unless an Actions event policy allows it.
+   GitHub runs no `pull_request` workflow while a pull request conflicts with `main`, so
+   a `ship` label on a conflicting pull request starts nothing until `main` moves or the
+   six-hourly run comes; then the train labels it `conflict`. Merge `main` into the branch
+   first. `scripts/ship.sh` refuses to label a pull request that conflicts.
 3. Images publishes the merge commit once CI has passed on its exact tree. Pull request
    CI tests GitHub's merge of the head onto `main`; its last job, `tested <tree>`, names
    that tree once every other job passed. When `main` did not move between that run and

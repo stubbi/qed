@@ -551,6 +551,13 @@ MUTATIONS = [
      "    echo green\n  else\n    echo pending", "    echo green\n  else\n    echo green", "test_merge_train"),
     ("the merge train merges with a failed check", "scripts/merge-train.sh",
      '    completed/*) bad+=("$name") ;;\n', "", "test_merge_train"),
+    ("the merge train takes a pull request off for its Ship label run", "scripts/merge-train.sh",
+     """  runs="$(jq --arg relay "$RELAY_WORKFLOW" '[.[] | select(.name != $relay)]' <<<"$runs")" || return\n""",
+     "", "test_merge_train"),
+    ("the gate refuses a merge for its Ship label run", GATE,
+     """runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" ||""", "true ||", "test_check_merged_pr"),
+    ("ship.sh labels a pull request that conflicts with main", "scripts/ship.sh",
+     '[[ "$mergeable" != false ]] ||', "true ||", "test_ship"),
     # Production check
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),

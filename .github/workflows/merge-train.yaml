@@ -3,7 +3,9 @@
 # `merge-commit` keeps the commits. It runs on every event that can change what it would do: a
 # check workflow finishes, among them Ship label when a pull request is labelled `ship` or a `ship`
 # pull request is marked ready (ship-label.yaml), or main moves. A new head of a pull request
-# starts CI, whose end starts the train. A schedule every six hours catches up after a missed
+# starts CI, whose end starts the train. A pull request that conflicts with main gets no
+# pull_request run, so its `ship` label starts nothing; the train labels it `conflict` when main
+# moves or at the next schedule. A schedule every six hours catches up after a missed
 # event. Each run takes every `ship` pull request, so a run started by any one event serves them
 # all. The account's Actions minutes are shared (docs/deployment.md, "Actions minutes"); a run
 # every ten minutes cost 4,320 of them in 30 days. Mark a draft ready first: the train skips drafts.

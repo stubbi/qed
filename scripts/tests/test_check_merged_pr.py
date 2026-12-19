@@ -152,6 +152,19 @@ class Gate(unittest.TestCase):
         )
         self.assertRefuses(self.gate())
 
+    def test_a_ship_label_run_is_not_one_of_the_checks(self):
+        # It only wakes the merge train: cancelled, failed in set-up or waiting for a fork's approval.
+        for status, conclusion in (("completed", "cancelled"), ("completed", "failure"),
+                                   ("completed", "action_required"), ("waiting", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.s.state["runs"] = [
+                    workflow_run(1, "CI", HEAD, "pull_request", "2026-12-02T09:00:00Z"),
+                    self.push_ci(),
+                    workflow_run(2, "Ship label", HEAD, "pull_request", "2026-12-02T09:10:00Z",
+                                 status=status, conclusion=conclusion),
+                ]
+                self.assertPublishes(self.gate(), "true")
+
     def test_refuses_a_merge_before_ci_finished(self):
         self.s.state["runs"] = [
             workflow_run(1, "CI", HEAD, "pull_request", "2026-12-02T09:00:00Z", status="in_progress")
