@@ -90,9 +90,10 @@ async fn statements_are_found_by_the_constants_they_name() {
     db.drop().await;
 }
 
-/// A private theorem's constants: one in a private project, one private in Mathlib, and one still
-/// marked public in a project made private, each naming a constant no other statement names and
-/// the constants of Fermat's little theorem, which public statements name too.
+/// Private statements: one in a private project, one private in Mathlib, and one still marked
+/// public in a project made private, each naming a constant no other statement names and the
+/// constants of Fermat's little theorem, which public statements name too. Then a public twin of
+/// the same shape, whose words share none with theirs, so only the lane finds it.
 const PRIVATE: [(&str, &str, &str, &str); 3] = [
     (
         "hidden-lab",
@@ -108,12 +109,13 @@ const PRIVATE: [(&str, &str, &str, &str); 3] = [
         "public",
     ),
 ];
+const TWIN: (&str, &str, &str, &str) = ("mathlib", "Twin.copy_public", "Quux.quuxPublic", "public");
 
-fn private_statement(constant: &str) -> String {
+fn quux_statement(constant: &str) -> String {
     format!("∀ {{p : ℕ}} [inst : Fact (Nat.Prime p)] (a : ZMod p), {constant} a = a ^ p")
 }
 
-async fn add_private_theorems(pool: &sqlx::PgPool) {
+async fn add_quux_theorems(pool: &sqlx::PgPool) {
     sqlx::query(
         "insert into projects (slug, source_id, name, repo_url, fields, visibility)
          values ('hidden-lab', 'submissions', 'Hidden lab', 'https://example.org/hidden-lab', '{mathematics}', 'private')",
@@ -121,35 +123,37 @@ async fn add_private_theorems(pool: &sqlx::PgPool) {
     .execute(pool)
     .await
     .expect("private project");
-    for (i, (project, name, constant, visibility)) in PRIVATE.into_iter().enumerate() {
+    for (i, (project, name, constant, visibility)) in PRIVATE.into_iter().chain([TWIN]).enumerate()
+    {
         let v: uuid::Uuid = sqlx::query_scalar(
             "insert into verifications (verifier_version, started_at, finished_at, result, attestation,
                                         attestation_sha256, kind, visibility)
-             values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'project', 'private') returning id",
+             values ('qed-verify test', now(), now(), 'pass', '{}', $1, 'project', $2) returning id",
         )
         .bind(format!("{:064x}", 0x5ec7e7 + i))
+        .bind(visibility)
         .fetch_one(pool)
         .await
-        .expect("private verification");
+        .expect("verification");
         let d: uuid::Uuid = sqlx::query_scalar(
             "insert into declarations (verification_id, name, kind, module, type_text, type_sha256, axioms, uses)
-             values ($1, $2, 'theorem', 'Hidden.Basic', $3, $4, '{}', $5) returning id",
+             values ($1, $2, 'theorem', 'Quux.Basic', $3, $4, '{}', $5) returning id",
         )
         .bind(v)
         .bind(name)
-        .bind(private_statement(constant))
+        .bind(quux_statement(constant))
         .bind(format!("{:064x}", 0xc0457 + i))
         .bind(vec!["Nat", "Fact", "Nat.Prime", "ZMod", constant, "Eq", "HPow.hPow"])
         .fetch_one(pool)
         .await
-        .expect("private declaration");
+        .expect("declaration");
         sqlx::query(
             "insert into theorems (project_id, name, slug, title, fields, latest_declaration_id,
                                    latest_verification_id, status, first_verified_at, last_verified_at,
                                    search, visibility)
-             values ((select id from projects where slug = $1), $2, $1 || '/' || $2, 'A secret result',
+             values ((select id from projects where slug = $1), $2, $1 || '/' || $2, 'A quux result',
                      '{mathematics}', $3, $4, 'verified', now(), now(),
-                     to_tsvector('simple', replace($2, '.', ' ') || ' secret'), $5)",
+                     to_tsvector('simple', replace($2, '.', ' ')), $5)",
         )
         .bind(project)
         .bind(name)
@@ -158,7 +162,7 @@ async fn add_private_theorems(pool: &sqlx::PgPool) {
         .bind(visibility)
         .execute(pool)
         .await
-        .expect("private theorem");
+        .expect("theorem");
     }
 }
 
@@ -169,7 +173,7 @@ async fn private_statements_stay_out_of_the_lane() {
         return;
     };
     seed(&db.pool).await;
-    add_private_theorems(&db.pool).await;
+    add_quux_theorems(&db.pool).await;
     let pool = web_pool(&db.pool).await;
     while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
     let maintain: bool =
@@ -191,27 +195,61 @@ async fn private_statements_stay_out_of_the_lane() {
     .await
     .unwrap();
     assert!(stored.iter().any(|c| c == "Nat.quuxHidden"), "{stored:?}");
+    let counted = |constant: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from web_search_constants where name = $1",
+            )
+            .bind(constant)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
     for (_, _, constant, _) in PRIVATE {
-        let n: i64 =
-            sqlx::query_scalar("select count(*) from web_search_constants where name = $1")
-                .bind(constant)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(n, 0, "{constant} is in web_search_constants");
+        assert_eq!(
+            counted(constant).await,
+            0,
+            "{constant} is in web_search_constants"
+        );
         let r = constants::resolve(&pool, &constants::mentions(constant)).await;
         assert!(r.is_empty(), "{constant} resolves to {r:?}");
     }
+    assert_eq!(counted(TWIN.2).await, 1);
+    assert!(
+        !constants::resolve(&pool, &constants::mentions(TWIN.2))
+            .await
+            .is_empty()
+    );
 
-    // Asked for by their own statements, which share public constants, neither private theorem is
-    // a candidate. (The third is public as far as theorems go, and search lists it as before.)
-    let private_names = [PRIVATE[0].1, PRIVATE[1].1];
+    // Asked for by their own statements, which share public constants, no private theorem is
+    // returned, while the lane finds the public twin, which the words alone do not.
+    let private_names = PRIVATE.map(|p| p.1);
     let none = search::Filters::default();
-    for (_, _, constant, _) in &PRIVATE[..2] {
-        let statement = private_statement(constant);
+    let lookup = |constant: &str, lanes: search::Lanes| {
+        let pool = pool.clone();
+        let text =
+            format!("theorem t {{p : ℕ}} [Fact (Nat.Prime p)] (a : ZMod p) : {constant} a = a ^ p");
+        async move {
+            let m = search::find_statement_lanes(&pool, Some(&text), None, None, 50, lanes)
+                .await
+                .unwrap();
+            assert!(m.problem.is_none(), "{:?}", m.problem);
+            m.by_statement
+                .iter()
+                .chain(&m.by_hash)
+                .chain(&m.by_shape)
+                .chain(&m.negations)
+                .chain(m.similar.iter().map(|(t, _)| t))
+                .map(|t| t.name.clone())
+                .collect::<Vec<String>>()
+        }
+    };
+    for (_, _, constant, _) in PRIVATE {
         let found = search::search_lanes(
             &pool,
-            &statement,
+            &quux_statement(constant),
             &none,
             None,
             50,
@@ -220,40 +258,22 @@ async fn private_statements_stay_out_of_the_lane() {
         )
         .await
         .unwrap();
-        for t in &found.rows {
+        let names: Vec<&str> = found.rows.iter().map(|t| t.name.as_str()).collect();
+        for n in &names {
+            assert!(!private_names.contains(n), "search found {n}");
+        }
+        assert!(names.contains(&TWIN.1), "{names:?}");
+
+        let names = lookup(constant, search::Lanes::default()).await;
+        for n in &names {
             assert!(
-                !private_names.contains(&t.name.as_str()),
-                "search found {}",
-                t.name
+                !private_names.contains(&n.as_str()),
+                "find_statement found {n}"
             );
         }
-        let m = search::find_statement_lanes(
-            &pool,
-            Some(&format!(
-                "theorem t {{p : ℕ}} [Fact (Nat.Prime p)] (a : ZMod p) : {constant} a = a ^ p"
-            )),
-            None,
-            None,
-            50,
-            search::Lanes::default(),
-        )
-        .await
-        .unwrap();
-        assert!(m.problem.is_none(), "{:?}", m.problem);
-        let names: Vec<&str> = m
-            .by_statement
-            .iter()
-            .chain(&m.by_hash)
-            .chain(&m.by_shape)
-            .chain(&m.negations)
-            .chain(m.similar.iter().map(|(t, _)| t))
-            .map(|t| t.name.as_str())
-            .collect();
-        for n in &names {
-            assert!(!private_names.contains(n), "find_statement found {n}");
-        }
-        // The stale public one shows that the lane did compare candidates of this shape.
-        assert!(names.contains(&PRIVATE[2].1), "{names:?}");
+        assert!(names.iter().any(|n| n == TWIN.1), "{names:?}");
+        let words_only = lookup(constant, search::Lanes::LEXICAL).await;
+        assert!(!words_only.iter().any(|n| n == TWIN.1), "{words_only:?}");
     }
     db.drop().await;
 }
