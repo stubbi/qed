@@ -567,11 +567,15 @@ pub async fn opensearch(State(st): State<Shared>) -> Response {
     text(body, "application/opensearchdescription+xml", 86400)
 }
 
+/// The page colour, `--qa-paper` in the stylesheet: the browser chrome of every page and of an
+/// installed app (design.md, Colour tokens). `layout.html` and a test in `tests/site.rs` keep to it.
+pub const THEME_COLOR: &str = "#10100f";
+
 /// `/site.webmanifest`
 pub async fn manifest(State(st): State<Shared>) -> Response {
     let body = json!({
         "name": "QED", "short_name": "QED", "start_url": "/", "display": "browser",
-        "background_color": "#f3f4ef", "theme_color": "#141920",
+        "background_color": THEME_COLOR, "theme_color": THEME_COLOR,
         "icons": [
             {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
             {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},

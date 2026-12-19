@@ -6,7 +6,7 @@
 //! constants each type and value mention. QED lists theorems only, without Lean's auxiliary
 //! declarations (`qed_core::listing::auxiliary`), so the rest of the corpus is left out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::BufRead;
 
 use serde::Deserialize;
@@ -31,6 +31,9 @@ struct Record {
     value_refs: Vec<String>,
     #[serde(default)]
     docstring: Option<String>,
+    /// `instance`, `simp`, `deprecated`.
+    #[serde(default)]
+    attrs: Vec<String>,
     #[serde(default)]
     range: Option<Range>,
     #[serde(default)]
@@ -55,6 +58,15 @@ pub struct Theorem {
     pub docstring: Option<String>,
     /// The constants its type and value mention, sorted: `declarations.uses`.
     pub uses: Vec<String>,
+    /// The constants its type mentions, sorted.
+    pub type_refs: Vec<String>,
+    /// The constants its proof mentions and its type does not, sorted. The exporter leaves out
+    /// private and internal names, so what a proof cites through an auxiliary lemma is missing.
+    pub proof_refs: Vec<String>,
+    /// The type printed with full names and without notation, as the corpus has it.
+    pub type_full: String,
+    /// An instance: type class resolution finds it, nobody names it.
+    pub instance: bool,
     /// The statement as Lean prints it with the libraries' notation, without the name: what a
     /// person or an agent writes when asking whether it has been proved.
     pub written: Option<String>,
@@ -73,6 +85,8 @@ pub struct Read {
     pub unrewritten: usize,
     /// Names of every declaration, any kind, with what a deprecated one redirects to.
     pub renamed: Vec<(String, String)>,
+    /// The theorems left out as auxiliary, by name.
+    pub auxiliary_theorems: HashSet<String>,
 }
 
 /// Read a corpus, one JSON record a line.
@@ -94,6 +108,7 @@ pub fn read(input: impl BufRead) -> anyhow::Result<Read> {
         }
         if qed_core::listing::auxiliary(&r.name, "theorem") {
             out.auxiliary += 1;
+            out.auxiliary_theorems.insert(r.name);
             continue;
         }
         let type_text = match crate::sugar::qed_form(&r.type_pp_full) {
@@ -104,6 +119,10 @@ pub fn read(input: impl BufRead) -> anyhow::Result<Read> {
             }
         };
         let uses: BTreeSet<String> = r.type_refs.iter().chain(&r.value_refs).cloned().collect();
+        let type_refs: BTreeSet<String> = r.type_refs.iter().cloned().collect();
+        let proof_refs: BTreeSet<String> = (r.value_refs.into_iter())
+            .filter(|v| !type_refs.contains(v))
+            .collect();
         out.theorems.push(Theorem {
             written: written(&r.name, &r.signature),
             name: r.name,
@@ -113,6 +132,10 @@ pub fn read(input: impl BufRead) -> anyhow::Result<Read> {
             type_text,
             docstring: r.docstring.filter(|d| !d.trim().is_empty()),
             uses: uses.into_iter().collect(),
+            type_refs: type_refs.into_iter().collect(),
+            proof_refs: proof_refs.into_iter().collect(),
+            type_full: r.type_pp_full,
+            instance: r.attrs.iter().any(|a| a == "instance"),
             deprecated_to: r.deprecated_to,
         });
     }
@@ -157,6 +180,11 @@ mod tests {
         let t = &r.theorems[0];
         assert_eq!(t.type_text, "∀ {p : Nat}, Nat.Prime p → 2 ≤ p");
         assert_eq!(t.uses, ["False.elim", "LE.le", "Nat", "Nat.Prime"]);
+        assert_eq!(t.type_refs, ["LE.le", "Nat", "Nat.Prime"]);
+        assert_eq!(t.proof_refs, ["False.elim"]);
+        assert_eq!(t.type_full, "∀ {p : Nat}, Nat.Prime p → LE.le 2 p");
+        assert!(!t.instance);
+        assert!(r.auxiliary_theorems.contains("Foo._proof_1"));
         assert_eq!(t.written.as_deref(), Some("{p : ℕ} : Nat.Prime p → 2 ≤ p"));
         assert_eq!(t.line, Some(71));
         let old = &r.theorems[1];
