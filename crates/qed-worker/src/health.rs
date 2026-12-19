@@ -173,7 +173,7 @@ impl Health {
     }
 
     /// The side loop `name` panicked for `why`; it starts again, and the worker stays healthy.
-    fn side_panicked(&self, name: &'static str, why: &str) {
+    pub fn side_panicked(&self, name: &'static str, why: &str) {
         let mut panics = self.side_panics.lock().unwrap_or_else(|e| e.into_inner());
         let entry = panics.entry(name).or_insert_with(|| SidePanic {
             count: 0,
@@ -361,7 +361,7 @@ pub fn router(health: &'static Health) -> axum::Router {
 }
 
 impl Health {
-    fn body(&self, check: &Check) -> serde_json::Value {
+    pub(crate) fn body(&self, check: &Check) -> serde_json::Value {
         let shown = self.shown.get();
         let side_panics = self
             .side_panics
@@ -781,6 +781,36 @@ mod tests {
         .unwrap();
         assert_eq!((stop.exit_code(), stop.marker()), (0, "SIGTERM"));
         assert!(health.check().healthy);
+        core.abort_all();
+    }
+
+    /// A panic in a job loop, the room loop or the library replay stops the worker as one in
+    /// housekeeping does.
+    #[tokio::test]
+    async fn a_job_loop_that_panics_stops_the_worker_with_status_1() {
+        let health = Health::new();
+        let mut job_loops = JoinSet::new();
+        job_loops.spawn(async {});
+        job_loops.spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("the jobs-M loop broke");
+        });
+        let mut core = JoinSet::new();
+        core.spawn(std::future::pending());
+        let stop = wait_for_stop(
+            &health,
+            std::future::pending(),
+            &mut job_loops,
+            &mut core,
+            std::future::pending(),
+        );
+        let stop = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop, Stop::LoopFailed("the jobs-M loop broke".into()));
+        assert_eq!(stop.exit_code(), 1);
+        assert!(!health.check().healthy);
         core.abort_all();
     }
 }

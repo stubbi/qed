@@ -118,7 +118,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
-| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), deletes their runs' Jobs and volumes, and removes their work directories, which takes at most 25 seconds more. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), deletes their runs' Jobs and volumes, and removes their work directories, which takes at most 25 seconds more. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
 | `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
@@ -287,7 +287,9 @@ well), which is the only bound on such a wait: no job ends for it; a job that en
 0`: it records no run, so `qed_runs_total` does not see it); claims left behind for 15 minutes
 (`qed_verify_left_behind{resource="persistentvolumeclaims"} > 0`), which the reaper removes within
 a minute unless something holds them; the quotas unread for 15 minutes (`time() -
-qed_verify_room_read_timestamp_seconds > 900`). Gate the queue-based ones on a fresh snapshot
+qed_verify_room_read_timestamp_seconds > 900`); a side loop or the signing pass that panicked
+within the hour (`increase(qed_worker_task_panics_total{task!~"job|loop"}[1h]) > 0`), which
+`/healthz` does not show as unhealthy. Gate the queue-based ones on a fresh snapshot
 (`qed_queue_snapshot_unixtime_seconds > time() - 180`). The room gauges are set every ten seconds;
 the waiting gauges with the queue metrics.
 Also alert when `qed_module_reuse_total{outcome="refused"}` or `{outcome="error"}` increases,
@@ -351,7 +353,8 @@ is more than five minutes old or a loop the worker cannot do without has panicke
 stamps each step: releasing expired leases, queueing sweeps, reaping and cleaning the work root.
 It runs every 15 seconds, and each step gives up after a minute and is tried again, so a database
 or API server that does not answer does not make the worker unhealthy by itself. Signing the log
-head runs in a task of its own, one pass at a time, and is never cut short. Verification steps
+head runs in a task of its own, one pass at a time, and is never cut short; a pass that panics
+shows under `loop_panics` as `signing` and is tried again when due. Verification steps
 stamp nothing here, so however long one runs it never fails the probe. The body is JSON:
 `status`, `why` when unhealthy, `housekeeping_secs_ago`, `started_at`, `loop_panics` (each side
 loop that panicked: how often, what it said last, when), and for `qed-worker serve` the `worker`,
@@ -384,8 +387,9 @@ The reasons, the label of `qed_worker_starts_total`:
 Every minute housekeeping also removes from the work root what was last changed before this
 worker started: the directories of runs that are no longer running, and staged archives under
 `.qed-staging`. A worker that was killed leaves them, and a volume that fills gets the pod
-evicted. The directories of runs still running stay until their runs end. At shutdown the worker
-removes the directories of the jobs it put back.
+evicted. The directories of runs still running stay until their runs end. A removal that takes
+more than a minute goes on in its thread, and the passes after it skip the work root until it
+has ended. At shutdown the worker removes the directories of the jobs it put back.
 
 ## Memory
 
