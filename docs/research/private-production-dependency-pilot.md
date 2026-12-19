@@ -73,3 +73,25 @@ throughput without reducing the verification guarantee. A fresh root's
 earlier hosted compute time is not production receipt-to-seal time.
 The selected production trial must establish its own measurements
 before any expansion.
+
+## Hosted measurements behind the pilot
+
+Two hosted runsc experiments on an ordinary Init → A → B → fresh C fixture, with no Mathlib,
+motivate the pilot. Neither is a production latency or a verdict. Their pull requests are
+research only and may be closed, so the numbers are kept here.
+
+- #205 at `569bd057`
+  ([run 48080421949](https://github.com/stubbi/qed/actions/runs/48080421949), 8 Dec 2026) ran
+  the two counted kernels alone, each command in its own sandbox. Replaying only the fresh
+  module C over the checked A and B took 0.41 to 0.43 s per kernel. A full replay of C's root,
+  its imports included, took 44.9 and 45.1 s with Lean's kernel and 67.5 and 67.2 s with
+  lean4lean, for two fresh revisions of C. Every step exited 0.
+- #210 at `4ed11ecc`
+  ([run 48091249204](https://github.com/stubbi/qed/actions/runs/48091249204), 8 Dec 2026) ran
+  QED's complete project and source pipelines over a checked base. The base A → B passed the
+  full policy in 121.5 s. For two fresh revisions of C, run in reversed order, the complete
+  pipeline took 120.9 and 119.4 s with full replay, against 4.96 and 4.89 s with module replay:
+  24.4 times less. All 69 steps and all 35 kernel outcomes across the 5 runs passed, with no
+  nonstandard axioms. The time runs from pipeline entry to the local seal and includes the
+  fresh runsc sandboxes. It excludes dependency preparation and admission, the API, the queue,
+  Kubernetes volumes and the published signature.
