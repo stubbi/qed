@@ -18,17 +18,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: a
+          - group: c
             cases: >-
-              runsc:lc:FormalConjectures.ErdosProblems.«231»
-              runc:lc:FormalConjectures.ErdosProblems.«231»
-              runc:lc:FormalConjectures.ErdosProblems.«214»
-              runsc:lc:FormalConjectures.ErdosProblems.«214»
-          - group: b
+              runsc:lc:@214..231
+              runc:lc:@214..231
+          - group: d
             cases: >-
-              runsc:l4:FormalConjectures.ErdosProblems.«231»
-              runsc-gofer:lc:FormalConjectures.ErdosProblems.«231»
-              runsc-excl:lc:FormalConjectures.ErdosProblems.«231»
+              runsc:l4:@214..231
+              runsc:lc:@184..246
     env:
       VERIFY: ghcr.io/stubbi/qed-verify@sha256:bdc5b1190c2571bf497f44a31fdd1146b98eeacbab55659d9d89a9236f436009
       ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef

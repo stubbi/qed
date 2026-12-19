@@ -6,7 +6,9 @@ FormalConjectures.ErdosProblems.«231»; not part of CI.
     measure.py OUT IMAGE ENV_DIR ENV_ID CASE...
 
 CASE is RUNTIME:KERNEL:MODULE, with RUNTIME a Docker runtime name (runc, runsc, runsc-...),
-KERNEL lc (qed-leanchecker) or l4 (qed-lean4lean), and MODULE a module name. Each case runs in a
+KERNEL lc (qed-leanchecker) or l4 (qed-lean4lean), and MODULE a module name, or @FIRST..LAST for
+every FormalConjectures.ErdosProblems module whose file name lies between FIRST and LAST in byte
+order, as a root's range names them, all in one process (shared mode). Each case runs in a
 container of the verifier image IMAGE as the step pod runs it: uid 65534, a read-only root, the
 library read-only at /opt/env/ENV_ID, /tmp on disk, no network. Its memory limit is far above
 any need and swap is unlimited, so nothing is killed: the peak of anon + shmem + swap in its
@@ -89,8 +91,21 @@ def sample(cg):
     return s
 
 
+def modules_of(env_dir, module):
+    if not module.startswith("@"):
+        return [module]
+    first, last = module[1:].split("..")
+    d = Path(env_dir) / "lib/lean/FormalConjectures/ErdosProblems"
+    names = sorted((p.name[:-len(".olean")] for p in d.glob("*.olean")),
+                   key=lambda n: n.encode())
+    return [f"FormalConjectures.ErdosProblems.«{n}»" for n in names
+            if first.encode() <= n.encode() <= last.encode()]
+
+
 def run(out, image, env_dir, env_id, case, i):
     runtime, kernel, module = case.split(":", 2)
+    modules = modules_of(env_dir, module)
+    print(f"  {len(modules)} modules: {' '.join(m.rsplit('.', 1)[1] for m in modules)}", flush=True)
     name = f"m{i}"
     tag = f"{i:02d}-{runtime}-{kernel}"
     tmp = out / f"tmp-{tag}"
@@ -111,7 +126,7 @@ def run(out, image, env_dir, env_id, case, i):
             "-e", "LEAN_SYSROOT=/opt/lean/v4.33.1", "-e", "LEAN_ABORT_ON_PANIC=1",
             "-e", "LANG=C.UTF-8", "-e", "HOME=/tmp",
             "--entrypoint", "/bin/sh", image, "-c", WRAP, "wrap", "/io/k",
-            *KERNELS[kernel], module]
+            *KERNELS[kernel], *modules]
     t0 = time.monotonic()
     sh(*argv)
     pid = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", name))
@@ -150,6 +165,7 @@ def run(out, image, env_dir, env_id, case, i):
     log = (io / "k.log").read_text(errors="replace")[-1500:] if (io / "k.log").exists() else ""
     kexit = (io / "k.exit").read_text().strip() if (io / "k.exit").exists() else None
     r = {"case": case, "runtime": runtime, "kernel": kernel, "module": module,
+         "modules": len(modules),
          "container_exit": int(code), "kernel_exit": kexit, "timed_out": timed_out,
          "wall_s": round(wall, 1), "cgroup": str(cg),
          "peak_gib": {k: round(v / GIB, 3) for k, v in sorted(peak.items())},
