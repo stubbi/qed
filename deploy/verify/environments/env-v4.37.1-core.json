@@ -12,7 +12,7 @@
  ],
  "exporter": "/opt/qed-export/v4.37.1/bin/qed-export",
  "reference": "/opt/qed/environments/reference-v4.37.1.json",
- "kernel_profile": "v4.37-six",
+ "kernel_profile": "v4.37-five",
  "kernels": [
   {
    "name": "lean-default",
@@ -64,22 +64,6 @@
    "own": false
   },
   {
-   "name": "lean4lean",
-   "input": "export",
-   "argv": [
-    "/opt/lean/v4.37.1/bin/lean4lean",
-    "--import",
-    "{export}"
-   ],
-   "from": "leanprover/lean4:v4.37.1",
-   "version": "4.37.1",
-   "counts": true,
-   "note": "",
-   "toolchain_dir": "/opt/lean/v4.37.1",
-   "family": "lean4lean",
-   "own": false
-  },
-  {
    "name": "con-leche",
    "input": "export",
    "argv": [
@@ -111,6 +95,22 @@
    "toolchain_dir": "/opt/lean/v4.37.1",
    "standard_axioms_only": true,
    "family": "con",
+   "own": false
+  },
+  {
+   "name": "lean4lean-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1, whose lean4lean is Kha/lean4lean lean4-bundle-4.35 (456abe5), built on nightly-2026-09-06",
+   "version": "456abe5",
+   "counts": false,
+   "note": "advisory: the lean4lean that Lean v4.37.1 ships is not built for v4.37.1 and lacks lean4lean's fixes ba5cc53 and 8a3735a; no lean4lean commit targets v4.37",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "family": "lean4lean",
    "own": false
   }
  ],
