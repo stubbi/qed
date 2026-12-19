@@ -868,8 +868,8 @@ async fn the_site_the_api_and_mcp() {
     }
     // Project pages: a run address is a range of the primary key (the seed has too few runs of
     // the engine for the planner to show it on `runs` too); the Lake projects of a repository
-    // are read by the repository part of their key; a project's runs come from its builds and
-    // candidates, never from every run.
+    // are read by the repository part of their key; a project's runs are one page of their own
+    // index (`a_page_of_runs_costs_one_page_at_any_history` has the case of a long history).
     let (prefix, project_runs) = qed_core::read::verifications::plan_project_runs(&mut conn, pid)
         .await
         .expect("run plans");
@@ -881,12 +881,7 @@ async fn the_site_the_api_and_mcp() {
         (
             "a project's runs",
             project_runs,
-            vec![
-                "web_builds_project_recent",
-                "web_candidates_project_recent",
-                "web_verifications_build_recent",
-                "verifications_candidate",
-            ],
+            vec!["web_project_runs_recent", "verifications_pkey"],
         ),
         (
             "a repository's projects",
@@ -1026,6 +1021,126 @@ fn seq_scans(plans: &str) -> Vec<String> {
         walk(&v, &mut out);
     }
     out
+}
+
+/// A page of a project's runs reads one page of `web_project_runs_recent`, with no sort and no
+/// sequential scan, when the project has thousands of builds, each with runs, and candidates with
+/// runs of their own. The pages follow each other without a gap or a repeat.
+#[tokio::test]
+async fn a_page_of_runs_costs_one_page_at_any_history() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let _app = app(&db.pool).await;
+    let pool = &db.pool;
+    let pid: uuid::Uuid = sqlx::query_scalar("select id from projects where slug = 'mathlib'")
+        .fetch_one(pool)
+        .await
+        .expect("mathlib");
+    // 3,000 builds, two runs each, then 500 candidate runs, all copied from a sealed run.
+    sqlx::query(
+        "insert into builds (project_id, commit, environment_id, toolchain, created_at)
+         select $1, 'many-' || g, b.environment_id, b.toolchain, now() - g * interval '1 hour'
+         from generate_series(1, 3000) g,
+              (select environment_id, toolchain from builds where project_id = $1 limit 1) b",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("builds");
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at,
+                                    finished_at, result, kernels, stats, attestation,
+                                    attestation_sha256)
+         select b.id, b.environment_id, t.verifier_version, b.created_at + k * interval '1 minute',
+                b.created_at + k * interval '1 minute' + interval '30 seconds', t.result, t.kernels,
+                t.stats, t.attestation, md5(b.id::text || k)
+         from builds b cross join generate_series(0, 1) k,
+              (select * from verifications where runner = 'qed' and result = 'pass'
+               order by finished_at desc limit 1) t
+         where b.project_id = $1 and b.commit like 'many-%'",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("build runs");
+    sqlx::query(
+        "with c as (
+             insert into candidates (source_id, external_id, kind, project_id, payload, state)
+             select s.id, 'many-' || g, 'pair', $1, jsonb_build_object('commit', 'c' || g), 'verified'
+             from generate_series(1, 500) g, (select id from sources limit 1) s
+             returning id, external_id)
+         insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, kernels, stats, attestation, attestation_sha256)
+         select c.id, t.verifier_version, now() - interval '3 days', now() - interval '3 days'
+                + split_part(c.external_id, '-', 2)::int * interval '1 second', t.result,
+                t.kernels, t.stats, t.attestation, md5(c.id::text)
+         from c, (select * from verifications where runner = 'qed' and result = 'pass'
+                  order by finished_at desc limit 1) t",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("candidate runs");
+    sqlx::query("analyze").execute(pool).await.expect("analyze");
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    let (_, plan) = qed_core::read::verifications::plan_project_runs(&mut conn, pid)
+        .await
+        .expect("plan");
+    let scans = index_scans(&plan);
+    assert!(
+        scans
+            .iter()
+            .any(|(i, c)| i == "web_project_runs_recent" && c.contains("finished_at")),
+        "the cursor is not in the index condition: {scans:#?}\n{plan}"
+    );
+    // `environments` holds one row per toolchain and build environment: reading it whole is the
+    // cheapest join.
+    let scanned: Vec<String> = seq_scans(&plan)
+        .into_iter()
+        .filter(|t| t != "environments")
+        .collect();
+    assert!(
+        scanned.is_empty(),
+        "sequential scans of {scanned:?}:\n{plan}"
+    );
+    assert!(
+        !plan.contains("\"Sort\""),
+        "the runs are sorted, not read in order:\n{plan}"
+    );
+
+    // Two pages in a row: newest first, and the second starts after the first.
+    let first = qed_core::read::verifications::of_project(pool, pid, None, 30)
+        .await
+        .expect("first page");
+    assert_eq!(first.len(), 30);
+    let last = first.last().expect("a run");
+    let second =
+        qed_core::read::verifications::of_project(pool, pid, Some((last.finished_at, last.id)), 30)
+            .await
+            .expect("second page");
+    assert_eq!(second.len(), 30);
+    let all: Vec<_> = first.iter().chain(&second).collect();
+    assert!(
+        all.windows(2)
+            .all(|w| (w[0].finished_at, w[0].id) > (w[1].finished_at, w[1].id)),
+        "the runs are not newest first without repeats"
+    );
+    // A candidate's run is listed with the candidate's commit.
+    let older = qed_core::read::verifications::of_project(
+        pool,
+        pid,
+        Some((
+            chrono::Utc::now() - chrono::Duration::hours(72) + chrono::Duration::seconds(600),
+            uuid::Uuid::max(),
+        )),
+        1,
+    )
+    .await
+    .expect("a candidate's run");
+    assert_eq!(older[0].commit.as_deref(), Some("c500"));
 }
 
 /// UX3-3: an axiom is explained as `native_decide`'s only when the compiler made it. A source can

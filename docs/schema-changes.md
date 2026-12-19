@@ -7,7 +7,13 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on
 `repo_key is not null`: a project page finds the other Lake projects of its repository with it.
-No new column, no writer. No verdict or attestation changes.
+
+New table `web_project_runs (verification_id, project_id, finished_at)` with the index
+`web_project_runs_recent (project_id, finished_at desc, verification_id desc)`: each QED run under
+the project of its build, else of its candidate, so that a page of a project's runs reads one page
+of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`.
+The backfill is one insert from `verifications`, `builds` and `candidates`. No verdict or
+attestation changes.
 
 ## 0434_project_addresses.sql (engine, 18 Dec 2026)
 

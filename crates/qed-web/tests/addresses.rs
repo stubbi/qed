@@ -591,6 +591,29 @@ async fn runs_live_at_short_addresses() {
     assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES, "{}", r.body);
     assert!(r.body.contains("href=\"/runs/d88c56c22\""), "{}", r.body);
     assert!(r.body.contains("href=\"/runs/d88c56c20\""), "{}", r.body);
+    // The list is a page of its own, never indexed: the head passes as on any page, with
+    // `noindex` in the markup and the header, and the heading names the choice.
+    check_head(
+        "/runs/d88c56c2",
+        &Resp {
+            status: StatusCode::OK,
+            headers: r.headers.clone(),
+            body: r.body.clone(),
+            bytes: r.bytes,
+            millis: r.millis,
+        },
+        false,
+    );
+    assert!(
+        r.body
+            .contains("2 runs have an id that starts with d88c56c2"),
+        "{}",
+        r.body
+    );
+    // An old address moves to the shortest address that is still its own.
+    let r = a.get(&format!("/v/{full}")).await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(location(&r), "/runs/d88c56c22");
     let r = a.get("/runs/d88c56c2/steps/1/log.txt").await;
     assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
     assert!(r.body.contains("href=\"/runs/d88c56c22/steps/1/log.txt\""));
@@ -695,5 +718,123 @@ async fn projects_have_pages() {
     check_head("/stubbi/empty", &r, false);
     let r = a.get("/stubbi/empty/-/runs").await;
     check_head("/stubbi/empty/-/runs", &r, false);
+    db.drop().await;
+}
+
+/// A project's page searches inside the project with the one search field: the search runs on
+/// explore with the project as a filter, and the suggestions come from the project alone.
+#[tokio::test]
+async fn a_project_has_its_own_search() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    seed_addresses(&db.pool).await;
+    let mathlib = "leanprover-community/mathlib4";
+    let (own, own_word): (String, String) = sqlx::query_as(
+        "select t.name, split_part(t.name, '.', -1) from theorems t
+         join projects p on p.id = t.project_id
+         where p.slug = 'mathlib' and t.status = 'verified' and t.visibility = 'public'
+         order by t.first_verified_at desc, t.id desc limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a Mathlib theorem");
+    let (other, other_address): (String, String) = sqlx::query_as(
+        "select t.name, p.address from theorems t join projects p on p.id = t.project_id
+         where p.slug <> 'mathlib' and p.visibility = 'public' and t.status = 'verified'
+           and t.visibility = 'public'
+         order by t.first_verified_at desc, t.id desc limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a theorem of another project");
+    let other_href = format!("href=\"/{other_address}/{other}\"");
+
+    // The field on the project's page.
+    let r = a.get(&format!("/{mathlib}")).await;
+    assert!(
+        r.body.contains(">Search this project</label>"),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains(&format!(
+            "<input type=\"hidden\" name=\"project\" value=\"{mathlib}\">"
+        )),
+        "{}",
+        r.body
+    );
+
+    // Explore keeps to the project, says so, and lets the filter go.
+    let q = |name: &str| name.replace('.', "%2E");
+    let everywhere = a.get(&format!("/explore?q={}", q(&other))).await;
+    assert!(everywhere.body.contains(&other_href), "{}", everywhere.body);
+    let within = format!("/explore?q={}&project={mathlib}", q(&other));
+    let r = a.get(&within).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.body.contains(&other_href), "{within} lists {other}");
+    assert!(r.body.contains(&format!("In {mathlib}")), "{}", r.body);
+    assert!(
+        r.body.contains(&format!(
+            "<input type=\"hidden\" name=\"project\" value=\"{mathlib}\">"
+        )),
+        "the next search stays in the project"
+    );
+    let r = a
+        .get(&format!("/explore?q={}&project={mathlib}", q(&own)))
+        .await;
+    assert!(
+        r.body.contains(&format!("href=\"/{mathlib}/{own}\"")),
+        "{}",
+        r.body
+    );
+    // Without words, the project's results are its page. An unknown project is no filter.
+    let r = a.get(&format!("/explore?project={mathlib}")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&r), format!("/{mathlib}"));
+    let r = a
+        .get(&format!("/explore?q={}&project=nobody/nothing", q(&other)))
+        .await;
+    assert!(
+        r.body.contains(&other_href),
+        "an unknown project filters nothing"
+    );
+
+    // Suggestions from the project only, and searches that stay in it.
+    let r = a
+        .get(&format!(
+            "/api/v1/suggest?q={}&project={mathlib}",
+            q(&other)
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+    let names: Vec<&str> = v["theorems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!names.contains(&other.as_str()), "{names:?}");
+    let r = a
+        .get(&format!("/api/v1/suggest?q={own_word}&project={mathlib}"))
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+    for t in v["theorems"].as_array().into_iter().flatten() {
+        assert_eq!(t["project"], "mathlib", "{t}");
+    }
+    for c in v["completions"].as_array().into_iter().flatten() {
+        let url = c["url"].as_str().unwrap_or("");
+        assert!(
+            url.ends_with(&format!("&project={}", mathlib.replace('/', "%2F"))),
+            "{url}"
+        );
+    }
+    let r = a
+        .get("/api/v1/suggest?q=prime&project=nobody/nothing")
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     db.drop().await;
 }

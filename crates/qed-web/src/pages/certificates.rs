@@ -971,6 +971,44 @@ mod tests {
         );
     }
 
+    /// A traced entry keeps its name on the certificate. It links only while QED lists it.
+    #[test]
+    fn a_traced_entry_links_only_while_it_is_listed() {
+        let c = crate::course::Course::builtin();
+        let task = c
+            .episodes
+            .iter()
+            .find_map(|e| {
+                e.tasks
+                    .iter()
+                    .position(|t| t.kind == TaskKind::Registry)
+                    .map(|i| format!("{}.{}", e.code, i + 1))
+            })
+            .expect("the course has a registry task");
+        let solved = learn::Solved {
+            task,
+            solved_at: chrono::Utc::now(),
+            log_seq: Some(7),
+            subject: Some("mathlib/Nat.Prime.two_le".into()),
+        };
+        let listed: HashMap<String, String> = [(
+            "mathlib/Nat.Prime.two_le".to_string(),
+            "/leanprover-community/mathlib4/Nat.Prime.two_le".to_string(),
+        )]
+        .into();
+        assert_eq!(
+            task_line(&c, &solved, &listed).subject,
+            Some((
+                "Nat.Prime.two_le".into(),
+                Some("/leanprover-community/mathlib4/Nat.Prime.two_le".into())
+            ))
+        );
+        assert_eq!(
+            task_line(&c, &solved, &HashMap::new()).subject,
+            Some(("Nat.Prime.two_le".into(), None))
+        );
+    }
+
     #[test]
     fn a_path_without_lean_tasks_has_no_first_check_line() {
         assert_eq!(record_view(&record(0, 0)).first_check, None);

@@ -96,6 +96,14 @@ pub async fn project(pool: &PgPool, id: Uuid) -> Result<Option<Project>, sqlx::E
         .await
 }
 
+/// The id of the public project at `address`, read through `projects_address`.
+pub async fn project_at(pool: &PgPool, address: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("select id from projects where address = $1 and visibility = 'public'")
+        .bind(address)
+        .fetch_optional(pool)
+        .await
+}
+
 /// The addresses of the public Lake projects in the repository of project `id`, itself
 /// included, in order: the repository's own project, then its directories (`repo_key`
 /// `{repository}//{dir}`). Empty for a project without a repository key. Reads

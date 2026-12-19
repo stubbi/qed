@@ -70,6 +70,9 @@ pub struct ProjectPage {
     pub facts: Facts,
     /// The other Lake projects of the repository: address and page.
     pub others: Vec<(String, String)>,
+    /// What the search field sends besides the words: the project's address, which keeps the
+    /// search on explore inside the project.
+    pub within: Vec<(String, String)>,
 }
 
 /// The sidebar of a project's pages.
@@ -151,8 +154,13 @@ async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .map(String::from);
-    let summary = match &description {
-        Some(d) => format!("{label}, a Lean project: {}. {d}", facts.results),
+    // Facts first, as on a theorem's page. The authors' description fills what is left, under
+    // their name: it is their claim, not QED's.
+    const WORDS: &str = " In the authors' words: ";
+    let facts_only = format!("{label}, a Lean project on QED: {}.", facts.results);
+    let room = super::DESCRIPTION_MAX.saturating_sub(facts_only.chars().count() + WORDS.len() + 1);
+    let summary = match description.as_deref().filter(|_| room >= 30) {
+        Some(d) => format!("{facts_only}{WORDS}{}", util::clip(d, room)),
         None => format!(
             "{label}, a Lean project on QED: {}, with the runs that checked them.",
             facts.results
@@ -197,6 +205,7 @@ async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult
         cards: rows.iter().map(Card::plain).collect(),
         next,
         runs_href: project_runs_path(address),
+        within: vec![("project".into(), address.to_string())],
         facts,
         others: repository
             .iter()

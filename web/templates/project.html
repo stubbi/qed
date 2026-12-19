@@ -2,10 +2,11 @@
 {% block root %}qed-project{% endblock %}
 {% block main %}
     <article class="rc" aria-labelledby="h-name">
-{% include "parts/project_head.html" %}
+    <header class="rc-head qa-gutter">
+{% include "parts/project_where.html" %}
       <h1 id="h-name" class="rc-name">{{ place.name }}</h1>
       {%- if let Some(d) = description %}
-      <p class="rc-title">{{ d }}</p>
+      <p class="rc-title" title="From the project's authors"><span class="sr-only">The authors' description: </span>{{ d }}</p>
       {%- endif %}
       <p class="rc-ev">{% if let Some(r) = latest %}{{ r.strip|safe }}{% if let Some(h) = r.href %}<a class="rc-result {{ r.class }}" href="{{ h }}">{{ r.result }}</a>{% else %}<span class="rc-result {{ r.class }}">{{ r.result }}</span>{% endif %}<span class="rc-muted">Latest run, <time datetime="{{ r.date_iso }}">{{ r.date }}</time></span>{% else %}<span class="rc-muted">No run yet.</span>{% endif %}<a href="{{ runs_href }}">All runs</a></p>
     </header>
@@ -14,6 +15,14 @@
     <div class="rc-main">
       <section class="rc-sec" aria-labelledby="h-results">
         <h2 id="h-results">Verified results <span class="rc-count">{{ count }}</span></h2>
+        {%- if !cards.is_empty() %}
+        {%- let search_id = "pj-q" %}
+        {%- let search_label = "Search this project" %}
+        {%- let search_size = "main" %}
+        {%- let search_value = "" %}
+        {%- let search_keep = within.as_slice() %}
+        {%- include "parts/search.html" %}
+        {%- endif %}
         {%- if cards.is_empty() %}
         <p class="rc-muted">None yet. Results appear here once QED verifies a theorem of this project.</p>
         {%- else %}

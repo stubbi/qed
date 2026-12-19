@@ -288,8 +288,11 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/suggest": {"get": {
             "tags": ["theorems"], "operationId": "suggest", "summary": "Suggestions while someone types a search",
             "description": "Searches that complete q, theorems whose Lean name matches it, fields whose names match it, and statement search when q reads as a Lean statement. Each part reads a bounded number of rows, so it is fast enough for every key press.",
-            "parameters": [query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120}))],
-            "responses": with(json!({"200": ok("Suggestions", suggestions)}))
+            "parameters": [
+                query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120})),
+                query("project", "A project's address, such as leanprover-community/mathlib4: suggest only from its results", json!({"type": "string"}))
+            ],
+            "responses": with(json!({"200": ok("Suggestions", suggestions), "404": err("No public project has that address")}))
         }},
         "/api/v1/accounts/{handle}": {"get": {
             "tags": ["accounts"], "operationId": "getAccount", "summary": "A profile: a QED account or a GitHub owner with verified results",

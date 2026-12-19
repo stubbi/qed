@@ -146,7 +146,7 @@ async fn named(st: &AppState, prefix: &str, rest: &str) -> Result<Named, PageErr
         }),
         many => Err(PageError::Ambiguous {
             what: format!("{} runs have an id that starts with {hex}", many.len()),
-            hint: "Each address below names one of them.".into(),
+            hint: "Each address below names one of them, with its result, its project and when it started.".into(),
             links: many
                 .iter()
                 .map(|m| {
@@ -173,12 +173,26 @@ fn to_sealed(verification: Uuid, rest: &str) -> Response {
 }
 
 /// `/v/{id}` and what follows it: the old address of a run moves to `/runs/{id}` and the same.
-pub async fn moved(uri: axum::http::Uri) -> Response {
+/// The move is permanent and clients keep it, so it goes to the shortest address no other run
+/// shares, and to every digit when the runs cannot be read.
+pub async fn moved(State(st): State<Shared>, uri: axum::http::Uri) -> Response {
     let mut parts = uri.path().splitn(4, '/').skip(2);
     let id = parts.next().unwrap_or("");
     let rest = parts.next().map(|r| format!("/{r}")).unwrap_or_default();
     let to = match Uuid::parse_str(id) {
-        Ok(id) => run_path(id),
+        Ok(id) => {
+            let hex = id.simple().to_string();
+            match verifications::with_prefix(&st.db, &hex[..RUN_DIGITS]).await {
+                Ok(alike) => {
+                    let ids: Vec<Uuid> = alike.iter().map(|m| m.id).collect();
+                    run_path_among(id, &ids)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "reading the runs that share an address");
+                    format!("/runs/{hex}")
+                }
+            }
+        }
         Err(_) => format!("/runs/{id}"),
     };
     crate::moved(&format!("{to}{rest}"))

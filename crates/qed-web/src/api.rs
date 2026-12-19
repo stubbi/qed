@@ -202,7 +202,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/feed", &["tab", "after"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
-    ("/suggest", &["q"]),
+    ("/suggest", &["q", "project"]),
     (
         "/packages/resolve",
         &[
@@ -729,6 +729,8 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SuggestRequest {
     pub q: Option<String>,
+    /// A project's address: suggest only from its results.
+    pub project: Option<String>,
 }
 
 /// `GET /api/v1/suggest`: what to offer while someone types `q`. The site's search fields read it.
@@ -736,7 +738,21 @@ pub async fn suggest(
     State(st): State<Shared>,
     ApiQuery(req): ApiQuery<SuggestRequest>,
 ) -> ApiResult {
-    ok(suggest_json(&st, req.q.as_deref().unwrap_or("")).await?)
+    let project = match some(&req.project) {
+        Some(a) => Some(
+            registry::project_at(&st.db, a)
+                .await?
+                .map(|id| (id, a.to_string()))
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        format!("No public project has the address {a}."),
+                        "Give the address from the project's page, such as leanprover-community/mathlib4, or leave project out.",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    ok(suggest_json(&st, req.q.as_deref().unwrap_or(""), project).await?)
 }
 
 /// Fields and areas whose names contain every word of `q` at the start of a word, most specific
@@ -766,12 +782,25 @@ pub fn fields_for(q: &str) -> Vec<&'static fields::Field> {
 }
 
 /// The suggestions for `q` as the API returns them.
-pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiError> {
+/// With `project` (its id and address), every suggestion is from that project and each search
+/// stays in it.
+pub async fn suggest_json(
+    st: &AppState,
+    q: &str,
+    project: Option<(uuid::Uuid, String)>,
+) -> Result<r::Suggestions, ApiError> {
     let q: String = q.chars().take(120).collect();
     let popular = st.popular_searches().await;
-    let found = suggest::suggest(&st.db, &q, &popular).await?;
+    let found = suggest::suggest(&st.db, &q, &popular, project.as_ref().map(|p| p.0)).await?;
     let trimmed = q.trim();
-    let explore = |query: &str| st.cfg.url(&format!("/explore?q={}", util::q(query)));
+    let within = project
+        .as_ref()
+        .map(|p| format!("&project={}", util::q(&p.1)))
+        .unwrap_or_default();
+    let explore = |query: &str| {
+        st.cfg
+            .url(&format!("/explore?q={}{within}", util::q(query)))
+    };
     Ok(r::Suggestions {
         q: trimmed.to_string(),
         completions: found

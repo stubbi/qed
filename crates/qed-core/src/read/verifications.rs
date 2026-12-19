@@ -261,43 +261,31 @@ pub struct ProjectRun {
     pub commit: Option<String>,
 }
 
-/// The sealed public QED runs of project `$1`, finished before `($2, $3)`, at most `$4`. Each
-/// build and candidate of the project reads at most `$4` of its runs, newest first, from its
-/// index, and only those are sorted.
+/// The sealed public QED runs of project `$1`, finished before `($2, $3)`, at most `$4`. Reads
+/// one page of `web_project_runs_recent`, newest first by finish time and then id, with the
+/// cursor in the index condition: the cost of a page does not grow with the project's history.
+/// Each run is read by its id, one at a time, so the page never reads `verifications` whole. A
+/// run is listed when it is public and the build or candidate it checked is public.
 const OF_PROJECT_SQL: &str = "
-    with built as (
-        select v.*, b.commit, b.toolchain as build_toolchain, b.environment_id as build_environment
-        from builds b
-        cross join lateral (
-            select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels, v.environment_id
-            from verifications v
-            where v.build_id = b.id and v.visibility = 'public' and v.runner = 'qed'
-              and ($2::timestamptz is null or (v.finished_at, v.id) < ($2, $3::uuid))
-            order by v.finished_at desc limit $4) v
-        where b.project_id = $1 and b.visibility = 'public'),
-    by_candidate as (
-        select v.*, c.payload->>'commit' as commit, null::text as build_toolchain,
-               null::text as build_environment
-        from candidates c
-        cross join lateral (
-            select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels, v.environment_id
-            from verifications v
-            where v.candidate_id = c.id and v.build_id is null and v.visibility = 'public'
-              and v.runner = 'qed'
-              and ($2::timestamptz is null or (v.finished_at, v.id) < ($2, $3::uuid))
-            order by v.finished_at desc limit $4) v
-        where c.project_id = $1 and c.visibility = 'public'),
-    every as (select * from built union all select * from by_candidate)
-    select x.id, x.result, x.reason, x.started_at, x.finished_at, x.kernels,
-           coalesce(e.toolchain, x.build_toolchain) as toolchain, x.commit
-    from every x
-    left join environments e on e.id = coalesce(x.environment_id, x.build_environment)
-    order by x.finished_at desc, x.id desc limit $4";
+    select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels,
+           coalesce(e.toolchain, b.toolchain) as toolchain,
+           coalesce(b.commit, c.payload->>'commit') as commit
+    from web_project_runs r
+    cross join lateral (
+        select * from verifications v where v.id = r.verification_id
+          and v.visibility = 'public' and v.runner = 'qed' limit 1) v
+    left join builds b on b.id = v.build_id
+    left join candidates c on c.id = v.candidate_id and v.build_id is null
+    left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
+    where r.project_id = $1
+      and (r.finished_at, r.verification_id)
+          < (coalesce($2::timestamptz, 'infinity'),
+             coalesce($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'))
+      and (b.visibility = 'public' or (b.id is null and c.visibility = 'public'))
+    order by r.finished_at desc, r.verification_id desc limit $4";
 
 /// The sealed public QED runs of the project `project`, newest first, after the run that
-/// finished at `after` (time and id), at most `limit`. Reads the project's builds and candidates
-/// (`web_builds_project_recent`, `web_candidates_project_recent`) and the runs of each
-/// (`web_verifications_build_recent`, `verifications_candidate`).
+/// finished at `after` (time and id), at most `limit`. Reads `web_project_runs_recent`.
 pub async fn of_project(
     pool: &PgPool,
     project: Uuid,
