@@ -321,6 +321,14 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::FieldList>())
         .with_annotations(read_only("List fields")),
         Tool::new(
+            "list_toolchains",
+            "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted (state onboarding) when 3 accounts at least 7 days old ask for it within 180 days.",
+            input::<NoArgs>(),
+        )
+        .with_title("List Lean versions")
+        .with_raw_output_schema(output::<r::ToolchainList>())
+        .with_annotations(read_only("List Lean versions")),
+        Tool::new(
             "get_verification",
             "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file. A run under way answers with result running, sealed false and its steps so far.",
             input::<IdArgs>(),
@@ -624,6 +632,10 @@ impl QedMcp {
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::fields_json(st).await?)
+            }
+            "list_toolchains" => {
+                let _: NoArgs = read_args(name, args)?;
+                done(api::toolchains_json(st).await?)
             }
             "get_profile" => {
                 let a: ProfileArgs = read_args(name, args)?;

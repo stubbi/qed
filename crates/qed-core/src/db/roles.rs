@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
 /// row of these.
-const EVIDENCE: [&str; 12] = [
+const EVIDENCE: [&str; 22] = [
     "verifications",
     "declarations",
     "statements",
@@ -26,10 +26,20 @@ const EVIDENCE: [&str; 12] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
 ];
 /// What the worker appends when it records a run or a publication, and the sets of a library's
 /// replay.
-const WORKER_APPENDS: [&str; 9] = [
+const WORKER_APPENDS: [&str; 19] = [
     "verifications",
     "declarations",
     "statements",
@@ -39,6 +49,16 @@ const WORKER_APPENDS: [&str; 9] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
 ];
 /// The rows of a library's replay: the worker writes and updates them, and never removes one
 /// (`migrations/0415_library_replays.sql`).
@@ -98,6 +118,7 @@ const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("sign_in_pending", &["insert", "delete"]),
     ("sources", &["insert"]),
     ("statement_shapes", &["update"]),
+    ("toolchain_demand", &["insert", "update"]),
     ("verification_batches", &["insert"]),
     ("verification_batch_items", &["insert"]),
     ("witness_runs", &["insert"]),

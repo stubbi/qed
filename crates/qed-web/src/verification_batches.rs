@@ -16,6 +16,12 @@ use crate::{
 };
 
 fn api_error(error: db::Error) -> ApiError {
+    api_error_at("", error)
+}
+
+/// [`api_error`] where the site's origin is known, so an unserved toolchain links to the absolute
+/// `/toolchains` page.
+fn api_error_at(origin: &str, error: db::Error) -> ApiError {
     use db::Error::*;
     match error {
         Unauthorized => {
@@ -69,6 +75,11 @@ fn api_error(error: db::Error) -> ApiError {
             error.to_string(),
             "Withdraw only items requested for publication; the batch status shows each item's publication.",
         ),
+        // The same words as a native push of a release QED does not check.
+        UnservedToolchain(toolchain) => {
+            let (message, next) = crate::native::unsupported_toolchain_copy(&toolchain, origin);
+            ApiError::bad_request(message, next)
+        }
         UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
@@ -144,20 +155,29 @@ impl FromRequestParts<Shared> for Admission {
 pub(crate) async fn post(
     State(state): State<Shared>,
     admission: Admission,
-    body: Result<Json<Batch>, JsonRejection>,
+    body: crate::native::JsonWithBytes<Batch>,
 ) -> Result<Response, ApiError> {
     let token = &admission.token;
-    let Json(batch) = body.map_err(body_error)?;
-    let checks = batch.items.iter().any(|i| i.input.is_export());
-    if checks {
-        crate::checks::admissible_batch(&state, admission.owner, &batch).await?;
-    }
+    let batch = match body.json {
+        Ok(Json(batch)) => batch,
+        Err(rejection) => {
+            let pointer = "/input/revision/source/toolchain";
+            let owner = admission.owner;
+            crate::native::record_refused_toolchains(
+                &state,
+                &body.bytes,
+                true,
+                pointer,
+                owner,
+                "batch",
+            )
+            .await;
+            return Err(body_error(rejection));
+        }
+    };
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
-        .map_err(api_error)?;
-    if checks && created {
-        state.checks.wake.notify_one();
-    }
+        .map_err(|e| api_error_at(&state.cfg.origin, e))?;
     let status = db::status(&state.db, token, id).await.map_err(api_error)?;
     Ok(no_store(
         if created {

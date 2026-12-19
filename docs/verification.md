@@ -1277,6 +1277,56 @@ different import orders. QED's hashes therefore leave binder info out. The sha25
 is in the attestation, and exports are stored (content-addressed) up to `QED_KEEP_EXPORTS_UP_TO`
 bytes.
 
+## Registry entries
+
+ADR 0056, decision 6 (`qed_core::registry_entries`, `qed_core::db::registry_entries`,
+`migrations/0450_registry_entries.sql`). Off by default: the worker records nothing unless
+`QED_EXPORT_CHECKS` names the environment (a comma-separated list of environment ids), and every
+lookup finds nothing while the tables are empty.
+
+**Formats.** An entry (`qed.entry/v1`) is one Lean declaration that every counted kernel of its run
+accepted: a definition, theorem or opaque, or an inductive block with its constructors and
+recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of the schema, environment,
+kind, universe levels, constant names and kinds, canonical form, the SHA-256 of its canonical
+lines, the library constants it names (module, name, `closure_sha256`, sorted by name), and the
+keys of the entries it refers to (a sorted set). The constants' type and value hashes, the axioms
+and the statement flag are stored beside the key. An entry rests only on `propext`,
+`Classical.choice` and `Quot.sound`; a statement entry (a challenge's statement, value `sorry`)
+also on `sorryAx`, and is a target, never a dependency. A registry module
+(`qed.registry-module/v1`) is a run's entries as one module: environment, Lean module name, the
+header's imports in order (`{"library": ...}` or `{"registry": <module_sha256>}`), and each
+entry's key and lines hash in order. Later submissions import it by that hash.
+
+**Scopes.** A public run makes public entries; a private run makes entries private to its
+requester. The scope comes from the sealed verification, never from the caller. A public run
+imports public modules only. A module and an entry are recorded once per scope; another account's
+identical private declaration is its own entry. Every read takes a scope and probes each scope it
+may see on its own index key, so another owner's private module answers as a missing one does:
+same query, same response. A namespace (`<account>/<rest>`) belongs to the account its first part
+names and binds each Lean module name and each declaration name once, for good.
+
+**Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
+registry modules, 256 imports) hold for the export and its whole transitive registry closure
+together. Each module stores its closure as rows and its closure's sums when it is recorded, so
+the limit is read from stored sizes and nothing recurses through imports. When the sum of the
+imports' closure sums is within the limits, so is their union; otherwise one aggregate over at most
+256 x 256 member rows decides. A refusal (`closure_too_large`) names the sizes and the limits.
+
+**Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
+made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it, unless an
+active `may_reject` record excuses that rejection, (3) some acceptance of it in the chain, by every
+counted kernel of that check, rests on no binary, kernel build, verifier, image or environment that
+an active `may_accept` record names, (4) where `L`'s library image differs from the one it was
+checked with and no such acceptance with `L`'s image exists, every library constant its entries
+name has the same `closure_sha256` in `L`'s image and the image declares none of its names, and
+(5) the trusted checks of decisions 2 to 4 under the current verifier passed in `L`, once per
+verifier, from stored data. An entry counts where its module and every module of its closure
+count. Counting is computed when asked, never stored: a `may_accept` record takes back the modules
+it touches and everything whose closure holds one at once, and a withdrawal gives back what no
+other active record holds. A refusal is `entry_not_counted`, naming each module and why. Until
+ADR 0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a
+record's scope predicate is not read, so a record takes back everything its identities touch.
+
 ## Hashes
 
 All hashes are SHA-256 over a tagged binary encoding of the export's expressions.
