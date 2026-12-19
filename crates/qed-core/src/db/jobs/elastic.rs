@@ -106,7 +106,7 @@ const ELASTIC_CLAIM: &str = "
         order by reserved.run_after, reserved.priority, reserved.id
         limit 1
     )
-    returning id, kind, payload, attempts, max_attempts";
+    returning id, kind, payload, attempts, max_attempts, resume_run, locked_at";
 
 /// Running runs per class, of them verify runs, and of those batch work: the members of a pair
 /// group are one run.
@@ -139,6 +139,7 @@ async fn take(
     classes: &[String],
     lease_secs: i64,
     band: Band,
+    asked: std::time::Instant,
 ) -> anyhow::Result<Option<Job>> {
     if kinds.is_empty() || classes.is_empty() {
         return Ok(None);
@@ -153,7 +154,7 @@ async fn take(
         .bind(high)
         .fetch_optional(&mut **tx)
         .await?;
-    super::claimed_job(row)
+    super::claimed_job(row, asked)
 }
 
 /// Claim ready work within its reservation before lending any idle slots to a
@@ -205,6 +206,7 @@ pub async fn claim_elastic_reserving(
     if classes.slots.is_empty() || kinds.is_empty() {
         return Ok(None);
     }
+    let asked = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
     let active: Vec<(String, i64, i64, i64)> =
@@ -232,28 +234,57 @@ pub async fn claim_elastic_reserving(
         })
         .map(|(class, _)| class.clone())
         .collect();
-    let verify = within_room && kinds.iter().any(|k| k == "verify");
-    let borrow = verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
-    let bands = if verify && batch_turn(&mut tx).await? {
-        [Band::Batch, Band::Interactive]
+    // A job that takes up a suspended run goes first, within its class's reservation, whenever
+    // the room budget has room for a run (ADR 0053, decision 1): before interactive work, and on
+    // batch work's turn too. It is a verify job, so it is claimed by `kinds`, not by `eligible`,
+    // which leaves verify out once batch work holds its part. A resumed batch run takes only that
+    // part; the rest is held for checks.
+    let resumed = if reserved.is_empty() || !within_room {
+        None
     } else {
-        [Band::Interactive, Band::Batch]
-    };
-    let only_verify = ["verify".to_string()];
-    let mut claim = None;
-    for band in bands {
-        // Only verify jobs are interactive.
-        let wanted: &[String] = match band {
-            Band::Interactive if verify => &only_verify,
-            Band::Interactive => &[],
-            Band::Batch => &eligible,
+        let resume = if batch_within {
+            super::CLAIM_RESUME
+        } else {
+            super::CLAIM_RESUME_CHECK
         };
-        // A borrowed slot takes batch work only within batch work's part of the room.
-        let borrow = borrow && (band == Band::Interactive || batch_within);
-        claim =
-            take_or_borrow(&mut tx, worker, wanted, &reserved, borrow, lease_secs, band).await?;
-        if claim.is_some() {
-            break;
+        sqlx::query(resume)
+            .bind(worker)
+            .bind(kinds)
+            .bind(lease_secs as f64)
+            .bind(&reserved)
+            .fetch_optional(&mut *tx)
+            .await?
+    };
+    let mut claim = super::claimed_job(resumed, asked)?.map(|job| ElasticClaim {
+        job,
+        borrowed: false,
+    });
+    if claim.is_none() {
+        let verify = within_room && kinds.iter().any(|k| k == "verify");
+        let borrow =
+            verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
+        let bands = if verify && batch_turn(&mut tx).await? {
+            [Band::Batch, Band::Interactive]
+        } else {
+            [Band::Interactive, Band::Batch]
+        };
+        let only_verify = ["verify".to_string()];
+        for band in bands {
+            // Only verify jobs are interactive.
+            let wanted: &[String] = match band {
+                Band::Interactive if verify => &only_verify,
+                Band::Interactive => &[],
+                Band::Batch => &eligible,
+            };
+            // A borrowed slot takes batch work only within batch work's part of the room.
+            let borrow = borrow && (band == Band::Interactive || batch_within);
+            claim = take_or_borrow(
+                &mut tx, worker, wanted, &reserved, borrow, lease_secs, band, asked,
+            )
+            .await?;
+            if claim.is_some() {
+                break;
+            }
         }
     }
     tx.commit().await?;
@@ -261,7 +292,8 @@ pub async fn claim_elastic_reserving(
 }
 
 /// A job of `kinds` in `band` within the `reserved` classes, else, when `borrow`, a small
-/// verification in an idle slot.
+/// verification in an idle slot; asked for at `asked` ([`super::Job::claimed`]).
+#[allow(clippy::too_many_arguments)]
 async fn take_or_borrow(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     worker: &str,
@@ -270,8 +302,9 @@ async fn take_or_borrow(
     borrow: bool,
     lease_secs: i64,
     band: Band,
+    asked: std::time::Instant,
 ) -> anyhow::Result<Option<ElasticClaim>> {
-    if let Some(job) = take(tx, worker, kinds, reserved, lease_secs, band).await? {
+    if let Some(job) = take(tx, worker, kinds, reserved, lease_secs, band, asked).await? {
         return Ok(Some(ElasticClaim {
             job,
             borrowed: false,
@@ -287,6 +320,7 @@ async fn take_or_borrow(
         &["S".into()],
         lease_secs,
         band,
+        asked,
     )
     .await?;
     Ok(job.map(|job| ElasticClaim {

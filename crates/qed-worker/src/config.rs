@@ -83,6 +83,10 @@ pub struct Config {
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
     pub shutdown_grace_secs: u64,
+    /// How long after its worker stopped a run may be taken up by the next worker, which adopts the
+    /// step Jobs it left in the cluster (`QED_ADOPT_SECS`, 1,800 by default; ADR 0053). 0 abandons
+    /// the runs of a stopped worker, as before. Only the Kubernetes executor adopts.
+    pub adopt_secs: i64,
     /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
     /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
@@ -1039,6 +1043,16 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            adopt_secs: match var("QED_ADOPT_SECS")
+                .map(|s| s.parse::<i64>())
+                .transpose()?
+            {
+                Some(secs) if !(0..=24 * 3600).contains(&secs) => {
+                    anyhow::bail!("QED_ADOPT_SECS is {secs}; use 0 to 86400 seconds")
+                }
+                Some(secs) => secs,
+                None => 1800,
+            },
             room_wait_secs: var("QED_ROOM_WAIT_SECS")
                 .map(|s| s.parse())
                 .transpose()?
