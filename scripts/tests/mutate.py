@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 IMAGES = ".github/workflows/images.yaml"
 CI = ".github/workflows/ci.yaml"
 TRAIN = ".github/workflows/merge-train.yaml"
+SHIP = ".github/workflows/ship-label.yaml"
 GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
@@ -112,11 +113,25 @@ MUTATIONS = [
      "    - cron: '41 */6 * * *'\n", "    - cron: '*/10 * * * *'\n", "test_actions_budget"),
     ("the production check runs twice an hour again", ".github/workflows/production-check.yaml",
      "    - cron: '7 */2 * * *'\n", "    - cron: '7,37 * * * *'\n", "test_actions_budget"),
-    ("the train no longer starts when a draft is marked ready", TRAIN,
-     "types: [labeled, ready_for_review, synchronize]", "types: [labeled, synchronize]", "test_pipeline"),
+    ("the train no longer starts when a draft is marked ready", SHIP,
+     "types: [labeled, ready_for_review]", "types: [labeled]", "test_pipeline"),
     ("the train skips a ship pull request that gets a new head", TRAIN,
-     " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
-     "", "test_pipeline"),
+     "workflows: [CI, CLI archives,", "workflows: [CLI archives,", "test_pipeline"),
+    # The merge train starts from its label
+    ("a ship label no longer wakes the train", TRAIN, "Mirror images, Ship label]", "Mirror images]",
+     "test_pipeline"),
+    ("the train listens to pull_request_target again", TRAIN,
+     "on:\n  workflow_run:", "on:\n  pull_request_target:\n    types: [labeled]\n  workflow_run:", "test_pipeline"),
+    ("the train runs after a Ship label run for another label", TRAIN,
+     "github.event.workflow_run.conclusion == 'success'", "true", "test_pipeline"),
+    ("the relay wakes the train for any label", SHIP,
+     "github.event.label.name == 'ship' ||", "github.event.label.name != '' ||", "test_pipeline"),
+    ("the relay runs with a token that may write", SHIP,
+     "    timeout-minutes: 2\n    permissions: {}\n", "    timeout-minutes: 2\n    permissions:\n      contents: write\n",
+     "test_pipeline"),
+    ("a train run that is skipped cancels a waiting step", TRAIN,
+     "permissions: {}\n\nenv:", "permissions: {}\n\nconcurrency:\n  group: merge-train\n  cancel-in-progress: false\n\nenv:",
+     "test_pipeline"),
     # Images
     ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
      "COPY --from=environments /opt/qed/environments /opt/qed/environments",

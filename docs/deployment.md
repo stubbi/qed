@@ -9,7 +9,10 @@ The deployment repository pins each image by digest.
    and smoke-tests changed images, with proven baseline reuse as described below.
    Drafts already run CI on each new commit.
 2. Once review and checks are complete, mark the pull request ready and add the
-   `ship` label. The merge train reads checks from the current pull request head.
+   `ship` label. The label starts the Ship label workflow, whose end starts the merge
+   train on `main`; so does the end of CI on a new head. The merge train reads checks
+   from the current pull request head. It has no `pull_request_target` trigger: GitHub
+   blocks that event in public repositories unless an Actions event policy allows it.
 3. Images publishes the merge commit once CI has passed on its exact tree. Pull request
    CI tests GitHub's merge of the head onto `main`; its last job, `tested <tree>`, names
    that tree once every other job passed. When `main` did not move between that run and
