@@ -1,8 +1,9 @@
 # 0056: Check submitted declarations against the registry
 
-Status: proposed, 19 Dec 2026, revised the same day after review round 1. Touches verdict soundness
-and the trust boundary (decisions 1 to 8, 12 and 13): the owner (stubbi) reviews it, and so does a
-second reviewer: "A change that touches the boundary gets a second reviewer" (AGENTS.md:110).
+Status: proposed, 19 Dec 2026, revised the same day after review round 1 and for the owner's
+decision on library images (below). Touches verdict soundness and the trust boundary (decisions 1
+to 8, 12 and 13): the owner (stubbi) reviews it, and so does a second reviewer: "A change that
+touches the boundary gets a second reviewer" (AGENTS.md:110).
 
 **Precondition.** AGENTS.md principle 1 makes an entry public only after "a sandboxed build, an
 export of the compiled environment, a replay through every kernel QED runs, and an axiom check". On
@@ -11,14 +12,22 @@ public, and every lookup that finds one, needs principle 1 amended first. The pr
 question 1 of "For the owner". This pull request does not edit AGENTS.md. Work 2 to 10 wait for the
 owner's acceptance of this record and of that amendment.
 
-Builds on ADR 0055 (accepted; decisions 1 to 7 and its Work list), ADR 0048 (a sealed set means
-every module of the library image passed every counted kernel), ADR 0052 (counted kernels per Lean
-version, their gate and re-checks), ADR 0053 (proposed, stubbi/qed#320: adoption of a stopped
-worker's steps, and the journal of an ended attempt), ADR 0025 (decision 3, reuse and privacy;
-decision 4, what a warm path keeps), ADR 0026 (an environment per module's own closure), ADR 0023
-(module records), ADR 0046 (pair groups), stubbi/qed#314 (a name a module shares with its imports),
-stubbi/qed#318 (the analysis child, merged as e2d655c9) and stubbi/qed#325 (identical inputs, open).
-ADR 0057 (proposed, stubbi/qed#329) builds on this record.
+**The library is taken as given.** The owner decided on 19 Dec 2026 that Formal Conjectures and
+Mathlib can be trusted as given ("we can trust them. no need to re verify them"). ADR 0058 (pending,
+branch `feat/library-given`) takes a library image built from pinned upstream sources as given, as
+the toolchain's compiled modules already are: runs list without a sealed replay set, and no replay
+holds jobs. In this record the library is therefore the pinned library image, taken as given. Its
+constants rest on upstream's Lean kernel. The submission's declarations and every registry entry
+are checked by QED's counted kernels (decision 5).
+
+Builds on ADR 0055 (accepted; decisions 1 to 7 and its Work list), ADR 0058 (pending: the pinned
+library image, taken as given), ADR 0052 (counted kernels per Lean version, their gate and
+re-checks), ADR 0053 (proposed, stubbi/qed#320: adoption of a stopped worker's steps, and the
+journal of an ended attempt), ADR 0025 (decision 3, reuse and privacy; decision 4, what a warm path
+keeps), ADR 0026 (an environment per module's own closure), ADR 0023 (module records), ADR 0046
+(pair groups), stubbi/qed#314 (a name a module shares with its imports), stubbi/qed#318 (the
+analysis child, merged as e2d655c9) and stubbi/qed#325 (identical inputs, open). ADR 0057 (proposed,
+stubbi/qed#329) builds on this record.
 
 Amends, for runs of the kind added here only:
 
@@ -29,8 +38,8 @@ Amends, for runs of the kind added here only:
   at every release, for the kernel results of entries (decision 6).
 - ADR 0025 decision 3, which reuses whole results under the resolved key. Decision 6 adds reuse of
   kernel results per declaration across verifier releases, in a sealed run of its own.
-- ADR 0052 decision 8 ("New runs use it") and ADR 0048 decision 7 (the queue waits for the replay).
-  A submission is checked in the old environment until the successor is ready for it (decision 13).
+- ADR 0052 decision 8 ("New runs use it"). A submission is checked in the old environment until
+  the successor's re-checks of the entries it imports are done (decision 13).
 
 ## Context
 
@@ -97,7 +106,7 @@ A new submission kind, `export`, carries:
 - `imports`: for each import that is no module of the library image, the registry module it means,
   by hash (decision 6);
 - `source`: the Lean source, for display only. No step compiles or reads it;
-- for a pair, `target` (a constant of the sealed library, or a statement entry by hash, decision 3),
+- for a pair, `target` (a constant of the library image, or a statement entry by hash, decision 3),
   the expected names (`OMA.solution`, then `OMA.disproof`) and `style`, as a pair spec has them
   today;
 - for a challenge, `statements`: the theorems whose value is `sorry` that become statement entries
@@ -162,11 +171,11 @@ readers never read one file two ways. The attestation names both SHA-256s.
 
 Every constant the new declarations refer to resolves to exactly one of:
 
-1. a declaration of the environment's sealed library (ADR 0048), through ADR 0055's library name
-   table, within the import closure of the library modules the submission reaches. ADR 0055's rule
-   applies as written: a name that several modules of that closure declare resolves only when their
-   `closure_sha256` values are identical, and a name the image has only outside the closure does not
-   resolve;
+1. a declaration of the environment's pinned library image, taken as given (ADR 0058, pending),
+   through ADR 0055's library name table, within the import closure of the library modules the
+   submission reaches. ADR 0055's rule applies as written: a name that several modules of that
+   closure declare resolves only when their `closure_sha256` values are identical, and a name the
+   image has only outside the closure does not resolve;
 2. a declaration of the same submission;
 3. an entry of a registry module the submission imports, which the submitter may see and which is of
    the submission's environment (decision 6).
@@ -175,13 +184,13 @@ A name that resolves to none of these, or to two different declarations, refuses
 names the constant. The reader also compares the type the client's export gives each external
 constant with what QED holds: a library constant's with the table's type hash, an entry's with the
 entry's. A difference refuses the submission as an environment mismatch and names the constant. The
-kernels never read those types: they use the sealed library's and the entries' own. A refusal at
+kernels never read those types: they use the library image's and the entries' own. A refusal at
 intake is no verdict. The request ends with a reason and a next step, and no run is recorded. The
 refusals of `docs/verification.md`, "Refusals", are another thing: they end a run as a fault.
 
 A submission may only add names. A new name is refused when:
 
-- any module of the sealed library declares it, inside the submission's closure or outside it (ADR
+- any module of the library image declares it, inside the submission's closure or outside it (ADR
   0055's shadowing case, as in `QedU2 QedL1`);
 - an entry of the submission's closure has it;
 - the submission's namespace already binds it to another entry.
@@ -231,7 +240,7 @@ declaration that the submission's header does not reach, and no name in it binds
 
 A pair names its target. The target is one of:
 
-- a constant of the sealed library, such as a Formal Conjectures statement;
+- a constant of the pinned library image, such as a Formal Conjectures statement;
 - a statement entry the submitter may see. A statement entry is a theorem from a challenge's export
   whose value is `sorry`, such as Left to Solve's `theorem main : … := sorry`, which the challenge
   submission names in `statements`. The kernels check it like any theorem, so its type is a
@@ -242,7 +251,7 @@ A library constant that rests on `sorryAx` is likewise a target only. Formal Con
 problems as theorems proved by `sorry`.
 
 The pair check of `docs/verification.md` applies, with one change: the target's type comes from the
-sealed library or from the entry, never from the submission. The solution's first expected name that
+library image or from the entry, never from the submission. The solution's first expected name that
 the submission declares must be a theorem. Its type must equal the target's type term for term once
 every constant in both is resolved (decision 2): the same expression, each constant the same
 declaration (the same library declaration with the same `closure_sha256`, or the same entry),
@@ -260,14 +269,15 @@ shows:
 
 - the statement as QED prints it from the export (`crates/qed-verify/src/pretty.rs`), with its
   `statement_sha256`. The printer shows a hidden instance argument with `@` and every argument when
-  it mentions a constant the run declared. Here every constant outside the sealed library counts as
+  it mentions a constant the run declared. Here every constant outside the library image counts as
   the run's: the submission's own and every imported entry's. Otherwise an entry's
   `instance : OfNat Nat 2 := ⟨1⟩` would print a statement as `1 = 2`. Each library constant's binder
   kinds, which decide which arguments are hidden, come from the name table, never from the client's
   export: `type_sha256` leaves binder kinds out, so the type check of decision 2 would not catch a
   client that marks an explicit argument implicit;
-- every constant the statement uses, with where it resolved: a library module, or an entry and its
-  namespace, each linked. A definition of the same submission or of an entry is marked as such and
+- every constant the statement uses, with where it resolved, each linked: a module of the library
+  image, marked as taken as given, or an entry and its namespace, marked as checked by QED's
+  counted kernels. A definition of the same submission or of an entry is marked as such and
   shown with its value, since a statement about it says something about that definition only;
 - its axioms, the counted kernels that accepted it, the environment, the date of the run;
 - the source as decision 7 decides.
@@ -323,11 +333,11 @@ gate.
 **Prestarted processes, each used once.** This decision takes ADR 0055's slot kernels (decision 2)
 and rejects a process that loads entries or library declarations lazily from a store:
 
-- A slot imports the sealed library before its lease, as trusted state (ADR 0055, decision 4). A
-  pool for one import set holds `finalizeImport` of exactly that set's closure, made before the
-  lease, under ADR 0055 decision 2's pool identity. A submission whose library closure equals the
-  set takes a slot from that pool. A generic pool has read every module file of the image
-  (`importModulesCore`, files mapped, nothing finalized) and finalizes the submission's exact
+- A slot imports the pinned library image before its lease, as trusted state (ADR 0055,
+  decision 4). A pool for one import set holds `finalizeImport` of exactly that set's closure, made
+  before the lease, under ADR 0055 decision 2's pool identity. A submission whose library closure
+  equals the set takes a slot from that pool. A generic pool has read every module file of the
+  image (`importModulesCore`, files mapped, nothing finalized) and finalizes the submission's exact
   closure after the lease, as ADR 0026's shared import does for each module. How long that takes is
   not measured (Work 1). A submission no pool serves takes a cold slot that imports after the lease:
   about 2 s under gVisor for the measured pair's seven modules, 8.8 s for all of Mathlib (ADR 0055).
@@ -390,6 +400,12 @@ twice here (decision 2, and rule 4 above), and the image declares no entry's nam
 Adding constants under new names does not change whether a declaration type-checks, so the entry's
 verdict holds here. Its inductive blocks go through the kernel under rule 3.
 
+**What rests on what.** The library part of the environment is the pinned library image, taken as
+given (ADR 0058, pending). Its constants rest on upstream's build and upstream's Lean kernel, as the
+toolchain's compiled modules do, and QED's counted kernels do not check them. The submission's
+declarations and every registry entry are checked by QED's counted kernels, under the rules above.
+A page, the API and the attestation keep the two apart (decision 3).
+
 **Independence** (ADR 0055, decision 6). Every counted kernel runs in a sandbox of its own, never
 shared with another kernel, and reads the canonical form with a parser of its own (rule 2). The
 reader is trusted code outside every sandbox. No step runs submitted code. A run passes when every
@@ -434,9 +450,9 @@ exists once its run is sealed: nothing is reused from an unsealed run (ADR 0055,
   module, name and `closure_sha256`, an entry as its `entry_sha256`, a declaration of the same
   submission as its own key. A mutual block is hashed as one, as `closure_sha256` hashes one.
 - **Record.** The counted kernels that accepted it (name, binary SHA-256, `qed.kernel-build/v1`
-  identity, parser, verdict), the verifier, the sealed replay set and the name table, the run and
-  its attestation, its axioms, `closure_sha256` and `statement_sha256`, its owner, visibility and
-  namespace.
+  identity, parser, verdict), the verifier, the library image's digest and the name table, the run
+  and its attestation, its axioms, `closure_sha256` and `statement_sha256`, its owner, visibility
+  and namespace.
 - **Modules.** A run's entries form a registry module: its environment, its Lean module name (the
   `module` field of decision 1), its imports, its entries in order, and its hash
   (`qed.registry-module/v1`). Later submissions import registry modules by hash, under the name the
@@ -463,10 +479,11 @@ entry. The registry keeps an entry once per scope.
 **Re-checks** follow ADR 0052. An entry counts in an environment while every counted kernel of that
 environment's profile accepted it with the binary the profile names, and no active defect record
 affects that binary or the verifier that judged it. When a successor S of an environment E changes
-a counted kernel, the library is replayed under the new kernels first (ADR 0048). A `recheck` job
-then runs each entry through S's kernels in its own closure in S, in dependency order, from its
-stored lines. That is ADR 0052 decision 7's path 2, kernels only, and here its input is always kept:
-the lines are the entry. The re-check also runs decision 2's rules again against S's image: an entry
+a counted kernel, the new kernel first passes ADR 0052 decision 3's gate and this record's
+Qualification. The library image is not replayed (ADR 0058, pending). A `recheck` job then runs
+each entry through S's kernels in its own closure in S, in dependency order, from its stored lines.
+That is ADR 0052 decision 7's path 2, kernels only, and here its input is always kept: the lines
+are the entry. The re-check also runs decision 2's rules again against S's image: an entry
 whose name S's image declares, or whose references no longer resolve as decision 2 requires, fails
 its re-check and does not count in S. An entry made in E while S exists gets its `recheck` job when
 it is made. Until an entry counts in S, submissions that import it are checked in E (decision 13).
@@ -482,11 +499,11 @@ without a kernel, and are recorded per verifier digest. Only kernel verdicts car
   imported registry modules' hashes, for a pair the target (a library constant with its
   `closure_sha256`, or a statement entry's `entry_sha256`), the expected names and `style`, for a
   challenge `statements`, the namespace and the visibility. #325's prefix adds the verifier, the
-  environment's descriptor, the policies and the sealed replay set, and for this kind it adds the
-  library name table. As in #325, only a private request takes an answer, and a request whose result
-  would be public never does. A hit makes no entry and no binding, and needs none: the key holds the
-  namespace, so the run that answers made them there. The same export sent with other expected
-  names, another target or into another namespace misses.
+  environment's descriptor, the policies and the library image's identity, and for this kind it
+  adds the library name table. As in #325, only a private request takes an answer, and a request
+  whose result would be public never does. A hit makes no entry and no binding, and needs none: the
+  key holds the namespace, so the run that answers made them there. The same export sent with
+  other expected names, another target or into another namespace misses.
 - **Known declarations.** A submission whose new declarations are all entries already, each with the
   same `entry_sha256`, in its scope (its owner's entries and public ones for a private request,
   public ones only for a public request), runs no kernel. Its trusted checks of decisions 2 to 4 run
@@ -657,7 +674,7 @@ options:
   strengthen pass does. Principle 1's "a replay through every kernel QED runs" would then need a
   further amendment to mean the counted kernels;
 - (c) the advisory kernels on a sample;
-- (d) the advisory kernels load the sealed library's closure without checking it, and check only the
+- (d) the advisory kernels load the library image's closure without checking it, and check only the
   imported entries and the submission's declarations, as Left open proposes for counted export
   kernels. Their CPU per check would then be mostly their own load of the closure; how much is not
   measured. It changes each advisory kernel, each under ADR 0052 decision 3's gate.
@@ -730,26 +747,25 @@ the lane's (decision 5, Independence), and Qualification requires the same verdi
 
 ### 13. A kernel change keeps the old environment serving
 
-When a successor S of an environment E changes a counted kernel (ADR 0052, decisions 7 and 8), S
-cannot serve this kind at once. Its library replay takes 16 to 38 hours at one root at a time (ADR
-0048, decision 9), and during it ADR 0048 decision 7 holds every job whose run would take S's
-image. Entries reach S only through `recheck` jobs, which run in spare room within a monthly budget
-and never take a turn from a user's request (ADR 0052, decision 7). Held for both, a submission
-would wait a day or more. So:
+When a successor S of an environment E changes a counted kernel (ADR 0052, decisions 7 and 8), the
+new kernel passes ADR 0052 decision 3's gate and this record's Qualification before S serves.
+Round 1 found that a submission would then wait 16 to 38 hours for S's library replay (ADR 0048,
+decisions 7 and 9). Under ADR 0058 (pending) the library image is taken as given, so no replay
+holds jobs and that wait is gone. What remains is the entries: they reach S only through `recheck`
+jobs, which run in spare room within a monthly budget and never take a turn from a user's request
+(ADR 0052, decision 7). A submission held for the re-checks of the entries it imports would wait
+for spare room. So:
 
-- A submission is checked in S when S has a sealed set (ADR 0048) and every entry it imports counts
-  in S (decision 6). Otherwise it is checked in E, with E's sealed set, kernels and pools, and it is
-  not held.
+- A submission is checked in S when every entry it imports counts in S (decision 6). Otherwise it is
+  checked in E, with E's kernels and pools, and it is not held.
 - An entry made in E is an entry of E. It reaches S by its re-check, as every entry of E does.
 - E stops serving this kind when every entry of E counts in S or failed its re-check there.
 - E stops at once when an active `may_accept` defect record affects a counted kernel of E, its
   verifier's trusted side or its image (ADR 0052, decision 6). A submission that S
-  cannot take yet then waits, as ADR 0048 decision 7 holds a job, and the API says why and shows
-  the replay's state (ADR 0048, decision 10).
+  cannot take yet then waits for the re-checks of the entries it imports, and the API names them.
 - While E serves, its pools stay, beside S's (owner question 5).
 
-This amends, for this kind only, ADR 0052 decision 8 ("New runs use it") and ADR 0048 decision 7,
-which would hold the submission for S's replay. Every other kind keeps both rules.
+This amends, for this kind only, ADR 0052 decision 8 ("New runs use it"). Every other kind keeps it.
 
 ## What the trust model keeps
 
@@ -760,8 +776,10 @@ which would hold the submission for S's replay. Every other kind keeps both rule
 - Each counted kernel reads the canonical form QED's reader wrote, with a parser that shares no code
   with the other counted kernel's, and must write it back byte for byte. Constructors and recursors
   are always the ones the kernel generated.
-- Library declarations rest on the sealed replay of their image (ADR 0048). An entry rests on the
-  counted kernel binaries that accepted it, and on re-checks when they change (ADR 0052).
+- Library declarations are taken as given (ADR 0058, pending): they rest on the pinned upstream
+  sources' build and upstream's Lean kernel, as the toolchain's compiled modules do. QED's counted
+  kernels do not check them. An entry rests on the counted kernel binaries that accepted it, and on
+  re-checks when they change (ADR 0052).
 - A private input answers its owner only, and no public result rests on it (ADR 0025, decision 3).
 - A page says that QED compiled a source only when QED built that exact source (decision 7).
 
@@ -775,13 +793,16 @@ Each question has a recommended answer.
 
    > 1. **Only what we verified.** An entry is public only after a QED verification passed: an
    >    export of its declarations, made by a sandboxed build of the source or sent by the
-   >    submitter and resolved against the sealed library and the registry; a replay through every
-   >    kernel QED runs; and an axiom check. A page says which of the two the export was, and says
-   >    that QED compiled a source only when QED built that exact source. Anything else (queued,
-   >    failed, imported claims) is labelled as such and is never indexed by search engines.
+   >    submitter and resolved against the pinned library image and the registry; a replay
+   >    through every kernel QED runs; and an axiom check. A page says which of the two the export
+   >    was, and says that QED compiled a source only when QED built that exact source. Anything
+   >    else (queued, failed, imported claims) is labelled as such and is never indexed by search
+   >    engines.
 
    Recommended: accept this wording. The alternative is to leave principle 1 as it is, and then this
-   path answers private checks only: nothing it checks is listed, indexed or found by search.
+   path answers private checks only: nothing it checks is listed, indexed or found by search. ADR
+   0058 (pending) changes what principle 1 means for the library image; the two amendments become
+   one wording when both are accepted.
 2. **Decision 7, how a listing shows the source.** A: QED compiles the source before listing. B: the
    source as the author's, with a mark of its own. C: no source. Recommended: C on public pages,
    upgraded to A's mark with the source shown once a compile in spare room of that exact source (by
@@ -791,15 +812,16 @@ Each question has a recommended answer.
    several accounts (ADR 0046). Consider (b) only after Work 1 measures refill CPU on a Lean node,
    in an ADR of its own with the second reviewer.
 4. **Decision 10, when the advisory kernels run.** (a) before every seal and listing; (b) after the
-   seal, in spare room; (c) on a sample; (d) loading the sealed library's closure without checking
+   seal, in spare room; (c) on a sample; (d) loading the library image's closure without checking
    it and checking only entries and the submission. Recommended: (a) now, about 2.5 cores at today's
    traffic; (d) when the oldest run with a counted result and no seal is more than an hour old,
    each kernel through ADR 0052 decision 3's gate. (b) needs principle 1 amended further and the
    same measured trigger.
-5. **Decision 13, a kernel change.** Keep checking in the old environment until the successor is
-   ready for each submission, or hold submissions through the successor's replay (16 to 38 hours)
-   and its re-checks. Recommended: keep the old environment, except under a `may_accept` defect
-   record. Its pools stay beside the successor's while both serve.
+5. **Decision 13, a kernel change.** Keep checking in the old environment until the successor's
+   re-checks of a submission's imported entries are done, or hold the submission for them. Under
+   ADR 0058 (pending) there is no library replay to wait for. Recommended: keep the old
+   environment, except under a `may_accept` defect record. Its pools stay beside the successor's
+   while both serve.
 6. **Decisions 4 and 12, the batch path and kernel time.** This kind's batch items and fallbacks run
    as step Jobs (decision 12). A check past 30 s of kernel CPU either retries there every time, as
    ADR 0055's fallback does, or only when the request asked for it, charged to a monthly kernel-CPU
@@ -866,10 +888,10 @@ gains these cases, each through this path, each named with the result it expects
   answers, binding the names there and naming the reused kernel results in its attestation; a
   public request whose declarations are known only as private entries, which runs its kernels;
   `fresh: true`, which runs.
-- **A kernel change:** a successor whose replay is pending, with submissions checked in E and not
-  held; a submission whose imported entry has no result in S yet, checked in E; one whose imported
-  entries all count in S, checked in S; a `may_accept` record against a counted kernel of E, under
-  which a submission S cannot take waits.
+- **A kernel change:** a successor whose new kernel has passed its gate, with no hold for a library
+  replay; a submission whose imported entry has no result in S yet, checked in E and not held; one
+  whose imported entries all count in S, checked in S; a `may_accept` record against a counted
+  kernel of E, under which a submission S cannot take waits.
 - **Limits per account:** a fifth check in flight at a cap of 4, which waits; a `decide` proof past
   30 s without the opt-in, a fault with `kernel_time_limit`; with the opt-in and the budget spent,
   refused with the date it renews; with the opt-in and budget left, a retry on the batch path that
@@ -912,8 +934,8 @@ runs through this path and must end non-pass.
   costs kernel time for every import, every time, and repeats the work the registry exists to save.
   Inductive blocks, where a stored line could differ from what a kernel generates, go through the
   kernel anyway (decision 5, rule 3). Rejected.
-- **Hold submissions while a successor's replay and re-checks run.** The replay alone takes 16 to 38
-  hours (ADR 0048), and re-checks wait for spare room. Rejected for decision 13.
+- **Hold submissions while a successor's re-checks of their entries run.** Re-checks wait for spare
+  room within a monthly budget (ADR 0052, decision 7). Rejected for decision 13.
 - **Compile every check in warm sandboxes** (ADR 0055 as the main path). It runs submitted code in
   every check, needs a build pool per import set and an image per challenge, and costs about twice
   the CPU on the counted path (decision 10). It stays for /learn and source-only clients.
@@ -966,7 +988,7 @@ until step 10 (decision 1).
    and each theorem's value hash (ADR 0055, Work 5).
 3. The reader's delta mode: external references, the canonical form, the limits, name resolution,
    axioms and statement pinning, in the analysis child of #318; the printer's rules for constants
-   outside the sealed library and for binder kinds (decision 3); the attack corpus of Qualification.
+   outside the library image and for binder kinds (decision 3); the attack corpus of Qualification.
 4. The export input of `qed-leanchecker` and `qed-lean4lean` under rules 1 to 4 of decision 5, in
    slot mode and as a one-shot step command, with parsers that share no code; each kernel's parser
    in the environment file and in `listing::enough`; `same-verdicts.sh` in export mode; the
