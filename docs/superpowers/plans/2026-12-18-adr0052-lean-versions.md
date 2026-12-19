@@ -188,8 +188,8 @@ One pull request, branch `feat/toolchains-page`. No change to verdicts or the wo
   `crates/qed-worker/src/verify.rs:250-272` message text.
 - Test: existing tests of these errors, updated.
 
-Copy: message `QED does not check Lean {version} yet. Your request counts toward adding it.`;
-next `See {origin}/toolchains for the releases QED checks and how many more accounts this one needs.`
+Copy: message `QED does not check Lean {version} yet. QED recorded your request.`;
+next `See {origin}/toolchains for the releases QED checks. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days.`
 The worker's skip reason keeps naming the releases it has and adds the same `/toolchains` link.
 
 - [ ] Steps: failing test on the new copy, implement, pass, commit `feat(web): say how to get a Lean release added`.

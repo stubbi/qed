@@ -429,11 +429,11 @@ async fn an_unserved_release_is_told_what_happens_and_where_to_look() -> anyhow:
     assert_eq!(error["code"], "unsupported_toolchain");
     assert_eq!(
         error["message"],
-        "QED does not check Lean 4.99.0 yet. Your request counts toward adding it."
+        "QED does not check Lean 4.99.0 yet. QED recorded your request."
     );
     assert_eq!(
         error["next"],
-        "See https://qedsquare.com/toolchains for the releases QED checks and how many more accounts this one needs."
+        "See https://qedsquare.com/toolchains for the releases QED checks. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
     );
     Ok(())
 }

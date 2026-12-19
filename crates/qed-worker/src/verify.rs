@@ -1225,11 +1225,11 @@ fn unserved_reason(toolchain: Option<&str>, have: &[&str]) -> String {
     let have = have.join(", ");
     match toolchain {
         Some(t) => format!(
-            "QED has no environment for {}; it checks {have}. See /toolchains for how a release is added.",
+            "QED has no environment for {}; it checks {have}. See /toolchains for the releases QED checks.",
             t.trim()
         ),
         None => format!(
-            "QED could not tell which Lean toolchain this needs; it checks {have}. See /toolchains for how a release is added."
+            "QED could not tell which Lean toolchain this needs; it checks {have}. See /toolchains for the releases QED checks."
         ),
     }
 }
@@ -1245,10 +1245,10 @@ mod tests {
         let have = ["leanprover/lean4:v4.36.0", "leanprover/lean4:v4.37.0"];
         assert_eq!(
             unserved_reason(Some(" leanprover/lean4:v4.99.0 "), &have),
-            "QED has no environment for leanprover/lean4:v4.99.0; it checks leanprover/lean4:v4.36.0, leanprover/lean4:v4.37.0. See /toolchains for how a release is added."
+            "QED has no environment for leanprover/lean4:v4.99.0; it checks leanprover/lean4:v4.36.0, leanprover/lean4:v4.37.0. See /toolchains for the releases QED checks."
         );
         assert!(
-            unserved_reason(None, &have).ends_with("See /toolchains for how a release is added.")
+            unserved_reason(None, &have).ends_with("See /toolchains for the releases QED checks.")
         );
     }
 

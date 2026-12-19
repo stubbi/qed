@@ -92,22 +92,28 @@ pub(crate) fn api_error_at(origin: &str, error: native::Error) -> ApiError {
     }
 }
 
-/// What to tell someone who pinned a Lean release QED does not check. Demand is recorded for a
-/// release or a release candidate only, so only those are promised a count.
+/// What to tell someone who pinned a Lean release QED does not check. The request is recorded
+/// either way, but it counts only from an account old enough, so the reply states the rule rather
+/// than promising a count. A nightly or a fork is never wanted, so it is told only where to look.
 pub(crate) fn unsupported_toolchain_copy(toolchain: &str, origin: &str) -> (String, String) {
     use qed_core::db::toolchains::{ToolchainKind, classify};
+    use qed_core::read::toolchains::{MIN_ACCOUNT_AGE_DAYS, WANTED_AT_ACCOUNTS, WINDOW_DAYS};
     let (toolchain, kind) = classify(toolchain);
-    let message = match kind {
-        ToolchainKind::Unsupported(reason) => format!("QED does not check {toolchain}: {reason}."),
-        _ => format!(
-            "QED does not check {} yet. Your request counts toward adding it.",
-            crate::util::lean_version(&toolchain)
+    let see = format!("See {origin}/toolchains for the releases QED checks.");
+    match kind {
+        ToolchainKind::Unsupported(reason) => {
+            (format!("QED does not check {toolchain}: {reason}."), see)
+        }
+        _ => (
+            format!(
+                "QED does not check {} yet. QED recorded your request.",
+                crate::util::lean_version(&toolchain)
+            ),
+            format!(
+                "{see} A release is wanted when {WANTED_AT_ACCOUNTS} accounts at least {MIN_ACCOUNT_AGE_DAYS} days old ask for it within {WINDOW_DAYS} days."
+            ),
         ),
-    };
-    let next = format!(
-        "See {origin}/toolchains for the releases QED checks and how many more accounts this one needs."
-    );
-    (message, next)
+    }
 }
 
 pub(crate) fn api_error(error: native::Error) -> ApiError {
@@ -547,20 +553,25 @@ mod tests {
     use super::unsupported_toolchain_copy as copy;
 
     const ORIGIN: &str = "https://qedsquare.com";
-    const NEXT: &str = "See https://qedsquare.com/toolchains for the releases QED checks and how many more accounts this one needs.";
+    const SEE: &str = "See https://qedsquare.com/toolchains for the releases QED checks.";
 
     #[test]
-    fn a_release_or_candidate_is_told_the_request_counts() {
+    fn a_release_or_candidate_is_told_the_request_is_recorded_and_the_rule() {
         let (m, n) = copy("leanprover/lean4:v4.99.0", ORIGIN);
         assert_eq!(
             m,
-            "QED does not check Lean 4.99.0 yet. Your request counts toward adding it."
+            "QED does not check Lean 4.99.0 yet. QED recorded your request."
         );
-        assert_eq!(n, NEXT);
+        assert_eq!(
+            n,
+            format!(
+                "{SEE} A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+            )
+        );
         let (m, _) = copy(" leanprover/lean4:v4.99.0-rc1 ", ORIGIN);
         assert_eq!(
             m,
-            "QED does not check Lean 4.99.0-rc1 yet. Your request counts toward adding it."
+            "QED does not check Lean 4.99.0-rc1 yet. QED recorded your request."
         );
     }
 
@@ -571,7 +582,7 @@ mod tests {
             m,
             "QED does not check leanprover/lean4-nightly:nightly-2026-01-01: nightly toolchains are not served."
         );
-        assert_eq!(n, NEXT);
+        assert_eq!(n, SEE);
         let (m, _) = copy("someone/lean4:v4.1.0", ORIGIN);
         assert_eq!(
             m,
