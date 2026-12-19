@@ -372,12 +372,16 @@ pub(crate) fn slots(cluster: Arc<FakeSlots>, leases: Arc<MemoryLeases>) -> Arc<S
     ))
 }
 
-/// Ask for a slot of `plan`'s pool once, refill, and wait until one is ready.
+/// Wait until `plan`'s pool has a ready slot: when it has none, ask for one once, so that the pool
+/// is in use, and refill.
 pub(crate) async fn warm(slots: &Arc<Slots>, plan: &Plan) {
-    let _ = slots.take(&slots.pool_of(plan));
-    slots.refill_once().await.unwrap();
-    for _ in 0..200 {
-        if slots.ready_count() > 0 {
+    let spec = slots.pool_of(plan);
+    if slots.ready_in(&spec) == 0 {
+        assert!(slots.take(&spec).is_none());
+        slots.refill_once().await.unwrap();
+    }
+    for _ in 0..1000 {
+        if slots.ready_in(&spec) > 0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

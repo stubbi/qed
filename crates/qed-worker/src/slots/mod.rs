@@ -1027,6 +1027,12 @@ impl Slots {
     pub fn ready_count(&self) -> usize {
         self.pools().values().map(|p| p.ready.len()).sum()
     }
+
+    /// Ready slots of `spec`'s pool.
+    #[cfg(test)]
+    fn ready_in(&self, spec: &PoolSpec) -> usize {
+        self.pools().get(&spec.id()).map_or(0, |p| p.ready.len())
+    }
 }
 
 /// What each quota resource has free: the least over the quotas that limit it.
