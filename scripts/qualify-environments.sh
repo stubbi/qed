@@ -4,10 +4,10 @@
 # deploy/verify/Dockerfile builds, in the verify image built from that change (docs/verification.md,
 # "Kernels per toolchain"; ADR 0052, decision 3, steps 2, 4 and 5). In each one:
 #
-# - every counted kernel of the environment must accept the release's own `Init` and `Lean`, each
-#   exported by qed-export (`qed-verify env-replay --root Init`, then `--root Lean`); the log shows
-#   each kernel's verdict, time and memory on both. Advisory kernels run and are shown, and do not
-#   decide;
+# - every counted kernel of the environment that reads an export must accept the release's own
+#   `Init` and `Lean`, each exported by qed-export (`qed-verify env-replay --root Init`, then
+#   `--root Lean`); the log shows each kernel's verdict, time and memory on both. Advisory kernels
+#   run and are shown, and do not decide;
 # - the attack corpus must pass (`crates/qed-verify/tests/attacks.rs`): no attack passes, and the
 #   good pair passes with every counted kernel and the comparator;
 # - the statement corpus must pass (`crates/qed-verify/tests/statements.rs`).
@@ -16,8 +16,8 @@
 # in the verify image with no network and a read-only root. The replays run as the step user.
 # The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
 # check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
-# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The environments run
-# side by side. Run it from the repository's root:
+# CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The replays run one
+# at a time, and the corpora of the environments side by side. Run it from the repository's root:
 #
 #   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
 #
@@ -129,12 +129,15 @@ unsandboxed=(n10_dependency_adds_false)
 # `Lean`, which imports it (ADR 0052, decision 3, steps 2 and 5).
 roots=(Init Lean)
 
-# Writes the replays, the attack corpus and the statement corpus of <env> to $work/logs.
-qualify() {
-  local env="$1" file="/opt/qed/environments/env-$1.json" status=0 root
-  # Cargo runs a test binary in its crate's directory, and Lean names a module by its path from
-  # there.
-  local corpus=(--env "QED_TEST_ENV=$file" --workdir /src/crates/qed-verify)
+# Replays <env>'s roots and writes their records and logs to $work/logs. An environment whose
+# counted kernels all replay a run's import closure (v4.33.1's) has no export to replay them on:
+# the corpora check those kernels in runs of their own.
+replay() {
+  local env="$1" file="/opt/qed/environments/env-$1.json" root
+  if ! jq -e 'any(.kernels[]; .counts and .input == "export")' "$dir/env-$env.json" >/dev/null; then
+    echo "$env: no counted kernel reads an export, so there is no replay; the corpora check its kernels"
+    return 0
+  fi
   for root in "${roots[@]}"; do
     # The image's shell runs the replay and prints its record.
     # shellcheck disable=SC2016
@@ -146,15 +149,22 @@ qualify() {
       exit "$status"' qualify "$file" "$root" >"$work/logs/$env.$root.replay.json" \
       2>"$work/logs/$env.$root.replay.log" || return 1
     # Every counted kernel that reads the export must accept it, each in a step of its own: the
-    # counted steps that ran must be exactly those kernels. A counted kernel of another input
-    # replays a run's import closure, so it is not applicable here, and the corpora check it. An
-    # advisory kernel may reject or fault: it is shown in the log and decides nothing.
+    # counted steps that ran must be exactly those kernels. An advisory kernel may reject or fault:
+    # it is shown in the log and decides nothing.
     jq -e --slurpfile e "$dir/env-$env.json" '.result == "pass" and
       ([.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable") | .name]
         | sort) == ([$e[0].kernels[] | select(.counts and .input == "export") | "kernel:" + .name] | sort)
       and all(.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable");
         .verdict == "ok")' "$work/logs/$env.$root.replay.json" >/dev/null || return 1
   done
+}
+
+# Runs the attack corpus and the statement corpus of <env>, and writes their log to $work/logs.
+corpora() {
+  local env="$1" status=0
+  # Cargo runs a test binary in its crate's directory, and Lean names a module by its path from
+  # there.
+  local corpus=(--env "QED_TEST_ENV=/opt/qed/environments/env-$env.json" --workdir /src/crates/qed-verify)
   with_bwrap "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 \
     "${unsandboxed[@]/#/--skip=}" >>"$work/logs/$env.tests.log" 2>&1 || return 1
   as_step "${corpus[@]}" --entrypoint "/target/$attacks" "$ref" --test-threads=1 --exact \
@@ -167,13 +177,20 @@ qualify() {
     >>"$work/logs/$env.tests.log" 2>&1 || return 1
 }
 
-pids=()
+failed=()
 for env in "${envs[@]}"; do
   [[ -f "$dir/env-$env.json" ]] || fail "$dir/env-$env.json is not in this checkout"
-  qualify "$env" &
+done
+# One replay at a time: a kernel on `Lean` can need most of the runner's memory. The corpora of all
+# environments then run side by side.
+for env in "${envs[@]}"; do
+  replay "$env" || failed+=("$env")
+done
+pids=()
+for env in "${envs[@]}"; do
+  corpora "$env" &
   pids+=("$!")
 done
-failed=()
 for i in "${!envs[@]}"; do
   wait "${pids[$i]}" || failed+=("${envs[$i]}")
 done
@@ -196,5 +213,5 @@ for env in "${envs[@]}"; do
   done
   grep -E '^test result:' "$work/logs/$env.tests.log" 2>/dev/null | sed "s/^/$env /" || true
 done
-((${#failed[@]} == 0)) || fail "qualification failed in ${failed[*]}"
+((${#failed[@]} == 0)) || fail "qualification failed in $(printf '%s\n' "${failed[@]}" | sort -u | xargs)"
 echo "ok: ${envs[*]} accept their own ${roots[*]} with every counted kernel and pass the attack and statement corpora"

@@ -42,11 +42,23 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
   file="${*: -2:1}"
   env="${file##*/env-}"; env="${env%.json}"
   echo "replay log of $env $root" >&2
+  # SLOW_REPLAY: each replay holds a directory for a while, and a replay that cannot make it says so.
+  if [[ -n "${SLOW_REPLAY:-}" ]]; then
+    held=0
+    mkdir "$WORK/replaying" 2>/dev/null && held=1 || echo "two replays at once" >>"$WORK/replays"
+    echo "$env $root" >>"$WORK/replays"; sleep 0.5
+    ((held == 0)) || rmdir "$WORK/replaying"
+  fi
   # REJECT, FAULT and MISSING name <env>:<kernel>, in every replay, or <env>:<root>:<kernel>. A
   # kernel that does not read the export is not applicable to a replay, as in qed-verify.
   jq --arg env "$env" --arg root "$root" --arg reject "${REJECT:-}" --arg fault "${FAULT:-}" \
     --arg missing "${MISSING:-}" '
     def hit($v): $v == "\($env):\(.name)" or $v == "\($env):\($root):\(.name)";
+    any(.kernels[]; .counts and .input == "export") as $export
+    | if ($export | not) then
+        {result: "fault", steps: [.kernels[] | {name: "kernel:\(.name)", kind: "kernel", counts: .counts,
+          wall_ms: 0, cpu_ms: 0, peak_memory_bytes: 0, verdict: "not_applicable", outputs: {}}]}
+      else
     [.kernels[] | select(hit($missing) | not)
       | {name: "kernel:\(.name)", kind: "kernel", counts: .counts, wall_ms: 61000, cpu_ms: 60000,
          peak_memory_bytes: 600000000,
@@ -55,7 +67,7 @@ if [[ "$*" == *'--entrypoint /bin/sh'* ]]; then
     | {result: (if any($k[]; .counts and (.verdict == "rejected" or .verdict == "fault")) then "fail"
                 else "pass" end),
        steps: ([{name: "export:environment", kind: "export", counts: true, wall_ms: 9000, cpu_ms: 8000,
-                 peak_memory_bytes: 1, verdict: "ok", outputs: {export_sha256: "e"}}] + $k)}' \
+                 peak_memory_bytes: 1, verdict: "ok", outputs: {export_sha256: "e"}}] + $k)} end' \
     "$ENVS/env-$env.json" >"$WORK/replay-$env-$root.json"
   cat "$WORK/replay-$env-$root.json"
   [[ "$(jq -r .result "$WORK/replay-$env-$root.json")" == pass ]] || exit 1
@@ -255,13 +267,29 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("qualification failed in v4.33.1-core", result.stderr)
 
-    def test_a_counted_kernel_that_replays_a_runs_closure_is_left_to_the_corpora(self):
+    def test_an_environment_whose_counted_kernels_replay_a_runs_closure_is_left_to_the_corpora(self):
         kernels = (("lean-4.33.1", True, "fresh"), ("lean4lean-4.33.1", True, "fresh"), ("nanoda-4.36", False, "export"))
-        head = self.commit({"4.33.1": environment("4.33.1", kernels)})
-        result = self.qualify(self.base, head, FAULT="v4.33.1-core:nanoda-4.36")
+        head = self.commit({"4.33.1": environment("4.33.1", kernels), "4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v4.33.1-core Init kernel:lean-4.33.1: not_applicable, counts true", result.stdout)
+        self.assertIn("v4.33.1-core: no counted kernel reads an export, so there is no replay", result.stdout)
+        self.assertNotIn("env-v4.33.1-core.json Init", self.calls.read_text())
         self.assertIn("v4.33.1-core test result: ok. 60 passed; 0 failed", result.stdout)
+        self.assertIn("v4.35.0-core Lean kernel:nanoda: ok", result.stdout)
+
+    def test_the_replays_run_one_at_a_time(self):
+        head = self.commit({"4.35.0": environment("4.35.0"), "4.37.1": environment("4.37.1")})
+        result = self.qualify(self.base, head, SLOW_REPLAY="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("two replays at once", (self.dir / "replays").read_text())
+
+    def test_a_failed_replay_still_runs_the_corpora_of_its_environment(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, FAULT="v4.35.0-core:Lean:nanoda")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.35.0-core\n", result.stderr)
+        self.assertIn("v4.35.0-core Lean kernel:nanoda: fault, counts true", result.stdout)
+        self.assertIn("v4.35.0-core test result: ok. 60 passed; 0 failed", result.stdout)
 
     def test_qualifies_the_environments_whose_kernels_a_changed_pin_builds(self):
         base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0", "4.37.1")})

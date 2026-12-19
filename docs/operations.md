@@ -583,9 +583,11 @@ primitive fails there first.
 CI does this in the verify image for every core environment a pull request adds or changes, and
 for every one whose kernels a changed `ARG LEAN…` pin of `deploy/verify/Dockerfile` builds
 (`scripts/qualify-environments.sh`, in the job `image (verify)`). It also replays the release's own
-`Init` and `Lean` with every kernel of the environment that reads the export. Each counted one must
-accept both; an advisory one may reject or fault. The log gives each kernel's verdict, time and
-memory. The corpora run each step in bubblewrap, so the attacks that check containment are real
+`Init` and `Lean` with every kernel of the environment that reads the export, one replay at a time,
+since a kernel on `Lean` can need most of the runner's memory. Each counted one must accept both;
+an advisory one may reject or fault. The log gives each kernel's verdict, time and memory.
+v4.33.1's counted kernels replay a run's import closure, so it has no replay there, and the corpora
+check them. The corpora run each step in bubblewrap, so the attacks that check containment are real
 checks. `n10_dependency_adds_false` runs without it: its fetch step needs a network, which
 bubblewrap gives through slirp4netns, and the image does not carry slirp4netns.
 
