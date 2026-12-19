@@ -1,10 +1,12 @@
 //! Start the worker, stop taking jobs on a signal, wait for active jobs, and put back the jobs
-//! that are still running when the grace period ends.
+//! that are still running when the grace period ends. A loop of the worker that panics stops it
+//! the same way, and the process then exits with an error for the kubelet to start it again.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use qed_core::shutdown::Shutdown;
+use qed_worker::health::{self, HEALTH, Stop};
 use qed_worker::{app, config, metrics, signer, trust};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -12,18 +14,70 @@ use tokio::task::JoinSet;
 /// How long the worker waits for `qed-worker migrate` at start.
 const SCHEMA_WAIT: Duration = Duration::from_secs(90);
 
-/// After the grace period: for aborted job tasks to return, to put their jobs back, and to remove
-/// what their runs left in the cluster. With the default grace of 25 s the worker is gone within
-/// 45 s, before the kubelet's 60 s (stubbi/cloud deploy/apps/qed/worker.yaml).
+/// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
+/// their runs left in the cluster, and then their work directories. With the default grace of
+/// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
+/// deploy/apps/qed/worker.yaml).
 const ABORT_WAIT: Duration = Duration::from_secs(5);
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 const REAP_WAIT: Duration = Duration::from_secs(10);
+const CLEAN_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a job went back when its worker stopped.
 const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
 
 pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
+    if !serve {
+        metrics::worker_started(HEALTH.started_at().timestamp(), &Default::default());
+    } else {
+        // Only the long-running worker owns its work root and says why it started.
+        let start = HEALTH.begin(&config.work_root, &config.worker_id);
+        metrics::worker_started(HEALTH.started_at().timestamp(), &start.starts);
+        let previous = start.previous.as_ref();
+        tracing::info!(
+            reason = start.reason,
+            previous_worker = previous.map(|m| m.worker.as_str()),
+            previous_started_at = ?previous.and_then(|m| m.started_at),
+            previous_alive_at = ?previous.and_then(|m| m.alive_at),
+            previous_stopped_at = ?previous.and_then(|m| m.stopped_at),
+            starts = ?start.starts,
+            "worker started"
+        );
+    }
+    // Before the database and the environments: start-up can take minutes, and the kubelet
+    // probes from the start. `/healthz` answers 200 until housekeeping is `health::STALE` late.
+    let mut servers = JoinSet::new();
+    if let Some(addr) = config.metrics_addr.clone() {
+        servers.spawn(async move {
+            if let Err(error) = metrics::serve(addr, &HEALTH).await {
+                tracing::error!(%error, "metrics endpoint stopped");
+            }
+        });
+    }
+    if let Some(addr) = config.http_addr.clone() {
+        servers.spawn(async move {
+            if let Err(error) = metrics::serve_worker_health(addr, &HEALTH).await {
+                tracing::error!(%error, "health endpoint stopped");
+            }
+        });
+    }
+    let result = serve_until_stopped(config, serve, &mut shutdown).await;
+    if serve {
+        HEALTH.stopped(result.as_ref().map_or("error", Stop::marker));
+    }
+    servers.abort_all();
+    match result? {
+        Stop::LoopFailed(why) => Err(anyhow::anyhow!("{why}")),
+        Stop::Signal(_) | Stop::Drained => Ok(()),
+    }
+}
+
+async fn serve_until_stopped(
+    config: config::Config,
+    serve: bool,
+    shutdown: &mut Shutdown,
+) -> anyhow::Result<Stop> {
     let startup = async {
         // `qed-worker migrate` applies the migrations as the owner; the worker's own role may not
         // (docs/decisions/0016-database-roles.md). It waits for them before it takes jobs.
@@ -49,7 +103,7 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         biased;
         signal = shutdown.wait() => {
             tracing::info!(signal, "stopping during startup");
-            return Ok(());
+            return Ok(Stop::Signal(signal));
         }
         result = startup => result?,
     };
@@ -67,33 +121,36 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     }
 
     let (stop, stopped) = watch::channel(false);
-    let mut background = JoinSet::new();
-    if let Some(addr) = app.config.metrics_addr.clone() {
-        background.spawn(async move {
-            if let Err(error) = metrics::serve(addr).await {
-                tracing::error!(%error, "metrics endpoint stopped");
-            }
-        });
-        background.spawn(app::metrics_loop(app.clone(), stopped.clone()));
-    }
-    if let Some(addr) = app.config.http_addr.clone() {
-        background.spawn(async move {
-            if let Err(error) = metrics::serve_health(addr).await {
-                tracing::error!(%error, "health endpoint stopped");
-            }
-        });
-    }
-    background.spawn(app::housekeeping(app.clone(), stopped.clone(), serve));
-    if app.registry_packages.is_some() {
-        background.spawn(qed_worker::registry_packages::publication_loop(
-            app.clone(),
+    // Housekeeping is the worker's liveness: a panic there stops the worker (`health`).
+    let mut core = JoinSet::new();
+    core.spawn(app::housekeeping(app.clone(), stopped.clone(), serve));
+    // Side loops start again after a panic, and the worker goes on verifying.
+    let mut side = JoinSet::new();
+    if app.config.metrics_addr.is_some() {
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "metrics",
             stopped.clone(),
+            move || app::metrics_loop(app.clone(), stopped.clone()),
+        ));
+    }
+    if app.registry_packages.is_some() {
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "registry-publication",
+            stopped.clone(),
+            move || qed_worker::registry_packages::publication_loop(app.clone(), stopped.clone()),
         ));
     }
     if serve && app.registry_packages.is_some() {
-        background.spawn(qed_worker::registry_retry::retry_loop(
-            app.clone(),
+        let (app, stopped) = (app.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "registry-retry",
             stopped.clone(),
+            move || qed_worker::registry_retry::retry_loop(app.clone(), stopped.clone()),
         ));
     }
     tracing::info!(
@@ -102,28 +159,36 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         "trust services"
     );
     if trust.any() {
-        background.spawn(trust::trust_loop(app.pool.clone(), trust, stopped.clone()));
+        let (pool, stopped) = (app.pool.clone(), stopped.clone());
+        side.spawn(health::respawning(
+            &HEALTH,
+            "trust",
+            stopped.clone(),
+            move || trust::trust_loop(pool.clone(), trust.clone(), stopped.clone()),
+        ));
     }
 
     let (cancel, cancelled) = watch::channel(false);
     let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
 
-    let signal = if serve {
-        Some(shutdown.wait().await)
-    } else {
-        tokio::select! {
-            biased;
-            signal = shutdown.wait() => Some(signal),
-            result = drain_queue(&app) => {
-                result?;
-                None
-            }
+    let drained = async {
+        if serve {
+            std::future::pending().await
+        } else {
+            drain_queue(&app).await
         }
     };
+    let why =
+        health::wait_for_stop(&HEALTH, shutdown.wait(), &mut job_loops, &mut core, drained).await?;
     let _ = stop.send(true);
+    if serve {
+        HEALTH.stopped(why.marker());
+    }
     let grace_secs = app.config.shutdown_grace_secs;
-    if let Some(signal) = signal {
-        tracing::info!(signal, grace_secs, "waiting for running jobs");
+    match &why {
+        Stop::Signal(signal) => tracing::info!(signal, grace_secs, "waiting for running jobs"),
+        Stop::LoopFailed(_) => tracing::info!(grace_secs, "waiting for running jobs"),
+        Stop::Drained => {}
     }
 
     let drained = async {
@@ -144,12 +209,41 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         })
         .await;
         release(&app).await;
+        if serve {
+            clean(&app).await;
+        }
         // Tokio's runtime waits for blocking local verification steps on drop. Exit at the
         // deadline so they cannot hold the worker open.
-        std::process::exit(0);
+        if serve {
+            HEALTH.stopped(why.marker());
+        }
+        if let Stop::LoopFailed(failed) = &why {
+            tracing::error!(why = %failed, "stopped");
+        }
+        std::process::exit(why.exit_code());
     }
     release(&app).await;
-    Ok(())
+    if serve {
+        clean(&app).await;
+    }
+    Ok(why)
+}
+
+/// Remove the run directories and staged archives in the work root whose runs are not running
+/// now: those of jobs aborted at the deadline, whose tasks may not have removed them.
+async fn clean(app: &app::App) {
+    match tokio::time::timeout(
+        CLEAN_WAIT,
+        app::clean_work_root(app, std::time::SystemTime::now()),
+    )
+    .await
+    {
+        Ok(Ok(left)) => left.log("this worker"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "removing what runs left in the work root failed")
+        }
+        Err(_) => tracing::warn!("removing what runs left in the work root took too long"),
+    }
 }
 
 /// Put back the jobs this worker still holds, without using their attempts, and remove what their
