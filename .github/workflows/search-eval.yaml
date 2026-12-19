@@ -40,10 +40,15 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
+      packages: read # pulls the Postgres image below from ghcr.io with this job's token
     services:
       postgres:
-        # The image of ci.yaml, the major version production runs.
-        image: public.ecr.aws/docker/library/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        # The image of ci.yaml, the major version production runs: the copy in
+        # scripts/ci/mirrored-images.txt.
+        image: ghcr.io/stubbi/qed-mirror/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
         env:
           POSTGRES_USER: qed
           POSTGRES_PASSWORD: qed
