@@ -81,29 +81,35 @@ pub fn listed_note(environment: &str, library: &RunLibrary) -> Option<String> {
     }
 }
 
-/// What a run's page says of its library, beside its environment.
-pub fn rail(library: &RunLibrary) -> Option<&'static str> {
+/// What a run's page says of its library, beside its environment. A run that took its library
+/// as given names the image its sealed record names, `{environment} at {digest}`, so the page
+/// says which image the run took as given even after QED stops taking it as given.
+pub fn rail(environment: &str, library: &RunLibrary) -> Option<String> {
+    const GIVEN: &str = "QED's own build, which Lean's kernel checked at build time";
     match library {
         RunLibrary::None => None,
-        RunLibrary::Replayed { .. } => Some("Replayed by the same kernels (ADR 0048)"),
+        RunLibrary::Replayed { .. } => Some("Replayed by the same kernels (ADR 0048)".to_string()),
         RunLibrary::Given {
-            given_now: false, ..
-        } => Some(
-            "Taken as given when recorded: QED's own build, which Lean's kernel checked at build time; QED's counted kernels did not check it again. QED no longer takes this image as given (ADR 0058)",
-        ),
-        RunLibrary::Given {
-            replay_set_sha256: Some(_),
-            ..
-        } => Some(
-            "Taken as given: QED's own build, which Lean's kernel checked at build time; QED's counted kernels do not check it again (ADR 0058). Also replayed by the same kernels (ADR 0048)",
-        ),
-        RunLibrary::Given {
-            replay_set_sha256: None,
-            ..
-        } => Some(
-            "Taken as given: QED's own build, which Lean's kernel checked at build time; QED's counted kernels do not check it again (ADR 0058)",
-        ),
-        RunLibrary::WithoutBasis => Some("No basis, so the kernels count for nothing (ADR 0021)"),
+            record,
+            given_now,
+            replay_set_sha256,
+        } => {
+            let image = digest(&record.image);
+            Some(match (given_now, replay_set_sha256) {
+                (false, _) => format!(
+                    "Taken as given when recorded: {environment} at {image}, {GIVEN}; QED's counted kernels did not check it again. QED no longer takes this image as given (ADR 0058)"
+                ),
+                (true, Some(_)) => format!(
+                    "Taken as given: {environment} at {image}, {GIVEN}; QED's counted kernels do not check it again (ADR 0058). Also replayed by the same kernels (ADR 0048)"
+                ),
+                (true, None) => format!(
+                    "Taken as given: {environment} at {image}, {GIVEN}; QED's counted kernels do not check it again (ADR 0058)"
+                ),
+            })
+        }
+        RunLibrary::WithoutBasis => {
+            Some("No basis, so the kernels count for nothing (ADR 0021)".to_string())
+        }
     }
 }
 
@@ -186,10 +192,14 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("unchecked"), "{note}");
+        let rail_gone = rail(env, &gone).unwrap();
         assert!(
-            rail(&gone)
-                .unwrap()
-                .contains("no longer takes this image as given")
+            rail_gone.contains("no longer takes this image as given"),
+            "{rail_gone}"
+        );
+        assert!(
+            rail_gone.contains(&format!("{env} at sha256:{digest}")),
+            "{rail_gone}"
         );
         let j = json(env, &gone).unwrap();
         assert_eq!(j.basis, "given");
@@ -233,9 +243,19 @@ mod tests {
             both.contains("replayed every module of the library"),
             "{both}"
         );
-        assert!(rail(&given(true)).unwrap().contains("Taken as given"));
-        assert!(rail(&given(true)).unwrap().contains("Also replayed"));
-        assert!(!rail(&given(false)).unwrap().contains("replayed"));
+        let rail_both = rail(env, &given(true)).unwrap();
+        assert!(rail_both.contains("Taken as given"), "{rail_both}");
+        assert!(rail_both.contains("Also replayed"), "{rail_both}");
+        let rail_given = rail(env, &given(false)).unwrap();
+        assert!(!rail_given.contains("replayed"), "{rail_given}");
+        // Review of #343, round 3: the run's page names the image it took as given.
+        assert!(
+            rail_given.contains(&format!(
+                "v4.33.1-fc-9097e2f9 at sha256:{}",
+                qed_core::library_basis::GIVEN[0].image_sha256
+            )),
+            "{rail_given}"
+        );
         // A theorem the library already has is not checked again, and the note says so.
         assert!(note.contains("except a theorem identical to one the library declares"));
         assert!(listed_note(env, &RunLibrary::WithoutBasis).is_none());

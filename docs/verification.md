@@ -354,13 +354,17 @@ another digest and is `replayed` until a change names it. Pages and the API desc
 the `environment.library` its attestation sealed (`read::verifications::of_attestation`), naming
 the image's digest: a run listed on an image a later change takes out of the table keeps
 `basis` `given`, and its note says that QED took that image as given when it recorded the run,
-no longer does, and that a new run on it counts no kernel. Its listing stays until ADR 0052's
+no longer does, and that a new run on it counts no kernel. Read back, the run is judged from
+that record too (`listing::counted_kernels_as_recorded`), so its declarations keep the status they
+were recorded with and are never called unchecked. Its listing stays until ADR 0052's
 `relist` exists (ADR 0058, "Consequences"). Runs recorded before ADR 0058 have no
 `environment.library` and count no kernel without a set, at record time and at every read; they
 list only through a new run (ADR 0058, "Runs recorded before this change"). Once for each image in
 the table, a sweep (`library-given`, `qed_worker::sweep::library_given`) queues one new run of each
-public candidate whose latest run in that environment passed but names no basis. A private batch
-item is its client's: the client submits it again in a new batch and publishes the new item.
+public candidate whose latest run in that environment passed but names no basis; when a change
+swaps the digest the table names, that is every public run that passed there on the old image.
+A private batch item is its client's: the client submits it again in a new batch and publishes the
+new item.
 
 ### Library replay
 

@@ -568,7 +568,10 @@ pub async fn runs_limited(
 }
 
 /// What one run recorded of a declaration: its axioms, and the status the listing rule gave it
-/// when the run was recorded (`crate::listing::judge`, as `db::record` judges).
+/// when the run was recorded (`crate::listing::judge`, as `db::record` judges). The run is judged
+/// from the record it sealed (`crate::listing::counted_kernels_as_recorded`), not from today's
+/// table of given library images, so a run recorded as verified stays verified after its image
+/// leaves the table (ADR 0058, decision 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub axioms: Vec<String>,
@@ -601,7 +604,7 @@ pub async fn run_record(
         serde_json::from_value::<crate::attestation::Attestation>(attestation)
             .ok()
             .map(|a| {
-                crate::listing::judge(&axioms, &crate::listing::counted_kernels(&a))
+                crate::listing::judge(&axioms, &crate::listing::counted_kernels_as_recorded(&a))
                     .status
                     .to_string()
             })

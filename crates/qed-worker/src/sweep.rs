@@ -203,13 +203,26 @@ pub async fn retry_faults_under(
 /// A sweep job: `{"reason": "environment", "environment": "<id>"}` re-verifies, in that
 /// environment, every candidate whose latest QED verification used another environment of the same
 /// toolchain; `{"reason": "sample", "size": N}` re-verifies N random verified candidates in their
-/// own environment; `{"reason": "library-given", "environment": "<id>"}` runs [`library_given`].
+/// own environment; `{"reason": "library-given", "environment": "<id>", "digest": "<sha256>"}`
+/// runs [`library_given`] for that image, when QED takes it as given.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
     if let ("library-given", Some(env)) = (reason, env) {
         let sweep = format!("sweep-{}", job.id);
-        let n = library_given(&app.pool, env, &sweep).await?;
+        let Some(digest) = job.payload["digest"].as_str().filter(|d| {
+            qed_core::library_basis::basis_of_digest(env, d)
+                == qed_core::library_basis::Basis::Given
+        }) else {
+            tracing::info!(
+                reason,
+                environment = env,
+                "sweep: QED does not take the image it names as given"
+            );
+            jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
+            return Ok(());
+        };
+        let n = library_given(&app.pool, env, digest, &sweep, LIBRARY_GIVEN_PAGE).await?;
         tracing::info!(reason, environment = env, enqueued = n, "sweep");
         jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(());
@@ -277,42 +290,80 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
 /// Queue one more run of each public candidate whose latest QED run in `environment` passed but
 /// counted no kernel, because its record names no basis for the library it took as given
 /// (`listing::library_without_basis`): it was recorded before QED took the environment's library
-/// image as given (ADR 0058), and no replay set covered the image then (ADR 0048). Its new run
-/// records the basis and is judged by its counted kernels. A candidate a verify job already works
-/// on is left to that job. Private batch items are not candidates of this kind: their client
-/// submits them again (ADR 0045). Returns how many jobs were queued; the idempotency key of
-/// [`enqueue_verify`] queues each candidate once for each `sweep`.
+/// image `digest` as given (ADR 0058), and no replay set covered the image then (ADR 0048). Its new
+/// run records the basis and is judged by its counted kernels. The sweep runs once for each image
+/// QED takes as given, so when a change swaps the digest `GIVEN` names for an environment, every
+/// public run there that passed on the old image has no basis any more and runs again on the new
+/// one. A candidate a verify job already works on is left to that job. Private batch items are not
+/// candidates of this kind: their client submits them again (ADR 0045).
+///
+/// The query leaves out, in SQL, each run whose sealed record already takes the mounted image at
+/// `digest` as given, and reads the rest by candidate id, `page` at a time
+/// ([`LIBRARY_GIVEN_PAGE`] for a sweep job), so a pass never holds more than a page of
+/// attestations. Returns how many jobs were queued; the idempotency key of [`enqueue_verify`]
+/// queues each candidate once for each `sweep`.
 pub async fn library_given(
     pool: &sqlx::PgPool,
     environment: &str,
+    digest: &str,
     sweep: &str,
+    page: i64,
 ) -> anyhow::Result<usize> {
-    let rows: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
-        "select c.id, last.attestation from candidates c
-         join lateral (select v.environment_id, v.result, v.attestation from verifications v
-                       where v.candidate_id = c.id and v.runner = 'qed'
-                         and v.candidate_input_generation = c.input_generation
-                       order by v.finished_at desc, v.created_at desc limit 1) last on true
-         where c.visibility = 'public' and c.source_id <> 'verification-requests'
-           and c.state not in ('skipped', 'parked')
-           and last.environment_id = $1 and last.result = 'pass'
-           and not exists (select 1 from jobs j where j.kind = 'verify'
-                           and j.state in ('queued', 'running')
-                           and j.payload->>'candidate' = c.id::text)",
-    )
-    .bind(environment)
-    .fetch_all(pool)
-    .await?;
-    let ids: Vec<uuid::Uuid> = rows
-        .into_iter()
-        .filter(|(_, a)| {
-            serde_json::from_value::<qed_core::attestation::Attestation>(a.clone())
-                .is_ok_and(|a| qed_core::listing::library_without_basis(&a))
-        })
-        .map(|(c, _)| c)
-        .collect();
-    enqueue_verify(pool, &ids, sweep, 200, Some(environment)).await
+    let mut after = uuid::Uuid::nil();
+    let mut n = 0;
+    loop {
+        let rows: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+            "select c.id, last.attestation from candidates c
+             join lateral (select v.environment_id, v.result, v.attestation from verifications v
+                           where v.candidate_id = c.id and v.runner = 'qed'
+                             and v.candidate_input_generation = c.input_generation
+                           order by v.finished_at desc, v.created_at desc limit 1) last on true
+             where c.id > $3 and c.visibility = 'public' and c.source_id <> 'verification-requests'
+               and c.state not in ('skipped', 'parked')
+               and last.environment_id = $1 and last.result = 'pass'
+               and not coalesce(
+                     last.attestation->'environment'->'library'->>'basis' = 'given'
+                     and last.attestation->'environment'->'library'->>'decision' <> ''
+                     and last.attestation->'environment'->'library'->>'note' <> ''
+                     and last.attestation->'environment'->'library'->>'image'
+                         = last.attestation->'environment'->'images'->>'environment'
+                     and last.attestation->'environment'->'images'->>'environment'
+                         like '_%@sha256:' || $2,
+                     false)
+               and not exists (select 1 from jobs j where j.kind = 'verify'
+                               and j.state in ('queued', 'running')
+                               and j.payload->>'candidate' = c.id::text)
+             order by c.id limit $4",
+        )
+        .bind(environment)
+        .bind(digest)
+        .bind(after)
+        .bind(page)
+        .fetch_all(pool)
+        .await?;
+        let Some((last, _)) = rows.last() else {
+            break;
+        };
+        after = *last;
+        let full = rows.len() as i64 >= page;
+        let ids: Vec<uuid::Uuid> = rows
+            .into_iter()
+            .filter(|(_, a)| {
+                serde_json::from_value::<qed_core::attestation::Attestation>(a.clone())
+                    .is_ok_and(|a| qed_core::listing::library_without_basis(&a))
+            })
+            .map(|(c, _)| c)
+            .collect();
+        n += enqueue_verify(pool, &ids, sweep, 200, Some(environment)).await?;
+        if !full {
+            break;
+        }
+    }
+    Ok(n)
 }
+
+/// How many candidates one query of a `library-given` sweep job reads ([`library_given`]).
+pub const LIBRARY_GIVEN_PAGE: i64 = 500;
 
 /// The library environments whose image QED takes as given (`library_basis::GIVEN`), by id with
 /// the image's digest: each gets one [`library_given`] sweep.
@@ -375,7 +426,7 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     for (id, digest) in given_libraries(&app.environments) {
         let mut j = NewJob::new(
             "sweep",
-            json!({"reason": "library-given", "environment": id}),
+            json!({"reason": "library-given", "environment": id, "digest": digest}),
         );
         j.idempotency_key = Some(format!("sweep:library-given:{id}:{digest}"));
         j.cost_class = "S";

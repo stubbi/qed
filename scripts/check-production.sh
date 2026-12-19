@@ -4,12 +4,12 @@
 # whether production works through its queue, then whether it keeps up with main's latest release.
 #
 # From $SITE/api/v1/status it finds verify jobs that have been ready for over two hours while no
-# run of any visibility ended with a result in two hours. A job held for a library replay is not
-# ready, so a backlog released when a replay ends has two hours to start ending runs. Jobs of the
-# cost classes in PARKED_CLASSES (comma-separated; XL when unset, the class QED_CLASSES parks in
-# stubbi/cloud) never run, so they do not count as ready. A release whose status lacks these
-# fields is reported and not judged. Worker restarts and library replays are not judged here
-# (docs/operations.md, "No run ends").
+# run of any visibility ended with a result in two hours. QED no longer holds a job for a library
+# replay (ADR 0058); a job an older release held is not ready until a worker starts and lets it go,
+# and the report names such jobs. Jobs of the cost classes in PARKED_CLASSES (comma-separated; XL
+# when unset, the class QED_CLASSES parks in stubbi/cloud) never run, so they do not count as
+# ready. A release whose status lacks these fields is reported and not judged. Worker restarts are
+# not judged here (docs/operations.md, "No run ends").
 #
 # Then it compares production with main's latest release when a hand-off exists. It reads the
 # newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment

@@ -777,7 +777,7 @@ async fn a_library_run_counts_its_kernels_only_on_an_image_taken_as_given() {
 /// queues one `library-given` sweep for the image, under a key that names it, and that sweep job
 /// queues one verify job for the candidate, whose run records the basis and lists. A second
 /// pass, or a candidate a verify job already works on, queues nothing, and a private candidate is
-/// left to its client.
+/// left to its client. The sweep reads candidates a page at a time (review of #343, round 3).
 #[tokio::test]
 async fn a_public_run_recorded_without_a_basis_runs_once_more() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -794,13 +794,13 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         &format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64)),
     );
     let mut before = Vec::new();
-    for name in ["public", "private", "busy"] {
+    for name in ["public", "private", "busy", "second"] {
         let candidate = h.candidate(name).await;
         let job = h.queue_and_claim(candidate).await;
         qed_worker::verify::run(&h.app, &job).await.unwrap();
         before.push(candidate);
     }
-    let [public, private, busy] = before[..] else {
+    let [public, private, busy, second] = before[..] else {
         unreachable!()
     };
     sqlx::query("update candidates set visibility = 'private' where id = $1")
@@ -842,7 +842,11 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
                  and payload = $2",
             )
             .bind(key)
-            .bind(json!({"reason": "library-given", "environment": given.environment}))
+            .bind(json!({
+                "reason": "library-given",
+                "environment": given.environment,
+                "digest": given.image_sha256,
+            }))
             .fetch_one(&pool)
             .await
             .unwrap()
@@ -857,6 +861,27 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         .execute(&h.pool)
         .await
         .unwrap();
+    // A page of one candidate reads them all, one page after another, and queues each once.
+    assert_eq!(
+        qed_worker::sweep::library_given(
+            &h.pool,
+            given.environment,
+            given.image_sha256,
+            "paged",
+            1
+        )
+        .await
+        .unwrap(),
+        2,
+        "the two public candidates without a job"
+    );
+    assert_eq!((queued(public).await, queued(second).await), (1, 1));
+    sqlx::query(
+        "delete from jobs where kind = 'verify' and idempotency_key like 'verify:%:paged:%'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
     let sweep = jobs::claim(
         &h.pool,
         &h.app.config.worker_id,
@@ -877,17 +902,26 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
     assert_eq!(queued(public).await, 1);
     assert_eq!(queued(private).await, 0, "a private item is its client's");
     assert_eq!(queued(busy).await, 1, "only the job it had");
+    assert_eq!(queued(second).await, 1);
     assert_eq!(
         qed_worker::sweep::library_given(
             &h.pool,
             given.environment,
-            &format!("sweep-{}", sweep.id)
+            given.image_sha256,
+            &format!("sweep-{}", sweep.id),
+            qed_worker::sweep::LIBRARY_GIVEN_PAGE
         )
         .await
         .unwrap(),
         0,
         "the same sweep again queues nothing"
     );
+    // The rest of the test follows the public candidate's job alone.
+    sqlx::query("delete from jobs where kind = 'verify' and payload->>'candidate' = $1")
+        .bind(second.to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
 
     let job = h.claim().await;
     assert_eq!(job.payload["candidate"], public.to_string());
@@ -915,9 +949,15 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         json!({"kernel:kernel-a": "accepted", "kernel:kernel-b": "accepted"})
     );
     assert_eq!(
-        qed_worker::sweep::library_given(&h.pool, given.environment, "s2")
-            .await
-            .unwrap(),
+        qed_worker::sweep::library_given(
+            &h.pool,
+            given.environment,
+            given.image_sha256,
+            "s2",
+            qed_worker::sweep::LIBRARY_GIVEN_PAGE
+        )
+        .await
+        .unwrap(),
         0,
         "its latest run names the basis"
     );

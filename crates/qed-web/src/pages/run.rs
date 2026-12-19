@@ -128,7 +128,7 @@ pub struct RunPage {
     pub environment: String,
     /// What the compiled library under the run's own modules rests on, when the run took one as
     /// given (ADR 0021, ADR 0048, ADR 0058).
-    pub library: Option<&'static str>,
+    pub library: Option<String>,
     pub toolchain: String,
     pub started: String,
     pub started_iso: String,
@@ -628,6 +628,7 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
     let library = match v.attestation_sha256.is_empty() {
         true => None,
         false => crate::library::rail(
+            v.environment_id.as_deref().unwrap_or_default(),
             &crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
         ),
     };

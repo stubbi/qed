@@ -103,9 +103,12 @@ decision covers it.
    (`read::verifications::of_attestation`), not by the table alone: a run listed on an image that a
    later change takes out of `GIVEN` keeps `basis` `given` and its note, which then says that QED
    took that image as given when it recorded the run and no longer does, and that a new run on it
-   counts no kernel. Its declarations are not called unchecked. The theorem and verification records carry `environment.library` (`basis`
+   counts no kernel. Its declarations are not called unchecked: a recorded run read back is judged
+   from the record it sealed (`listing::counted_kernels_as_recorded`), not from today's table. The
+   theorem and verification records carry `environment.library` (`basis`
    `given`, `replayed` or `none`, the image, the decision, the replay set when QED holds one, and a
-   note). Every run's page names the basis beside its environment, and so does every listed
+   note). Every run's page names the basis beside its environment, with the image it took as
+   given as `<environment> at sha256:<digest>`, and so does every listed
    theorem's page. `GET /api/v1/status` gives each replayed image's `basis` and what it means.
    Nothing says that QED checked the library.
 
@@ -166,10 +169,14 @@ decision covers it.
    environment, passed, and names no basis for its library (`listing::library_without_basis`),
    unless a verify job already works on it (`sweep::library_given`). The new run records
    `environment.library` and lists as any other. The key makes it once per image: a worker that
-   starts again queues nothing, and neither does the same sweep run twice. A migration was
-   considered and not chosen: it would have to judge attestations in SQL, while the sweep uses the
-   listing rule itself. On 19 Dec 2026 the status counted 11 public candidates in all; the sweep
-   takes those of them that passed without a basis. Batch items are not public candidates (below).
+   starts again queues nothing, and neither does the same sweep run twice. Its query leaves out in
+   SQL each run whose sealed record already takes the image as given, and reads the rest by
+   candidate id, 500 at a time; the listing rule decides each of those. A change that swaps the
+   digest `GIVEN` names for an environment gets a new key, so its sweep queues every public run
+   that passed there on the old image, which no longer has a basis. A migration was considered and
+   not chosen: it would have to judge attestations in SQL, while the sweep uses the listing rule
+   itself. On 19 Dec 2026 the status counted 11 public candidates in all; the sweep takes those of
+   them that passed without a basis. Batch items are not public candidates (below).
 
 9. **A one-time scan of the pinned sources** (the owner's answer of 19 Dec 2026, "Accept, add the
    scan"). For each library version `GIVEN` names, a recorded check searches the pinned sources
@@ -321,19 +328,22 @@ before #176, which ADR 0052 expects no listing to rest on.
   new digest in `GIVEN` in place of the old one. New runs then list on the new image. Listings
   already made on the old image stay listed until `relist` takes them back, since a run with no
   basis does not move a listed theorem (`db::record`) and no person and no hand-written query sets
-  a status (ADR 0052, decision 6). The owner chose to ship this before `relist` ("Ship now, build
-  it next"); `relist` for an `environment image` record comes in the next change.
+  a status (ADR 0052, decision 6). The sweep of decision 8 runs again for the new digest and
+  queues each public run that passed on the old image. The owner chose to ship this before
+  `relist` ("Ship now, build it next"); `relist` for an `environment image` record comes in the
+  next change.
 - Removing an image from `GIVEN` without a replacement works the same way: new runs count no
   kernel, and listings already made stay until `relist` exists.
-- Alert rules on the removed gauges (decision 6) must change in stubbi/cloud before this release
-  runs. `QedLibraryReplayMissing` fires while `qed_library_replay_expected` is 1 and no
-  `qed_library_replay_set` series exists, and stubbi/cloud holds `qed_library_replay_expected` at 1
-  (`qed-state.yaml`). Without the set gauge it would fire 15 minutes after a worker of this release
-  starts. So the stubbi/cloud change lands first, before the pin of this release: it sets
-  `qed_library_replay_expected` to 0 and drops the three retired settings. That order is safe for
-  the worker running now: it names the sealed set in a run from its own record of the library
-  images it mounts (`library_identities`), not from `QED_LIBRARY_REPLAY`, so without the setting
-  its runs still name the set, and its replay, already sealed, has nothing left to run.
+- Alert rules on the removed gauges (decision 6) had to go from stubbi/cloud before this release
+  runs. `QedLibraryReplayMissing` fired while `qed_library_replay_expected` was 1 and no
+  `qed_library_replay_set` series existed, so without the set gauge it would have fired 15 minutes
+  after a worker of this release started. stubbi/cloud#499, merged on 19 Dec 2026 before the pin
+  of this release, removed it, the other replay alerts, the rules `qed_library_replay_expected` and
+  `qed_library_replay_pending`, and the three retired settings; no rule there reads a
+  `qed_library_replay_` series now. That order is safe for the worker running before this release:
+  it names the sealed set in a run from its own record of the library images it mounts
+  (`library_identities`), not from `QED_LIBRARY_REPLAY`, so without the setting its runs still
+  name the set, and its replay, already sealed, has nothing left to run.
 
 ## For the owner
 

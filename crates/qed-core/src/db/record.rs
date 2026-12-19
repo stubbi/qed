@@ -729,8 +729,8 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
     // created later. A run whose library has no basis (`without_basis`) adds a run to the
     // history and leaves a theorem whose status rests on counted kernels (verified, conditional,
-    // open) on the run that gave it: after a new kernel binary, the daily sample's re-runs in an
-    // image QED does not take as given count no kernel until the new replay is sealed.
+    // open) on the run that gave it: a re-run in an image QED does not take as given counts no
+    // kernel, and QED no longer replays a library to give it one (ADR 0058).
     let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
@@ -1597,6 +1597,26 @@ mod tests {
         assert_eq!(record.image, crate::library_basis::tests::given_image());
         assert!(given_now);
         assert!(replay_set_sha256.is_none());
+        // Review of #343, round 3, L3: once its image leaves the table, the run reads back as it
+        // was recorded, verified. Here the run's sealed and mounted image become one the table
+        // never named.
+        let gone = format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64));
+        sqlx::query(
+            "update verifications set attestation = jsonb_set(jsonb_set(attestation,
+                 '{environment,images,environment}', to_jsonb($2::text)),
+                 '{environment,library,image}', to_jsonb($2::text))
+             where id = $1",
+        )
+        .bind(v)
+        .bind(&gone)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = crate::read::theorems::run_record(&pool, v, "Demo.t")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.status.as_deref(), Some("verified"));
 
         for (name, verdict) in [
             ("Demo.r", StepVerdict::Rejected),

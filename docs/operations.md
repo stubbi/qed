@@ -517,16 +517,17 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `QED_LIBRARY_REPLAY` setting logs a warning naming it. The gauges
   `qed_library_replay_roots{environment,state}`, `qed_library_replay_set{environment}`,
   `qed_library_replay_stuck{environment,root}` and `qed_library_replay_pending_seconds{environment}`
-  are gone, and so is the log warning for a replay plan that is `stalled`. The alert
-  `QedLibraryReplayMissing` in stubbi/cloud fires while `qed_library_replay_expected` is 1 and no
-  `qed_library_replay_set` series exists, so it would fire 15 minutes after a worker of this
-  release starts. The stubbi/cloud change that sets `qed_library_replay_expected` to 0 and drops
-  the three settings therefore lands before the pin of this release. The worker running before
-  it is safe without the settings: it names the sealed set in a run from the library images it
-  mounts (`library_identities`), not from `QED_LIBRARY_REPLAY`, and its replay is sealed. Once
-  for each library image QED takes as given, a sweep queues one more run of each public candidate
-  whose latest run there passed but was recorded without a basis for the library (`sweep` job,
-  reason `library-given`); the worker logs `sweep` with `enqueued`.
+  are gone, and so is the log warning for a replay plan that is `stalled`. stubbi/cloud#499
+  removed every alert and rule that read them (`QedLibraryReplayMissing` and the other replay
+  alerts, and the rules `qed_library_replay_expected` and `qed_library_replay_pending`) and the
+  three settings, before the pin of this release; no alert fires when the gauges go. The worker
+  running before it is safe without the settings: it names the sealed set in a run from the
+  library images it mounts (`library_identities`), not from `QED_LIBRARY_REPLAY`, and its replay
+  is sealed. Once for each library image QED takes as given, a sweep queues one more run of each
+  public candidate whose latest run there passed but was recorded without a basis for the library
+  (`sweep` job, reason `library-given`, which names the image's digest); the worker logs `sweep`
+  with `enqueued`. It reads candidates 500 at a time. A change that swaps the digest `GIVEN` names
+  for an environment queues every public run that passed there on the old image once more.
 - **Jobs waiting for room.** A batch item `queued` with `waiting_for_room_since` and a candidate
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays

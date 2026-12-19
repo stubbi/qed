@@ -126,7 +126,7 @@ pub fn of_attestation(a: &crate::attestation::Attestation, set_holds: bool) -> R
         .environment
         .library
         .clone()
-        .filter(|l| l.valid() && a.environment.images.get("environment") == Some(&l.image));
+        .filter(|_| crate::listing::library_sealed_as_given(a));
     match (sealed, replay_set_sha256) {
         (Some(record), replay_set_sha256) => RunLibrary::Given {
             given_now: crate::listing::library_given(a),

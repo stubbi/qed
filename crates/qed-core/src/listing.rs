@@ -58,7 +58,23 @@ pub struct CountedKernel {
 /// a library's compiled modules as given with no basis QED accepts ([`library_without_basis`]),
 /// or is a marked private research dependency trial that has not been qualified for public listing.
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
-    if a.research_dependency.is_some() || library_without_basis(a) {
+    counted(a, library_without_basis(a))
+}
+
+/// [`counted_kernels`] of a run already recorded, judged from the record it sealed: a run that
+/// sealed its library as taken as given ([`library_sealed_as_given`]) keeps that basis after a
+/// later change takes the image out of the table, so a run recorded as verified never reads back
+/// as unchecked (ADR 0058, decision 5). Only for reading a recorded run back; the record path and
+/// a new run are judged by [`counted_kernels`].
+pub fn counted_kernels_as_recorded(a: &Attestation) -> Vec<CountedKernel> {
+    counted(
+        a,
+        takes_library_modules(a) && !library_sealed_as_given(a) && !names_library_replay(a),
+    )
+}
+
+fn counted(a: &Attestation, without_basis: bool) -> Vec<CountedKernel> {
+    if a.research_dependency.is_some() || without_basis {
         return Vec::new();
     }
     a.steps
@@ -139,11 +155,22 @@ pub fn names_library_replay(a: &Attestation) -> bool {
 /// ([`library_basis::GIVEN`]) names that environment and image. The record alone is not enough:
 /// only the reviewed table decides what QED trusts.
 pub fn library_given(a: &Attestation) -> bool {
-    a.environment.library.as_ref().is_some_and(|l| {
-        l.valid()
-            && a.environment.images.get("environment") == Some(&l.image)
-            && library_basis::basis(&a.environment.id, &l.image) == Basis::Given
-    })
+    library_sealed_as_given(a)
+        && a.environment
+            .library
+            .as_ref()
+            .is_some_and(|l| library_basis::basis(&a.environment.id, &l.image) == Basis::Given)
+}
+
+/// Whether the run sealed a record of its library taken as given that is well formed and names
+/// the image the run mounted. The worker seals one only when the table names the image
+/// ([`library_basis::LibraryRecord::of`]), so the record says that QED took the image as given
+/// when it ran the run. Whether QED still does is [`library_given`]'s answer.
+pub fn library_sealed_as_given(a: &Attestation) -> bool {
+    a.environment
+        .library
+        .as_ref()
+        .is_some_and(|l| l.valid() && a.environment.images.get("environment") == Some(&l.image))
 }
 
 /// Whether the run's declarations count no kernel because the run took its library's compiled
@@ -486,6 +513,39 @@ mod tests {
             assert!(!library_given(&a), "{:?}", a.environment);
             assert!(library_without_basis(&a));
             assert!(counted_kernels(&a).is_empty());
+        }
+    }
+
+    /// Review of #343, round 3, L3: a run read back is judged from the record it sealed. Once a
+    /// later change takes its image out of the table, a new run on that image counts no kernel,
+    /// but the recorded run still counts both and stays verified. A record of another image than
+    /// the run mounted, or none, is no basis either way.
+    #[test]
+    fn a_recorded_run_keeps_the_basis_it_sealed_after_its_image_leaves_the_table() {
+        let good = given_run(StepVerdict::Ok, StepVerdict::Ok);
+        assert_eq!(counted_kernels_as_recorded(&good), counted_kernels(&good));
+        let gone = format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64));
+        let mut a = good.clone();
+        a.environment
+            .images
+            .insert("environment".into(), gone.clone());
+        if let Some(l) = a.environment.library.as_mut() {
+            l.image = gone.clone();
+        }
+        assert!(library_sealed_as_given(&a));
+        assert!(!library_given(&a));
+        assert!(counted_kernels(&a).is_empty(), "a new run counts nothing");
+        let recorded = counted_kernels_as_recorded(&a);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(judge(&ax(&["propext"]), &recorded).status, "verified");
+
+        let mut other = good.clone();
+        other.environment.images.insert("environment".into(), gone);
+        let mut none = good.clone();
+        none.environment.library = None;
+        for a in [other, none] {
+            assert!(!library_sealed_as_given(&a));
+            assert!(counted_kernels_as_recorded(&a).is_empty());
         }
     }
 
