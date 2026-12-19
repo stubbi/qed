@@ -278,6 +278,38 @@ pub fn no_room_why(room: &Room) -> String {
     format!("the quotas leave room for no run ({})", full.join("; "))
 }
 
+/// The most a `QED_MAX_RUNS` may name.
+pub const MOST_RUNS: u32 = 256;
+
+/// `QED_MAX_RUNS`: the most verify runs at once across workers, from 1 to [`MOST_RUNS`]. Unset or
+/// empty is `None`: the quotas alone decide, as before.
+pub fn max_runs(value: Option<&str>) -> anyhow::Result<Option<u32>> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    v.parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MOST_RUNS).contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!("QED_MAX_RUNS is {v:?}: give a whole number from 1 to {MOST_RUNS}")
+        })
+}
+
+/// What the job loops lease verify jobs within: the runs the quotas leave (`measured`), at most
+/// `max_runs` when it is set, less the `reserved` runs the library replay keeps. The cap holds
+/// whatever the quotas say, also when no quota limits a run or no reading is fresh. Slots are no
+/// runs: what they hold of the quotas lowers `measured`, never the cap.
+pub fn lease_of(measured: Option<&Room>, max_runs: Option<u32>, reserved: u32) -> Lease {
+    let runs = match (measured.map(|r| r.runs), max_runs) {
+        (Some(room), Some(most)) => room.min(most),
+        (Some(room), None) => room,
+        (None, Some(most)) => most,
+        (None, None) => return Lease::Any,
+    };
+    Lease::Within(runs.saturating_sub(reserved))
+}
+
 /// What the job loops lease verify jobs within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lease {
@@ -674,6 +706,58 @@ mod tests {
             room(&[quota(&[("services", 0, 0)])], &need(), &[], &[], &running),
             None
         );
+    }
+
+    /// `QED_MAX_RUNS` caps the runs whatever the quotas leave: with stubbi/cloud#496's quota of
+    /// 211 pods, 180 CPU and 340Gi the room is far more than the four runs Hetzner's budget allows.
+    /// Slots, pods of no run, are left behind: they lower the quotas' room, never the cap.
+    #[test]
+    fn the_cap_holds_the_runs_whatever_the_quotas_leave() {
+        assert_eq!(max_runs(None).unwrap(), None);
+        assert_eq!(max_runs(Some(" ")).unwrap(), None);
+        assert_eq!(max_runs(Some("4")).unwrap(), Some(4));
+        for bad in ["0", "257", "four", "-1"] {
+            assert!(max_runs(Some(bad)).is_err(), "{bad}");
+        }
+        let running: HashSet<String> = ["a"].map(String::from).into();
+        // Run a holds one pod; 40 slots of 1 CPU and 2 GiB and 32 holders hold the rest.
+        let slots = 40;
+        let quotas = |slots: i64| {
+            [quota(&[
+                ("persistentvolumeclaims", 16, 1),
+                ("pods", 211, 1 + 32 + slots),
+                ("requests.memory", 340 * GI, 10 * GI + slots * 2 * GI),
+                ("requests.cpu", 180_000, 1000 + 320 + slots * 1000),
+            ])]
+        };
+        let measured = |slots| {
+            room(
+                &quotas(slots),
+                &need(),
+                &[volume("a")],
+                &[pod("a", 10 * GI)],
+                &running,
+            )
+        };
+        let wide = measured(slots).unwrap();
+        assert_eq!(wide.runs, 16, "the claims bind first: {wide:?}");
+        assert_eq!(
+            wide.by_resource["pods"].left_behind,
+            32 + slots,
+            "slots are left behind"
+        );
+        assert_eq!(lease_of(Some(&wide), None, 0), Lease::Within(16));
+        assert_eq!(lease_of(Some(&wide), Some(4), 0), Lease::Within(4));
+        // The library replay's run is one of the four.
+        assert_eq!(lease_of(Some(&wide), Some(4), 1), Lease::Within(3));
+        // More slots lower the quotas' room, not the cap, until the quotas leave fewer.
+        let full = measured(160).unwrap();
+        assert_eq!(full.runs, 2);
+        assert_eq!(lease_of(Some(&full), Some(4), 0), Lease::Within(2));
+        // No quota on what a run needs, or no fresh reading: the cap still holds.
+        assert_eq!(lease_of(None, Some(4), 0), Lease::Within(4));
+        assert_eq!(lease_of(None, None, 0), Lease::Any);
+        assert_eq!(lease_of(None, Some(4), 1), Lease::Within(3));
     }
 
     #[test]

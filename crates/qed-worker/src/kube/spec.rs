@@ -164,7 +164,7 @@ pub(super) fn reservation(memory: u64) -> anyhow::Result<u64> {
 }
 
 /// A quantity rounded up to the unit used by pod requests and the run's memory semaphore.
-pub(super) fn memory_bytes(quantity: &str) -> anyhow::Result<u64> {
+pub(crate) fn memory_bytes(quantity: &str) -> anyhow::Result<u64> {
     whole_mib(bytes(quantity)?)
 }
 

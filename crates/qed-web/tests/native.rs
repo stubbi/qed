@@ -227,6 +227,53 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         );
     }
 
+    // The sitemap lists the latest release and each theorem in it, at their pinned addresses.
+    assert!(
+        site.get("/sitemap.xml")
+            .await
+            .body
+            .contains("https://qedsquare.com/sitemaps/releases-1.xml")
+    );
+    let shard = site.get("/sitemaps/releases-1.xml").await;
+    assert_eq!(shard.status, StatusCode::OK);
+    for listed in [&release_path, &proof_path] {
+        assert!(
+            shard
+                .body
+                .contains(&format!("<loc>https://qedsquare.com{listed}</loc>")),
+            "{listed} in {}",
+            shard.body
+        );
+    }
+    assert_eq!(
+        site.get("/sitemaps/releases-2.xml").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Each page has a Markdown copy: `.md` before the query, or `Accept: text/markdown`.
+    let release_md = format!("/alice/source-project.md?release={release}");
+    let proof_md = format!("/alice/source-project/Discovery.fixtureProof.md?release={release}");
+    assert!(page.body.contains(&format!(
+        "<link rel=\"alternate\" type=\"text/markdown\" href=\"{release_md}\""
+    )));
+    for (md, heading) in [
+        (release_md.as_str(), "# alice / source-project"),
+        (proof_md.as_str(), "# Discovery.fixtureProof"),
+    ] {
+        let r = site.get(md).await;
+        assert_eq!(r.status, StatusCode::OK, "{md}");
+        assert_eq!(
+            r.headers["content-type"], "text/markdown; charset=utf-8",
+            "{md}"
+        );
+        assert!(r.body.starts_with(heading), "{md}: {}", r.body);
+        assert!(r.body.contains("```lean"), "{md}: {}", r.body);
+    }
+    let accepted = site
+        .req("GET", &proof_path, &[("accept", "text/markdown")], None)
+        .await;
+    assert!(accepted.body.starts_with("# Discovery.fixtureProof"));
+
     // The theorem records hold no QED release, so by-path names the native tools instead.
     let by_path = site
         .get("/api/v1/theorems/by-path/alice/source-project/Discovery.fixtureProof")
