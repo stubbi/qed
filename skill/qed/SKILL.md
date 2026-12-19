@@ -236,6 +236,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |
+| `list_toolchains` | The Lean releases QED checks, their kernels, and the releases people asked for. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days |
 | `get_profile` | An account or GitHub owner by handle: the owner's own words, result counts, last run, pinned results |
 | `get_feed` | What changed in QED, newest first. `tab` all needs no token; following and you need one |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
