@@ -101,6 +101,7 @@ fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
 // Authenticate and bound admission before the JSON extractor allocates the body.
 pub(crate) struct Admission {
     token: String,
+    owner: Uuid,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl FromRequestParts<Shared> for Admission {
@@ -123,7 +124,7 @@ impl FromRequestParts<Shared> for Admission {
             return Err(ApiError::limited(&decision, "batch submissions a minute"));
         }
         let token = token(&parts.headers)?.to_owned();
-        db::owner(&state.db, &token).await.map_err(api_error)?;
+        let owner = db::owner(&state.db, &token).await.map_err(api_error)?;
         let permit = SLOTS
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
             .clone()
@@ -140,6 +141,7 @@ impl FromRequestParts<Shared> for Admission {
             })?;
         Ok(Self {
             token,
+            owner,
             _permit: permit,
         })
     }
@@ -148,10 +150,26 @@ impl FromRequestParts<Shared> for Admission {
 pub(crate) async fn post(
     State(state): State<Shared>,
     admission: Admission,
-    body: Result<Json<Batch>, JsonRejection>,
+    body: crate::native::JsonWithBytes<Batch>,
 ) -> Result<Response, ApiError> {
     let token = &admission.token;
-    let Json(batch) = body.map_err(body_error)?;
+    let batch = match body.json {
+        Ok(Json(batch)) => batch,
+        Err(rejection) => {
+            let pointer = "/input/revision/source/toolchain";
+            let owner = admission.owner;
+            crate::native::record_refused_toolchains(
+                &state,
+                &body.bytes,
+                true,
+                pointer,
+                owner,
+                "batch",
+            )
+            .await;
+            return Err(body_error(rejection));
+        }
+    };
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
         .map_err(|e| api_error_at(&state.cfg.origin, e))?;

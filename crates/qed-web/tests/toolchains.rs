@@ -212,3 +212,182 @@ async fn toolchains_page_shows_requested_release_and_accounts_needed() {
     assert!(page.contains("href=\"#not\">Not checked <span class=\"rc-count\">1</span>"));
     db.drop().await;
 }
+
+/// The demand rows, as (toolchain, via).
+async fn demand(pool: &sqlx::PgPool) -> Vec<(String, String)> {
+    sqlx::query_as("select toolchain, via from toolchain_demand order by toolchain, via")
+        .fetch_all(pool)
+        .await
+        .expect("demand")
+}
+
+/// A revision of `toolchain`. One QED would never serve does not validate, so it is written as
+/// JSON from a valid one.
+fn revision_json(toolchain: &str) -> serde_json::Value {
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )
+    .expect("revision");
+    let mut v = serde_json::to_value(&revision).expect("json");
+    v["source"]["toolchain"] = toolchain.into();
+    v
+}
+
+#[tokio::test]
+async fn a_refused_nightly_is_recorded_and_refused_as_before() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let token = format!("qed_{}", "d".repeat(64));
+    qed_core::db::native::issue_token(&db.pool, "dana", &qed_core::sha256_hex(token.as_bytes()))
+        .await
+        .expect("token");
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let push = |toolchain: &str| {
+        let body = revision_json(toolchain).to_string();
+        let a = &a;
+        async move {
+            a.req(
+                "POST",
+                "/api/v1/native/projects/research/drafts",
+                &headers,
+                Some(&body),
+            )
+            .await
+        }
+    };
+    let nightly = push("leanprover/lean4:nightly-2026-11-01").await;
+    // A malformed release is refused in the same words, and recorded the same way.
+    let typo = push("leanprover/lean4:v4.99").await;
+    for r in [&nightly, &typo] {
+        assert_eq!(
+            r.status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            r.body
+        );
+        let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+        assert_eq!(v["error"]["code"], "invalid_body", "{}", r.body);
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("pin a Lean release")),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(
+        demand(&db.pool).await,
+        [
+            (
+                "leanprover/lean4:nightly-2026-11-01".into(),
+                "native".into()
+            ),
+            ("leanprover/lean4:v4.99".into(), "native".into()),
+        ]
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_batch_of_an_unserved_release_is_told_what_a_push_is_told() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let env: String =
+        sqlx::query_scalar("select id from environments where toolchain = $1 limit 1")
+            .bind(TOOLCHAIN)
+            .fetch_one(&db.pool)
+            .await
+            .expect("an environment of the fixtures");
+    let owner: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities(kind,handle,display_name) values ('agent','qed:batcher','b') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("identity");
+    let token = format!("qedv_{}", "e".repeat(64));
+    qed_core::db::verification_batches::issue(
+        &db.pool,
+        qed_core::db::verification_batches::Grant {
+            owner,
+            environments: std::slice::from_ref(&env),
+            items_per_hour: 10,
+            in_flight: 10,
+            bytes_per_hour: 1_000_000,
+        },
+        &qed_core::sha256_hex(token.as_bytes()),
+    )
+    .await
+    .expect("client");
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let batch = |revision: serde_json::Value| {
+        serde_json::json!({"schema":"qed.verification-batch/v1",
+            "request_id":"2e5b7247-030f-435a-8b56-3641e59461b0","items":[{
+            "key":"k","environment":env,"input":{"kind":"source","revision":revision},
+            "origin":{"kind":"github_pull_request","repository":"owner/repo","number":1,"head":"a".repeat(40),"path":"A.lean"},
+            "contributors":[{"provider":"github","handle":"alice"}]}]})
+        .to_string()
+    };
+    let release = qed_source::Revision::new(
+        "leanprover/lean4:v4.99.0".into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )
+    .expect("revision");
+    let r = a
+        .req(
+            "POST",
+            "/api/v1/verification-batches",
+            &headers,
+            Some(&batch(serde_json::to_value(&release).expect("json"))),
+        )
+        .await;
+    assert_eq!(r.status, axum::http::StatusCode::BAD_REQUEST, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+    assert_eq!(
+        v["error"]["message"],
+        "QED does not check Lean 4.99.0 yet. QED recorded your request."
+    );
+    assert_eq!(
+        v["error"]["next"],
+        "See https://qedsquare.com/toolchains for the releases QED checks. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+    );
+
+    let r = a
+        .req(
+            "POST",
+            "/api/v1/verification-batches",
+            &headers,
+            Some(&batch(revision_json("leanprover/lean4:nightly-2026-11-01"))),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        demand(&db.pool).await,
+        [
+            ("leanprover/lean4:nightly-2026-11-01".into(), "batch".into()),
+            ("leanprover/lean4:v4.99.0".into(), "batch".into()),
+        ]
+    );
+    db.drop().await;
+}

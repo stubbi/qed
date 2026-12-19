@@ -337,7 +337,11 @@ pub(crate) async fn push(
                 .await
                 .map_err(|e| api_error_at(&state.cfg.origin, e))
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            crate::native::record_refused_toolchain(&state, &form.toolchain, owner.id, "native")
+                .await;
+            Err(error)
+        }
     };
     match result {
         Ok((draft, _)) => private(Redirect::to(&format!("{PATH}/drafts/{draft}")).into_response()),

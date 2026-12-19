@@ -18,6 +18,97 @@ use crate::state::{AppState, Shared};
 
 pub(crate) struct Owner(pub(crate) native::Account);
 
+/// A JSON body and its bytes. A body that does not parse is still read for the toolchains it
+/// pins, so a refused nightly or fork is recorded as demand (ADR 0052). The rejection is the one
+/// `Json` gives, so the reply does not change.
+pub(crate) struct JsonWithBytes<T> {
+    pub(crate) json: Result<Json<T>, JsonRejection>,
+    pub(crate) bytes: axum::body::Bytes,
+}
+
+impl<S, T> axum::extract::FromRequest<S> for JsonWithBytes<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::body::{Body, Bytes};
+        // The body limit and the content type are read from these again by `Json`.
+        let headers = req.headers().clone();
+        let extensions = req.extensions().clone();
+        let bytes = match Bytes::from_request(req, state).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(Self {
+                    json: Err(e.into()),
+                    bytes: Bytes::new(),
+                });
+            }
+        };
+        let mut again = axum::extract::Request::new(Body::from(bytes.clone()));
+        *again.headers_mut() = headers;
+        *again.extensions_mut() = extensions;
+        Ok(Self {
+            json: Json::from_request(again, state).await,
+            bytes,
+        })
+    }
+}
+
+/// At most this many toolchains of one refused body are recorded.
+const MAX_REFUSED_TOOLCHAINS: usize = 10;
+
+/// Record the toolchains of a refused body that QED would never serve, a nightly or a fork,
+/// read at `pointer` in the body or, with `items`, in each element of its `items`. Validation
+/// refuses those strings before any enqueue, so this is where their demand is kept. A lost ask
+/// is logged and the refusal stands.
+pub(crate) async fn record_refused_toolchains(
+    state: &AppState,
+    body: &[u8],
+    items: bool,
+    pointer: &str,
+    account: Uuid,
+    via: &str,
+) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let found: Vec<&Value> = if items {
+        value["items"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i.pointer(pointer)).collect())
+            .unwrap_or_default()
+    } else {
+        value.pointer(pointer).into_iter().collect()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for toolchain in found.into_iter().filter_map(Value::as_str) {
+        if seen.insert(toolchain.trim()) && seen.len() <= MAX_REFUSED_TOOLCHAINS {
+            record_refused_toolchain(state, toolchain, account, via).await;
+        }
+    }
+}
+
+/// Record `toolchain` as demand when it is one QED would never serve and fits the 200 characters
+/// a request may hold. Anything else is left to the path that refuses it.
+pub(crate) async fn record_refused_toolchain(
+    state: &AppState,
+    toolchain: &str,
+    account: Uuid,
+    via: &str,
+) {
+    use qed_core::db::toolchains::{ToolchainKind, classify, record_demand};
+    let (trimmed, kind) = classify(toolchain);
+    if trimmed.is_empty() || trimmed.len() > 200 || !matches!(kind, ToolchainKind::Unsupported(_)) {
+        return;
+    }
+    if let Err(e) = record_demand(&state.db, &trimmed, Some(account), via).await {
+        tracing::warn!(error = %e, toolchain = %trimmed, "recording toolchain demand failed");
+    }
+}
+
 impl FromRequestParts<Shared> for Owner {
     type Rejection = ApiError;
 
@@ -196,9 +287,17 @@ pub(crate) async fn push(
     State(state): State<Shared>,
     Owner(owner): Owner,
     Path(project): Path<String>,
-    body: Result<Json<Revision>, JsonRejection>,
+    body: JsonWithBytes<Revision>,
 ) -> Result<Response, ApiError> {
-    let Json(revision) = body.map_err(body_error)?;
+    let revision = match body.json {
+        Ok(Json(revision)) => revision,
+        Err(rejection) => {
+            let (bytes, id) = (&body.bytes, owner.id);
+            record_refused_toolchains(&state, bytes, false, "/source/toolchain", id, "native")
+                .await;
+            return Err(body_error(rejection));
+        }
+    };
     let (body, created) = push_reply(&state, &owner, &project, &revision).await?;
     let status = if created {
         StatusCode::ACCEPTED
