@@ -3,7 +3,7 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
-## 0435_web_statement_constants.sql (site, 19 Dec 2026)
+## 0437_web_statement_constants.sql (site, 19 Dec 2026)
 
 New column `statement_shapes.constants` (text array) with the GIN index
 `statement_shapes_constants`: the constants a statement's printed type names, by name or by the
