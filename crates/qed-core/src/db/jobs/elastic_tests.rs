@@ -236,7 +236,10 @@ async fn elastic_never_borrows_for_larger_or_other_job_kinds_and_fences_lease_re
         .unwrap()
         .unwrap();
     assert_eq!(retry.job.id, small);
-    assert_eq!(retry.job.attempts, 2);
+    assert_eq!(
+        retry.job.attempts, 1,
+        "a lease that ran out is an interruption and used no attempt"
+    );
     assert!(!heartbeat(&pool, small, "old", 60).await.unwrap());
     assert!(!complete(&pool, small, "old").await.unwrap());
     assert!(complete(&pool, small, "new").await.unwrap());

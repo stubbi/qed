@@ -2,7 +2,8 @@ use serde_json::json;
 
 use super::*;
 use crate::db::jobs::{
-    RoomWait, claim_within, complete, release_expired, release_held, retry_fault, wait_for_room,
+    MAX_INTERRUPTIONS, RoomWait, claim_within, complete, release_expired, release_held,
+    retry_fault, wait_for_room,
 };
 
 /// An account that sends verification batches.
@@ -234,6 +235,67 @@ async fn only_a_held_first_attempt_of_a_batch_item_leads_a_group() {
         .unwrap();
     assert_eq!(claimed.id, sweep);
     assert!(group_key(&pool, "w", &claimed).await.unwrap().is_none());
+}
+
+/// The members of a group run whose worker was killed go back on their first attempt when the
+/// leases run out, and form a group again, as long as they have interruptions left. After that a
+/// lease that runs out uses an attempt, and neither job leads or joins a group again.
+#[tokio::test]
+async fn a_cut_off_group_groups_again_until_its_interruptions_are_used() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let a = account(&pool, "a").await;
+    let jobs = [
+        item(&pool, a, "e1", "statement").await,
+        item(&pool, a, "e1", "statement").await,
+    ];
+    for round in 0..=MAX_INTERRUPTIONS {
+        let lead = claim_within(&pool, "w", &verify(), &m(), 60, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead.attempts, 1, "round {round}");
+        let key = group_key(&pool, "w", &lead)
+            .await
+            .unwrap()
+            .expect("the lead groups");
+        let followers = claim_group(&pool, "w", lead.id, &key, Uuid::new_v4(), 5, 60)
+            .await
+            .unwrap();
+        assert_eq!(followers.len(), 1, "round {round}");
+        for job in jobs {
+            edit(
+                &pool,
+                "update jobs set lease_expires_at = now() - interval '1 second' where id = $1",
+                job,
+            )
+            .await;
+        }
+        assert_eq!(release_expired(&pool).await.unwrap(), 2);
+        let used = i32::from(round == MAX_INTERRUPTIONS);
+        for job in jobs {
+            let (state, attempts): (String, i32) =
+                sqlx::query_as("select state, attempts from jobs where id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (state.as_str(), attempts),
+                ("queued", used),
+                "round {round}"
+            );
+        }
+    }
+    for _ in jobs {
+        let again = claim_within(&pool, "w", &verify(), &m(), 60, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.attempts, 2);
+        assert!(group_key(&pool, "w", &again).await.unwrap().is_none());
+    }
 }
 
 /// A group run holds one run's room: its members count once against the budget, and the

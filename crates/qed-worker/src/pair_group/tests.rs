@@ -869,6 +869,53 @@ async fn every_member_keeps_its_lease_until_its_record_is_written() {
     }
 }
 
+/// A run alone keeps its lease until its record is written too: an end of the run (here the
+/// executor's `finish`) slower than the whole lease, while the reaper runs, still records the
+/// verdict, and the job used one attempt and no interruption.
+#[tokio::test]
+async fn a_run_alone_keeps_its_lease_until_its_record_is_written() {
+    let Some(mut s) = setup(1).await else {
+        return;
+    };
+    s.app.config.lease_secs = 3;
+    s.steps = Arc::new(Steps {
+        root: s.steps.root.clone(),
+        finish_takes: std::time::Duration::from_secs(6),
+        ..Default::default()
+    });
+    s.app.executor = s.steps.clone();
+    let a = account(&s.pool, "a").await;
+    let job = item(&s.pool, a, "proves it").await;
+    let claimed = jobs::claim(&s.pool, "w", &["verify".to_string()], &["M".to_string()], 3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, job);
+    assert_eq!(super::lead(&s.app, &claimed).await, None, "it runs alone");
+    let reaper = {
+        let pool = s.pool.clone();
+        tokio::spawn(async move {
+            loop {
+                jobs::release_expired(&pool).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        })
+    };
+    crate::verify::run(&s.app, &claimed).await.unwrap();
+    reaper.abort();
+    let (state, attempts, result, _) = ended(&s.pool, job).await;
+    assert_eq!(
+        (state.as_str(), attempts, result.as_deref()),
+        ("done", 1, Some("pass"))
+    );
+    let interruptions: i32 = sqlx::query_scalar("select interruptions from jobs where id = $1")
+        .bind(job)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(interruptions, 0);
+}
+
 /// While the library replay of the environment is pending (ADR 0048), no grouped run bypasses
 /// the hold: the job leads no group, and a group run started anyway holds its lead before it
 /// claims any follower, with no run and no step, and without using an attempt.

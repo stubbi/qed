@@ -4,7 +4,6 @@
 //! `refresh` recomputes them. The namespace and module views of `0105` have no reader and are no
 //! longer refreshed.
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 /// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
@@ -64,13 +63,6 @@ async fn refresh_views(pool: &PgPool, lock: i64, views: &[&str]) -> Result<bool,
         .execute(&mut *conn)
         .await?;
     result
-}
-
-/// When the summaries were last computed.
-pub async fn refreshed_at(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query_scalar("select refreshed_at from web_registry_stats")
-        .fetch_optional(pool)
-        .await
 }
 
 /// Listed theorems in a field, counting each theorem once; a top-level field includes its areas.

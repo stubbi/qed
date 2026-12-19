@@ -6,6 +6,7 @@ pub mod config;
 pub mod declared;
 pub mod dependency_base_capture;
 pub mod dependency_trial;
+pub mod health;
 pub mod ingest;
 pub mod kube;
 pub mod library_replay;

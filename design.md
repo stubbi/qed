@@ -25,6 +25,11 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
 | About opening | Approved | Building a foundation for science; accessible and reproducible research as the guiding belief |
 | Interior pages | Selected | One document shell for every page; record pages with a rail; see [Pages](#pages) |
+| One search component | Approved | The same field and suggestions on the hero, explore, the signed-in home and the header; `/` focuses it; see [Search field](#search-field) |
+| Status in lists | Approved | One square and the status word; the re-check date on hover |
+| Provenance on hover | Approved | No visible labels such as "author's docstring"; the source is named on hover |
+| Corner radii | Approved | 2 px for controls, 3 px for containers |
+| Tabs | Approved | One tab style: the active tab in weight 600 with a 2 px accent underline, inactive tabs muted |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
@@ -302,7 +307,7 @@ Use useful queries from the existing search: **infinitely many primes**, **Nat.P
 short opacity and 5 px vertical transition. Animate only transform and opacity.
 
 Examples are decorative hints, never input values. Keep a stable accessible label. On focus,
-show **Theorem name or keywords** and hold the background. Stop example changes on hover, typing,
+show **Search theorems** and hold the background. Stop example changes on hover, typing,
 reduced motion, a hidden page or an offscreen hero. Do not add a blinking caret.
 
 Typography, spacing and control treatments must be reviewed at 390 and 1280 pixels.
@@ -321,8 +326,8 @@ gutters.
 
 | Area | Rule |
 | --- | --- |
-| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's field: warm light surface, 3 px radius, dark Search action. Placeholder **Theorem name or keywords**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
-| Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days, then when the summaries were counted. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
+| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's warm light surface and dark Search action, with a 2 px radius. Placeholder **Search theorems**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
+| Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
 | Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
 | Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |
 | Results | Order tabs, a one-line caption that says what the order is, removable chips for the filters with **Clear all**, then the list. **Show more** appends the next 20. |
@@ -386,13 +391,26 @@ one. A Lean name with a dot or an underscore puts Theorems first.
 The header search of interior pages has the same list. Without JavaScript the field is a plain
 search field.
 
+### Search field
+
+One partial renders the field on every page. Placeholder **Search theorems**. The same
+suggestions open under it at every size. Pressing `/` outside a text field focuses it.
+
+| Size | Where | Rule |
+| --- | --- | --- |
+| Hero | The copper home | The hero's surface and Search action. The suggestion box matches the explore list. The field has no `required`, so an empty search opens `/explore`. This keeps the page within its 16,384-byte budget. |
+| Main | Explore, the signed-in home | 60 px tall, 56 px below 760 px; 2 px radius |
+| Header | Every other page | 30 px tall, at most 320 px wide, with a `/` key hint. Below 600 px it becomes a search icon that links to `/explore`. |
+
+Theorem suggestions name the project and show the use count, with the typed part marked.
+
 ### Result card
 
-Lean name (JetBrains Mono, the link), then on the right the kernel strip, status and first
-verification date, with **checked again {date}** when a later run exists. Then the author's
-docstring in STIX Two Text italic, two lines at most, labelled **author's docstring**. Then the
+Lean name (JetBrains Mono, the link), then on the right one square with the status word and the first
+verification date. The re-check date is in the hover title and read to screen readers. Then the author's
+docstring in STIX Two Text italic, two lines at most, with no visible label; its source is the hover title. Then the
 Lean statement in a code block, three lines at most: hypotheses in the muted colour, the
-conclusion in full ink. Then field, module, use and **Copy name**. A disproof reads **Disproof of
+conclusion in full ink. Then the project as owner and repository, field, module and use. A disproof reads **Disproof of
 {name}**. A conditional result names its reason, such as **Uses native_decide**, in `#e6c18e`.
 Query words are marked where a word or a part of a Lean name starts. For a query, published QED
 proofs that match come first in their own box, **Published on QED**.
@@ -474,7 +492,7 @@ pages are cached for everyone. A profile says **Claimed** by @handle once its pe
 Every profile has **Follow**, with the number of followers beside it; the script turns it into
 **Following** for someone who follows the page already. Signed in, `/` is Home, and `/home`
 redirects there. Home has three columns, in the document shell. On the left, **Your work**: the
-account, **Your projects** with the kernel strip of each one's latest run, its counts and the date
+account, **Your projects** with the outcome of each one's latest run in words, its counts and the date
 QED last checked it, then **Recent runs** with their outcome in words (Passed, Rejected by one
 kernel, Failed to build, QED fault, Queued, Running), and **Verify a repository**. In the middle,
 the feed in three tabs with their own addresses: **Following** (`/`), **New across QED**
@@ -696,7 +714,8 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
 | Signed-in Home and profile HTML | 49,152 bytes uncompressed each |
-| Shared stylesheet | 91,000 bytes uncompressed |
+| Shared stylesheet | 99,977 bytes uncompressed, as served |
+| Site script | 34,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |
 | Desktop still at 1× | 260,000 bytes |

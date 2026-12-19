@@ -33,9 +33,32 @@ async fn the_site_the_api_and_mcp() {
     indexable.extend(links(&home.body, "/t/"));
     let explore = a.get("/explore").await;
     indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
+    // AGENTS.md, "Search and agents": titles and descriptions differ on every indexable page, and
+    // every entry and the pages agents read first link their Markdown copy.
+    let mut titles = std::collections::BTreeMap::new();
+    let mut descriptions = std::collections::BTreeMap::new();
     for path in &indexable {
         let r = a.get(path).await;
         check_head(path, &r, true);
+        let title = r
+            .body
+            .split("<title>")
+            .nth(1)
+            .and_then(|s| s.split("</title>").next());
+        if let Some(other) = titles.insert(title.unwrap_or("").to_string(), path.clone()) {
+            panic!("{path} and {other} share the title {title:?}");
+        }
+        let desc = attr(&r.body, "<meta name=\"description\" content=\"").unwrap_or("");
+        if let Some(other) = descriptions.insert(desc.to_string(), path.clone()) {
+            panic!("{path} and {other} share the description {desc:?}");
+        }
+        if path.starts_with("/t/") || path == "/connect" {
+            assert!(
+                r.body
+                    .contains("<link rel=\"alternate\" type=\"text/markdown\""),
+                "{path} has no Markdown copy linked"
+            );
+        }
     }
 
     // Pages that must not be indexed.
@@ -148,6 +171,29 @@ async fn the_site_the_api_and_mcp() {
         r.body
             .contains("Sitemap: https://qedsquare.com/sitemap.xml")
     );
+    // security.txt (RFC 9116) names the private channel of SECURITY.md and has not expired.
+    let r = a.get("/.well-known/security.txt").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.headers[axum::http::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        r.body
+            .contains("Contact: https://github.com/stubbi/qed/security/advisories/new\n")
+    );
+    assert!(
+        r.body
+            .contains("Canonical: https://qedsquare.com/.well-known/security.txt\n")
+    );
+    let expires = r
+        .body
+        .lines()
+        .find_map(|l| l.strip_prefix("Expires: "))
+        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+        .expect("an RFC 3339 Expires field");
+    let left = expires.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(left > chrono::Duration::days(30) && left < chrono::Duration::days(365));
     let r = a.get("/sitemap.xml").await;
     assert!(r.body.contains("/sitemaps/theorems-1.xml"));
     let r = a.get("/sitemaps/theorems-1.xml").await;
@@ -1216,6 +1262,88 @@ async fn profiles_in_the_sitemap_and_within_budget() {
         "signed-in home took {} ms",
         r.millis
     );
+
+    db.drop().await;
+}
+
+/// The search fields with suggestions in a page, and how many of them are in its header.
+fn suggest_fields(body: &str) -> (usize, usize) {
+    let all = body.matches(" data-suggest").count();
+    let header = body
+        .split("<header")
+        .skip(1)
+        .map(|h| {
+            h.split("</header>")
+                .next()
+                .unwrap_or("")
+                .matches(" data-suggest")
+                .count()
+        })
+        .sum();
+    (all, header)
+}
+
+/// One search field on every page: the header's on document pages, the page's own on explore and
+/// the signed-in home, never both.
+#[tokio::test]
+async fn one_search_field_on_every_page() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    for path in ["/about", "/connect", "/press"] {
+        let r = a.get(path).await;
+        assert_eq!(suggest_fields(&r.body), (1, 1), "{path}");
+        assert!(r.body.contains("placeholder=\"Search theorems\""), "{path}");
+        assert!(
+            r.body
+                .contains("<kbd class=\"sf-key\" aria-hidden=\"true\">/</kbd>"),
+            "{path}"
+        );
+        assert!(
+            r.body
+                .contains("action=\"/explore\" method=\"get\" role=\"search\""),
+            "{path}"
+        );
+    }
+    let r = a.get("/explore?q=prime&sort=used").await;
+    assert_eq!(suggest_fields(&r.body), (1, 0), "/explore");
+    assert!(r.body.contains("id=\"xq\""));
+    assert!(r.body.contains("value=\"prime\""));
+    assert!(
+        r.body
+            .contains("<input type=\"hidden\" name=\"sort\" value=\"used\">")
+    );
+
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:search-sm', 'Search') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("identity");
+    let secret = qed_core::sha256_hex(b"search-token");
+    qed_core::db::signin::start_session(
+        &db.pool,
+        id,
+        &qed_core::sha256_hex(b"search-token"),
+        &qed_core::sha256_hex(secret.as_bytes()),
+        None,
+    )
+    .await
+    .expect("session");
+    let cookie = format!("__Host-qed-workspace={secret}");
+    let r = a
+        .req(
+            "GET",
+            "/",
+            &[("accept", "text/html"), ("cookie", &cookie)],
+            None,
+        )
+        .await;
+    assert!(r.body.contains("aria-label=\"Your work\""));
+    assert_eq!(suggest_fields(&r.body), (1, 0), "signed-in home");
 
     db.drop().await;
 }

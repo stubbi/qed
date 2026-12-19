@@ -1,6 +1,8 @@
 //! Claiming a pair group (ADR 0046). A worker that claimed a verify job may claim more ready
 //! verify jobs to run with it as one group run: private statement pairs of one account's
 //! verification batches, in one environment, cost class and priority, each on its first attempt.
+//! A run cut off because its worker stopped uses no attempt while the job has interruptions left
+//! ([`super::MAX_INTERRUPTIONS`]), so a job whose group run was cut off joins a group again.
 //! Every member keeps its own job and lease; `run_group` names the group, so that a group run
 //! counts as one run against the cluster's room and its volume as one running run's. A member
 //! that leaves the group before its verdict goes back to the queue to run alone

@@ -583,3 +583,23 @@ pub async fn mcp_registry_auth() -> Response {
         _ => (StatusCode::NOT_FOUND, "not configured").into_response(),
     }
 }
+
+/// How far ahead `/.well-known/security.txt` puts its `Expires` field. RFC 9116 asks for less
+/// than a year; the file is generated, so the date moves with every response and never lapses.
+const SECURITY_TXT_DAYS: i64 = 180;
+
+/// `/.well-known/security.txt` (RFC 9116): where to report a vulnerability, the same private
+/// channel `SECURITY.md` names.
+pub async fn security_txt(State(st): State<Shared>) -> Response {
+    let expires = chrono::Utc::now() + chrono::Duration::days(SECURITY_TXT_DAYS);
+    let body = format!(
+        "Contact: https://github.com/stubbi/qed/security/advisories/new\n\
+         Expires: {}\n\
+         Preferred-Languages: en\n\
+         Canonical: {}/.well-known/security.txt\n\
+         Policy: https://github.com/stubbi/qed/blob/main/SECURITY.md\n",
+        util::rfc3339(&expires),
+        st.cfg.origin
+    );
+    text(body, "text/plain; charset=utf-8", 86400)
+}

@@ -130,8 +130,9 @@
 
   // The header says who is signed in. Pages are cached for everyone, so it asks; without the
   // script the link still leads to /auth, which says the same.
+  // The copper home is only sent to visitors who are not signed in, and is never cached.
   var signIn = $('header nav a[href="/auth"]');
-  if (signIn && window.fetch) {
+  if (signIn && window.fetch && !document.getElementById("qed-home")) {
     fetch("/auth/me", { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (r) { return r.status === 200 ? r.json() : null; })
       .then(function (me) {
@@ -273,6 +274,7 @@
       };
       var searches = rows(d.completions, "q", "q", "q");
       var theorems = rows(d.theorems, "t", "name", "name");
+      (d.theorems || []).forEach(function (x, i) { theorems[i].project = x.project_name; theorems[i].used = x.used_by; theorems[i].status = x.status; });
       var fields = rows(d.fields, "f", "id", "name");
       var statement = d.statement_search ? [{ kind: "s", value: t, text: "Search by Lean statement", url: d.statement_search }] : [];
       // At most eight rows: fields and statement search keep their place, theorems give way first.
@@ -310,10 +312,27 @@
             label.appendChild(node("b", "", s.text.slice(t.length)));
           } else if (s.kind === "q") {
             label.appendChild(node("b", "", s.text));
+          } else if (s.kind === "t" && lower && s.text.toLowerCase().indexOf(lower) >= 0) {
+            var at = s.text.toLowerCase().indexOf(lower);
+            label.appendChild(document.createTextNode(s.text.slice(0, at)));
+            label.appendChild(node("b", "", s.text.slice(at, at + t.length)));
+            label.appendChild(document.createTextNode(s.text.slice(at + t.length)));
           } else {
             label.textContent = s.text;
           }
+          if (s.kind === "t") {
+            // The cards' mark, with the status in words for screen readers.
+            var ok = s.status === "verified", st = node("span", ok ? "" : "cond"), mk = node("i", "xp-mark");
+            mk.setAttribute("aria-hidden", "true");
+            st.appendChild(mk);
+            st.appendChild(node("span", "sr-only", ok ? "Verified, " : "Conditional, "));
+            o.appendChild(st);
+          }
           o.appendChild(label);
+          if (s.kind === "t") {
+            o.appendChild(node("span", "sg-p", s.project));
+            if (s.used) o.appendChild(node("span", "sg-u", "used by " + s.used.toLocaleString("en-US")));
+          }
           group.appendChild(o);
           options.push(o);
         });
@@ -386,11 +405,13 @@
   // Explore: load the list in place as the reader types or follows a link in it, keep the address
   // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed
   // on so that it can count towards the week's popular searches. Every link works without this.
-  var xform = $("form[data-explore]"), xregion = document.getElementById("xp-live");
-  var xroot = document.getElementById("qed-explore");
+  var xinput = document.getElementById("xq"), xform = xinput && xinput.form;
+  var xregion = document.getElementById("xp-live"), xroot = document.getElementById("qed-explore");
+  var xwired = false;
   if (xform && xregion && xroot && window.fetch && window.URLSearchParams && window.history.pushState) {
     document.documentElement.classList.add("xp-js");
-    var xinput = $("#xq", xform), xtimer, xreport, xctl, xseq = 0, xreported = "";
+    xwired = true;
+    var xtimer, xreport, xctl, xseq = 0, xreported = "";
     var current = function () { return new URLSearchParams(location.search); };
     var addressOf = function (p) { p.delete("partial"); var s = p.toString(); return "/explore" + (s ? "?" + s : ""); };
     var keepInForm = function (p) {
@@ -530,6 +551,29 @@
     });
     wire();
   }
+
+  // Every other search field: a search runs on explore; a theorem, a field or a statement search
+  // opens its page.
+  all("input[data-suggest]").forEach(function (input) {
+    if (xwired && input === xinput) return;
+    initSuggest(input, function (kind, value, url) {
+      if (kind === "q") input.form.submit();
+      else location.href = url;
+    });
+  });
+
+  // "/" from anywhere outside a text field puts the cursor in the page's search field. Shift is
+  // allowed: some keyboard layouts need it to type "/".
+  document.addEventListener("keydown", function (e) {
+    var t = e.target;
+    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (t.isContentEditable || (t.closest && t.closest("input, textarea, select"))) return;
+    var field = all("input[data-suggest]").filter(function (i) { return i.getClientRects().length; })[0];
+    if (!field) return;
+    e.preventDefault();
+    field.focus();
+    field.select();
+  });
 
   // A run in progress: follow its steps through server-sent events. Steps that start later are
   // added to the list. When QED has recorded the run, its page replaces this one in place.
