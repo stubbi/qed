@@ -27,15 +27,18 @@ use tokio::sync::mpsc::Sender;
 
 /// Measured on the fake cluster under the pinned runsc with production's verifier image: the peak
 /// of each step's memory cgroup over three course checks, twice in each environment
-/// (`kube/tests/course.rs`), doubled and rounded up to a whole 256 MiB. Docs/verification.md, "Step
-/// memory by environment", has the peaks.
+/// (`kube/tests/course.rs`; docs/verification.md, "Step memory by environment", has the peaks).
+/// In v4.36.0-core the build peaked at 103 MiB, the export at 349 MiB and a kernel at 27 MiB. A
+/// build's `lean` maps the oleans of `Init` too, about 610 MiB of resident memory under runsc that
+/// the cgroup charged to whichever process read them first. A request covers that with headroom:
+/// at least twice the peak, and never less than [`LEAST`].
 pub const MEASURED: &[(&str, Role, &str)] = &[
-    ("v4.36.0-core", Role::Build, "2Gi"),
-    ("v4.36.0-core", Role::Export, "2Gi"),
-    ("v4.36.0-core", Role::Kernel, "2Gi"),
-    ("v4.33.1-core", Role::Build, "2Gi"),
-    ("v4.33.1-core", Role::Export, "2Gi"),
-    ("v4.33.1-core", Role::Kernel, "2Gi"),
+    ("v4.36.0-core", Role::Build, "1Gi"),
+    ("v4.36.0-core", Role::Export, "1Gi"),
+    ("v4.36.0-core", Role::Kernel, "512Mi"),
+    ("v4.33.1-core", Role::Build, "1Gi"),
+    ("v4.33.1-core", Role::Export, "1Gi"),
+    ("v4.33.1-core", Role::Kernel, "512Mi"),
 ];
 
 /// The least a table entry may ask for: what a `collect` Job of the run requests.
@@ -261,14 +264,10 @@ mod tests {
     use std::sync::Mutex;
 
     fn source(lean: &str) -> Spec {
-        Spec::Source(qed_verify::spec::SourceSpec {
-            revision: qed_source::Revision::new(
-                "leanprover/lean4:v4.36.0".into(),
-                lean.into(),
-                None,
-            )
-            .unwrap(),
-        })
+        Spec::Source(crate::testing::source_spec(
+            "leanprover/lean4:v4.36.0",
+            lean,
+        ))
     }
 
     fn sizes(entries: &[(Role, u64)]) -> Option<Sizes> {
@@ -286,7 +285,7 @@ mod tests {
             [Role::Build, Role::Export, Role::Kernel]
         );
         assert!(
-            sized.values().all(|b| (1 << 30..=4 << 30).contains(b)),
+            sized.values().all(|b| (LEAST..=2 << 30).contains(b)),
             "{sized:?}"
         );
         assert_eq!(Table::parse(Some("off")).unwrap(), Table(BTreeMap::new()));

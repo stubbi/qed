@@ -130,3 +130,26 @@ async fn queued(pool: &PgPool, name: &str, mut job: jobs::NewJob<'_>) -> (Uuid, 
     let job = jobs::enqueue(pool, job).await.unwrap();
     (candidate, job)
 }
+
+/// A standalone source of `lean` for `toolchain`, as a site sends it: the revision is the SHA-256 of
+/// the compact JSON of the source with its fields in schema order (`qed.source/v1`, crate
+/// `qed-source`). Built from that encoding, so the worker needs no dependency for its tests.
+pub fn source_spec(toolchain: &str, lean: &str) -> qed_verify::spec::SourceSpec {
+    use sha2::Digest;
+    #[derive(serde::Serialize)]
+    struct Source<'a> {
+        schema: &'a str,
+        toolchain: &'a str,
+        lean: &'a str,
+        citation: Option<()>,
+    }
+    let source = Source {
+        schema: "qed.source/v1",
+        toolchain,
+        lean,
+        citation: None,
+    };
+    let revision = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&source).unwrap()));
+    serde_json::from_value(json!({"revision": {"revision": revision, "source": source}}))
+        .expect("a valid source")
+}

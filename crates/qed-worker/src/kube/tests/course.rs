@@ -14,7 +14,7 @@ use qed_core::blob::LocalBlobStore;
 use qed_core::run::RunResult;
 use qed_verify::env::{Environment, Reference};
 use qed_verify::pipeline::{self, Context, NoObserver};
-use qed_verify::spec::{SourceSpec, Spec};
+use qed_verify::spec::Spec;
 
 use super::*;
 use crate::step_memory::{Sized, Table};
@@ -71,12 +71,13 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
     ro.push(env.exporter.clone());
     let table = Table::default();
     for (name, lean) in SOURCES {
-        let spec = SourceSpec {
-            revision: qed_source::Revision::new(env.toolchain.clone(), lean.into(), None).unwrap(),
-        };
+        let spec = crate::testing::source_spec(&env.toolchain, lean);
         let measured = table
             .for_run(&env.id, &Spec::Source(spec.clone()))
             .unwrap_or_else(|| panic!("{} is not in the measured table", env.id));
+        // What the pipeline measured for a step itself (a kernel that does not count), which the
+        // table never changes.
+        let mut own: Vec<u64> = vec![];
         for memory in [None, Some(measured.clone())] {
             let Some(s) = setup_with(1 << 30, ro.clone(), production) else {
                 return;
@@ -121,22 +122,35 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
                 "{name}: {}",
                 a.claim.reason
             );
-            // Unsized, every step asks for QED_STEP_MEMORY; sized, each for its role's.
-            let allowed: Vec<u64> = match &memory {
-                Some(sizes) => sizes.values().copied().collect(),
-                None => vec![10 << 30],
-            };
             let jobs = s.cluster.jobs.lock().unwrap().clone();
             let steps: Vec<Value> = jobs
                 .iter()
                 .map(FakeCluster::job_value)
                 .filter(|j| j["metadata"]["name"].as_str().unwrap().ends_with("-step"))
                 .collect();
-            for j in &steps {
-                let limit = &j["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
-                    ["memory"];
-                let limit = spec::bytes(limit.as_str().unwrap()).unwrap();
-                assert!(allowed.contains(&limit), "{name}: {limit} of {allowed:?}");
+            let limits: Vec<u64> = steps
+                .iter()
+                .map(|j| {
+                    let limit = &j["spec"]["template"]["spec"]["containers"][0]["resources"]
+                        ["limits"]["memory"];
+                    spec::bytes(limit.as_str().unwrap()).unwrap()
+                })
+                .collect();
+            // Unsized, a step asks for QED_STEP_MEMORY or what the pipeline measured for it; sized,
+            // for its role's memory instead of QED_STEP_MEMORY.
+            match &memory {
+                None => {
+                    assert!(limits.contains(&(10 << 30)), "{name}: {limits:?}");
+                    own = limits.iter().copied().filter(|l| *l != 10 << 30).collect();
+                }
+                Some(sizes) => {
+                    for limit in &limits {
+                        assert!(
+                            sizes.values().any(|m| m == limit) || own.contains(limit),
+                            "{name}: {limit} of {sizes:?} and {own:?}"
+                        );
+                    }
+                }
             }
             let peaks = s
                 .cluster
