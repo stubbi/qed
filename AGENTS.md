@@ -232,7 +232,7 @@ same pull request.
 - An address, once public, keeps working. A page that moves answers 308 to its new address, and
   the sitemap, `llms.txt`, feeds, the data files and IndexNow move with it. A page that is removed
   leaves the sitemap in the same change.
-- IndexNow learns of every public theorem page whose status or visibility changes: triggers queue
+- IndexNow learns of every public theorem page whose status, statement or visibility changes: triggers queue
   it and qed-web sends the queue once a minute (`seo::send_changed_pages`, migration 0444), when
   `QED_INDEXNOW_ENABLED` is set. A private page's address is never sent. A new kind of indexable
   page joins that queue in the same pull request. `POST /internal/indexnow` sends pages by hand.

@@ -1,6 +1,6 @@
 //! The theorem pages IndexNow has not heard about yet (migration 0444).
 //!
-//! Triggers queue a theorem when its status or visibility changes, or its project's visibility
+//! Triggers queue a theorem when its status, statement or visibility changes, or its project's visibility
 //! does. A sender claims queued rows for a lease, sends the public pages among them, then deletes
 //! the rows it claimed. Nothing is held open while it sends: a sender that stops leaves its rows
 //! to the next once the lease ends, and a change made meanwhile queues the row again with a newer
@@ -74,12 +74,18 @@ pub async fn done(pool: &PgPool, claimed: &[Claimed]) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// How many theorems wait, and how long the oldest has waited, in seconds.
+/// The most rows [`backlog`] counts, so that a scrape stays cheap after a bulk ingest.
+pub const BACKLOG_CAP: i64 = 100_000;
+
+/// How many theorems wait, up to [`BACKLOG_CAP`], and how long the oldest has waited, in seconds.
+/// Both read the `queued_at` index.
 pub async fn backlog(pool: &PgPool) -> sqlx::Result<(i64, f64)> {
     sqlx::query_as(
-        "select count(*), coalesce(extract(epoch from now() - min(queued_at))::float8, 0)
-           from indexnow_queue",
+        "select (select count(*) from (select 1 from indexnow_queue limit $1) q),
+                coalesce((select extract(epoch from now() - min(queued_at))::float8
+                            from indexnow_queue), 0)",
     )
+    .bind(BACKLOG_CAP)
     .fetch_one(pool)
     .await
 }
@@ -153,6 +159,17 @@ mod tests {
             .await
             .unwrap();
         assert!(slugs(&pool).await.is_empty());
+
+        // A new statement under the same status is a new claim on the page.
+        sqlx::query("insert into statements (statement_sha256, type_sha256, type_text) values ('s2', 't2', 'True')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update theorems set statement_sha256 = 's2' where slug = 'open/A'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slugs(&pool).await, vec![("open/A".into(), true)]);
 
         // The private project turns public: its theorems' pages appear.
         sqlx::query("update projects set visibility = 'public' where id = $1")
