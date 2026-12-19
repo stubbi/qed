@@ -462,7 +462,13 @@ pub(crate) async fn run_created(
         Some(selected) => selected,
         None => app.executor.as_ref(),
     };
-    let executor = crate::room::Watched::new(inner);
+    // A small source run's steps request what its environment measured (`crate::step_memory`).
+    let sized = crate::step_memory::Sized::new(
+        inner,
+        &env.id,
+        app.config.interactive.step_memory.for_run(&env.id, spec),
+    );
+    let executor = crate::room::Watched::new(&sized);
     let guarded = private_policy.then(|| crate::dependency_trial::GuardedExecutor {
         inner: &executor,
         bundle: admitted_trial.as_ref().map(|trial| &trial.materialized),
@@ -512,6 +518,7 @@ pub(crate) async fn run_created(
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
         library_replay,
+        analyzer: &app.analyzer,
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks && !private_policy)

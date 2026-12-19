@@ -108,9 +108,11 @@ const ELASTIC_CLAIM: &str = "
     )
     returning id, kind, payload, attempts, max_attempts";
 
-/// Running runs per class: the members of a pair group are one run.
+/// Running runs per class, of them verify runs, and of those batch work: the members of a pair
+/// group are one run.
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
-        count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
+        count(distinct coalesce(run_group, id)) filter (where kind = 'verify'),
+        count(distinct coalesce(run_group, id)) filter (where kind = 'verify' and priority >= 0)
      from jobs where state = 'running' group by cost_class";
 
 /// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
@@ -172,6 +174,22 @@ pub async fn claim_elastic(
     lease_secs: i64,
     room_budget: Option<i64>,
 ) -> anyhow::Result<Option<ElasticClaim>> {
+    claim_elastic_reserving(pool, worker, kinds, classes, lease_secs, room_budget, 0).await
+}
+
+/// [`claim_elastic`] with `for_checks` of the verify budget held for interactive jobs: batch
+/// verify work takes a run only while fewer than the budget less `for_checks` batch verify runs
+/// run ([`super::claim_within_reserving`]). Zero holds nothing.
+pub async fn claim_elastic_reserving(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &ElasticClasses,
+    lease_secs: i64,
+    room_budget: Option<i64>,
+    for_checks: i64,
+) -> anyhow::Result<Option<ElasticClaim>> {
+    ensure!(for_checks >= 0, "negative room for checks");
     ensure!(
         kinds.len() <= 4
             && kinds
@@ -189,14 +207,17 @@ pub async fn claim_elastic(
     }
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
-    let active: Vec<(String, i64, i64)> =
+    let active: Vec<(String, i64, i64, i64)> =
         sqlx::query_as(RUNNING_COUNTS).fetch_all(&mut *tx).await?;
-    let verify_count: i64 = active.iter().map(|(_, _, verify)| *verify).sum();
+    let verify_count: i64 = active.iter().map(|(_, _, verify, _)| *verify).sum();
+    let batch_count: i64 = active.iter().map(|(_, _, _, batch)| *batch).sum();
     let verify_budget = classes.total.min(room_budget.unwrap_or(classes.total));
     let within_room = verify_count < verify_budget;
+    // Batch verify work leaves the room held for checks to them.
+    let batch_within = within_room && batch_count < verify_budget - for_checks;
     let eligible: Vec<String> = kinds
         .iter()
-        .filter(|k| within_room || *k != "verify")
+        .filter(|k| batch_within || *k != "verify")
         .cloned()
         .collect();
     let reserved: Vec<String> = classes
@@ -205,8 +226,8 @@ pub async fn claim_elastic(
         .filter(|(class, slots)| {
             active
                 .iter()
-                .find(|(c, _, _)| c == *class)
-                .map_or(0, |(_, count, _)| *count)
+                .find(|(c, _, _, _)| c == *class)
+                .map_or(0, |(_, count, _, _)| *count)
                 < **slots
         })
         .map(|(class, _)| class.clone())
@@ -227,6 +248,8 @@ pub async fn claim_elastic(
             Band::Interactive => &[],
             Band::Batch => &eligible,
         };
+        // A borrowed slot takes batch work only within batch work's part of the room.
+        let borrow = borrow && (band == Band::Interactive || batch_within);
         claim =
             take_or_borrow(&mut tx, worker, wanted, &reserved, borrow, lease_secs, band).await?;
         if claim.is_some() {

@@ -21,9 +21,11 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 mod elastic;
-pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic};
+pub use elastic::{ElasticClaim, ElasticClasses, claim_elastic, claim_elastic_reserving};
 mod group;
 pub use group::{GroupKey, claim_group, group_key, leave_group, requeue_alone};
+mod lane;
+pub use lane::{CHECK_CHANNEL, INTERACTIVE_CHANNEL};
 
 /// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
 /// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
@@ -248,6 +250,8 @@ macro_rules! claim_sql {
 const CLAIM_ANY: &str = claim_sql!("");
 const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
 const CLAIM_BATCH: &str = claim_sql!("and priority >= 0");
+// Only interactive verify jobs, along `jobs_interactive_ready` (migration 0441).
+const CLAIM_INTERACTIVE: &str = claim_sql!("and kind = 'verify' and priority < 0");
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
@@ -261,23 +265,46 @@ pub async fn claim_within(
     lease_secs: i64,
     verify_budget: Option<i64>,
 ) -> anyhow::Result<Option<Job>> {
+    claim_within_reserving(pool, worker, kinds, classes, lease_secs, verify_budget, 0).await
+}
+
+/// [`claim_within`] with `for_checks` of `verify_budget` held for interactive jobs (ADR 0055,
+/// decision 1; docs/verification.md, "Room held for checks"): a batch verify job is taken only
+/// while fewer than `verify_budget - for_checks` batch verify runs run, and an interactive one while
+/// fewer than `verify_budget` verify runs run, as in [`claim_within`]. Zero holds nothing, which is
+/// [`claim_within`]. A check still borrows any slot batch work leaves, under the same rules.
+pub async fn claim_within_reserving(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &[String],
+    lease_secs: i64,
+    verify_budget: Option<i64>,
+    for_checks: i64,
+) -> anyhow::Result<Option<Job>> {
+    anyhow::ensure!(for_checks >= 0, "negative room for checks");
     let mut tx = pool.begin().await?;
     // An unbounded fixed-class claim also participates in the shared lock.
     lock_claim(&mut tx).await?;
-    let within = if let Some(budget) = verify_budget {
-        // Read the count after the lock, so it sees every claim committed under it.
-        sqlx::query_scalar(
-            "select count(distinct coalesce(run_group, id)) < $1 from jobs
-             where state = 'running' and kind = 'verify'",
+    let (within, batch_within) = if let Some(budget) = verify_budget {
+        // Read the counts after the lock, so they see every claim committed under it.
+        sqlx::query_as(
+            "select count(distinct coalesce(run_group, id)) < $1,
+                    count(distinct coalesce(run_group, id)) filter (where priority >= 0) < $2
+             from jobs where state = 'running' and kind = 'verify'",
         )
         .bind(budget)
+        .bind(budget - for_checks)
         .fetch_one(&mut *tx)
         .await?
     } else {
-        true
+        (true, true)
     };
     let statements: &[&str] = if !within {
         &[CLAIM_WITHOUT_VERIFY]
+    } else if !batch_within {
+        // The rest of the room is held for checks: a check, else work that is not a run.
+        &[CLAIM_INTERACTIVE, CLAIM_WITHOUT_VERIFY]
     } else if kinds.iter().any(|k| k == "verify") && batch_turn(&mut tx).await? {
         &[CLAIM_BATCH, CLAIM_ANY]
     } else {

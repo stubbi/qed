@@ -89,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = st.refresh_log_keys().await {
         tracing::warn!(error = %e, "reading the published log keys failed");
     }
+    tokio::spawn(qed_web::live::listen(st.db.clone(), st.changes.clone()));
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
     if let Some(addr) = metrics_bind {
@@ -101,6 +102,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    let changes = Arc::clone(&st.changes);
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
@@ -112,6 +114,9 @@ async fn main() -> anyhow::Result<()> {
         async move {
             let signal = shutdown.wait().await;
             tracing::info!(signal, "finishing open requests");
+            // Event streams would keep the process up to 30 minutes; they end now, and their
+            // pages ask as before.
+            changes.stop();
         },
     )
     .await?;
