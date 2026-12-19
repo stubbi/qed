@@ -242,9 +242,10 @@ async fn setup() -> Option<Setup> {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 100,
-                in_flight: 100,
-                bytes_per_hour: 1 << 20,
+                items_per_hour: Some(100),
+                in_flight: Some(100),
+                bytes_per_hour: Some(1 << 20),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -314,9 +315,10 @@ pub(crate) async fn waiting_item(pool: &PgPool, environment: &str) -> Uuid {
         Grant {
             owner,
             environments: &[environment.into()],
-            items_per_hour: 100,
-            in_flight: 100,
-            bytes_per_hour: 1 << 20,
+            items_per_hour: Some(100),
+            in_flight: Some(100),
+            bytes_per_hour: Some(1 << 20),
+            by: "test",
         },
         &crate::sha256_hex(token.as_bytes()),
     )

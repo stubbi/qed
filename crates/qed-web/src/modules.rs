@@ -291,7 +291,8 @@ pub async fn get(
     Ok(resp)
 }
 
-/// `POST /api/v1/modules/find`. Counted against the read limit, as a `GET` is.
+/// `POST /api/v1/modules/find`. Counted against the read limit, as a `GET` is. With a current
+/// credential it counted against its account already (`api::read_limits`).
 pub async fn find(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -299,8 +300,11 @@ pub async fn find(
     body: Result<Json<FindModuleBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let d = st.limiter.hit(ratelimit::READ, &ip);
-    if !d.allowed {
+    let read = match st.callers.account(&st, &headers, &ip).await {
+        Some(_) => None,
+        None => Some(st.limiter.hit(ratelimit::READ, &ip)),
+    };
+    if let Some(d) = read.filter(|d| !d.allowed) {
         return Err(ApiError::limited(&d, "reads a minute"));
     }
     let Json(b) = body.map_err(|e| {
@@ -313,7 +317,7 @@ pub async fn find(
     let mut resp = Json(find_json(&st, &b, viewer).await?).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    for (k, v) in d.headers() {
+    for (k, v) in read.iter().flat_map(|d| d.headers()) {
         if let Ok(v) = HeaderValue::from_str(&v) {
             resp.headers_mut().insert(k, v);
         }

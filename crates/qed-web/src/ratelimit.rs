@@ -1,8 +1,10 @@
-//! Rate limits per client address, as fixed windows kept in memory.
+//! Rate limits as fixed windows kept in memory: per client address for requests without a
+//! credential, and per account, at the account's own limit, for requests with one
+//! (`crate::account_limits`).
 //!
 //! Each `qed-web` process counts on its own, so with two replicas a client gets up to twice the
-//! limit. That is acceptable for these limits; a shared counter in Postgres is the next step if
-//! it stops being so.
+//! limit. That is acceptable for these limits. A limit of something QED keeps a row of (drafts,
+//! batch items, uploads) is counted from those rows instead, so it holds across replicas.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -16,19 +18,23 @@ pub struct Limit {
     pub window: u64,
 }
 
-/// Reading API calls (`GET /api/v1/*`, MCP read tools).
+/// Reading API calls without a credential (`GET /api/v1/*`), per address, and failed
+/// authentications per address. A request with a current credential counts against its account
+/// (`crate::api::read_limits`).
 pub const READ: Limit = Limit {
     name: "read",
     limit: 600,
     window: 60,
 };
-/// Draft uploads per account and sign-in attempts per client.
+/// Sign-in attempts per client. Draft uploads count against their account's limit
+/// (`crate::account_limits::draft`).
 pub const SUBMIT: Limit = Limit {
     name: "submit",
     limit: 20,
     window: 3600,
 };
-/// MCP requests of any kind.
+/// MCP requests of any kind without a credential, per address. A request with one counts against
+/// its account (`crate::account_limits::mcp`).
 pub const MCP: Limit = Limit {
     name: "mcp",
     limit: 300,
@@ -74,25 +80,32 @@ pub struct RateLimiter {
     windows: Mutex<Windows>,
 }
 
+fn window_start(window: u64) -> (u64, u64) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let start = now - now % window;
+    (start, start + window - now)
+}
+
 impl RateLimiter {
-    /// Whether `client` has requests left under `limit`, without counting one.
+    /// How many requests `client` made against `limit` in the current window, without counting
+    /// one.
+    pub fn count(&self, limit: Limit, client: &str) -> u32 {
+        let (start, _) = window_start(limit.window);
+        let Ok(map) = self.windows.lock() else {
+            return 0;
+        };
+        map.get(&(limit.name, client.to_string()))
+            .filter(|(s, _)| *s == start)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// What [`RateLimiter::hit`] would decide, without counting the request.
     pub fn peek(&self, limit: Limit, client: &str) -> Decision {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let start = now - now % limit.window;
-        let reset = start + limit.window - now;
-        let used = self
-            .windows
-            .lock()
-            .ok()
-            .and_then(|map| {
-                map.get(&(limit.name, client.to_string()))
-                    .filter(|(s, _)| *s == start)
-                    .map(|(_, n)| *n)
-            })
-            .unwrap_or(0);
+        let (_, reset) = window_start(limit.window);
+        let used = self.count(limit, client);
         Decision {
             allowed: used < limit.limit,
             limit: limit.limit,
@@ -163,11 +176,28 @@ mod tests {
         assert_eq!(d.remaining, 0);
         assert!(r.hit(l, "b").allowed);
         assert!(d.headers().iter().any(|(k, _)| *k == "retry-after"));
-        // Peeking counts nothing.
+    }
+
+    /// A peek counts nothing; a limit raised within a window takes the count so far.
+    #[test]
+    fn a_peek_counts_nothing_and_a_raised_limit_keeps_the_count() {
+        let r = RateLimiter::default();
+        let l = Limit {
+            name: "t",
+            limit: 2,
+            window: 3600,
+        };
+        assert!(r.peek(l, "a").allowed);
+        assert_eq!(r.count(l, "a"), 0);
+        r.hit(l, "a");
+        r.hit(l, "a");
+        assert_eq!(r.count(l, "a"), 2);
         assert!(!r.peek(l, "a").allowed);
-        for _ in 0..5 {
-            assert!(r.peek(l, "c").allowed);
-        }
-        assert_eq!(r.hit(l, "c").remaining, 1);
+        assert_eq!(r.count(l, "a"), 2);
+        let raised = Limit { limit: 3, ..l };
+        let d = r.hit(raised, "a");
+        assert!(d.allowed);
+        assert_eq!((d.limit, d.remaining), (3, 0));
+        assert!(!r.hit(raised, "a").allowed);
     }
 }

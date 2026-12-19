@@ -29,7 +29,6 @@ use crate::native;
 use crate::net::client_ip;
 use crate::openapi;
 use crate::proof_graph;
-use crate::ratelimit;
 use crate::responses as r;
 use crate::schema_check;
 use crate::state::{AppState, Shared};
@@ -869,13 +868,12 @@ impl ServerHandler for QedMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let ip = self.client(&ctx);
-        let d = self.st.limiter.hit(ratelimit::MCP, &ip);
-        if !d.allowed {
-            return Ok(tool_error(ApiError::limited(&d, "MCP requests a minute")).into());
+        let headers = ctx.extensions.get::<Parts>().map(|parts| &parts.headers);
+        if let Err(limited) = crate::account_limits::mcp(&self.st, headers, &ip).await {
+            return Ok(tool_error(limited).into());
         }
         let args = request.arguments.clone().unwrap_or_default();
         let name: Cow<'static, str> = request.name.clone();
-        let headers = ctx.extensions.get::<Parts>().map(|parts| &parts.headers);
         Ok(match self.call(&name, args, &ip, headers).await {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => tool_error(e),

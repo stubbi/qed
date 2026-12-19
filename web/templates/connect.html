@@ -35,7 +35,7 @@
 
         <section class="qa-section" aria-labelledby="api">
           <h2 id="api">REST API</h2>
-          <p>JSON under <code>{{ origin }}/api/v1</code>, described by <a href="/api/openapi.json">OpenAPI 3.1</a>. Errors carry a code, a message and what to do next. Each address can send 600 reads a minute.</p>
+          <p>JSON under <code>{{ origin }}/api/v1</code>, described by <a href="/api/openapi.json">OpenAPI 3.1</a>. Errors carry a code, a message and what to do next. Each address can send 600 reads a minute. A request with a token counts against its account instead; <code>GET /api/v1/account/limits</code> shows the account's limits.</p>
           <pre class="cn-cmd" tabindex="0"><code>curl -s '{{ origin }}/api/v1/theorems?q=infinitely+many+primes&amp;limit=3'
 curl -s {{ origin }}/api/v1/theorems/{{ example }}</code></pre>
           <ul class="cn-rows cn-endpoints" aria-label="Endpoints">

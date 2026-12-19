@@ -3,6 +3,33 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0457_account_limits.sql (engine, 19 Dec 2026)
+
+Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
+New table `limit_plans (name, api_requests_per_minute, mcp_requests_per_minute, drafts_per_hour,
+batch_items_per_hour, batch_bytes_per_hour, batch_items_in_flight, check_requests_per_minute,
+export_checks_in_flight, kernel_seconds_past_30s_per_month, upload_bytes_per_day, updated_at)`,
+every limit `bigint not null` with a check from 0 to its largest value, and one row `default`:
+600, 300, 20, 100, 104857600, 10, 600, 4, 0, 1073741824. New table `account_limits (account_id`
+primary key referencing `identities`, `plan` default `'default'` referencing `limit_plans`, one
+nullable override per limit with the same checks, `note`, `updated_at)`: a null override is the
+plan's value, and an account without a row is on `default`. New table `account_limit_changes (id,
+account_id, plan, changed_by, old_values, new_values, note, changed_at)` with the index
+`account_limit_changes_account`: every change to a plan or an account, exactly one of `account_id`
+and `plan` set. Writers: `qed-worker limits` and `issue-verification-token`, as the worker; the
+site reads them (`qed_core::db::account_limits::effective`, 30 s in each process) and writes none.
+
+Each row of `verification_clients` gave its `items_per_hour`, `bytes_per_hour` and `in_flight` to
+a new `account_limits` row as overrides, with a change by `migration 0457`, so no client's limit
+changed. Those three columns are read by nothing since, and keep their values for replicas on older
+code during a rollout; their checks now allow 1 to 100,000,000 items an hour, 1 to 1,000,000 in
+flight and 1 byte to 1 TiB an hour, where 0315 capped items at 10,000. `enabled`, `environments`
+and the credentials are unchanged: a grant is access, and a limit is a separate step.
+
+New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
+`source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
+the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
+0448. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
 ## 0456_check_intake.sql (engine, 19 Dec 2026)
 
 Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
