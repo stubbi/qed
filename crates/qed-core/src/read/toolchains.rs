@@ -180,12 +180,14 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<Toolchain>> {
         }
         let (name, kind) = classify(asked);
         let accounts = d.accounts;
+        // Only asks from accounts old enough show a string, refused ones included: a new
+        // account alone cannot put text on the page.
+        if accounts == 0 {
+            continue;
+        }
         let (state, reason) = match kind {
             ToolchainKind::Unsupported(why) => (State::Unsupported, Some(why.to_string())),
             _ if accounts >= WANTED_AT_ACCOUNTS => (State::Onboarding, None),
-            // Only asks from accounts old enough show a release: a new account alone cannot
-            // fill the page.
-            _ if accounts == 0 => continue,
             _ => (State::Requested, None),
         };
         let row = Toolchain {
@@ -523,6 +525,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_accounts_nightly_is_not_listed() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        ask(&pool, "leanprover/lean4-nightly:nightly-2026-02-02", 3, 1).await;
+        record_demand(&pool, "someone/lean4:anything", None, "native")
+            .await
+            .unwrap();
+        assert!(list(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_unsupported_ask_older_than_the_window_is_not_listed() {
         let Some(pool) = testdb::pool().await else {
             return;
@@ -544,12 +558,12 @@ mod tests {
             return;
         };
         for i in 0..25 {
-            ask(&pool, &format!("junk-{i:02}"), 1, 30).await;
+            ask(&pool, &format!("someone/lean4:junk-{i:02}"), 1, 30).await;
         }
-        ask(&pool, "junk-popular", 2, 30).await;
+        ask(&pool, "someone/lean4:junk-popular", 2, 30).await;
         let l = list(&pool).await.unwrap();
         assert_eq!(l.len(), MAX_UNSUPPORTED);
-        assert_eq!(l[0].toolchain, "junk-popular");
+        assert_eq!(l[0].toolchain, "someone/lean4:junk-popular");
     }
 
     #[tokio::test]

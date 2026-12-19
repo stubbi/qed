@@ -91,8 +91,8 @@ pub(crate) async fn record_refused_toolchains(
     }
 }
 
-/// Record `toolchain` as demand when it is one QED would never serve and fits the 200 characters
-/// a request may hold. Anything else is left to the path that refuses it.
+/// Record `toolchain` as demand when it is one QED would never serve. `record_demand` keeps only
+/// strings with a toolchain's shape. Anything else is left to the path that refuses it.
 pub(crate) async fn record_refused_toolchain(
     state: &AppState,
     toolchain: &str,
@@ -101,7 +101,7 @@ pub(crate) async fn record_refused_toolchain(
 ) {
     use qed_core::db::toolchains::{ToolchainKind, classify, record_demand};
     let (trimmed, kind) = classify(toolchain);
-    if trimmed.is_empty() || trimmed.len() > 200 || !matches!(kind, ToolchainKind::Unsupported(_)) {
+    if !matches!(kind, ToolchainKind::Unsupported(_)) {
         return;
     }
     if let Err(e) = record_demand(&state.db, &trimmed, Some(account), via).await {
@@ -292,6 +292,12 @@ pub(crate) async fn push(
     let revision = match body.json {
         Ok(Json(revision)) => revision,
         Err(rejection) => {
+            // A refused body counts against the same hourly limit as an accepted one before
+            // anything is recorded.
+            let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
+            if !limit.allowed {
+                return Err(ApiError::limited(&limit, "draft uploads an hour"));
+            }
             let (bytes, id) = (&body.bytes, owner.id);
             record_refused_toolchains(&state, bytes, false, "/source/toolchain", id, "native")
                 .await;
