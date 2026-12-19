@@ -124,7 +124,13 @@ pub(crate) fn read_of(work: &Path) -> Read {
     }
 }
 
-/// The reader double: what `answer` says, the same for every export.
+/// The canonical export the reader double writes for the export with SHA-256 `export_sha256`:
+/// one per export, as a real reader's is.
+fn canonical_of(export_sha256: &str) -> Vec<u8> {
+    format!("canonical lines of {export_sha256}\n").into_bytes()
+}
+
+/// The reader double: the verdict or refusal it holds, for every export.
 struct FakeReader(Mutex<Result<StepVerdict, ReadError>>);
 
 #[async_trait]
@@ -133,6 +139,10 @@ impl Reader for FakeReader {
         assert!(export.is_file(), "the reader reads the stored export");
         let verdict = self.0.lock().unwrap().clone()?;
         let mut read = read_of(work);
+        let canonical = canonical_of(&qed_core::sha256_hex(&std::fs::read(export).unwrap()));
+        std::fs::write(&read.canonical, &canonical).unwrap();
+        read.canonical_sha256 = qed_core::sha256_hex(&canonical);
+        read.canonical_bytes = canonical.len() as u64;
         read.step = analyze_step(verdict);
         Ok(read)
     }
@@ -789,7 +799,7 @@ async fn a_public_request_never_takes_an_answer() {
     // Even with a private answer on the table under the same spec, a public request runs.
     let spec = qed_core::export_check::reuse::spec_sha256(
         &r,
-        &qed_core::sha256_hex(b"canonical lines\n"),
+        &qed_core::sha256_hex(&canonical_of(&r.export.sha256)),
         Some(&"c1".repeat(32)),
     )
     .unwrap();
@@ -851,8 +861,6 @@ async fn known_declarations_run_no_kernel_and_name_what_they_reuse() {
         .lock()
         .unwrap()
         .push_back(vec![accepted(900), accepted(900)]);
-    // The table would answer the same canonical export: empty it.
-    s.reuse.0.lock().unwrap().clear();
     let r = s.request().await;
     let id = s.check(&r).await;
     assert_eq!(s.ended(id).await.outcome.as_deref(), Some("pass"));
