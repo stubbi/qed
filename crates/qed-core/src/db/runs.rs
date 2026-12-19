@@ -1,5 +1,6 @@
 //! Runs while they happen: steps and their logs, written as they run.
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -19,19 +20,55 @@ pub const RUNNING_SQL: &str = "select id::text from runs where state = 'running'
      union all select distinct run_group::text from jobs
          where state = 'running' and run_group is not null";
 
-/// Take up the suspended run `run` that the claimed job `job` names (ADR 0053): resume it under its
-/// own id when it was suspended less than `window_secs` ago and its environment is `environment`,
-/// and abandon it otherwise. The job names it no more either way. A resumed run starts its live
-/// record again, since its steps are recorded again from the first. Returns how often the run was
-/// resumed, this time included, or `None` when it was abandoned.
+/// A worker's claim of a job ([`super::jobs::Job::locked_at`]), under which it takes up or makes
+/// the job's run.
+#[derive(Debug, Clone, Copy)]
+pub struct Claim<'a> {
+    pub job: Uuid,
+    pub worker: &'a str,
+    pub locked_at: Option<DateTime<Utc>>,
+    /// How long a renewal of the job's lease lasts.
+    pub lease_secs: i64,
+}
+
+impl Claim<'_> {
+    /// Lock the job in `tx` and renew its lease, while it is still this claim's and its lease has
+    /// not run out ([`super::jobs::hold_lease`]). False when nothing may be made under the claim.
+    async fn hold(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> anyhow::Result<bool> {
+        super::jobs::hold_lease(tx, self.job, self.worker, self.locked_at, self.lease_secs).await
+    }
+}
+
+/// What [`take_up`] did with a suspended run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeUp {
+    /// Resumed: taken up this many times in all, this time included.
+    Resumed(i32),
+    /// Abandoned: suspended too long ago, or in another environment.
+    Abandoned,
+    /// Nothing changed: the claim no longer holds the job, or its lease ran out. That is a lost
+    /// lease: the lease expiry puts the job back.
+    Lost,
+}
+
+/// Take up the suspended run `run` that the job of `claim` names (ADR 0053), under that claim:
+/// resume it under its own id when it was suspended less than `window_secs` ago and its
+/// environment is `environment`, and abandon it otherwise. The job names it no more either way. A
+/// resumed run starts its live record again, since its steps are recorded again from the first.
+/// A run is made `running` only while the claim holds the job and its lease runs, so the lease
+/// expiry finds it if that lease runs out later.
 pub async fn take_up(
     pool: &PgPool,
-    job: Uuid,
+    claim: Claim<'_>,
     run: Uuid,
     environment: &str,
     window_secs: i64,
-) -> anyhow::Result<Option<i32>> {
+) -> anyhow::Result<TakeUp> {
     let mut tx = pool.begin().await?;
+    if !claim.hold(&mut tx).await? {
+        return Ok(TakeUp::Lost);
+    }
+    let job = claim.job;
     sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
         .bind(job)
         .bind(run)
@@ -60,17 +97,40 @@ pub async fn take_up(
             .execute(&mut *tx)
             .await?;
     } else {
-        sqlx::query(
-            "update runs set state = 'abandoned', suspended_at = null, finished_at = now(),
-                    updated_at = now()
-             where id = $1 and state = 'suspended'",
-        )
+        abandon_suspended_in(&mut tx, run).await?;
+    }
+    tx.commit().await?;
+    Ok(resumed.map_or(TakeUp::Abandoned, TakeUp::Resumed))
+}
+
+/// Abandon the suspended run `run` that the job `job` names, which will not be taken up, and have
+/// the job name it no more (ADR 0053). Its Jobs and volume are then the reaper's. Abandoning needs
+/// no claim: it makes nothing run.
+pub async fn abandon_suspended(pool: &PgPool, job: Uuid, run: Uuid) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("update jobs set resume_run = null where id = $1 and resume_run = $2")
+        .bind(job)
         .bind(run)
         .execute(&mut *tx)
         .await?;
-    }
+    abandon_suspended_in(&mut tx, run).await?;
     tx.commit().await?;
-    Ok(resumed)
+    Ok(())
+}
+
+async fn abandon_suspended_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run: Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "update runs set state = 'abandoned', suspended_at = null, finished_at = now(),
+                updated_at = now()
+         where id = $1 and state = 'suspended'",
+    )
+    .bind(run)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Abandon the suspended runs nobody can take up any more (ADR 0053): suspended at least
@@ -148,6 +208,49 @@ pub async fn create_run(
     runner: &str,
     environment_id: &str,
 ) -> anyhow::Result<()> {
+    insert_run(pool, id, candidate_id, job_id, kind, runner, environment_id).await
+}
+
+/// Make the run `id` of the job of `claim`, under that claim: only while the claim holds the job
+/// and its lease runs, so the lease expiry finds the run if that lease runs out later (ADR 0053).
+/// False when the claim no longer holds the job or its lease ran out, and no run was made: that is
+/// a lost lease.
+pub async fn create_claimed_run(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    id: Uuid,
+    candidate_id: Option<Uuid>,
+    kind: &str,
+    runner: &str,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !claim.hold(&mut tx).await? {
+        return Ok(false);
+    }
+    insert_run(
+        &mut *tx,
+        id,
+        candidate_id,
+        Some(claim.job),
+        kind,
+        runner,
+        environment_id,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn insert_run<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    id: Uuid,
+    candidate_id: Option<Uuid>,
+    job_id: Option<Uuid>,
+    kind: &str,
+    runner: &str,
+    environment_id: &str,
+) -> anyhow::Result<()> {
     sqlx::query(
         "insert into runs (id, candidate_id, job_id, kind, runner, environment_id, visibility)
          values ($1, $2, $3, $4, $5, $6, coalesce((select visibility from candidates where id = $2), 'public'))",
@@ -158,7 +261,7 @@ pub async fn create_run(
     .bind(kind)
     .bind(runner)
     .bind(environment_id)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }

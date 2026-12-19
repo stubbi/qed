@@ -395,18 +395,61 @@ pub async fn lock_running(
     Ok(locked.is_some())
 }
 
+/// Lock the job in `tx` and renew its lease, when it is still `worker`'s under the claim of
+/// `locked_at` ([`Job::locked_at`]; `None` matches any) and its lease has not run out. What the
+/// transaction then makes of the job's run is made under a lease that runs at least `lease_secs`
+/// past the transaction's start, so the lease expiry ([`release_expired`]) does not take the job
+/// back without seeing it. False when the claim lost the job, or its lease ran out, and nothing
+/// may be made under it.
+pub async fn hold_lease(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    worker: &str,
+    locked_at: Option<DateTime<Utc>>,
+    lease_secs: i64,
+) -> anyhow::Result<bool> {
+    let held: Option<Uuid> = sqlx::query_scalar(
+        "update jobs set updated_at = now(),
+                lease_expires_at = greatest(lease_expires_at, now() + make_interval(secs => $4))
+         where id = $1 and locked_by = $2 and state = 'running'
+           and ($3::timestamptz is null or locked_at = $3)
+           and lease_expires_at > now()
+         returning id",
+    )
+    .bind(id)
+    .bind(worker)
+    .bind(locked_at)
+    .bind(lease_secs as f64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(held.is_some())
+}
+
 /// Mark a job done, in the caller's transaction when it has one.
 pub async fn complete<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
     id: Uuid,
     worker: &str,
 ) -> anyhow::Result<bool> {
+    complete_claimed(exec, id, worker, None).await
+}
+
+/// Mark a job done when it is still `worker`'s under the claim of `locked_at` ([`Job::locked_at`];
+/// `None` matches any), in the caller's transaction when it has one. False when it is not.
+pub async fn complete_claimed<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    id: Uuid,
+    worker: &str,
+    locked_at: Option<DateTime<Utc>>,
+) -> anyhow::Result<bool> {
     let r = sqlx::query(
         "update jobs set state = 'done', finished_at = now(), lease_expires_at = null, updated_at = now(), last_error = null
-         where id = $1 and locked_by = $2 and state = 'running'",
+         where id = $1 and locked_by = $2 and state = 'running'
+           and ($3::timestamptz is null or locked_at = $3)",
     )
     .bind(id)
     .bind(worker)
+    .bind(locked_at)
     .execute(exec)
     .await?;
     Ok(r.rows_affected() == 1)
@@ -650,6 +693,7 @@ const WAIT_FOR_ROOM_SQL: &str = concat!(
                 ) budget
             ) w
             where j.id = w.id and j.locked_by = $2 and j.state = 'running'
+              and ($7::timestamptz is null or j.locked_at = $7)
             returning j.id, j.state, j.payload, j.run_after
          ), left_behind as (
             update runs set state = 'abandoned', finished_at = now(), updated_at = now()
@@ -686,6 +730,21 @@ pub async fn wait_for_room(
     refused_secs: i64,
     limit_secs: i64,
 ) -> anyhow::Result<Option<RoomWait>> {
+    wait_for_room_claimed(pool, id, worker, None, why, refused_secs, limit_secs).await
+}
+
+/// [`wait_for_room`] for a job that is still `worker`'s under the claim of `locked_at`
+/// ([`Job::locked_at`]; `None` matches any). Returns `None` when it is not: the claim's lease was
+/// lost, and the job and its run are left to whoever has them.
+pub async fn wait_for_room_claimed(
+    pool: &PgPool,
+    id: Uuid,
+    worker: &str,
+    locked_at: Option<DateTime<Utc>>,
+    why: &str,
+    refused_secs: i64,
+    limit_secs: i64,
+) -> anyhow::Result<Option<RoomWait>> {
     let why: String = why.chars().take(3800).collect();
     let waiting = format!("waiting for room in QED's cluster: {why}");
     let ended = format!(
@@ -699,6 +758,7 @@ pub async fn wait_for_room(
         .bind(limit_secs)
         .bind(&waiting)
         .bind(&ended)
+        .bind(locked_at)
         .fetch_optional(pool)
         .await?;
     Ok(row.map(|(state, after_secs)| match state.as_str() {
@@ -883,7 +943,18 @@ pub async fn metric_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::runs::TakeUp;
     use serde_json::json;
+
+    /// The claim `job` is, by `worker`, renewed for a minute.
+    fn claimed<'a>(job: &Job, worker: &'a str) -> crate::db::runs::Claim<'a> {
+        crate::db::runs::Claim {
+            job: job.id,
+            worker,
+            locked_at: job.locked_at,
+            lease_secs: 60,
+        }
+    }
 
     #[tokio::test]
     async fn queue_metrics_age_only_enabled_ready_jobs() -> anyhow::Result<()> {
@@ -1370,10 +1441,10 @@ mod tests {
         assert_eq!(a.resume_run, Some(runs[a_index(&jobs, a.id)]));
         let ra = a.resume_run.unwrap();
         assert_eq!(
-            crate::db::runs::take_up(&pool, a.id, ra, "e", 1800)
+            crate::db::runs::take_up(&pool, claimed(&a, "w2"), ra, "e", 1800)
                 .await
                 .unwrap(),
-            Some(1)
+            TakeUp::Resumed(1)
         );
         assert_eq!(state(ra).await, ("running".into(), 1, false));
 
@@ -1383,10 +1454,10 @@ mod tests {
             .unwrap();
         let rb = b.resume_run.expect("the second run resumes too");
         assert_eq!(
-            crate::db::runs::take_up(&pool, b.id, rb, "another", 1800)
+            crate::db::runs::take_up(&pool, claimed(&b, "w2"), rb, "another", 1800)
                 .await
                 .unwrap(),
-            None,
+            TakeUp::Abandoned,
             "another environment"
         );
         assert_eq!(state(rb).await.0, "abandoned");
@@ -1411,10 +1482,10 @@ mod tests {
             .unwrap();
         assert_eq!(c.resume_run, Some(rc), "the job still names it");
         assert_eq!(
-            crate::db::runs::take_up(&pool, c.id, rc, "e", 1800)
+            crate::db::runs::take_up(&pool, claimed(&c, "w2"), rc, "e", 1800)
                 .await
                 .unwrap(),
-            None
+            TakeUp::Abandoned
         );
         assert_eq!(
             claim(&pool, "w2", &kinds, &classes, 60)
@@ -1543,10 +1614,10 @@ mod tests {
         assert_eq!((later.id, later.resume_run), (id, Some(run)));
         assert_ne!(later.locked_at, first.locked_at);
         assert_eq!(
-            crate::db::runs::take_up(&pool, id, run, "e", 1800)
+            crate::db::runs::take_up(&pool, claimed(&later, "w"), run, "e", 1800)
                 .await
                 .unwrap(),
-            Some(1)
+            TakeUp::Resumed(1)
         );
 
         assert!(
@@ -1589,6 +1660,192 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state().await, "abandoned");
+    }
+
+    /// A claim whose lease ran out takes up no run and makes none: a run it made `running` would
+    /// be found by no lease expiry, kept from the reaper and counted as running for good. Taking
+    /// up and making a run renew the lease of a claim that holds the job, and a claim whose lease
+    /// ran out completes nothing and waits for no room (ADR 0053, decision 10).
+    #[tokio::test]
+    async fn a_claim_whose_lease_ran_out_takes_up_no_run_and_makes_none() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let [(candidate, id)] = verify_jobs(&pool, &["pair"]).await[..] else {
+            unreachable!()
+        };
+        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+        let run_ran_out = |job: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "update jobs set lease_expires_at = now() - interval '1 second' where id = $1",
+                )
+                .bind(job)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let run_state = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("select state from runs where id = $1")
+                    .bind(run)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        ready(&pool, id).await;
+        let first = claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = Uuid::new_v4();
+        assert!(
+            crate::db::runs::create_claimed_run(
+                &pool,
+                claimed(&first, "w"),
+                run,
+                Some(candidate),
+                "pair",
+                "qed",
+                "e"
+            )
+            .await
+            .unwrap()
+        );
+        run_ran_out(id).await;
+        assert_eq!(release_expired(&pool, true).await.unwrap(), 1);
+        assert_eq!(run_state(run).await.as_deref(), Some("suspended"));
+
+        // The next claim's lease runs out before it takes the run up, and before the lease
+        // expiry puts the job back: it neither takes the run up nor makes one.
+        let second = claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.resume_run, Some(run));
+        run_ran_out(id).await;
+        assert_eq!(
+            crate::db::runs::take_up(&pool, claimed(&second, "w"), run, "e", 1800)
+                .await
+                .unwrap(),
+            TakeUp::Lost
+        );
+        assert_eq!(run_state(run).await.as_deref(), Some("suspended"));
+        let made = Uuid::new_v4();
+        assert!(
+            !crate::db::runs::create_claimed_run(
+                &pool,
+                claimed(&second, "w"),
+                made,
+                Some(candidate),
+                "pair",
+                "qed",
+                "e"
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(run_state(made).await, None);
+
+        // The lease expiry puts the job back; the suspended run, which the job names no more,
+        // is abandoned, and nothing of the job runs.
+        assert_eq!(release_expired(&pool, true).await.unwrap(), 1);
+        assert_eq!(
+            crate::db::runs::take_up(&pool, claimed(&second, "w"), run, "e", 1800)
+                .await
+                .unwrap(),
+            TakeUp::Lost
+        );
+        assert_eq!(
+            crate::db::runs::expire_suspended(&pool, 1800)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(run_state(run).await.as_deref(), Some("abandoned"));
+        let running: Vec<String> = sqlx::query_scalar(crate::db::runs::RUNNING_SQL)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(running.is_empty(), "{running:?}");
+
+        // A claim that holds the job makes its run, and its lease then runs a minute on.
+        let third = claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "update jobs set lease_expires_at = now() + interval '5 seconds' where id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            crate::db::runs::create_claimed_run(
+                &pool,
+                claimed(&third, "w"),
+                made,
+                Some(candidate),
+                "pair",
+                "qed",
+                "e"
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(run_state(made).await.as_deref(), Some("running"));
+        let renewed: bool = sqlx::query_scalar(
+            "select lease_expires_at > now() + interval '50 seconds' from jobs where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(renewed, "the lease runs a minute from the run's making");
+
+        // The claims before it complete nothing and wait for no room; it does.
+        for stale in [&first, &second] {
+            assert!(
+                !complete_claimed(&pool, id, "w", stale.locked_at)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                wait_for_room_claimed(&pool, id, "w", stale.locked_at, "no room", 0, 3600)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(run_state(made).await.as_deref(), Some("running"));
+        assert!(matches!(
+            wait_for_room_claimed(&pool, id, "w", third.locked_at, "no room", 0, 3600)
+                .await
+                .unwrap(),
+            Some(RoomWait::Queued { .. })
+        ));
+        assert_eq!(run_state(made).await.as_deref(), Some("abandoned"));
+        ready(&pool, id).await;
+        let fourth = claim(&pool, "w", &kinds, &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !complete_claimed(&pool, id, "w", third.locked_at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            complete_claimed(&pool, id, "w", fourth.locked_at)
+                .await
+                .unwrap()
+        );
     }
 
     /// A job that takes up a suspended run is claimed first, but only within the verify budget:

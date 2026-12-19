@@ -72,7 +72,8 @@ finished step's result and outputs were.
 2. **The worker that claims the job takes the run up.** The job's lease is renewed, and the run
    fenced by it (decision 10), from the claim on, before the run is taken up: taking it up may
    wait for Jobs to go. Then one transaction
-   (`runs::take_up`) clears `jobs.resume_run` and makes the run `running` again under the same id
+   (`runs::take_up`) locks the job under its claim, renews its lease, clears `jobs.resume_run`
+   and makes the run `running` again under the same id
    when it is the job's, suspended less than `QED_ADOPT_SECS` (1800 s by default) ago, and under
    the environment the job chooses now. It counts the resume (`runs.resumes`) and clears the run's
    live record (`run_steps`, `run_log_chunks`). A run it does not take up (the window passed,
@@ -196,11 +197,25 @@ finished step's result and outputs were.
     has the run.
 
     A claim is told from a later claim of the same job by its mark (`jobs.locked_at`, set by
-    each claim). A renewal, the lock a record takes, a failure and an abandon of the run hold only
-    under the claim's own mark, so a worker whose lease ran out, and was claimed again, even by
-    itself, writes nothing of the job or its run. On one worker each fence belongs to one claim's
-    task: a later claim of the same run waits for the task before it to let go of the run, and
-    the end of one task removes nothing another made.
+    each claim). A renewal, the lock a record takes, a completion, a failure, a wait for room and
+    an abandon of the run hold only under the claim's own mark, so a worker whose lease ran out,
+    and was claimed again, even by itself, writes nothing of the job or its run. A run is taken up
+    or made `running` only in a transaction that first locks the job under its claim, requires
+    its lease to run on the database's clock and renews it (`jobs::hold_lease`,
+    `runs::take_up`, `runs::create_claimed_run`); otherwise nothing is made and the claim counts
+    as one whose lease was lost. A run made `running` is therefore one the lease expiry finds,
+    and suspends or abandons, if that lease runs out later; one made after it ran out would be
+    kept from the reaper and counted as running for good.
+
+    On one worker each run's fence is one task's own: the task registers it before it makes the
+    run's directory (`KubeExecutor::fence`) and holds the registration (`kube::Registered`) until
+    it removed the directory. While it holds it, no other task of the worker registers the run, so
+    none takes it up or makes its directory, and what the executor holds of the run (its volume's
+    state, what was taken up) was made under that registration. A step uses, and a run's end
+    deletes, only what was made under the registration of the run's fence; dropping the
+    registration forgets it, and what the cluster holds of the run stays for the next worker and
+    the reaper. A task whose claim ran out and that stalled, at any point, therefore neither joins
+    a later claim's run nor removes anything of it.
 
 11. **Library replay roots** are taken up the same way. A root put back by a stop keeps its run id
     and objects until `QED_ADOPT_SECS` later (`library_replays.adopt_until`), and so does a root
@@ -269,10 +284,16 @@ finished step's result and outputs were.
   are deleted, and that a worker past its lease makes no Job and deletes nothing. It also checks
   that a Job whose spec or annotation was changed is not followed, that a copy waits for an orphan
   that reads the same paths, that a lease that runs out while a run is taken up fails the
-  take-up, that a journaled attempt is read with the adopting worker's own reading, and, against
+  take-up, that a journaled attempt is read with the adopting worker's own reading, that a task
+  stalled between fencing its run and its first step, past its lease, keeps a later claim on the
+  same worker from the run until it let go and then changes nothing of it, that what a
+  registration made goes with it, that a Job left without room holds its paths until it is gone,
+  and, against
   Postgres, the verify path end to end: a worker stops mid-run (`app::release_held`), and the next
   one records the run once under its id with a fresh run's verdict and step Jobs. The database
   tests check suspension, claims that take such jobs first (before interactive checks, within the
-  budget), taking up, abandoning, expiry, an expiry that uses an attempt, the claim's mark and the
-  journal. `kube/cluster.rs` checks against a mock API server that only a pod a Job owns by UID
-  counts, and that a Job of the same name with another UID is not followed.
+  budget), taking up, abandoning, expiry, an expiry that uses an attempt, the claim's mark, that a
+  claim whose lease ran out takes up no run, makes none, completes nothing and waits for no room,
+  and the journal. `kube/cluster.rs` checks against a mock API server that only a pod a Job owns
+  by UID counts, for its node and its end too, that a Job of the same name with another UID is not
+  followed, and that a removal deletes only the Job of its UID.

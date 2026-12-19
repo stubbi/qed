@@ -501,6 +501,69 @@ pub(super) struct Pending {
     pub fence: Option<Fence>,
 }
 
+/// Whether what the executor holds of a run was made under `registered`, the registration of the
+/// run's fence now: under that fence, or with no fence while none is registered.
+pub(super) fn made_under(made: Option<&Fence>, registered: Option<&Fence>) -> bool {
+    match (made, registered) {
+        (Some(made), Some(registered)) => made.same(registered),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+/// A task's registration of the fence of its run on this worker ([`KubeExecutor::fence`]). While
+/// it lives no other task of the worker fences the run, so what the executor holds of the run
+/// was made under it, by this task. Dropping it forgets that: what the task made in the cluster
+/// stays, for `finish`, called before, to delete, or for the next worker to take up and the
+/// reaper to remove.
+#[must_use = "the run is fenced only while its registration lives"]
+pub struct Registered {
+    runs: Shared<std::collections::HashMap<std::path::PathBuf, Arc<Run>>>,
+    pending: Shared<std::collections::HashMap<std::path::PathBuf, Pending>>,
+    fences: Shared<std::collections::HashMap<String, Fence>>,
+    assignments: Arc<super::assignment_observation::Tracker>,
+    dir: std::path::PathBuf,
+    run: Option<String>,
+    fence: Fence,
+}
+
+impl Registered {
+    /// The fence it registered.
+    pub fn fence(&self) -> &Fence {
+        &self.fence
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let Some(id) = &self.run else {
+            return;
+        };
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        if !fences.get(id).is_some_and(|f| f.same(&self.fence)) {
+            return;
+        }
+        fences.remove(id);
+        if runs
+            .get(&self.dir)
+            .is_some_and(|r| made_under(r.fence.as_ref(), Some(&self.fence)))
+        {
+            runs.remove(&self.dir);
+            self.assignments.forget(id);
+        }
+        if pending
+            .get(&self.dir)
+            .is_some_and(|p| made_under(p.fence.as_ref(), Some(&self.fence)))
+        {
+            pending.remove(&self.dir);
+        }
+    }
+}
+
 /// What a run taken up keeps of its earlier worker (ADR 0053).
 pub(super) struct Adoption {
     pub orphans: Mutex<Vec<Orphan>>,
@@ -595,48 +658,35 @@ impl KubeExecutor {
         self
     }
 
-    /// Make the run in `dir` fenced by `fence`: once it no longer holds, the executor makes no Job
-    /// or copy for the run and deletes nothing of it. Fails when the run is another task's of this
-    /// worker, under a fence of its own: one whose claim's lease ran out and that has not stopped
-    /// yet (ADR 0053, decision 10). Each run and each adoption keeps the fence it was made under,
-    /// so a later fence of the same run never fences the task before it.
-    pub fn fence(&self, dir: &Path, fence: Fence) -> anyhow::Result<()> {
-        let Some(id) = run_of(dir) else {
-            return Ok(());
-        };
-        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-        let held = runs
-            .get(dir)
-            .map(|r| r.fence.clone())
-            .or_else(|| pending.get(dir).map(|p| p.fence.clone()));
-        if let Some(held) = held {
+    /// Fence the run in `dir` by `fence`, for the task that holds the registration this returns:
+    /// once the fence no longer holds, the executor makes no Job or copy for the run and deletes
+    /// nothing of it. One task of this worker at a time has a run: this fails while another
+    /// registration of it lives, one whose claim's lease ran out and whose task has not stopped
+    /// yet, or while the executor holds what such a task made of it (ADR 0053, decision 10). A
+    /// task registers before it makes the run's directory, and keeps the registration until it
+    /// removed it.
+    pub fn fence(&self, dir: &Path, fence: Fence) -> anyhow::Result<Registered> {
+        let run = run_of(dir);
+        if let Some(id) = &run {
+            let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
             anyhow::ensure!(
-                held.is_some_and(|h| h.same(&fence)),
+                !fences.contains_key(id) && !runs.contains_key(dir) && !pending.contains_key(dir),
                 "the run in {} is another task's",
                 dir.display()
             );
+            fences.insert(id.clone(), fence.clone());
         }
-        fences.insert(id, fence);
-        Ok(())
-    }
-
-    /// Fence the run in `dir` no more by `fence`, when no run or adoption of it was made: the task
-    /// leaves it.
-    pub fn unfence(&self, dir: &Path, fence: &Fence) {
-        let Some(id) = run_of(dir) else {
-            return;
-        };
-        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-        if !runs.contains_key(dir)
-            && !pending.contains_key(dir)
-            && fences.get(&id).is_some_and(|f| f.same(fence))
-        {
-            fences.remove(&id);
-        }
+        Ok(Registered {
+            runs: self.runs.clone(),
+            pending: self.pending.clone(),
+            fences: self.fences.clone(),
+            assignments: self.assignments.clone(),
+            dir: dir.to_path_buf(),
+            run,
+            fence,
+        })
     }
 
     /// Revoke every fence: the worker puts its jobs back.
@@ -660,24 +710,21 @@ impl KubeExecutor {
             .cloned()
     }
 
-    /// Take up the run in `dir`, of the `generation`th worker to run it, before its first step:
+    /// Take up the run of `registered`, of the `generation`th worker to run it, before its first
+    /// step:
     /// keep the step Jobs an earlier worker left in the cluster that have an identity and a node,
     /// to be followed by the steps they match, and delete the run's other Jobs and wait until
     /// they are gone. Its steps then treat what the volume holds as unknown until they copy it
     /// (ADR 0053, decisions 3 and 7). An error leaves the run to be abandoned.
-    /// The run must be fenced by `fence` ([`Self::fence`]), the fence of the task that adopts
-    /// it, which the run keeps.
-    pub async fn adopt(
-        &self,
-        dir: &Path,
-        generation: u32,
-        fence: &Fence,
-    ) -> anyhow::Result<Adopted> {
+    /// `registered` is the task's registration of the run's fence ([`Self::fence`]), which the
+    /// run keeps.
+    pub async fn adopt(&self, registered: &Registered, generation: u32) -> anyhow::Result<Adopted> {
         anyhow::ensure!(self.journal.is_some(), "this executor keeps no journal");
-        let run = run_of(dir)
+        let (dir, fence) = (registered.dir.as_path(), &registered.fence);
+        let run = registered
+            .run
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?;
-        // One task of this worker at a time takes up a run. Another task that still has it, whose
-        // claim's lease ran out, stops once it finds out; until then this one leaves the run.
         {
             let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -732,7 +779,7 @@ impl KubeExecutor {
                 Some(o) => orphans.push(o),
                 None => {
                     fence.check(run)?;
-                    self.cluster.remove_job(&job.name).await?;
+                    self.cluster.remove_job(&job.name, &job.uid).await?;
                     removed += 1;
                 }
             }
@@ -754,7 +801,10 @@ impl KubeExecutor {
             let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
             for o in orphans.iter_mut() {
                 let reads = if o.ended { Vec::new() } else { o.reads.clone() };
-                o.hold = Some(run.steps.hold_paths(&o.name, reads, o.writes.clone()));
+                o.hold = Some(
+                    run.steps
+                        .hold_paths(&o.name, &o.uid, reads, o.writes.clone()),
+                );
             }
             let mut i = 0;
             while i < orphans.len() {
@@ -763,9 +813,9 @@ impl KubeExecutor {
                     o.held_mib = run.steps.hold(o.reservation);
                     o.live = o.held_mib.is_some() && run.placement.hold(&o.node);
                     if !o.live {
-                        let mut o = orphans.remove(i);
-                        run.release(&mut o);
-                        dropped.push(o);
+                        // What it holds goes once it is gone ([`Self::drop_orphan`]): its pod may
+                        // still read and write its paths until then.
+                        dropped.push(orphans.remove(i));
                         continue;
                     }
                 }
@@ -789,7 +839,7 @@ impl KubeExecutor {
     /// Delete an orphan no step takes up, and give back what it held once it is gone.
     pub(super) async fn drop_orphan(&self, run: &Run, mut o: Orphan) -> anyhow::Result<()> {
         run.fenced()?;
-        let removed = self.cluster.remove_job(&o.name).await;
+        let removed = self.cluster.remove_job(&o.name, &o.uid).await;
         if removed.is_ok() {
             run.release(&mut o);
         }
@@ -823,9 +873,9 @@ impl KubeExecutor {
             self.drop_orphan(run, o).await?;
         }
         if taken {
-            for (hold, job) in run.steps.conflicting_holds(reads, writes) {
+            for (hold, job, uid) in run.steps.conflicting_holds(reads, writes) {
                 run.fenced()?;
-                self.cluster.remove_job(&job).await?;
+                self.cluster.remove_job(&job, &uid).await?;
                 run.steps.let_go(hold);
                 crate::metrics::step_adopted("orphan");
             }
@@ -856,16 +906,16 @@ impl KubeExecutor {
         let Some(adoption) = &run.adoption else {
             return;
         };
-        let running: Vec<String> = adoption
+        let running: Vec<(String, String)> = adoption
             .orphans
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|o| o.held_mib.is_some())
-            .map(|o| o.name.clone())
+            .map(|o| (o.name.clone(), o.uid.clone()))
             .collect();
-        for name in running {
-            if self.cluster.job_ended(&name).await.unwrap_or(false) {
+        for (name, uid) in running {
+            if self.cluster.job_ended(&name, &uid).await.unwrap_or(false) {
                 let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(o) = orphans.iter_mut().find(|o| o.name == name) {
                     o.ended = true;
@@ -874,8 +924,8 @@ impl KubeExecutor {
             }
         }
         // An orphan a step took holds the paths it reads until its pod ended, too.
-        for (hold, job) in run.steps.reading_holds() {
-            if self.cluster.job_ended(&job).await.unwrap_or(false) {
+        for (hold, job, uid) in run.steps.reading_holds() {
+            if self.cluster.job_ended(&job, &uid).await.unwrap_or(false) {
                 run.steps.ended(hold);
             }
         }

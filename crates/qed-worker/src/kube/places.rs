@@ -36,6 +36,8 @@ struct Hold {
     /// Written while its pod runs, and its outputs on the volume until a step copies them back.
     writes: Vec<String>,
     job: String,
+    /// Its Job's UID: a Job of the same name made since is another.
+    uid: String,
 }
 
 /// The paths of the volume, relative to it, that one step reads and writes.
@@ -163,9 +165,15 @@ impl Steps {
             .any(|h| any_overlap(paths, &h.reads) || any_overlap(paths, &h.writes))
     }
 
-    /// Hold the paths the step Job `job` a stopped worker left reads and writes, until
-    /// [`Steps::let_go`]: no copy onto the volume changes them meanwhile.
-    pub(super) fn hold_paths(&self, job: &str, reads: Vec<String>, writes: Vec<String>) -> u64 {
+    /// Hold the paths the step Job `job` of UID `uid` a stopped worker left reads and writes,
+    /// until [`Steps::let_go`]: no copy onto the volume changes them meanwhile.
+    pub(super) fn hold_paths(
+        &self,
+        job: &str,
+        uid: &str,
+        reads: Vec<String>,
+        writes: Vec<String>,
+    ) -> u64 {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.next += 1;
         let id = held.next;
@@ -174,6 +182,7 @@ impl Steps {
             reads,
             writes,
             job: job.into(),
+            uid: uid.into(),
         });
         id
     }
@@ -188,13 +197,13 @@ impl Steps {
         self.released.notify_waiters();
     }
 
-    /// The holds, with their Jobs, of step Jobs whose pods may still read.
-    pub(super) fn reading_holds(&self) -> Vec<(u64, String)> {
+    /// The holds, with their Jobs and those Jobs' UIDs, of step Jobs whose pods may still read.
+    pub(super) fn reading_holds(&self) -> Vec<(u64, String, String)> {
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.holds
             .iter()
             .filter(|h| !h.reads.is_empty())
-            .map(|h| (h.id, h.job.clone()))
+            .map(|h| (h.id, h.job.clone(), h.uid.clone()))
             .collect()
     }
 
@@ -206,13 +215,13 @@ impl Steps {
         self.released.notify_waiters();
     }
 
-    /// The holds, with their Jobs, of the step Jobs a step that reads `reads` and writes `writes`
-    /// would change what they read or write, or read what they write.
+    /// The holds, with their Jobs and those Jobs' UIDs, of the step Jobs a step that reads `reads`
+    /// and writes `writes` would change what they read or write, or read what they write.
     pub(super) fn conflicting_holds(
         &self,
         reads: &[String],
         writes: &[String],
-    ) -> Vec<(u64, String)> {
+    ) -> Vec<(u64, String, String)> {
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.holds
             .iter()
@@ -221,7 +230,7 @@ impl Steps {
                     || any_overlap(&h.writes, writes)
                     || any_overlap(&h.reads, writes)
             })
-            .map(|h| (h.id, h.job.clone()))
+            .map(|h| (h.id, h.job.clone(), h.uid.clone()))
             .collect()
     }
 }

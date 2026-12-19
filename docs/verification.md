@@ -847,8 +847,13 @@ dependency readback, a step of a pair group and the local executor have no ident
 run again. A worker that may have lost a lease makes no Job, copy or deletion for its run once the lease,
 less a margin of a quarter of it and at most 10 seconds, passed since its last renewal or its
 claim, so two workers never work on one volume. Each claim of a job has its own mark
-(`jobs.locked_at`): a renewal, a record, a failure and an abandon hold only under it, so a claim
-whose lease ran out writes nothing once the job was claimed again. The
+(`jobs.locked_at`): a renewal, a record, a completion, a failure, a wait for room and an abandon
+hold only under it, so a claim whose lease ran out writes nothing once the job was claimed again.
+A run is taken up or made only while its claim holds the job and its lease runs on the database's
+clock, so the lease expiry finds every run that is running. On one worker a run's fence is one
+task's from before it makes the run's directory until after it removed it: a later claim of the
+same job on that worker cannot take the run up meanwhile, and one task's steps and end use and
+delete only what that task made. The
 trust boundary is unchanged: an adopted attempt gives the trusted side the exit code, the files
 it hashes and the log that a fresh attempt on the same inputs would give, and the pipeline judges
 them as it would.

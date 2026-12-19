@@ -170,6 +170,9 @@ pub(crate) struct Prepared<'a> {
     pub reference: &'a qed_verify::env::Reference,
     pub reference_sha256: &'a str,
     pub run_id: Uuid,
+    /// The registration of the fence of a run taken up, made before it was taken up and kept
+    /// until the run's directory is removed (ADR 0053, decision 10).
+    pub registered: Option<crate::kube::Registered>,
 }
 
 impl Prepared<'_> {
@@ -194,8 +197,7 @@ pub(crate) async fn prepare<'a>(
         None => {
             // The suspended run this job named will not be taken up (ADR 0053).
             if let Some(suspended) = job.resume_run {
-                // With no window, `take_up` abandons it whatever the environment.
-                runs::take_up(&app.pool, job.id, suspended, "", 0).await?;
+                runs::abandon_suspended(&app.pool, job.id, suspended).await?;
                 crate::metrics::runs_taken_up("abandoned", 1);
             }
             Ok(None)
@@ -232,7 +234,7 @@ pub(crate) async fn inspect<'a>(
         generation,
     };
     if input_generation != generation || state == "skipped" || state == "parked" {
-        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
     }
     let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
@@ -270,7 +272,7 @@ pub(crate) async fn inspect<'a>(
     };
     let Some((env, reference, reference_sha256)) = chosen else {
         if job.payload.get("registry_capture_retry").is_some() {
-            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
             return Ok(None);
         }
         let have: Vec<&str> = app
@@ -291,7 +293,7 @@ pub(crate) async fn inspect<'a>(
             ),
         };
         registry::skip_candidate_input(&app.pool, input, &why).await?;
-        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
     };
     // A run in a library image whose replay is pending would name no replay and list nothing
@@ -309,7 +311,7 @@ pub(crate) async fn inspect<'a>(
         let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
         if !allowed {
             tracing::info!(job=%job.id, "registry recapture no longer authorized");
-            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
             return Ok(None);
         }
     }
@@ -360,54 +362,54 @@ pub(crate) async fn create<'a>(
         .is_none()
     {
         if let Some(suspended) = job.resume_run {
-            runs::take_up(&app.pool, job.id, suspended, &env.id, 0).await?;
+            runs::abandon_suspended(&app.pool, job.id, suspended).await?;
             crate::metrics::runs_taken_up("abandoned", 1);
         }
-        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
     }
+    // A run is taken up or made only under the job's claim, while its lease runs: one made
+    // `running` after the lease ran out would be found by no lease expiry (ADR 0053, decision 10).
+    let claim = runs::Claim {
+        job: job.id,
+        worker: &app.config.worker_id,
+        locked_at: job.locked_at,
+        lease_secs: app.config.lease_secs,
+    };
     // A job whose worker stopped takes up the run it left, when it may, with the step Jobs that
     // worker left (ADR 0053). When they cannot be read the run is abandoned, and the reaper
     // removes them; the job then runs under a run of its own.
     let resumed = match job.resume_run {
         Some(suspended) => {
-            // The run is taken up only under the job's lease, which fences it from then on. It is
-            // abandoned without one, or while another task of this worker still has it: one whose
-            // claim of the job ran out (ADR 0053, decision 10).
+            // The run is taken up only under the job's lease, which fences it from then on, by
+            // this task alone. It is abandoned without one, or while another task of this worker
+            // still has it: one whose claim of the job ran out (ADR 0053, decision 10).
             let dir = app.config.work_root.join(format!("qed-run-{suspended}"));
-            let fenced = match (lease, &app.kube) {
-                (Some(lease), Some(k)) => {
-                    let fence = lease.fence(0);
-                    match k.fence(&dir, fence.clone()) {
-                        Ok(()) => Some((k, fence)),
-                        Err(error) => {
-                            tracing::warn!(run = %suspended, error = %format!("{error:#}"),
-                                "the run cannot be taken up; it is abandoned");
-                            None
-                        }
+            let registered = match (lease, &app.kube) {
+                (Some(lease), Some(k)) => match k.fence(&dir, lease.fence(0)) {
+                    Ok(registered) => Some(registered),
+                    Err(error) => {
+                        tracing::warn!(run = %suspended, error = %format!("{error:#}"),
+                            "the run cannot be taken up; it is abandoned");
+                        None
                     }
-                }
+                },
                 _ => None,
             };
-            let window = if fenced.is_some() {
-                app.adopt_secs()
-            } else {
-                0
-            };
-            let taken = match runs::take_up(&app.pool, job.id, suspended, &env.id, window).await {
-                Ok(Some(n)) => Some(u32::try_from(n).unwrap_or(u32::MAX)),
-                Ok(None) => None,
-                Err(error) => {
-                    if let Some((k, fence)) = &fenced {
-                        k.unfence(&dir, fence);
-                    }
-                    return Err(error);
+            let taken = match &registered {
+                Some(_) => {
+                    runs::take_up(&app.pool, claim, suspended, &env.id, app.adopt_secs()).await?
+                }
+                None => {
+                    runs::abandon_suspended(&app.pool, job.id, suspended).await?;
+                    runs::TakeUp::Abandoned
                 }
             };
-            let adopted = match (taken, &fenced) {
-                (Some(resumes), Some((_, fence))) => {
-                    match adopt_jobs(app, suspended, resumes, fence).await {
-                        Ok(()) => Some((suspended, resumes)),
+            match (taken, registered) {
+                (runs::TakeUp::Resumed(n), Some(registered)) => {
+                    let resumes = u32::try_from(n).unwrap_or(u32::MAX);
+                    match adopt_jobs(app, &registered, suspended, resumes).await {
+                        Ok(()) => Some((suspended, registered)),
                         Err(error) => {
                             tracing::warn!(run = %suspended, error = %format!("{error:#}"),
                                 "the step Jobs of the run taken up cannot be adopted; it is abandoned");
@@ -417,18 +419,9 @@ pub(crate) async fn create<'a>(
                         }
                     }
                 }
-                (Some(_), None) => {
-                    runs::abandon_claimed(&app.pool, suspended, job.id, job.locked_at).await?;
-                    None
-                }
-                (None, _) => None,
-            };
-            if adopted.is_none()
-                && let Some((k, fence)) = &fenced
-            {
-                k.unfence(&dir, fence);
+                (runs::TakeUp::Lost, _) => return Ok(lost(job)),
+                _ => None,
             }
-            adopted
         }
         None => None,
     };
@@ -442,25 +435,28 @@ pub(crate) async fn create<'a>(
             1,
         );
     }
-    let run_id = match resumed {
-        Some((run_id, _)) => run_id,
+    let (run_id, registered) = match resumed {
+        Some((run_id, registered)) => (run_id, Some(registered)),
         None => {
             let run_id = Uuid::new_v4();
             let kind = match spec {
                 Spec::Pair(_) => "pair",
                 Spec::Project(_) | Spec::Source(_) => "project",
             };
-            runs::create_run(
+            if !runs::create_claimed_run(
                 &app.pool,
+                claim,
                 run_id,
                 Some(input.id),
-                Some(job.id),
                 kind,
                 "qed",
                 &env.id,
             )
-            .await?;
-            run_id
+            .await?
+            {
+                return Ok(lost(job));
+            }
+            (run_id, None)
         }
     };
     Ok(Some(Prepared {
@@ -472,22 +468,30 @@ pub(crate) async fn create<'a>(
         reference,
         reference_sha256,
         run_id,
+        registered,
     }))
+}
+
+/// The job's claim lost it, or its lease ran out, before its run was taken up or made: no run is
+/// made, and nothing is recorded. The lease expiry puts the job back, as for any lost lease.
+fn lost<'a>(job: &jobs::Job) -> Option<Prepared<'a>> {
+    tracing::warn!(job = %job.id,
+        "the job's lease ran out before its run was made; it is left to the lease expiry");
+    None
 }
 
 /// Adopt the step Jobs that the worker that ran `run` left in the cluster, for its
 /// `resumes`th taking up.
 async fn adopt_jobs(
     app: &App,
+    registered: &crate::kube::Registered,
     run: Uuid,
     resumes: u32,
-    fence: &crate::kube::Fence,
 ) -> anyhow::Result<()> {
     let Some(k) = &app.kube else {
         anyhow::bail!("only the Kubernetes executor adopts step Jobs");
     };
-    let dir = app.config.work_root.join(format!("qed-run-{run}"));
-    let adopted = k.adopt(&dir, resumes, fence).await?;
+    let adopted = k.adopt(registered, resumes).await?;
     tracing::info!(%run, resumes, kept = adopted.kept, removed = adopted.removed,
         "run taken up with the step Jobs its worker left");
     Ok(())
@@ -507,13 +511,18 @@ pub(crate) async fn run_created(
         p.reference_sha256,
         p.run_id,
     );
-    let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
-    let work = work_dir.path().to_path_buf();
     // The lease is renewed until the run's record is written; if it is lost, nothing is written.
-    // Once it may have run out, the executor changes nothing of the run (ADR 0053).
-    if let Some(k) = &app.kube {
-        k.fence(&work, lease.fence(0))?;
-    }
+    // Once it may have run out, the executor changes nothing of the run (ADR 0053). The run's
+    // fence is this task's from before its directory is made until after it is removed, so no
+    // other task of this worker makes, uses or removes it meanwhile (decision 10): a run taken up
+    // has it from before it was taken up.
+    let dir = app.config.work_root.join(format!("qed-run-{run_id}"));
+    let _registered = match (&p.registered, &app.kube) {
+        (None, Some(k)) => Some(k.fence(&dir, lease.fence(0))?),
+        _ => None,
+    };
+    let work_dir = WorkDir::create(dir)?;
+    let work = work_dir.path().to_path_buf();
     let observer = DbObserver {
         pool: app.pool.clone(),
         run: run_id,
@@ -866,7 +875,7 @@ pub(crate) async fn record_run(
     let finished = if att.claim.result == RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {
-        jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
+        jobs::complete_claimed(&mut *tx, job.id, &app.config.worker_id, job.locked_at).await?
     };
     if !finished {
         tx.rollback().await?;
@@ -1173,7 +1182,16 @@ pub(crate) async fn wait_for_room(
     let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
     let worker = &app.config.worker_id;
     let limit = app.config.room_wait_secs;
-    let waited = jobs::wait_for_room(&app.pool, job.id, worker, why, refused_secs, limit).await?;
+    let waited = jobs::wait_for_room_claimed(
+        &app.pool,
+        job.id,
+        worker,
+        job.locked_at,
+        why,
+        refused_secs,
+        limit,
+    )
+    .await?;
     match waited {
         Some(jobs::RoomWait::Queued { after_secs }) => {
             crate::metrics::room_wait("queued");

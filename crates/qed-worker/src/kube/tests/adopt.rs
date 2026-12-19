@@ -314,7 +314,7 @@ async fn what_no_step_takes_up_is_deleted() {
 async fn a_worker_whose_lease_may_have_run_out_leaves_the_run_alone() {
     let (setup, _journal) = adopting(writes_its_module);
     let fence = Fence::new(120);
-    setup.exec.fence(&setup.dir, fence.clone()).unwrap();
+    let _registered = setup.exec.fence(&setup.dir, fence.clone()).unwrap();
     let (ok, _) = run(&setup.exec, sh(&setup.dir, "true")).await;
     assert!(ok.ok(), "{ok:?}");
     fence.revoke();
@@ -386,16 +386,15 @@ async fn a_lease_that_runs_out_during_adoption_fails_it() {
     let next = worker(&setup, &journal, |_| {});
     // The claim's lease of two seconds runs out while the deletion takes three.
     *setup.cluster.remove_takes.lock().unwrap() = Duration::from_secs(3);
-    let short = Fence::new(2);
-    next.fence(&setup.dir, short.clone()).unwrap();
-    let failed = next.adopt(&setup.dir, 1, &short).await;
+    let short = next.fence(&setup.dir, Fence::new(2)).unwrap();
+    let failed = next.adopt(&short, 1).await;
     assert!(
         format!("{:#}", failed.unwrap_err()).contains("may have run out"),
         "the adoption outlived its lease"
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     assert!(next.run(sh(&setup.dir, "true"), tx).await.is_err());
-    next.unfence(&setup.dir, &short);
+    drop(short);
     // The next claim of the job, by this worker, takes the run up as it is now.
     *setup.cluster.remove_takes.lock().unwrap() = Duration::ZERO;
     let adopted = take_up(&next, &setup.dir, 2).await.unwrap();
@@ -403,9 +402,9 @@ async fn a_lease_that_runs_out_during_adoption_fails_it() {
 }
 
 /// While a task of this worker has a run, under a claim whose lease ran out, a later claim of the
-/// same job on this worker cannot take the run up or fence it: the task before it keeps its own
-/// fence, which no longer holds, and changes nothing more. Once that task left the run, the later
-/// claim takes it up.
+/// same job on this worker cannot fence the run, so it cannot take it up either: the task before
+/// it keeps its own registration, whose fence no longer holds, and changes nothing more. Once that
+/// task dropped its registration, the later claim takes the run up.
 #[tokio::test]
 async fn a_later_claim_on_the_same_worker_waits_for_the_task_before_it() {
     let (setup, journal) = adopting(writes_its_module);
@@ -417,18 +416,15 @@ async fn a_later_claim_on_the_same_worker_waits_for_the_task_before_it() {
     let left = step_jobs(&setup);
     fresh_directory(&setup);
     let next = worker(&setup, &journal, |_| {});
-    let first = Fence::new(120);
-    next.fence(&setup.dir, first.clone()).unwrap();
-    assert_eq!(next.adopt(&setup.dir, 1, &first).await.unwrap().kept, 1);
+    let first = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    assert_eq!(next.adopt(&first, 1).await.unwrap().kept, 1);
     // Its lease runs out; the job is claimed again by this worker.
-    first.revoke();
-    let later = Fence::new(120);
-    let refused = next.fence(&setup.dir, later.clone());
+    first.fence().revoke();
+    let refused = next.fence(&setup.dir, Fence::new(120));
     assert!(
-        format!("{:#}", refused.unwrap_err()).contains("another task's"),
+        format!("{:#}", refused.err().unwrap()).contains("another task's"),
         "the run is the first task's"
     );
-    assert!(next.adopt(&setup.dir, 2, &later).await.is_err());
     // The first task still sees its own fence, which no longer holds.
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     assert!(next.run(sh(&setup.dir, "true"), tx).await.is_err());
@@ -437,15 +433,203 @@ async fn a_later_claim_on_the_same_worker_waits_for_the_task_before_it() {
         !setup.cluster.deleted.lock().unwrap().contains(&left[0]),
         "its orphan stays for the claim that takes the run up"
     );
+    drop(first);
     // Then the later claim takes the run up, with the Job the stopped worker left.
     fresh_directory(&setup);
-    next.fence(&setup.dir, later.clone()).unwrap();
-    assert_eq!(next.adopt(&setup.dir, 2, &later).await.unwrap().kept, 1);
+    let later = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    assert_eq!(next.adopt(&later, 2).await.unwrap().kept, 1);
     setup.cluster.held.send_replace(vec![]);
     let (out, _) = run(&next, sh(&setup.dir, "true")).await;
     assert!(out.ok(), "{out:?}");
     assert_eq!(adopted_from(&out), Some(AdoptedFrom::Job));
     next.finish(&setup.dir).await;
+}
+
+/// A task stalls between fencing its run and its first step, with nothing made of the run yet,
+/// while its claim's lease runs out; the lease expiry suspends the run and this worker claims the
+/// job again. The later claim cannot fence the run while the stalled task holds its registration,
+/// so it neither takes the run up nor makes its directory. The stalled task then makes no Job,
+/// takes nothing the later claim took up, and deletes nothing of the run. Once its registration is
+/// gone, the later claim takes the run up and runs it to its end alone (ADR 0053, decision 10).
+#[tokio::test]
+async fn a_stalled_task_neither_joins_nor_ends_the_later_claims_run() {
+    let (setup, journal) = adopting(writes_its_module);
+    // A step Job an earlier worker left, still running.
+    setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+    tokio::select! {
+        r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+        () = running(&setup, 1) => {}
+    }
+    let left = step_jobs(&setup);
+    fresh_directory(&setup);
+    let next = worker(&setup, &journal, |_| {});
+    let stalled = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    stalled.fence().revoke();
+    // The later claim of the job on this worker.
+    let refused = next.fence(&setup.dir, Fence::new(120));
+    assert!(
+        format!("{:#}", refused.err().unwrap()).contains("another task's"),
+        "the stalled task still has the run"
+    );
+    // The stalled task goes on: it makes nothing, and its end deletes nothing.
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    assert!(next.run(sh(&setup.dir, "true"), tx).await.is_err());
+    assert_eq!(step_jobs(&setup), left);
+    next.finish(&setup.dir).await;
+    drop(stalled);
+    let deleted = setup.cluster.deleted.lock().unwrap().clone();
+    assert!(
+        !deleted
+            .iter()
+            .any(|d| d.starts_with("qed-run-") || left.contains(d)),
+        "{deleted:?}"
+    );
+    // Then the later claim takes the run up from a directory of its own making.
+    fresh_directory(&setup);
+    let later = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    assert_eq!(next.adopt(&later, 1).await.unwrap().kept, 1);
+    setup.cluster.held.send_replace(vec![]);
+    let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(adopted_from(&out), Some(AdoptedFrom::Job));
+    assert_eq!(step_jobs(&setup), left, "the one Job, followed");
+    next.finish(&setup.dir).await;
+    drop(later);
+    assert!(
+        setup
+            .cluster
+            .deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.starts_with("qed-run-")),
+        "the later claim removes its run's volume"
+    );
+}
+
+/// A registration's run is the task's own: a step of a run taken up under another registration,
+/// or a run left by one, is not used, and what was taken up under another is not taken.
+#[tokio::test]
+async fn a_step_uses_only_what_was_made_under_its_runs_registration() {
+    let (setup, journal) = adopting(writes_its_module);
+    setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+    tokio::select! {
+        r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+        () = running(&setup, 1) => {}
+    }
+    fresh_directory(&setup);
+    let next = worker(&setup, &journal, |_| {});
+    let first = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    assert_eq!(next.adopt(&first, 1).await.unwrap().kept, 1);
+    // The registration ends without the run being started: what it took up goes with it.
+    drop(first);
+    let later = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    assert_eq!(next.adopt(&later, 2).await.unwrap().kept, 1);
+    setup.cluster.held.send_replace(vec![]);
+    let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert_eq!(adopted_from(&out), Some(AdoptedFrom::Job));
+    next.finish(&setup.dir).await;
+    drop(later);
+}
+
+/// A step Job left for which the run has no room is deleted when the run's first step starts,
+/// and the paths it reads and writes stay held until it is gone: no copy onto the volume changes
+/// them while its pod may still run (ADR 0053, decision 8).
+#[tokio::test]
+async fn an_orphan_without_room_holds_its_paths_until_it_is_gone() {
+    let (setup, journal) = adopting(writes_its_module);
+    // Room for one of the two Jobs a stopped worker left running, and a smaller step.
+    let next = worker(&setup, &journal, |s| {
+        s.run_memory = "21Gi".into();
+        s.step_memory = "4Gi".into();
+    });
+    let registered = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    let left = ["qed-left-0001-step", "qed-left-0002-step"];
+    let orphan = |name: &str, writes: &str| crate::kube::adopt::Orphan {
+        name: name.into(),
+        uid: uid_of(name),
+        identity: "0".repeat(64),
+        seq: 1,
+        reads: vec!["in".into()],
+        writes: vec![writes.into()],
+        reservation: 14 << 30,
+        node: "node-a".into(),
+        ended: false,
+        held_mib: None,
+        live: false,
+        hold: None,
+    };
+    next.pending.lock().unwrap().insert(
+        setup.dir.clone(),
+        crate::kube::adopt::Pending {
+            generation: 1,
+            orphans: vec![orphan(left[0], "a"), orphan(left[1], "b")],
+            fence: Some(registered.fence().clone()),
+        },
+    );
+    *setup.cluster.remove_takes.lock().unwrap() = Duration::from_millis(300);
+    let step = run(&next, sh(&setup.dir, "true"));
+    tokio::pin!(step);
+    let mut held_while_removed = 0;
+    let (out, _) = loop {
+        tokio::select! {
+            out = &mut step => break out,
+            () = tokio::time::sleep(Duration::from_millis(20)) => {
+                let run = next.runs.lock().unwrap().get(&setup.dir).cloned();
+                let deleted = setup.cluster.deleted.lock().unwrap().clone();
+                if let Some(run) = run
+                    && !deleted.contains(&left[1].to_string())
+                {
+                    let holds = run.steps.reading_holds();
+                    assert!(
+                        holds.iter().any(|(_, held, _)| held == left[1]),
+                        "the Job without room is held while it may run: {holds:?}"
+                    );
+                    held_while_removed += 1;
+                }
+            }
+        }
+    };
+    assert!(held_while_removed > 0, "the deletion was seen");
+    assert!(out.ok(), "{out:?}");
+    assert!(
+        setup
+            .cluster
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&left[1].to_string()),
+        "the Job without room was deleted"
+    );
+    next.finish(&setup.dir).await;
+    drop(registered);
+}
+
+/// What the executor holds of a run made under a registration goes with it: a task that stops
+/// without finishing leaves the run's Jobs and volume in the cluster, and the next registration
+/// of the run on this worker starts from nothing of it.
+#[tokio::test]
+async fn a_dropped_registration_takes_what_was_made_under_it() {
+    let (setup, journal) = adopting(writes_its_module);
+    let next = worker(&setup, &journal, |_| {});
+    let first = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    assert!(
+        next.fence(&setup.dir, Fence::new(120)).is_err(),
+        "the run is the first task's"
+    );
+    drop(first);
+    let deleted = setup.cluster.deleted.lock().unwrap().clone();
+    assert!(
+        !deleted.iter().any(|d| d.starts_with("qed-run-")),
+        "{deleted:?}"
+    );
+    let again = next.fence(&setup.dir, Fence::new(120)).unwrap();
+    let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+    assert!(out.ok(), "{out:?}");
+    drop(again);
 }
 
 /// A step Job is followed only for the identity of its own spec, as the API server stores it:

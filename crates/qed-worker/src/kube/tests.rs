@@ -541,18 +541,23 @@ impl Cluster for FakeCluster {
             })
             .collect())
     }
-    async fn remove_job(&self, name: &str) -> anyhow::Result<()> {
+    async fn remove_job(&self, name: &str, uid: &str) -> anyhow::Result<()> {
+        // Another Job of that name is not this one's to delete.
+        if uid != uid_of(name) {
+            return Ok(());
+        }
         let takes = *self.remove_takes.lock().unwrap();
         tokio::time::sleep(takes).await;
         self.delete_job(name).await
     }
-    async fn job_ended(&self, name: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .kept
-            .lock()
-            .unwrap()
-            .get(name)
-            .is_none_or(|k| k.ended.borrow().is_some()))
+    async fn job_ended(&self, name: &str, uid: &str) -> anyhow::Result<bool> {
+        Ok(uid != uid_of(name)
+            || self
+                .kept
+                .lock()
+                .unwrap()
+                .get(name)
+                .is_none_or(|k| k.ended.borrow().is_some()))
     }
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
@@ -751,10 +756,12 @@ fn ended_with_128(reason: Option<&str>) -> Outcome {
 
 /// Take up the run in `dir` as the `generation`th worker to run it, under the fence of a lease
 /// claimed just now.
+/// The test is the run's only task on `exec`: the registration lasts as long as the executor.
 async fn take_up(exec: &KubeExecutor, dir: &Path, generation: u32) -> anyhow::Result<Adopted> {
-    let fence = Fence::new(120);
-    exec.fence(dir, fence.clone())?;
-    exec.adopt(dir, generation, &fence).await
+    let registered = exec.fence(dir, Fence::new(120))?;
+    let adopted = exec.adopt(&registered, generation).await?;
+    std::mem::forget(registered);
+    Ok(adopted)
 }
 
 fn sh(dir: &Path, script: &str) -> Command {
@@ -1206,7 +1213,7 @@ impl Cluster for HoldingCluster {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.placement_fixture.clone())
     }
-    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+    async fn node_of(&self, job: &str, _uid: Option<&str>) -> anyhow::Result<Option<String>> {
         let made = self.made.lock().unwrap().get(job).copied();
         let node = made
             .filter(|t| t.elapsed() >= Duration::from_millis(100))

@@ -899,14 +899,16 @@ async fn run_root(
         .by_id
         .get(&id.environment)
         .ok_or_else(|| anyhow::anyhow!("environment {} is not loaded", id.environment))?;
-    let work_dir =
-        crate::verify::WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
     let lost = Arc::new(AtomicBool::new(false));
     let fence = crate::kube::Fence::since(app.config.lease_secs, asked);
     // A root is this worker's once at a time (`Runtime::mine`), so no other task fences its run.
-    if let Some(k) = &app.kube {
-        k.fence(work_dir.path(), fence.clone())?;
-    }
+    // The fence is registered before the run's directory is made and kept until it is removed.
+    let dir = app.config.work_root.join(format!("qed-run-{run_id}"));
+    let registered = match &app.kube {
+        Some(k) => Some(k.fence(&dir, fence.clone())?),
+        None => None,
+    };
+    let work_dir = crate::verify::WorkDir::create(dir)?;
     let renewal = Renewal({
         let pool = app.pool.clone();
         let worker = worker.clone();
@@ -934,14 +936,10 @@ async fn run_root(
     // A root taken up from a stopped worker adopts the step Jobs it left (ADR 0053). When they
     // cannot be read, the root goes back to run under a run of its own.
     if claim.resumes > 0
-        && let Some(k) = &app.kube
+        && let (Some(k), Some(registered)) = (&app.kube, &registered)
     {
         match k
-            .adopt(
-                work_dir.path(),
-                u32::try_from(claim.resumes).unwrap_or(u32::MAX),
-                &fence,
-            )
+            .adopt(registered, u32::try_from(claim.resumes).unwrap_or(u32::MAX))
             .await
         {
             Ok(adopted) => {

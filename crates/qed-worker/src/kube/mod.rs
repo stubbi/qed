@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 use stage_timing::StageMeasurement;
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use adopt::{Adopted, Fence, Journal, MemoryJournal, PgJournal};
+pub use adopt::{Adopted, Fence, Journal, MemoryJournal, PgJournal, Registered};
 pub use cluster::{Cluster, KeptJob, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
 pub use staging::{S3Staging, Staging};
@@ -139,17 +139,18 @@ pub struct KubeExecutor {
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
-    runs: Mutex<HashMap<PathBuf, Arc<Run>>>,
-    assignments: assignment_observation::Tracker,
+    runs: Arc<Mutex<HashMap<PathBuf, Arc<Run>>>>,
+    assignments: Arc<assignment_observation::Tracker>,
     /// The journal of the runs' step attempts, when the worker adopts (ADR 0053).
     journal: Option<Arc<dyn Journal>>,
     /// How long a step Job stays after it ends when nobody deletes it: long enough for a worker
     /// that takes up its run to read how it ended.
     step_ttl: Duration,
-    /// By run id: while this worker may change the run in the cluster.
-    fences: Mutex<HashMap<String, Fence>>,
+    /// By run id: while this worker may change the run in the cluster. Each is a task's own,
+    /// registered until that task drops its [`adopt::Registered`].
+    fences: Arc<Mutex<HashMap<String, Fence>>>,
     /// Runs taken up and not started yet, by directory.
-    pending: Mutex<HashMap<PathBuf, adopt::Pending>>,
+    pending: Arc<Mutex<HashMap<PathBuf, adopt::Pending>>>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -285,12 +286,12 @@ impl KubeExecutor {
             cluster,
             staging,
             settings,
-            runs: Mutex::new(HashMap::new()),
-            assignments: assignment_observation::Tracker::default(),
+            runs: Arc::default(),
+            assignments: Arc::default(),
             journal: None,
             step_ttl,
-            fences: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
+            fences: Arc::default(),
+            pending: Arc::default(),
         })
     }
 
@@ -328,6 +329,14 @@ impl KubeExecutor {
         policy: &RunPolicy,
     ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            // Only the task that registered the run's fence uses what was made under it, and only
+            // while that fence holds (ADR 0053, decision 10).
+            anyhow::ensure!(
+                adopt::made_under(v.fence.as_ref(), self.fence_of(&v.id).as_ref()),
+                "the run in {} is another task's",
+                dir.display()
+            );
+            v.fenced()?;
             stage_codec::check_fixed(v.codec, codec)?;
             anyhow::ensure!(
                 v.first_placement_spread == policy.first_placement_spread,
@@ -350,7 +359,8 @@ impl KubeExecutor {
             .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?
             .to_ascii_lowercase();
         let run = claim.trim_start_matches("qed-run-").to_string();
-        if let Some(f) = self.fence_of(&run) {
+        let registered = self.fence_of(&run);
+        if let Some(f) = &registered {
             f.check(&run)?;
         }
         self.cluster
@@ -363,19 +373,29 @@ impl KubeExecutor {
         let (run, made) = {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             match runs.get(dir) {
-                Some(run) => (run.clone(), false),
+                Some(v) => {
+                    anyhow::ensure!(
+                        adopt::made_under(v.fence.as_ref(), registered.as_ref()),
+                        "the run in {} is another task's",
+                        dir.display()
+                    );
+                    (v.clone(), false)
+                }
                 None => {
-                    let pending = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(dir);
-                    // A run taken up keeps the fence of the task that adopted it; any other, the
-                    // fence of its task, the only one with its directory.
-                    let fence = match &pending {
-                        Some(p) => p.fence.clone(),
-                        None => self.fence_of(&run),
+                    // The run keeps the fence its task registered; what was taken up of it is the
+                    // run's only when that task took it up.
+                    let pending = {
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(p) = pending.get(dir) {
+                            anyhow::ensure!(
+                                adopt::made_under(p.fence.as_ref(), registered.as_ref()),
+                                "the run in {} is another task's",
+                                dir.display()
+                            );
+                        }
+                        pending.remove(dir)
                     };
+                    let fence = registered.clone();
                     let v = Arc::new(Run {
                         id: run,
                         claim,
@@ -656,7 +676,7 @@ impl KubeExecutor {
             tokio::select! {
                 ran = &mut running => break ran,
                 () = tokio::time::sleep(Duration::from_millis(250)), if !placed => {
-                    if let Ok(Some(node)) = self.cluster.node_of(&name).await {
+                    if let Ok(Some(node)) = self.cluster.node_of(&name, None).await {
                         run.placement.placed(&node);
                         observed.early = Some(assignment.early(&node, elapsed_ms(observed_from)));
                         if let Some(snapshot) = &warm_snapshot {
@@ -2343,25 +2363,29 @@ impl Executor for KubeExecutor {
     }
 
     async fn finish(&self, work: &Path) {
-        // What the run's task made goes at once, with the fence it was made under; a fence a later
-        // task registered for the run stays that task's.
+        // Only what was made under the registration of the run's fence goes: the calling task's,
+        // since a task finishes its run while it holds that registration, and no other task of
+        // this worker registers the run meanwhile (ADR 0053, decision 10). The registration itself
+        // ends when the task drops it, after it removed the run's directory.
         let (vol, pending) = {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-            let vol = runs.remove(work);
-            let pending = pending.remove(work);
-            let made_under = match (&vol, &pending) {
-                (Some(v), _) => Some(v.fence.clone()),
-                (None, Some(p)) => Some(p.fence.clone()),
-                (None, None) => None,
+            let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+            let registered = adopt::run_of(work).and_then(|id| fences.get(&id).cloned());
+            let ours = |made: Option<&Fence>| adopt::made_under(made, registered.as_ref());
+            let vol = match runs.get(work) {
+                Some(v) if !ours(v.fence.as_ref()) => {
+                    tracing::warn!(run = %v.id, "the run is another task's; it is left as it is");
+                    return;
+                }
+                Some(_) => runs.remove(work),
+                None => None,
             };
-            if let Some(id) = adopt::run_of(work)
-                && made_under
-                    .is_none_or(|m| m.is_none_or(|m| fences.get(&id).is_some_and(|f| f.same(&m))))
-            {
-                fences.remove(&id);
-            }
+            let pending = match pending.get(work) {
+                Some(p) if !ours(p.fence.as_ref()) => None,
+                Some(_) => pending.remove(work),
+                None => None,
+            };
             (vol, pending)
         };
         let Some(vol) = vol else {
