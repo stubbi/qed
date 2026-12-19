@@ -1,17 +1,25 @@
 # 0057: Find the lemmas and imports a proof needs
 
-Status: proposed, 19 Dec 2026. Touches search, the REST API, the MCP server, the skill and the
-`qed` CLI. No decision here changes how a verdict is made or what the trusted side reads. The owner
-(stubbi) reviews it. Decision 4, hosted search steps, runs Lean's elaborator on goals that agents
-send, inside QED's sandboxes. That is the sandbox side of the trust boundary, so decision 4 and its
-pull requests also get a second reviewer: "A change that touches the boundary gets a second
-reviewer" (AGENTS.md:110). Decisions 1 to 3 and 5 to 8 do not touch the boundary. Builds on ADR
-0056 (proposed, stubbi/qed#327: QED checks a compiled export against the sealed library and the
-registry), ADR 0055 (the interactive lane, warm sandboxes, the library name table), ADR 0054
+Status: proposed, 19 Dec 2026, revised the same day after review round 1. Touches search, the REST
+API, the MCP server, the skill, the `qed` CLI and one new library step. No decision here changes
+how a verdict is made, and nothing that decides a verdict, a listing or an attestation reads what
+these tools write. The owner (stubbi) reviews it. Decision 4, hosted search steps, runs Lean's
+elaborator on goals that agents send, inside QED's sandboxes. That is the sandbox side of the trust
+boundary, so decision 4 and its pull requests also get a second reviewer: "A change that touches
+the boundary gets a second reviewer" (AGENTS.md:110). Decisions 1 to 3 and 5 to 8 do not touch the
+boundary.
+
+Builds on the owner's decision of 19 Dec 2026 that Mathlib and Formal Conjectures are taken as given
+(branch `feat/library-given`, with an ADR of its own): QED no longer replays library images through
+its kernels, as ADR 0048 had them do. Also builds on ADR 0056 (proposed, stubbi/qed#327, revised at
+fab03f65: QED checks a compiled export against the pinned library image and the registry), ADR 0055
+(accepted: the interactive lane, warm sandboxes, the quota, the library name table), ADR 0054
 (proposed: the dense lane and fusion by rank), stubbi/qed#317 (the MathlibQR benchmark and the
-constants lane), ADR 0048 (sealed library replay), ADR 0025 (decision 3, reuse and privacy;
-decision 4, what a warm path keeps) and ADR 0018 (no long-lived Lean process across untrusted
-submissions). It changes nothing that ADR 0056 decides. ADR 0053 is reserved by stubbi/qed#320.
+constants lane), the premise benchmark on branch `feat/premise-eval` (88f01ace, Work 1), ADR 0025
+(decision 3, reuse and privacy; decision 4, what a warm path keeps) and ADR 0018 (no long-lived
+Lean process across untrusted submissions). It changes nothing that ADR 0056 decides. Entries
+become public only once AGENTS.md principle 1 is amended as ADR 0056's first owner question asks.
+ADR 0053 is reserved by stubbi/qed#320.
 
 ## Context
 
@@ -27,33 +35,36 @@ its first client. Later the same day the owner wrote about agents:
 
 > "i think that's our reason to exist basically"
 
-**What compiling a proof does.** Lean's elaborator turns source into terms. It resolves names,
-fills in implicit arguments, instances and universe levels, and runs tactics. The kernel then checks
-the terms. ADR 0056 leaves the elaborator with the client and checks the export the client
-compiled. Before that, much of an agent's work is finding what to cite: a theorem whose
-conclusion fits the goal, under its exact name at the environment's Mathlib commit, and the module
-that declares it. Tactics such as `exact?`, `apply?`, `rw?`, `aesop` and `simp` without a lemma
-list run that search inside the compile. On its first use in a process, Lean's `exact?` builds,
-lazily, a discrimination tree over the conclusions of the environment's theorems, looks the goal up
-in it and tries the candidates. A proof that keeps such a tactic searches again at every compile,
-and what it finds depends on what the file imports.
+**The rule.** The owner then set the rule this record follows, on 19 Dec 2026:
 
-**What QED offers agents today.**
+> "the slow step in compilation is the replacement, correct? / instead of leaving this to the
+> compiler, we must have an efficient search on our registry / that means we can and must replace
+> as much as possible from there / only afterwards we compile / that should speed up compilation,
+> correct?"
 
-- `search_theorems` finds listed theorems by name, words and the constants a statement names. On
-  MathlibQR's 388 queries whose answer QED lists, #317's constants lane raised R@10 from 0.124 to
-  0.332 (0.133 to 0.337 on the test split), and from 0.221 to 0.628 for queries written as Lean
-  statements. It took 133 ms at p50 and 254 ms at p95 on the eval runner
-  (`docs/research/search-evaluation.md`).
-- `find_statement` finds a statement by hash, and candidates by shape.
-- Neither takes a goal with its hypotheses, says whether a theorem's conclusion fits a goal, answers
-  within one environment, or says what to import.
-- Production does not list Mathlib. The benchmark borrows a corpus of Lean v4.36.0 with Mathlib,
-  450,222 declarations. The library of `v4.33.1-fc-9097e2f9` holds 10,877 modules and 612,940
-  constants (ADR 0048). Its sealed replay checks them, and search does not see them.
+The same day he decided that the library needs no replay: "we can trust them. no need to re verify
+them", of Mathlib and Formal Conjectures. QED can therefore index the pinned library image as it is.
 
-**What imports cost.** Measured under ADR 0055 on GitHub's 4-vCPU runners, for the seven Mathlib
-modules a Formal Conjectures pair imports and for all of Mathlib:
+**What compiling a proof does.** Lean's elaborator turns source into terms. It resolves names, fills
+in implicit arguments, instances, coercions and universe levels, and runs tactics. The kernel then
+checks the terms. The replacement the owner names is the step where a proof's text becomes the
+exact library theorems it uses. A proof that names its lemmas (`exact Nat.Prime.two_le hp`) leaves
+Lean only the lookup of those names. A proof that leaves the choice to a search tactic, such as
+`exact?`, `apply?`, `rw?`, `aesop` or `simp` without a lemma list, makes Lean search the imported
+library at every compile. On its first use in a process, `exact?` builds, lazily, a discrimination
+tree over the conclusions of every imported theorem, looks the goal up in it and tries the
+candidates. What it finds depends on what the file imports.
+
+**What QED has measured.**
+
+- On the measured Formal Conjectures pair, "Lean's own work on this pair is the elaboration of the
+  proof, 1.1 s natively and 1.25 s under gVisor, and each counted kernel's check of the run's
+  declarations, 0.02 to 0.2 s. Everything else is import." The pair imports the same library in six
+  to eight steps (ADR 0055, "Context").
+- An import of most of Mathlib takes 15 to 30 s in one process with one library directory
+  (ADR 0048, "Consequences", in an estimate built from its measurements).
+- ADR 0055 measured the import of the seven Mathlib modules that pair imports against all of
+  Mathlib, on GitHub's 4-vCPU runners:
 
 | | Seven modules | `import Mathlib` |
 | --- | ---: | ---: |
@@ -62,13 +73,38 @@ modules a Formal Conjectures pair imports and for all of Mathlib:
 | Import, cold page cache, runc | 8.67 s | 33.7 s |
 | A waiting `lean` process under runsc, host memory | 132 MB | 312 MB |
 | A busy library sandbox, peak RSS | 2.5 GB | 7.9 GB |
-| QED's check of one submission, cpx52 CPU (ADR 0056, decision 10) | about 8 s | about 31 s |
 
-A Lean FRO talk in April 2026 reported that Lean's module system cut the memory of
-`import Mathlib` by 48%. QED has not measured that figure. Left to Solve's compile of one proof
-takes 13 to 61 s, median 18.5 s (ADR 0055); how much of it is import is not measured. At 24,000
-checks an hour, ADR 0056 needs about 53 cores when submissions import a few modules and about 207,
-more than the 180 allocatable on 16 nodes, when each imports all of Mathlib.
+QED has not measured how much of an agent's compile goes to search tactics, or how much less an
+agent compiles when it names its lemmas. Work 5 measures that. The brief for this record cites a
+Lean FRO talk of April 2026, as reported, for a 48% cut in the memory of `import Mathlib` under
+Lean's module system. QED has not seen that measurement and uses it in no bar.
+
+**What QED offers agents today.**
+
+- `search_theorems` finds listed theorems by name, words and the constants a statement names. On
+  MathlibQR's 388 queries whose answer QED lists, #317's constants lane raised R@10 from 0.124 to
+  0.332 (0.133 to 0.337 on the test split), and from 0.221 to 0.628 for queries written as Lean
+  statements (`docs/research/search-evaluation.md`).
+- `find_statement` finds a statement by hash, and candidates by shape.
+- Both cover the registry's listings only, the results QED verified. Production does not list
+  Mathlib, so neither finds a Mathlib lemma. The benchmark borrows a corpus of Lean v4.36.0 with
+  Mathlib, 450,222 declarations.
+- Neither takes a goal with its hypotheses, says whether a theorem's conclusion fits a goal, answers
+  within one environment, or says what to import.
+- The library image of `v4.33.1-fc-9097e2f9` holds 10,877 modules and 612,940 constants
+  (ADR 0048). QED stores, per replay root, the list of modules it covers
+  (`migrations/0415_library_replays.sql`), and no map from names to modules, no module edges and
+  no types. ADR 0055's name table, which would hold the first two, is its Work 5 and has not
+  shipped.
+
+**Search times today.** Median and p95 on the eval runner, run 50480527776
+(`docs/research/search-evaluation.md`):
+
+| Call | Full text | Full text and constants |
+| --- | ---: | ---: |
+| search, MathlibQR queries | 80 / 148 ms | 133 / 254 ms |
+| search, Lean statements as text | 239 / 558 ms | 444 / 830 ms |
+| `find_statement` | 791 / 1,017 ms | 908 / 1,222 ms |
 
 **Prior work.** Loogle finds Mathlib lemmas by the constants they name, by parts of their names and
 by patterns such as `_ * (_ ^ _)` or `⊢ tsum _ = _ * tsum _`, which it matches up to instantiation.
@@ -78,89 +114,139 @@ in, or what a proof needs to import.
 
 ## Decision
 
-### 1. The agent's workflow
+### 1. The order of work: search, name, import, then compile
 
-The agent compiles. QED searches before the compile and checks after it:
+The owner's rule sets the order. The skill states it as the rule for agents:
 
-1. The agent works in a QED environment, such as `v4.33.1-fc-9097e2f9`, with that environment's
-   Lean release and packages, unchanged. ADR 0056 requires it: a submission whose library
-   constants have other types is refused as an environment mismatch.
-2. For each goal, the agent sends QED the goal as Lean prints it (hypotheses, then `⊢` and the
-   target), or a statement, with words if it likes (`find_lemmas`, decision 5).
-3. QED returns trusted theorems that fit, ranked. Each has its exact name, full signature,
-   declaring module, environment, the record its trust rests on, and how it fits: `closes`,
-   `advances`, `rewrites` or `mentions` (decision 2).
-4. The agent writes steps that name those theorems: `exact`, `apply`, `refine`, `rw [...]`,
-   `simp only [...]`. Decision procedures that do not search the library, such as `ring`, `omega`,
-   `linarith`, `norm_num`, `positivity` and `decide`, are fine. The workflow text asks agents to
-   keep `exact?`, `apply?`, `rw?`, `aesop` and `simp` without a lemma list out of what they submit:
-   - a step that names its lemma elaborates without a search; a search tactic repeats its search
-     at every compile;
-   - under minimal imports (decision 3) a search tactic sees fewer lemmas, so a proof that relied
-     on `simp`'s default set can stop compiling. `simp?` prints the `simp only [...]` to keep;
-   - each named lemma is a use QED records (`declarations.uses`), which the ranking reads.
+1. **Work in a QED environment**, such as `v4.33.1-fc-9097e2f9`, with that environment's Lean
+   release and packages, unchanged. ADR 0056 requires it: a submission whose library constants have
+   other types is refused as an environment mismatch.
+2. **Search QED first.** For each goal, the agent sends QED the goal as Lean prints it (hypotheses,
+   then `⊢` and the target), or a statement, with words if it likes (`find_lemmas`, decision 5). QED
+   returns theorems that fit, ranked, from the environment's pinned library image and from registry
+   entries the agent can compile against (decision 2). Each has its exact name, full signature,
+   declaring module, environment, its basis (`given` for the library, `verified` for what QED's
+   kernels checked), and how it fits: `closes`, `advances`, `rewrites` or `mentions`.
+3. **Name the exact lemmas.** The agent writes steps that name those theorems: `exact`, `apply`,
+   `refine` and `rw [...]` with names, and `simp only [...]` in place of bare `simp`. It keeps
+   `exact?`, `apply?`, `rw?` and `aesop` out of the proof. Decision procedures that do not search
+   the library, such as `ring`, `omega`, `linarith`, `norm_num`, `positivity` and `decide`, stay.
+   - A step that names its lemma elaborates without a search. A search tactic searches again at
+     every compile.
+   - Under minimal imports (step 4) a search tactic sees fewer lemmas, so a proof that relied on
+     `simp`'s default set can stop compiling. `simp?` prints the `simp only [...]` to keep.
+   - Each named lemma is a use QED records (`declarations.uses`), which the ranking reads.
+4. **Import only what the named lemmas need.** The agent asks `find_imports` for the import lines
+   of every name the proof cites, and puts them in place of `import Mathlib`. On an error that names
+   what is missing, it asks again with the error. On any other failure after minimal imports, it
+   compiles with the statement's own header or `import Mathlib` (decision 3).
+5. **Only then compile.** Lean's work that remains is the elaboration of named terms: it looks up
+   the names, fills in implicit arguments by unification, synthesizes instances and inserts
+   coercions and numerals. None of that searches the library for a lemma. The measured pair's whole
+   elaboration took 1.1 s.
+6. **Submit through the check-only path.** Once ADR 0056's intake takes compiled proofs in the
+   environment, the agent sends the export: `qed push --check`, or `push_native_draft` with kind
+   `export`. Until then QED answers that kind with `export_checks_off` (ADR 0056 decision 1, until
+   its Work 10), and the agent sends the source to the compile path with `qed push`. Either way
+   QED's counted kernels give the verdict.
 
-   This is advice. QED checks whatever export it receives (ADR 0056) and never refuses a proof
-   for the tactics it used.
-5. The agent asks `find_imports` for the import lines of everything the proof cites, and compiles
-   locally with them in place of `import Mathlib`. On `unknown identifier` or
-   `failed to synthesize`, it asks again with the error.
-6. The agent submits the compiled export to ADR 0056's path: `qed push --check`, or
-   `push_native_draft` with kind `export`. QED's counted kernels give the verdict.
+QED's check does not depend on the order. QED checks whatever it receives and never refuses a proof
+for the tactics it used.
 
 An agent without a local Lean environment sends source to the compile path (ADR 0056 decision 9,
-ADR 0055's interactive tier), which returns Lean's messages. Decision 4 serves that agent first.
+ADR 0055's interactive tier), which returns Lean's messages. It can put `exact?` in that source and
+read Lean's "Try this" in the messages. Decision 4 would serve that agent in fewer round trips, and
+is not recommended now.
 
 ### 2. Lemma search from goal states
 
 **Input.** A goal as text, at most 20,000 bytes, the limit `find_statement` has: the hypotheses one
 a line (`h : p.Prime`), then `⊢` and the target, as Lean prints them in an "unsolved goals" error or
-the infoview. A statement or words also work. QED reads the text with `find_statement`'s parser
-(`crates/qed-core/src/read/statement.rs`) and the constants lane's notation table
-(`crates/qed-core/src/read/constants.rs`), without elaborating it. The hypotheses give the goal's
-variables their types, so `p.Prime` with `p : ℕ` reads as `Nat.Prime p`. What QED cannot resolve
-becomes a wildcard. A goal in Lean's term form, written on the client by a `qed goal` command, waits
-until measurement shows that text loses recall (Work 8).
+the infoview. A statement or words also work. QED reads the goal with a new term parser (Work 4):
+Lean's printed notation, short names, field notation and binders, into the key scheme below.
+`find_statement`'s parser gives a normalized string, and the eval's `sugar.rs` reads only full
+names without notation, so neither serves here. Short names resolve against the environment's
+names by their last parts, as the constants lane resolves `Prime` to `Nat.Prime`. The hypotheses
+give the goal's variables their types, so `p.Prime` with `p : ℕ` reads as `Nat.Prime p`. A name
+that resolves to several constants, or to none, becomes a wildcard. A goal in Lean's term form,
+written on the client by a `qed goal` command, waits until measurement shows that text loses recall
+(Work 7).
 
-**What QED indexes.** For each declaration it can offer, per environment:
+**The key scheme.** A statement's conclusion is what is left of its type once its `∀` binders and
+hypotheses are stripped. Its head symbol is the constant at its head (`LE.le` for
+`∀ {p : ℕ}, Nat.Prime p → 2 ≤ p`). Its key path is the conclusion in preorder, close to how Lean's
+`DiscrTree` keys a lemma for `exact?`: one key for each constant with its number of explicit
+arguments, a wildcard for each bound variable of a theorem, a local key for each variable of the
+goal, and literals as themselves. Instance and implicit arguments are left out (Lean keeps implicit
+arguments that are types; printed text does not show them). `≥`, `>` and `≠` are read as Lean's
+reducible unfolding reads them, on both sides of a match: `a ≥ b` as `b ≤ a`, `a > b` as `b < a`,
+`a ≠ b` as `¬(a = b)`. For an `=` or an `↔`, each side has a head symbol and a key path too.
 
-- the name, kind, declaring module and signature, as QED's printer writes them;
-- the head symbol of the conclusion: the constant at the head of the type once its `∀` binders and
-  hypotheses are stripped (`LE.le` for `∀ {p : ℕ}, Nat.Prime p → 2 ≤ p`);
-- the conclusion's key path, close to how Lean's `DiscrTree` keys a lemma for `exact?`: the
-  conclusion in preorder, one key for each constant with its number of explicit arguments, a
-  wildcard for each bound variable, and literals as themselves, with instance and implicit
-  arguments left out (Lean keeps implicit arguments that are types; printed text does not show
-  them). `≥`, `>` and `≠` are read as Lean's reducible unfolding reads them, on both sides of a
-  match: `a ≥ b` as `b ≤ a`, `a > b` as `b < a`, `a ≠ b` as `¬(a = b)`. For an `=` or an
-  `↔`, also the key path of each side;
-- the set of the conclusion's constants, under a GIN index;
+**What QED indexes,** per environment, for each declaration it can offer:
+
+- the name, kind, declaring module, and type, with the signature as Lean prints it;
+- the head symbol and key path of the conclusion, and of each side of an `=` or `↔`;
+- the constants of the statement, of its conclusion and of each side;
 - the number of explicit hypotheses, which `apply` leaves as new goals;
 - the axioms its closure rests on;
+- its basis: `given` for a constant of the pinned library image, which QED takes as given under
+  the owner's decision; `verified` for a registry entry or a listed theorem, which QED's counted
+  kernels checked;
 - how many public proofs in the environment use it, from `uses`: the library's and public
-  entries'. Private entries never add to the count.
+  entries'. Private entries never add to the count;
+- for library constants: whether Lean registers it as an instance (with its class and priority), as
+  a `simp` lemma, or as deprecated (with its replacement), which the export does not carry.
 
-The sources are the sealed library of each environment ADR 0056 serves (ADR 0048), from a closure
-export of the library in a step sandbox that the trusted side reads and prints as it reads any
-export (Work 4); and the listed theorems and ADR 0056 registry entries of that environment, as they
-are recorded. Keys for listed theorems sit beside the constants in `statement_shapes`, computed
-with them. Entries get theirs when ADR 0056's Work 5 records them, and library declarations get a
-table of the same shape. All are derived, hold no verdict and can be rebuilt. The one-database
-rule holds: the index lives in Postgres, and a trie in qed-web's memory is added only if Work 2's
-times miss the target below.
+For each environment it also keeps the module graph: every module of the image with its direct
+imports.
 
-Left out of the index:
+**Where the data comes from.**
 
-- auxiliary declarations (`qed_core::listing::auxiliary`) and `_private` names, which a proof
-  cannot name;
-- every constant whose axioms include `sorryAx`. Formal Conjectures states open problems as
+- **The pinned library image**, read once per image by the indexer (Work 2), the first step QED
+  builds. Today QED's search covers registry listings only. Since the owner takes the library as
+  given, the indexer reads the image as it is, with no replay. It runs a QED program in Lean in a
+  step sandbox under the existing path, with the pinned image and no submitted input, in as many
+  steps as keep each step's output under the 4 GiB output cap (`docs/operations.md`) and its
+  memory under the step's limit. Lean computes the keys from the elaborated types, with Lean's own
+  reducible unfolding, so the index side needs no parser. Per module it writes the module's
+  imports, its declarations' rows as listed above (types and signatures, never values), and the
+  tactic and notation syntax the module declares. The keys are suggestions: the worker stores the
+  output as search data through a bounded reader, at most 1 MiB a line and 64 MiB a module (chosen
+  here). No verdict, listing or attestation reads it, and a wrong row costs an agent a compile.
+  Size, an estimate until Work 2 measures it: 0.5 to 1.5 KB a constant, so 0.3 to 0.9 GB for the
+  image's 612,940 constants and 10,877 modules. A closure export with values would not fit the
+  cap: Fermat's Last Theorem's 611,659 declarations exported to 37.8 GB (`docs/sources.md`).
+- **Listed theorems**, from `declarations.type_text`, keyed by the parser of Work 4 beside the
+  constants in `statement_shapes`, as the constants are computed today.
+- **ADR 0056 entries**, from their printed statements, the same way, once ADR 0056's Work 5
+  records them.
+
+The one-database rule holds: the index lives in Postgres. A trie in qed-web's memory is added only
+if Work 4's times miss the target the owner sets (question 4).
+
+**Left out of the index.**
+
+- Auxiliary declarations (`qed_core::listing::auxiliary`) and `_private` names, which a proof
+  cannot name.
+- Every constant whose axioms include `sorryAx`. Formal Conjectures states open problems as
   theorems proved by `sorry`. Their statements would match goals well, and ADR 0056 refuses a
-  submission that rests on one;
-- by default, every constant whose axioms go beyond `propext`, `Classical.choice` and
-  `Quot.sound`, which ADR 0056 decision 4 refuses as well. `axioms: "any"` shows them, marked.
+  submission that rests on one.
+- By default, every constant whose axioms go beyond `propext`, `Classical.choice` and
+  `Quot.sound`. ADR 0056 decision 4 refuses those on its path. The compile path lists such a result
+  as `conditional` (`skill/qed/SKILL.md`). `axioms: "any"` shows them, marked.
+- Entries that no longer count: an entry that its environment's current profile has not accepted,
+  or that an active defect record affects (ADR 0056 decision 6).
+- Entries the requester cannot compile against (below).
+- Deprecated library constants rank last and name their replacement.
 
-Deprecated aliases rank last and name their replacement once the indexer of Work 6 reads Lean's
-`deprecated` attribute. The export does not carry attributes.
+**Entries.** Lean names repeat across entries: every Left to Solve solution is `OMA.solution`
+(ADR 0056 decision 6). So an entry is cited by its `entry_sha256`, its namespace and its registry
+module, by hash and by the Lean module name the registry module records. To use an entry, an agent
+needs its source in its own project under that module name. `find_lemmas` therefore offers an
+entry only when the requester can fetch its source: the requester's own entries, and public entries
+whose source QED shows under ADR 0056 decision 7. Under that decision's recommendation, a public
+page shows the source only after a compile run of QED's built that exact source. The item then
+carries `source_url`.
 
 **Matching.** Two candidate queries run in the requested environment. For `closes` and
 `advances`, the candidates are the declarations whose conclusion has the target's head symbol and
@@ -168,11 +254,13 @@ whose conclusion constants all occur in the target. For `rewrites`, they are the
 conclusion is an `=` or an `↔` with a side that has the head symbol of a subterm of the target and
 whose constants all occur in that subterm, for up to 64 subterms. A theorem, or one side of it, can
 match a term up to instantiation only then, since instantiation replaces variables and keeps
-constants. QED then matches each candidate's key path, or its side's, against the target's or the
-subterm's: a wildcard of the theorem matches any subterm, a wildcard of the goal matches anything,
-and a constant matches the same constant with the same number of arguments. A match is needed for
-Lean to accept the step and does not make Lean accept it: the keys leave out instances, implicit
-arguments and whether a variable occurs twice. Lean decides at the agent's compile.
+constants. Each query takes at most 2,000 candidates, those with the rarest constants first, as
+`constants::Resolved::rare` caps the constants lane (a cap chosen here). QED then matches each
+candidate's key path, or its side's, against the target's or the subterm's: a wildcard of the
+theorem matches any subterm, a wildcard of the goal matches anything, and a constant matches the
+same constant with the same number of arguments. Lean accepts no step without such a match, and a
+match does not make Lean accept it: the keys leave out instances, implicit arguments and whether a
+variable occurs twice. Lean decides at the agent's compile.
 
 **Fit and ranking.**
 
@@ -186,102 +274,142 @@ arguments and whether a variable occurs twice. Lean decides at the agent's compi
 Items come in the order of that table. Within a class, fewer new goals come first, then more keys
 matched that are not wildcards (a more specific lemma first), then the fused rank of the text lanes
 for the goal and `query` (words and constants today, the dense lane once its gate passes, fused by
-reciprocal rank as ADR 0054 decision 4 has it), then the use count. A `step` is a guess that Lean
-has not checked, marked `checked: "none"`. Odds that a step closes the goal would need outcomes that
-QED does not record (decision 7), so the first version gives a class and a rank.
+reciprocal rank as ADR 0054 decision 4 has it), then the use count. Whether the text lanes join the
+default ranking is owner question 4. Results with the same `statement_sha256` collapse into one
+item that names the others; a library constant leads it. At most 3 items come from one namespace
+(chosen here), so an account cannot fill the list with wrappers of library lemmas. Every item with
+a `step` carries `checked: "none"` and the note "Lean has not checked this step." Odds that a step
+closes the goal would need outcomes that QED does not record (decision 7), so the first version
+gives a class and a rank.
 
 **Privacy.** ADR 0025 decision 3 and ADR 0056 decision 6 apply. A request sees the environment's
 library, its public theorems and its public entries, and with a token also its owner's private
-entries. The lookup reads the public rows and the requester's rows only, through indexes that lead
-with the visibility scope, so another owner's private rows are never read. No result, count,
-ranking, `did_you_mean` or timing depends on them, and the use count is computed from public
-records only. QED does not store the goals it receives:
-metrics record a request's size, time and result counts, never its text.
+entries.
 
-**Latency.** Target on production, server time, for one environment of Mathlib's size: p50 at most
-50 ms and p95 at most 200 ms. The eval runner's speed varies between runs, so Work 2's gate compares
-times within one run.
+- Shared data is built from public rows only. `web_search_constants`, which resolves names and
+  weighs rarity, already counts listed public theorems only (migration 0439) and stays that way.
+  The use count is public too.
+- The requester's private names resolve in a lookup of their own, keyed by owner, after the public
+  one. Another owner's private name resolves like a name that does not exist, so `goal.constants`
+  and every answer are the same as for an unknown name.
+- Public rows are reached through partial indexes that hold public rows only: the GIN indexes on
+  constants, the head-symbol indexes and, once ADR 0054 builds it, the dense lane's HNSW index. The
+  requester's private rows are reached through indexes that lead with `owner_id`.
+  `statement_shapes` has no owner or visibility column today (migrations 0106 and 0439), so Work 4
+  adds both. Another owner's private rows are never read: no result, count, ranking,
+  `did_you_mean` or timing depends on them. The dense lane covers public rows only.
+- QED does not store the goals it receives. Metrics record a request's size, time and result
+  counts, never its text.
+
+**Load.** Both tools run on the qed-web and Postgres that serve pages and intake, so each request
+is bounded:
+
+- a rate limit per client address and per token, beside the existing 300 MCP requests a minute
+  (`docs/mcp.md`): 60 calls a minute of `find_lemmas` and `find_imports` together (chosen here);
+- the input caps of decision 5, and the candidate cap above;
+- a Postgres statement timeout of 2 s for each query (chosen here). A query that reaches it ends
+  the request with `timeout` and a next step: a shorter goal, or `query` with fewer common words.
+
+**Latency.** The target comes from measurements. Today's search takes 133 ms at p50 and 254 ms at
+p95 on MathlibQR, and 444 and 830 ms on Lean statements as text, with the constants lane (eval
+runner, run 50480527776). The conclusion matcher's own times are measured in Work 1. Work 4's gate
+compares times within one run, since the runner's speed varies between runs. The production target
+is owner question 4.
 
 ### 3. Minimal imports
 
 `find_imports` takes the names a proof cites, the tactics and notation it uses and `base`, the
 modules the file imports in any case (the module of the statement it proves, or a challenge's
-header). It returns the smallest import set from the environment's module graph:
+header). It answers from the indexer's module graph and names (Work 2), and later from ADR 0055's
+name table once that ships:
 
-1. Each name resolves to the module that declares it, through ADR 0055's library name table (each
-   name with every module that declares it and its `closure_sha256`, and the image's module graph),
-   or to a registry entry and its registry module (ADR 0056 decision 6). A name that several
-   modules declare resolves to the one with the smallest closure.
+1. Each name resolves to the modules that declare it, or to an entry and its registry module
+   (decision 2).
 2. Each tactic and each notation token (`∑`, `∫`, `‖`) resolves to the module that declares its
-   syntax. Lean's own need no import. For Mathlib's, the first version uses a fixed table of the
-   tactics and notation agents use most, with a test that checks it against the library. The
-   indexer of Work 6 reads Lean's parser tables in its place.
-3. The set holds those modules and `base`, less every module that another member already imports,
-   directly or through others. A file that names a constant must import its module or a module
-   that imports it, so the closure of every valid header contains the closures of those modules.
-   This set's closure is exactly their union, the least possible, and no line of it can be dropped.
+   syntax, from the indexer's parser tables. Lean's own need no import.
+3. The answer holds one declaring module for each name, the syntax modules and `base`, less every
+   module that another member already imports, directly or through others. For a name that one
+   module declares, there is no choice: a file that names a constant must import its module or a
+   module that imports it. When every name has one declaring module, the answer's closure is the
+   least possible, the union of those modules' closures, and no line can be dropped. For a name
+   that several modules declare, QED takes a declaring module already in the closure of the others
+   if there is one, else the one with the smallest closure. That choice is greedy and can miss the
+   least closure. The answer says when it made one.
 
-The answer gives the import lines, the module count and `.olean` bytes of the set's closure beside
-those of the environment's whole library, each name with its module, and the registry module
-hashes that ADR 0056's `imports` field takes.
+The answer gives the import lines, the module count and `.olean` bytes of the answer's closure
+beside those of the environment's whole library, each name with its module, and for entries their
+`entry_sha256`, namespace and registry module, which ADR 0056's `imports` field takes.
 
-**What it cannot know** is which instances elaboration will need. Those the statement needs are in
-its module's closure. An instance that links a lemma's class to the goal's type may sit elsewhere,
-and the compile then fails with `failed to synthesize C T`. The agent sends that error as
-`missing`. QED answers with the modules that declare a constant whose conclusion matches `C T`
-through the index of decision 2. Whether a constant is registered as an instance is attribute data
-the export does not carry. The indexer of Work 6 reads it, with the priorities.
+**What it cannot know.**
 
-**What it saves.** The Context's table: for the measured pair's seven modules, import takes under a
-third of the time `import Mathlib` takes (1.08 s against 3.55 s with a warm page cache, 8.67 s
-against 33.7 s with a cold one), and a busy process peaks at 2.5 GB instead of 7.9 GB. On QED's
-side the kernels check exactly the closure the header names (ADR 0056 decision 2), about 8 s of
-cpx52 CPU per check against 31 s. The saving shrinks when `base` already imports most of Mathlib.
-Work 3 measures it on Left to Solve's proofs.
+- **Instances.** Those the statement needs are in its module's closure. An instance that links a
+  lemma's class to the goal's type may sit elsewhere, and the compile then fails with
+  `failed to synthesize C T`. The agent sends that error as `missing`, and QED answers with the
+  modules that declare an instance of `C` whose key matches `C T`, from the indexer's instance rows.
+- **Tactic extensions and lemma sets.** `norm_num` and `positivity` extensions, `simp` sets and
+  `gcongr` lemmas live in modules too. A missing one fails with "norm_num failed", "positivity
+  failed" or "simp made no progress", which names nothing to look up. The answer cannot cover it.
+  The workflow's fallback is the statement's own header or `import Mathlib` (decision 1, step 4).
+
+**What it saves.** The Context's measurements: for the measured pair's seven modules, import takes
+under a third of the time `import Mathlib` takes, and a busy process peaks at 2.5 GB instead of
+7.9 GB. The saving shrinks when `base` already imports most of Mathlib. Work 3 measures it on Left
+to Solve's proofs, and Work 5 measures what agents gain.
 
 **A trade-off with ADR 0056's pools.** ADR 0056 decision 5 keeps a pool of kernel slots per import
-set, and a generic pool that finalizes a submission's exact closure after the lease. Minimal
-headers import less and differ more, so fewer submissions find a pool for their exact set. Work 3
-counts the distinct sets on its sample for ADR 0056's choice of pools.
+set, and a generic pool for submissions whose set has none. Minimal headers import less and differ
+more, so fewer submissions find a pool for their exact set. Work 3 counts the distinct sets on its
+sample for ADR 0056's choice of pools.
 
-A wrong answer costs the agent a compile. It cannot change a verdict: the kernels check the closure
-the submitted header names.
+A wrong answer costs the agent a compile. It cannot change a verdict: QED's check reads the header
+the submission names.
 
 ### 4. Hosted search steps (owner question, with the second reviewer)
 
-QED runs `exact?` or `apply?` for an agent's goal in a ready build sandbox of ADR 0055 decision 2
-and returns the steps that Lean's elaborator accepted there.
+QED would run `exact?` or `apply?` for an agent's goal in a ready build sandbox of ADR 0055
+decision 2 and return the steps that Lean's elaborator accepted there. Recommendation: not now
+(owner question 3). An agent without local Lean can already put `exact?` in a source on the compile
+path and read Lean's "Try this" (decision 1). If it is built, these conditions hold, and the second
+reviewer reads its design and pull requests.
 
 - **Input.** `environment`; `imports`, library modules only, since a sandbox imports compiled
   modules and registry entries are exports; and the goal as one `example` whose hypotheses are its
-  binders. Intake accepts that one `example` and writes its proof itself. It refuses any other
-  command, such as `macro`, `syntax`, `elab`, `initialize`, `#eval` or `set_option`, and a goal
-  that holds a `by` block, `run_tac` or `by_elab`. That filter does not keep the agent's code out:
-  a term can carry meta-code through such syntax, and the library may offer other ways in. So a
-  request runs as submitted code, as a build's source does: one sandbox per request, used once,
-  under ADR 0055 decisions 2 and 3 as they stand, with no network, outputs through the attach
-  stream, the interactive lane's allowance and its 30 s CPU limit. Lean's elaborator and runtime
+  binders. Intake writes the proof itself and refuses any other command, such as `macro`, `syntax`,
+  `elab`, `initialize`, `#eval` or `set_option`, and a goal that holds a `by` block, `run_tac` or
+  `by_elab`. That filter does not keep the agent's code out: a term can carry meta-code through
+  such syntax, and the library may offer other ways in. So a request runs as submitted code, as a
+  build's source does, in one sandbox per request, used once, under ADR 0055 decisions 2 and 3 as
+  they stand, with no network and outputs through the attach stream. Lean's elaborator and runtime
   are not memory safe either, which the same sandbox covers.
-- **Warm state.** The sandbox imports the request's import set before its lease when a pool holds
-  that set, and after the lease otherwise. The index `exact?` builds on first use could be built
-  before the lease too: it derives from the library alone. That adds to the warm state ADR 0055
-  decision 4 lists, so the second reviewer decides it. Until then each request builds it.
-- **Output.** Each step with its tactic text, whether it closes the goal, the goals it leaves, and
-  the environment, import set and Lean version it was tried in, marked `checked: "elaborator"`.
-  A step is a suggestion. The verdict comes only from ADR 0056's check or the full pipeline.
-  Nothing is stored or reused across requests.
+- **Limits.** 30 s of CPU and 60 s of wall time (chosen here), so meta-code that sleeps cannot hold
+  a sandbox at no CPU. A memory request equal to its limit: 10 GiB, above the 7.9 GB that a busy
+  sandbox with all of Mathlib reached (ADR 0055). A request that reaches any limit ends with the
+  error `try_steps_limit`. It never falls back to the existing path, whose step limit is 1,800 s.
+- **Capacity.** Checks come first. `try_steps` gets a fixed share of the `qed-verify` quota of its
+  own: at most 2 sandboxes at once in the cluster at first (chosen here), whatever the number of
+  accounts. It queues below ADR 0056's checks and the /learn course, takes a ready sandbox only
+  when the pool holds more than the checks' reserve, and is charged in CPU seconds from a bucket
+  per account that checks do not share. Without these, a few accounts with 4 requests each that
+  import all of Mathlib would fill the quota's 81Gi and its 18 or so free pods (ADR 0055 decision 8)
+  and every check would wait.
+- **Lifecycle.** A request is not a run: no verifications row, no `run_steps`, no stored log, no
+  attestation, no ADR 0053 journal. The lease is fenced by a request id. The worker reads the
+  output frames and discards standard error. Kubelet's pod log, which can hold Lean's messages,
+  goes with the pod, which the worker deletes when the request ends.
+- **Output.** Each step with its tactic text, whether it closes the goal, the goals it leaves, the
+  axioms the closed `example` rests on as Lean reports them, and the environment, import set and
+  Lean version it was tried in, marked `checked: "elaborator"`. Lean's search sees every imported
+  theorem, Formal Conjectures' `sorry` proofs included. So steps whose axioms include `sorryAx`, or
+  go beyond the three standard ones, are dropped by default, as decision 2 drops them. A step is a
+  suggestion. The verdict comes only from ADR 0056's check or the full pipeline. Nothing is stored
+  or reused across requests.
+- **Warm state.** The index `exact?` builds on first use may be built before the lease on four
+  conditions: the trusted entrypoint builds it from the pinned library image before it reads
+  standard input; it stays in the slot's own memory; it is never written out, persisted or
+  restored; and its memory is in the pool's request. Otherwise each request builds it.
 - **Cost.** A pod (0.3 s in ADR 0055's model), the import (2.2 s of runner CPU for the pair's seven
   modules, 8.6 s for all of Mathlib, about 1.7 times that on cpx52), the build of `exact?`'s index
-  (not measured) and the search, up to 30 s. About 4 to 45 s of cpx52 CPU per request. At 24,000
-  requests an hour, 10 s each is about 67 cores, beside the 53 that ADR 0056's checks need.
-- **When it is worth it.** A local `exact?` costs QED nothing, sees the agent's own definitions and
-  reuses the environment the agent has imported. Hosted steps help an agent with no local
-  environment, such as a chat or cloud agent without the library (1.95 GB of `.olean` for
-  `v4.33.1-fc-9097e2f9`, 5.97 GB with every part, ADR 0048), and an agent whose `find_lemmas`
-  answer has no `closes` item.
-
-Recommendation: build it after the agent benchmark (decision 6) shows a gain for agents without a
-local environment. The owner decides.
+  (not measured) and the search, up to 30 s. About 4 to 45 s of cpx52 CPU per request.
 
 ### 5. The skill and MCP surface
 
@@ -292,13 +420,13 @@ Each tool reaches the MCP server, the REST API with the same JSON, the OpenAPI d
 | --- | --- | --- | --- | --- |
 | `find_lemmas` | `POST /api/v1/lemmas/find` | Find lemmas for a goal | true | Optional; adds the owner's private entries |
 | `find_imports` | `POST /api/v1/imports/find` | Find the imports a proof needs | true | Optional; adds the owner's private entries |
-| `try_steps` (decision 4, if the owner says yes) | `POST /api/v1/steps/try` | Try exact? and apply? on a goal | true | Required; counts against the interactive allowance |
+| `try_steps` (decision 4, only if built) | `POST /api/v1/steps/try` | Try exact? and apply? on a goal | true | Required; charged to its own CPU bucket |
 
-**`find_lemmas`.** Description: "Theorems that fit a Lean goal in one environment, from its
-library, which QED's kernels replayed, and from results QED verified. Each comes with its exact
-name, signature and module, how it fits the goal (closes, advances, rewrites or mentions it) and a
-step to try. Use it while writing a proof, in place of tactics that search the library. Lean has
-not checked the steps."
+**`find_lemmas`.** Description: "Theorems that fit a Lean goal in one environment, from its pinned
+library, which QED takes as given, and from results QED's kernels verified that you can compile
+against. Each comes with its exact name, signature and module, its basis (given or verified), how
+it fits the goal (closes, advances, rewrites or mentions it) and a step to try. Use it before you
+compile, in place of tactics that search the library. Lean has not checked the steps."
 
 - Input: `environment` (required, such as `v4.33.1-fc-9097e2f9`); `goal` (required, at most 20,000
   bytes: hypotheses one a line and `⊢` with the target, or a statement; of several goals the first
@@ -306,130 +434,159 @@ not checked the steps."
   classes); `axioms` (`standard` by default, or `any`); `limit` (1 to 50, default 20).
 - Output: `answer`, one sentence; `goal`, how QED read it (`parsed`, `target`, `head`, `constants`,
   `hypotheses`, `goals_seen`); `items`, each with `name`, `kind`, `signature`, `module`,
-  `environment`, `source` (`library`, `entry` or `theorem`), `trust` (for the library, the sealed
-  replay it rests on and its date; otherwise `status`, `verification.id` and `finished_at`), `fit`,
-  `new_goals`, `step`, `checked: "none"`, `lanes` (which lanes found it), `axioms`, `deprecated`
-  (null or the replacement); `next`.
+  `environment`, `source` (`library`, `entry` or `theorem`), `basis` (`given` for `library`, with
+  the image id; `verified` for `entry` and `theorem`, with `status`, `verification.id` and
+  `finished_at`), for an entry `entry_sha256`, `namespace`, `registry_module` and `source_url`,
+  `fit`, `new_goals`, `step`, `checked: "none"`, `note`, `lanes` (which lanes found it), `axioms`,
+  `deprecated` (null or the replacement), `same_statement` (collapsed items); `next`.
 
 **`find_imports`.** Description: "The fewest import lines that bring the given Lean names, tactics
-and base modules into scope in one environment, with each name's module. Use it before you compile,
-in place of import Mathlib, and again with the error when Lean reports an unknown identifier or
-fails to synthesize an instance."
+and notation into scope in one environment, with each name's module. Use it before you compile, in
+place of import Mathlib, and again with the error when Lean reports an unknown identifier or fails
+to synthesize an instance."
 
-- Input: `environment` (required); `names` (1 to 256 full Lean names); `tactics` (optional tactic
-  names); `notation` (optional notation tokens); `base` (optional module names); `missing`
-  (optional, one Lean error as printed: `unknown identifier 'x'`, `unknown constant 'x'` or
-  `failed to synthesize C T`).
+- Input: `environment` (required); `names` (1 to 256 full Lean names, each at most 1,000
+  characters); `tactics` (at most 64 tactic names, each at most 100 characters); `notation` (at
+  most 64 tokens, each at most 16 characters); `base` (at most 64 module names, each at most 1,000
+  characters); `missing` (optional, one Lean error as printed, at most 4,000 bytes:
+  `unknown identifier 'x'`, `unknown constant 'x'` or `failed to synthesize C T`). The caps are
+  chosen here.
 - Output: `answer`; `imports` (module names); `header` (the import lines as text); `closure`
   (`modules` and `olean_bytes`) and `library` (the same for the whole library); `resolved` (each
-  name with its module, or its entry and registry module); `registry_modules` (hashes for ADR
-  0056's `imports`); `unresolved` (each name with `did_you_mean`); `instances` (for a `missing`
-  instance, the modules that declare a matching constant); `next`.
+  name with its module, or its entry's `entry_sha256`, namespace and registry module); `choices`
+  (names that several modules declare, and the module taken); `unresolved` (each name with
+  `did_you_mean`); `instances` (for a `missing` instance, the modules that declare a matching
+  instance); `next`.
 
-**`try_steps`.** Input: `environment`, `imports`, `goal` (one `example`), `tactics` (a subset of
-`exact?` and `apply?`), `limit`. Output: `steps` (each with `tactic`, `closes`, `goals`,
-`elapsed_ms`), `tried_in` (environment, imports, Lean version), `checked: "elaborator"`, `answer`
-("Lean's elaborator accepted these steps for this goal in QED's sandbox. They are suggestions. A
-verdict comes only from a check of your compiled proof.").
+**`try_steps`.** Only if decision 4 is built. Input: `environment`, `imports`, `goal` (one
+`example`), `tactics` (a subset of `exact?` and `apply?`), `axioms`, `limit`. Output: `steps`
+(each with `tactic`, `closes`, `goals`, `axioms`, `elapsed_ms`), `tried_in` (environment, imports,
+Lean version), `checked: "elaborator"`, `answer` ("Lean's elaborator accepted these steps for this
+goal in QED's sandbox. They are suggestions. A verdict comes only from a check of your compiled
+proof.").
 
 **Errors.** As today: a code, a message and `next`. An environment QED does not serve answers
 `unknown_environment` with the served ones in `next`, as `POST /api/v1/modules/find` does. A goal
-QED cannot read answers with `goal.parsed: false` and an `answer` that says what to fix.
+QED cannot read answers with `goal.parsed: false` and an `answer` that says what to fix. Input over
+a cap answers `bad_request`, a refused rate answers `rate_limited`, and a query past the statement
+timeout answers `timeout`.
 
 **Existing tools.** `search_theorems`'s description gains "For a goal in a proof you are writing,
 call find_lemmas." The MCP `instructions` gain the workflow in two sentences. `push_native_draft`
 takes ADR 0056's export kind under that ADR's Work 7. No description names another search tool
 (AGENTS.md, Rules).
 
-**The skill.** The `description` in SKILL.md's front matter adds: "While proving, ask QED for
-verified lemmas that fit a goal and for the imports a proof needs." A new section follows "Before
-proving":
+**The skill.** A first version of the rule ships now, before any tool of this record, as its own
+docs pull request. It uses today's tools, `search_theorems` and `find_statement`, and says that
+QED's search covers registry listings now and library lemmas once the index ships. Works 3 and 4
+then replace its search and import steps. The `description` in SKILL.md's front matter adds:
+"Search QED before you compile: it finds the lemmas that fit a goal and the imports a proof needs."
+The section reads, once Works 3 and 4 have shipped:
 
 ```markdown
-## While proving: lemmas and imports
+## Search first, compile last
+
+QED's rule: find the lemmas in QED's registry, name them in the proof, import only what they need,
+and only then compile.
 
 1. Work in a QED environment, such as `v4.33.1-fc-9097e2f9`, with its Lean release and packages.
    `find_lemmas` and `find_imports` answer for one environment.
-2. For each goal, call `find_lemmas` with `environment` and `goal`: the goal as Lean prints it,
-   hypotheses and then `⊢`. Add `query` with a few words when the goal says little.
-3. Read `fit`. `closes`: try `exact` with the lemma. `advances`: `apply` it and prove its
-   `new_goals`. `rewrites`: `rw [name]` or `rw [← name]`. `mentions`: read the signature first.
-   Lean has not checked any `step`.
-4. Name your lemmas: `exact`, `apply`, `refine`, `rw [...]`, `simp only [...]`. `ring`, `omega`,
-   `linarith`, `norm_num` and `positivity` are fine for arithmetic. Keep `exact?`, `apply?`,
-   `aesop` and `simp` without a lemma list out of what you submit. Replace `simp` with the
-   `simp only [...]` that `simp?` prints.
+2. Before you compile, call `find_lemmas` for each goal with `environment` and `goal`: the goal as
+   Lean prints it, hypotheses and then `⊢`. Add `query` with a few words when the goal says little.
+3. Read `fit`. `closes`: try its `step`. `advances`: `apply` it and prove its `new_goals`.
+   `rewrites`: `rw [name]` or `rw [← name]`. `mentions`: read the signature first. Lean has not
+   checked any `step`. `basis` says where a result comes from: `given`, the pinned library, which
+   QED takes as given; `verified`, a result QED's kernels checked.
+4. Name your lemmas: `exact`, `apply`, `refine` and `rw [...]` with names, and `simp only [...]` in
+   place of bare `simp`. Keep `exact?`, `apply?`, `rw?` and `aesop` out of the proof. `ring`,
+   `omega`, `linarith`, `norm_num` and `positivity` are fine. `simp?` prints the `simp only [...]`
+   to keep.
 5. Call `find_imports` with every name the proof cites, the tactics and notation it uses, and the
    statement's module as `base`. Put its `header` at the top of the file in place of
    `import Mathlib`.
-6. Compile locally. If Lean reports an unknown identifier or fails to synthesize an instance, call
-   `find_imports` again with the error as `missing`.
-7. Submit the compiled proof with `qed push --check`. The verdict comes from QED's kernels. What
-   `find_lemmas` and `find_imports` return is never a verdict.
-8. Do not use `native_decide` or declare axioms. QED refuses a proof that rests on them.
+6. Only now compile. If Lean reports an unknown identifier or fails to synthesize an instance, call
+   `find_imports` again with the error as `missing`. If a tactic such as `norm_num`, `positivity`
+   or `simp` fails only with the shorter header, compile with the statement's header or
+   `import Mathlib` instead.
+7. Submit with `qed push --check`, which sends the compiled proof. If QED answers
+   `export_checks_off`, it does not take compiled proofs in that environment yet: send the source
+   with `qed push`, and QED compiles it. The verdict comes from QED's kernels. What `find_lemmas`
+   and `find_imports` return is never a verdict.
+8. A compiled proof that uses `native_decide` or declares an axiom is refused. On the compile path
+   such a proof is listed as `conditional`, with the axiom named.
 ```
 
 ### 6. Measuring it
 
-**Retrieval, in `qed-search-eval`.** A new set, `premises`, built from the corpus the eval already
-loads, whose records list the constants each type and value use (`type_refs`, `value_refs`):
+**Retrieval: Work 1.** The premise benchmark on branch `feat/premise-eval` (88f01ace), built for
+this record, is Work 1. Its pull request reports the baseline. Until then this record cites no
+number from it. Its rules are this record's rules:
 
-- 1,000 theorems drawn by a hash of their names, as the statements set is, split into dev and test
-  by the same hash. Each query is the theorem's goal: its hypotheses and `⊢` with its conclusion,
-  as Lean prints them;
-- its answers are the theorems the proof uses: `value_refs` less `type_refs`, kept when the corpus
-  lists them, less a fixed stop list of the 50 theorems that proofs across the corpus use most
-  (`congrArg`, `of_eq_true` and the like);
-- results leave out the theorem itself and what its module declares after it, by line.
-  Declarations earlier in its module stay, since its proof can cite them;
-- a subset, `closing`: theorems whose proof, once its binders are stripped, applies one theorem to
-  arguments. The answer is that theorem.
+- `premises`: 1,000 Mathlib theorems drawn by the SHA-256 of their names, from each area of
+  Mathlib in proportion to its size and at least 5 from each, the tooling areas (`Deprecated`,
+  `Lean`, `Mathport`, `Tactic`, `Testing`, `Util`) left out. A theorem's answers are the theorems
+  its proof cites: the constants of its proof that its type does not name, kept when QED lists
+  them, less instances, less the theorem's own module, less the 50 theorems that proofs across the
+  corpus cite most. A theorem whose proof cites none of them is left out, and so is a restatement,
+  one with an answer whose statement is its own.
+- `closing`: 300 theorems whose proof cites one theorem and no other. That theorem is the answer.
+- Results leave out the theorem and its whole module, as if the theorem were new. Answers leave
+  out the module too, so no answer is one results cannot hold.
+- The corpus is loaded without the proofs of the theorems asked about, so the use counts that
+  ranking reads do not count their citations.
+- Queries are signatures: the signature as Lean prints it with notation, with and without the
+  name, and what follows its colon. Work 4 adds a goal style: the signature's binders as
+  hypotheses, one a line, then `⊢` and the target, as Lean prints the goal before the first step.
+  The conclusion matcher reads the statement as a term.
+- Metrics: Recall@1, @10 and @50, any@10, all@10, MRR, p50 and p95, for full text alone, the
+  constants lane alone, today's search, `find_statement`, the conclusion matcher, and today's
+  search fused with it.
 
-Metrics: Recall@10, the share of a query's answers in the first 10, averaged; R@10 as #317 reports
-it, a query with some answer in the first 10; all@10, every answer in the first 10; MRR; nDCG@10;
-p50 and p95 time. The baseline is today's `search_theorems` with the goal's target as `query` (cut
-to 300 characters) and `find_statement` with the theorem's statement. Once ADR 0056's Work 1 has
-the delta exports of 1,000 cohort pairs, a second set uses Left to Solve's: the challenge's
-statement as the goal, the theorems the solution uses as answers. Goal states in the middle of a
-proof need a tracer over proofs (Work 6).
+Goals in the middle of a proof, as Lean prints them, need traced proofs. Work 5 traces the Left to
+Solve proofs of its problem set and reports Recall@10 on their goals, with the theorems each step
+cites as answers.
 
-**Agents.** A benchmark of whole proofs.
+**Agents: Work 5.** A benchmark of whole proofs.
 
-- **Problem set.** 200 Left to Solve pairs in `v4.33.1-fc-9097e2f9`, drawn by hash from those QED
-  verified, from pull requests opened after the training cutoff of the model under test, in strata
-  by proof length and import count, and 50 more as a dev slice for the tool texts. Each has a
-  verified proof, so it can be solved, and the theorems that proof uses join the retrieval sets.
-  The pairs' Lean files are Apache-2.0, credited to the solver each proof header names
-  (`docs/sources.md`). The owner decides whether the benchmark uses them.
-- **miniF2F** can be licensed: `google-deepmind/miniF2F` is Apache-2.0 (500 statements, Lean
-  v4.27.0) and `yangky11/miniF2F-lean4` is MIT (488 statements, v4.24.0), as `docs/sources.md`
-  records. It is not the main set. Its competition problems are solved mostly by `nlinarith`,
-  `norm_num` and `omega`, so they show little about lemma search. Solutions to it circulate, some
-  zipped "to avoid contamination" (`docs/sources.md`), so models have likely seen it. Its Lean
-  versions are no QED environment, so it needs a port to one first. After that port, the
-  DeepMind fork's test statements run as a second report, without a bar.
-- **Formal Conjectures alone** is not the main set either. Most of its statements are open
-  problems or `sorry` by design, so a solve rate on them shows little. Its code is Apache-2.0, and
-  the Left to Solve pairs state its problems.
+- **Problem set (owner question 1).** Recommended: 200 Left to Solve pairs in
+  `v4.33.1-fc-9097e2f9`, drawn by hash from those QED verified, from pull requests opened after the
+  training cutoff of the model under test, in strata by proof length and import count, and 50 more
+  as a dev slice for the tool texts. Each has a verified proof, so it can be solved. The pairs'
+  Lean files are Apache-2.0, credited to the solver each proof header names (`docs/sources.md`).
+- **No leaked answers.** Arm B searches an index that leaves out the 250 pairs' solutions, every
+  entry whose `statement_sha256` equals a problem's target statement, and every entry from the
+  same Left to Solve problem's pull requests. Neither arm has web access or a copy of Left to
+  Solve's repository. The harness checks before each run that the index returns none of the left
+  out entries.
 - **Arms.** A: the agent with Lean and the environment, without QED's tools. B: A with the skill,
   `find_lemmas` and `find_imports`. If decision 4 is built: an arm without local Lean, which sends
   source to the compile path, with and without `try_steps`.
 - **Rules.** The same model and prompt in every arm, apart from the skill. Per problem: one
-  attempt, at most 20 minutes, 1 million tokens and 40 compiles.
+  attempt, at most 20 minutes, 1 million tokens in and out together, and 40 compiles (caps chosen
+  here; owner question 2). Two arms of 200 at the cap use at most 400 million tokens. At
+  Anthropic's prices for Claude Opus 5.5 on 19 Dec 2026 ($4 per million input tokens, $20 per
+  million output tokens), that is at most $8,000 if every token were output, and $2,240 if 90%
+  were input read without the prompt cache.
 - **Measures.** Solve rate: a pass on ADR 0056's check, or on the compile path until that ships.
-  Per solved problem: wall time, tokens in and out, local compile CPU seconds, compiles, QED calls
-  and their server time. Medians with 95% intervals. Solve rates are compared problem by problem
-  (McNemar). At 200 problems the 95% margin of a solve rate is about 7 points.
+  Per problem: wall time, tokens in and out, local compile CPU seconds, compiles, QED calls and
+  their server time.
+- **Comparison.** Solve rates are compared problem by problem. The 95% interval of B's rate minus
+  A's comes from the paired counts (McNemar's test, with the Newcombe interval for paired
+  proportions). At 200 problems a solve rate's own 95% margin is about 7 points. Efficiency is
+  compared only on problems both arms solve: for each, the ratio of B's compile CPU seconds to A's,
+  and of B's tokens to A's, with the median ratio's 95% interval by bootstrap over problems.
 
 **Bars.** A step that misses its bar does not reach the skill text, and this record is revisited
-with the numbers.
+with the numbers. Each figure in this table is chosen here.
 
 | Step | Bar |
 | --- | --- |
-| Work 2, `find_lemmas` | On `premises`' test split, Recall@10 beats the baseline by more than the 95% margin. p95 time is at most that of `search_theorems` on MathlibQR in the same run. Target, not gate: R@10 of 0.6 on `closing`, near the constants lane's 0.628 for Lean statements |
+| Work 2, the library index | Every step's output is under 4 GiB and every module's under 64 MiB. Its module graph equals the imports recorded in the image's `.olean` files. Its constants equal the image's, less those decision 2 leaves out |
 | Work 3, `find_imports` | On 200 Left to Solve proofs, the returned header compiles 95% of them, after at most one `missing` round. Median import time and peak memory are at most half those of `import Mathlib` on the same runner |
-| Work 5, agents | Arm B solves as many problems as arm A within the paired margin, and cuts median compile CPU seconds or median tokens per solved problem by at least 25% |
-| Work 7, `try_steps` | In the arm without local Lean, it raises the solve rate by more than the margin, at a CPU cost per solved problem the owner accepts |
+| Work 4, the conclusion lane in the eval | On `premises`' test split, Recall@10 of the lane fused with today's search beats today's search by more than the 95% margin, in the signature style, the goal style and a short-name variant. p95 time is at most that of today's search on the same queries in the same run |
+| Work 4, `find_lemmas` in production | p95 server time within the target of owner question 4 over the first week |
+| Work 5, agents | The lower end of the 95% interval of B's solve rate minus A's is above −5 points. On problems both solve, the median ratio of compile CPU seconds or of tokens, B to A, is at most 0.75, with its interval below 1 |
+| Work 6, `try_steps` | In the arm without local Lean, the lower end of the interval of the solve rate's gain is above 0, at a CPU cost per solved problem the owner accepts |
 
 ### 7. What QED never does
 
@@ -440,7 +597,8 @@ with the numbers.
   (ADR 0003).
 - QED never exposes another owner's private entries: in results, counts, ranking, `did_you_mean`,
   errors or timing (decision 2).
-- QED never stores the goals agents send or the steps it tried for them.
+- QED never stores the goals agents send or the steps it tried for them. A hosted step's pod log
+  lasts as long as its pod, which the worker deletes when the request ends (decision 4).
 
 ### 8. Left open: a compile step from cited theorems
 
@@ -462,21 +620,25 @@ record's scope, because it needs changes to how Lean loads an environment.
 - **What is needed is known only after elaborating.** Coercions, numerals (`OfNat`), default
   instances and notation each pull in library data that the proof's text does not name.
 
-The kernel needs less. Given an elaborated term, it needs only the constants the term reaches,
-and ADR 0056 checks exactly the submission's closure. Elaboration has no such bound, because
-instance search and unification read library data the proof does not name. Lean's module system
-already loads less per module. Loading data on demand would be a change to Lean, made by Lean's
+The kernel needs less. Given an elaborated term, it needs only the constants the term reaches, and
+ADR 0056 checks exactly the submission's closure. Elaboration has no such bound, because instance
+search and unification read library data the proof does not name. Lean's module system already
+loads less per module. Loading data on demand would be a change to Lean, made by Lean's
 maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 
 ## What the trust model keeps
 
-- Every verdict comes from QED's counted kernels, as ADR 0056 and ADR 0003 decide. The tools here
-  feed the agent's compile and nothing on the trusted side.
-- The trusted side reads exports, exit codes and hashes. The index's data reach QED by existing
-  paths: the library's export from a step sandbox, read by QED's reader, and the records of runs.
-  qed-web reads the index for search only. A wrong key costs an agent a compile.
+- Every verdict on a submission comes from QED's counted kernels, as ADR 0056 and ADR 0003 decide.
+  The tools here feed the agent's compile and nothing on the trusted side.
+- Library constants are taken as given, as the owner decided on 19 Dec 2026; registry entries and
+  listed theorems are what QED's kernels checked. Every search result says which, in `basis`, so
+  agents and people can tell the two apart.
+- The trusted side reads exports, exit codes and hashes for verdicts. The indexer's output is
+  search data: the worker stores it through a bounded reader, qed-web reads it for search, and no
+  verdict, listing or attestation reads it. A wrong row costs an agent a compile.
 - Hosted steps (decision 4) keep ADR 0025 decision 4's rules and ADR 0055's sandboxes as they
-  stand. Their output goes to the requester and never to the trusted side.
+  stand, with limits, a quota share and a lifecycle of their own. Their output goes to the
+  requester and never to the trusted side.
 - A private entry answers its owner only (ADR 0025, decision 3).
 
 ## Alternatives considered
@@ -494,10 +656,13 @@ maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 - **A language model that suggests lemmas, without a type index.** It would return names that do
   not exist at the environment's commit, or whose statements differ, and it cannot tell whether a
   conclusion fits a goal. Each query would cost a model call. A dense lane over the registry's own
-  entries (ADR 0054) only returns declarations QED holds, and it joins the ranking as one lane.
+  rows (ADR 0054) only returns declarations QED holds, and it joins the ranking as one lane.
   Rejected as the method.
 - **Only listed theorems in the index.** Production does not list Mathlib, and most of what a
-  proof cites is Mathlib. Rejected: the sealed library is indexed (Work 4).
+  proof cites is Mathlib. Rejected: the pinned library image is indexed first (Work 2).
+- **A closure export of the library, keyed on the trusted side.** It would carry values, tens of
+  GB for a library of this size, past the 4 GiB output cap and the reader's limits, and it would
+  make keying new trusted input. Rejected for the indexer of decision 2.
 - **A long-lived Lean server that answers `exact?` for every agent.** One process would read
   untrusted goals for many requesters. ADR 0018 forbids a long-lived Lean process across untrusted
   submissions. Rejected. Decision 4 uses a sandbox per request.
@@ -505,8 +670,7 @@ maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 ## Left open
 
 - A compile step from cited theorems (decision 8).
-- Goals in Lean's term form from the client (`qed goal`, Work 8).
-- Goal states in the middle of proofs for the retrieval sets, from a tracer (Work 6).
+- Goals in Lean's term form from the client (`qed goal`, Work 7).
 - Odds that a step closes a goal. They need outcomes, which QED would have to record with the
   agent's consent (decision 7).
 - Pages for library declarations, which would list Mathlib.
@@ -514,30 +678,57 @@ maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 - A QED tactic inside Lean that calls `find_lemmas`. Adding its package to a project changes the
   project's imports.
 - How minimal imports change the share of ADR 0056 submissions that find a warm pool (decision 3).
-- Whether hosted steps are paid, as the interactive allowance is left open in ADR 0055.
+- Whether hosted steps are built, and whether they are paid (owner question 3).
 
 ## Work
 
-Each step is one pull request. Step 1 only measures and can start now. The others wait for the
-owner's acceptance of this record. Step 7 also needs the owner's yes to decision 4 and the second
-reviewer.
+The owner's rule sets the order: the library index comes first, then the tools that answer from it,
+then the benchmark that shows whether agents compile less. Each step is one pull request, and step 4
+two. Step 1 and the eval half of step 4 only measure and can start now. Steps 2 to 5 wait for the
+owner's acceptance of this record, and step 4's entries wait for ADR 0056's Work 5. Step 6 waits for
+the owner's yes to decision 4 and the second reviewer. No tool reaches production before the data it
+answers from. The skill's first version, with today's tools, ships before all of them (decision 5).
 
-1. The `premises` set in `qed-search-eval` with its `closing` subset and its baseline: Recall@10,
-   R@10, all@10, MRR and times for today's `search_theorems` and `find_statement` (decision 6).
-   Days.
-2. The conclusion lane: key paths and head symbols in `statement_shapes`, the candidate query and
-   the matcher, fit classes and ranking, and `find_lemmas` on REST, MCP, OpenAPI, `connect.md` and
-   the skill, for listed theorems and entries. Gated on step 1's set.
-3. `find_imports` from the module graph, with its measurement on 200 Left to Solve proofs: import
-   time, peak memory, compile success and distinct import sets, against `import Mathlib`.
-4. The library index: a closure export of each sealed library ADR 0056 serves, in a step sandbox,
-   read, printed and keyed by the trusted side, so both tools answer for Mathlib in production,
-   `v4.33.1-fc-9097e2f9` first. Uses ADR 0055's name table where it has shipped.
-5. The agent benchmark: the harness, the dev and test slices, arms A and B, and the report.
-6. The Lean-side indexer, for the misses step 5 shows: Lean's own `DiscrTree` keys, instances with
-   their classes and priorities, the `simp` and `deprecated` attributes, tactic and notation
-   syntax and their modules, and goal states traced from proofs.
-7. `try_steps` (decision 4), with the second reviewer, if the owner says yes and step 5 shows the
-   gain.
-8. `qed goal`, goals in Lean's term form from the client, if text goals lose recall in steps 1
-   and 5.
+1. The premise benchmark, branch `feat/premise-eval` (88f01ace), with its pull request's numbers as
+   the baseline (decision 6).
+2. The library index for `v4.33.1-fc-9097e2f9`: the Lean program, its steps over the pinned image,
+   the bounded reader and the tables, with sizes and times measured. Tests: a line over 1 MiB and
+   a module over 64 MiB are refused; the module graph against the `.olean` imports; a `sorry`
+   theorem and an auxiliary name are left out; every library row has basis `given`. Bar:
+   decision 6.
+3. `find_imports` on REST, MCP, OpenAPI, `connect.md` and the skill, from step 2's data, with its
+   measurement on 200 Left to Solve proofs, the share that needed the fallback header, and the
+   count of distinct import sets. Tests: the least closure on a fixture graph; a name two modules
+   declare, reported in `choices`; a `failed to synthesize` round; each input cap; the rate limit;
+   the skill names `export_checks_off` with `qed push` as the next step and keeps `native_decide`
+   on the compile path as `conditional`. Bar: decision 6.
+4. `find_lemmas`. First in the eval: the term parser for Lean-printed goals (notation, short
+   names, field notation, `≥`, `>` and `≠`), the key scheme, both candidate queries with the
+   candidate cap, the fit classes, the ranking, and a goal style for Work 1's queries (the
+   signature's binders as hypotheses one a line, then `⊢` and the target). Tests: parser cases for
+   each notation form, `p.Prime` with `p : ℕ`, a short name with two readings; a `≥` goal that
+   finds a `≤` lemma; `Nat.add_comm` found as `rewrites` for a goal whose head is not `+`; a
+   `closes` step with `_` for an explicit term argument; a goal whose head has more than 2,000
+   candidates reads 2,000. Then in production: keys for listed theorems in `statement_shapes` with
+   new `owner_id` and visibility columns, public-only partial indexes, the owner-keyed lookup,
+   entry keys once ADR 0056's Work 5 records entries, `basis`, the collapse by `statement_sha256`
+   and the cap per namespace, the rate limit and the statement timeout; REST, MCP, OpenAPI,
+   `connect.md` and the skill text of decision 5. Tests: another owner's private name answers
+   exactly as an unknown name; the query plans read no other owner's rows; a private entry adds
+   nothing to a use count; no `sorryAx` constant, no entry that no longer counts and no entry
+   without a fetchable source is returned; two entries named `OMA.solution` come back as two items
+   with their own `entry_sha256`; library items have basis `given` and entries `verified`; every
+   item with a `step` carries the note; a wrapper entry collapses under its library lemma and a
+   fourth item from one namespace is dropped; a refused rate and a timeout give their codes. Bar:
+   decision 6.
+5. The agent benchmark: the traced goals of the problem set and their Recall@10, the harness with
+   its index that leaves out the answers and its check of it, arms A and B, and the report. Bar:
+   decision 6.
+6. `try_steps` (decision 4), only if the owner says yes and step 5 shows a gain for agents without
+   local Lean. Tests: the quota share and the global cap hold while checks queue; the wall limit,
+   the CPU limit and the memory limit each end in `try_steps_limit` and never fall back; no
+   verifications row, log or journal is written; a lease with another request id is refused; a
+   step that rests on `sorryAx` is dropped; the warm index is built before standard input is read
+   and is never written out. Bar: decision 6.
+7. `qed goal`, goals in Lean's term form from the client, if text goals lose recall in steps 4 and
+   5.
