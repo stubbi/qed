@@ -152,6 +152,31 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     // A release lives at its project's address, pinned by `?release=`.
     let proof_path = format!("/alice/source-project/Discovery.fixtureProof?release={release}");
 
+    // Publishing again answers the release: `release_url` keeps the short `/r/` form that released
+    // CLIs read back, and `page_url` is the page at the project's address.
+    let published = site
+        .req(
+            "POST",
+            &format!("/api/v1/native/drafts/{draft}/publish"),
+            &[
+                ("authorization", format!("Bearer {token}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            Some(&json!({"verification_id": verification}).to_string()),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    let published: Value = serde_json::from_str(&published.body)?;
+    assert_eq!(published["id"], release.to_string());
+    assert_eq!(
+        published["release_url"],
+        format!("https://qedsquare.com/r/{release}")
+    );
+    assert_eq!(
+        published["page_url"],
+        format!("https://qedsquare.com/alice/source-project?release={release}")
+    );
+
     let result = site
         .get("/explore?q=Discovery.fixtureProof&partial=1")
         .await;

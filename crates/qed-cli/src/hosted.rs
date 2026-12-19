@@ -157,7 +157,10 @@ pub(crate) async fn publish(
     if json {
         return write_json(&result);
     }
-    println!("{}", string(&result, "release_url")?);
+    // `page_url` is the release's page at its project's address; servers before it answer only
+    // `release_url`.
+    let url = string(&result, "page_url").or_else(|_| string(&result, "release_url"))?;
+    println!("{url}");
     Ok(())
 }
 

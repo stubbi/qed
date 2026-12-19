@@ -495,7 +495,10 @@ pub(crate) struct PublishRequest {
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct PublishReply {
     id: Uuid,
+    /// The release's stable short address, `/r/{id}`, which moves (308) to `page_url`.
     release_url: String,
+    /// The release's page at its project's address, `/{handle}/{project}?release={id}`.
+    page_url: String,
     api_url: String,
 }
 
@@ -526,7 +529,8 @@ pub(crate) async fn publication(
         .ok_or_else(|| api_error(native::Error::InvalidEvidence))?;
     Ok(PublishReply {
         id,
-        release_url: state.cfg.url(&release_path(&address, id)),
+        release_url: state.cfg.url(&format!("/r/{id}")),
+        page_url: state.cfg.url(&release_path(&address, id)),
         api_url: state.cfg.url(&format!("/api/v1/native/releases/{id}")),
     })
 }
