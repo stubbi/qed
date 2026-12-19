@@ -296,7 +296,12 @@ async fn hits(
     filters: &search::Filters,
 ) -> Result<Vec<Hit>, sqlx::Error> {
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("");
-    search::push_scored(&mut b, q, tsq, filters);
+    let none = super::constants::Resolved::default();
+    let lexical = search::Structural {
+        resolved: &none,
+        weight: 0.0,
+    };
+    search::push_scored(&mut b, q, tsq, filters, &lexical);
     b.push(
         " select s.id, s.score, t.name, t.fields, t.status, t.first_verified_at,
                  coalesce(u.used_by, 0)::int8 as used_by,

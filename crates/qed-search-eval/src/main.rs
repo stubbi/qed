@@ -12,7 +12,8 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use sha2::{Digest, Sha256};
 
-use qed_search_eval::run::{self, Engine};
+use qed_core::read::search::Lanes;
+use qed_search_eval::run::{self, Config, Engine};
 use qed_search_eval::{corpus, load, sets};
 
 #[derive(Parser)]
@@ -39,6 +40,9 @@ struct Args {
     /// Search a database this tool loaded before, without loading it again.
     #[arg(long)]
     loaded: bool,
+    /// The weights of the structural lane to measure, 0 for full text alone.
+    #[arg(long, value_delimiter = ',', default_values_t = [0.0, qed_core::read::search::STRUCTURAL_WEIGHT])]
+    structural: Vec<f64>,
 }
 
 #[tokio::main]
@@ -85,9 +89,30 @@ async fn main() -> anyhow::Result<()> {
     let mut items = sets::mathlib_qr(&qr_text, &index)?;
     let statements = sets::statements(&read.theorems, "Mathlib", args.statements);
     let mut records = Vec::new();
-    records.extend(run::run(&pool, Engine::Search, &items).await?);
-    records.extend(run::run(&pool, Engine::Search, &statements).await?);
-    records.extend(run::run(&pool, Engine::FindStatement, &statements).await?);
+    // A lookup uses the lane's candidates, not its weight: once without it, once with it.
+    let mut lookup_weights: Vec<f64> = Vec::new();
+    for &w in &args.structural {
+        if !lookup_weights.iter().any(|x| (*x > 0.0) == (w > 0.0)) {
+            lookup_weights.push(w);
+        }
+    }
+    for engine in [Engine::Search, Engine::FindStatement] {
+        let weights = match engine {
+            Engine::Search => &args.structural,
+            Engine::FindStatement => &lookup_weights,
+        };
+        for &structural in weights {
+            let config = Config {
+                engine,
+                lanes: Lanes { structural },
+            };
+            eprintln!("running {}", config.label());
+            if engine == Engine::Search {
+                records.extend(run::run(&pool, config, &items).await?);
+            }
+            records.extend(run::run(&pool, config, &statements).await?);
+        }
+    }
     items.extend(statements);
     let ctx = run::Context {
         commit: args.commit,

@@ -4,20 +4,23 @@
 //! computes the queued ones. qed-web runs it in the background and before each statement lookup, so
 //! a theorem the worker just recorded is found by its shape at once.
 //!
-//! The rows are derived from `declarations.type_text` and hold no verdict.
+//! Each row also holds the constants the statement names (`super::constants::of_statement`,
+//! `migrations/0435_web_statement_constants.sql`), for the structural lane of search.
+//!
+//! The rows are derived from `declarations.type_text` and `uses` and hold no verdict.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The version of [`super::statement::shape`] the stored rows were computed with. Raise it when a
-/// change to the shape changes what it gives for stored text; [`requeue_stale`] then queues every
-/// older row again.
-pub const VERSION: i16 = 4;
+/// The version of [`super::statement::shape`] and [`super::constants::of_statement`] the stored
+/// rows were computed with. Raise it when a change to either changes what it gives for stored
+/// text; [`requeue_stale`] then queues every older row again. 5 added the constants.
+pub const VERSION: i16 = 5;
 
 /// Compute up to `limit` queued shapes. Returns how many it computed.
 pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Error> {
-    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select s.declaration_id, d.type_text from statement_shapes s
+    let rows: Vec<(Uuid, Option<String>, Vec<String>)> = sqlx::query_as(
+        "select s.declaration_id, d.type_text, d.uses from statement_shapes s
          join declarations d on d.id = s.declaration_id
          where s.pending limit $1",
     )
@@ -32,7 +35,13 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
     let mut negates: Vec<Option<String>> = Vec::with_capacity(rows.len());
     let mut loose: Vec<Option<String>> = Vec::with_capacity(rows.len());
     let mut negates_loose: Vec<Option<String>> = Vec::with_capacity(rows.len());
-    for (id, text) in &rows {
+    // One constant list per row, as text: an array of arrays must be rectangular in SQL.
+    let mut constants: Vec<Option<String>> = Vec::with_capacity(rows.len());
+    for (id, text, uses) in &rows {
+        constants.push(text.as_deref().map(|t| {
+            serde_json::to_string(&super::constants::of_statement(t, uses))
+                .unwrap_or_else(|_| "[]".into())
+        }));
         let s = text.as_deref().and_then(super::statement::shapes);
         let n = s.as_ref().and_then(|s| s.negated());
         negates.push(n.as_ref().map(|n| n.strict.clone()));
@@ -44,9 +53,10 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
     sqlx::query(
         "update statement_shapes s set shape_md5 = md5(x.shape), negates_md5 = md5(x.negates),
                 loose_md5 = md5(x.loose), negates_loose_md5 = md5(x.negates_loose),
+                constants = array(select jsonb_array_elements_text(x.constants::jsonb)),
                 version = $6, pending = false
-         from unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
-              as x(id, shape, negates, loose, negates_loose)
+         from unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $7::text[])
+              as x(id, shape, negates, loose, negates_loose, constants)
          where s.declaration_id = x.id",
     )
     .bind(&ids)
@@ -55,6 +65,7 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
     .bind(&loose)
     .bind(&negates_loose)
     .bind(VERSION)
+    .bind(&constants)
     .execute(pool)
     .await?;
     Ok(rows.len())

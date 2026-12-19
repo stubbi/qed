@@ -9,6 +9,10 @@
 //!   `/api/v1/statements/find`, the MCP tool `find_statement` and the statement box of
 //!   `/search`: its lists in the order they are shown (same statement, same hash, same shape,
 //!   then close statements by similarity).
+//!
+//! Each runs with full text alone and with the structural lane at the weights asked for
+//! (`read::search::Lanes`): `search + constants ×4` is search with the constants of the query
+//! weighing 4.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -16,6 +20,8 @@ use std::time::Instant;
 use futures::StreamExt;
 use serde::Serialize;
 use sqlx::PgPool;
+
+use qed_core::read::search::Lanes;
 
 use crate::metrics::{self, Metrics};
 use crate::sets::{Item, Split};
@@ -43,11 +49,32 @@ impl Engine {
     }
 }
 
+/// An engine and the lanes it runs with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Config {
+    pub engine: Engine,
+    pub lanes: Lanes,
+}
+
+impl Config {
+    pub fn label(&self) -> String {
+        if self.lanes.structural > 0.0 {
+            format!(
+                "{} + constants ×{}",
+                self.engine.label(),
+                self.lanes.structural
+            )
+        } else {
+            self.engine.label().to_string()
+        }
+    }
+}
+
 /// One query's outcome under one configuration.
 #[derive(Debug, Clone, Serialize)]
 pub struct Record {
     pub set: &'static str,
-    pub config: &'static str,
+    pub config: String,
     pub id: String,
     pub style: String,
     pub split: Split,
@@ -66,11 +93,11 @@ pub struct Record {
     pub millis: f64,
 }
 
-async fn one(pool: &PgPool, engine: Engine, item: &Item) -> anyhow::Result<Record> {
+async fn one(pool: &PgPool, config: Config, item: &Item) -> anyhow::Result<Record> {
     let started = Instant::now();
     let mut r = Record {
         set: item.set,
-        config: engine.label(),
+        config: config.label(),
         id: item.id.clone(),
         style: item.style.clone(),
         split: item.split,
@@ -84,14 +111,16 @@ async fn one(pool: &PgPool, engine: Engine, item: &Item) -> anyhow::Result<Recor
         problem: None,
         millis: 0.0,
     };
-    let hits: Vec<String> = match engine {
+    let hits: Vec<String> = match config.engine {
         Engine::Search => {
-            let res = qed_core::read::search::search(
+            let res = qed_core::read::search::search_lanes(
                 pool,
                 &item.query,
                 &Default::default(),
                 None,
                 metrics::COUNTED as i64,
+                true,
+                config.lanes,
             )
             .await?;
             r.partial = res.partial;
@@ -100,12 +129,13 @@ async fn one(pool: &PgPool, engine: Engine, item: &Item) -> anyhow::Result<Recor
             res.rows.into_iter().map(|t| t.name).collect()
         }
         Engine::FindStatement => {
-            let m = qed_core::read::search::find_statement(
+            let m = qed_core::read::search::find_statement_lanes(
                 pool,
                 Some(&item.query),
                 None,
                 None,
                 FIND_LIMIT,
+                config.lanes,
             )
             .await?;
             r.problem = m.problem;
@@ -130,10 +160,10 @@ async fn one(pool: &PgPool, engine: Engine, item: &Item) -> anyhow::Result<Recor
     Ok(r)
 }
 
-/// Run `items` under `engine`, in the order of `items`.
-pub async fn run(pool: &PgPool, engine: Engine, items: &[Item]) -> anyhow::Result<Vec<Record>> {
+/// Run `items` under `config`, in the order of `items`.
+pub async fn run(pool: &PgPool, config: Config, items: &[Item]) -> anyhow::Result<Vec<Record>> {
     futures::stream::iter(items)
-        .map(|item| one(pool, engine, item))
+        .map(|item| one(pool, config, item))
         .buffered(CONCURRENCY)
         .collect::<Vec<_>>()
         .await
@@ -223,13 +253,13 @@ pub fn report(ctx: &Context, items: &[Item], records: &[Record]) -> String {
         }
         out.push_str("\n\n");
         out.push_str(HEADER);
-        let mut configs: Vec<&'static str> = records
-            .iter()
-            .filter(|r| r.set == set)
-            .map(|r| r.config)
-            .collect();
-        configs.sort();
-        configs.dedup();
+        // In the order they ran.
+        let mut configs: Vec<&str> = Vec::new();
+        for r in records.iter().filter(|r| r.set == set) {
+            if !configs.contains(&r.config.as_str()) {
+                configs.push(&r.config);
+            }
+        }
         for config in &configs {
             let recs: Vec<&Record> = records
                 .iter()
@@ -293,10 +323,10 @@ pub fn report(ctx: &Context, items: &[Item], records: &[Record]) -> String {
 mod tests {
     use super::*;
 
-    fn record(config: &'static str, style: &str, split: Split, rank: Option<usize>) -> Record {
+    fn record(config: &str, style: &str, split: Split, rank: Option<usize>) -> Record {
         Record {
             set: "S",
-            config,
+            config: config.into(),
             id: format!("x#{style}"),
             style: style.into(),
             split,
