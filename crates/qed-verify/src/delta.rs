@@ -744,10 +744,32 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             _ => {}
         }
         if x.is_unchecked(i) || c.safety == "unsafe" {
+            // For an `_unsafe_rec`, why it was not left out.
+            let why = match c.name.strip_suffix("._unsafe_rec") {
+                None => String::new(),
+                Some(base) => match x.index_of(base) {
+                    None => format!("; {base} is not in the export"),
+                    Some(b) if x.consts[b].kind == Kind::Extern => {
+                        format!("; {base} is declared outside this module")
+                    }
+                    Some(b) if x.consts[b].kind != Kind::Def => format!(
+                        "; {base} is a {}, as a partial def is",
+                        x.consts[b].kind.as_str()
+                    ),
+                    Some(b) if x.is_unchecked(b) => format!("; {base} is unsafe or partial too"),
+                    Some(_) => match own.iter().find(|&&j| x.refs(j).any(|r| r == i)) {
+                        Some(&j) => format!("; {} mentions it", x.consts[j].name),
+                        None => String::new(),
+                    },
+                },
+            };
             return Err(refuse_at(
                 "unsafe_or_partial",
                 &c.name,
-                format!("{} is unsafe or partial, and no kernel checks it", c.name),
+                format!(
+                    "{} is unsafe or partial, and no kernel checks it{why}",
+                    c.name
+                ),
             )
             .into());
         }
