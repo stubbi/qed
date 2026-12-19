@@ -5,7 +5,12 @@ lists only on a recorded environment replay), and ADR 0005, decision 4 (the sing
 library modules). Implements stubbi/qed#158. In the plan of stubbi/qed#175 it is a bridge for the
 legacy signed library image until step 61 replaces it with sealed package checks: it does now, for
 the one pinned image, what steps 28 (the parts check) and 34 (replay batches) do for registry
-packages, and step 44 supersedes its listing rule. Amended 14 Dec 2026: a root's steps that use
+packages, and step 44 supersedes its listing rule. ADR 0058 amends it on 19 Dec 2026, on the
+owner's decision of that day ("we can trust them. no need to re verify them"): for an image QED
+takes as given (`library_basis::GIVEN`), a run lists without a set (decision 5), and the replay is
+optional evidence that holds no job (decision 7), keeps no room (decision 9) and claims a root only
+while no verify job is ready. Every other image is replayed as below.
+Amended 14 Dec 2026: a root's steps that use
 all of the step memory run once more with 16 GiB (decisions 2 and 6); a root's record names its
 attempt (decision 3); a run cut off by a worker that stopped, or by no room for that retry, uses
 no attempt of its root, up to a cap of its own, and a root reads lean4lean's error lines as it

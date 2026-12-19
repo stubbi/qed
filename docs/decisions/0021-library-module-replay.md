@@ -9,7 +9,11 @@ rollout opt-in; the default and the older descriptors keep the process-per-modul
 implements decision 3's environment replay: a library image's own modules, replayed root by root,
 and the replay set a run names. Amended 19 Dec 2026: a module may declare a name its imports have
 only as the same theorem, which its replay leaves out (stubbi/qed#176, "What the run takes as
-given").
+given"). Amended again 19 Dec 2026 by ADR 0058, on the owner's decision of that day ("we can trust
+them. no need to re verify them"): a run on a library image QED takes as given counts its kernels
+without a replay (decision 3), and its attestation names the image and that it was taken as given.
+Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
+build time; QED's counted kernels do not check them again (ADR 0058).
 
 ## Context
 
@@ -59,7 +63,8 @@ Most of that work checks the same declarations in every run: the library's.
    project's module in parts faults the run, and both counted kernels replay every run module (each
    challenge module and the solution, or a project's modules and fetched packages).
 3. A run that took a library's compiled modules as given lists nothing
-   (`listing::took_library_as_given`): its declarations are judged with no counted kernel, so they
+   (`listing::took_library_as_given`, now `listing::library_without_basis`, ADR 0058): its
+   declarations are judged with no counted kernel, so they
    are `unchecked`. Its verdict, its attestation and its private batch evidence are recorded as for
    any run. A declaration in such an environment is listed only once QED records, in the run's
    attestation, a passing environment replay of that library image with the run's kernel profile.

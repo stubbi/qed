@@ -10,6 +10,7 @@ pub mod canonical;
 pub mod db;
 pub mod git;
 pub mod learn_rules;
+pub mod library_basis;
 pub mod library_replay;
 pub mod licence;
 pub mod listing;

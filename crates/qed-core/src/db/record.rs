@@ -495,16 +495,18 @@ pub async fn record_with_intent(
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
-    // A run that took its library's compiled modules as given counts its kernels only when it
-    // names a replay of that library that QED holds (ADR 0048).
-    let without_replay = listing::takes_library_modules(a)
+    // A run that took its library's compiled modules as given counts its kernels only when QED
+    // takes that library image as given (ADR 0058), or when the run names a replay of the image
+    // that QED holds (ADR 0048).
+    let without_basis = listing::takes_library_modules(a)
+        && !listing::library_given(a)
         && match &a.library_replay {
             Some(r) if listing::names_library_replay(a) => {
                 !super::library_replay::set_holds(&mut **tx, r).await?
             }
             _ => true,
         };
-    let counted = if a.claim.result == RunResult::Pass && !without_replay {
+    let counted = if a.claim.result == RunResult::Pass && !without_basis {
         listing::counted_kernels(a)
     } else {
         Vec::new()
@@ -556,7 +558,7 @@ pub async fn record_with_intent(
                             verification_id: vid,
                             visibility: &visibility,
                             ancestry,
-                            without_replay,
+                            without_basis,
                         },
                     )
                     .await?;
@@ -579,7 +581,7 @@ pub async fn record_with_intent(
                                 verification_id: vid,
                                 visibility: &visibility,
                                 ancestry,
-                                without_replay,
+                                without_basis,
                             },
                         )
                         .await?;
@@ -705,10 +707,11 @@ struct Listing<'a> {
     visibility: &'a str,
     /// The run's commit's ancestors (`RunOutput::ancestry`).
     ancestry: &'a [String],
-    /// The run took its library's compiled modules as given and names no replay of them that QED
-    /// holds, so it counts no kernel (ADR 0048). Its kernels did accept it: like a fault, it takes
-    /// the place of no theorem whose status rests on counted kernels.
-    without_replay: bool,
+    /// The run took its library's compiled modules as given with no basis QED accepts: QED does
+    /// not take the image as given (ADR 0058) and the run names no replay of it that QED holds
+    /// (ADR 0048), so it counts no kernel. Its kernels did accept it: like a fault, it takes the
+    /// place of no theorem whose status rests on counted kernels.
+    without_basis: bool,
 }
 
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
@@ -719,10 +722,10 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     // whoever submitted it and whenever, adds a run to the history and never takes the theorem
     // back to that commit's statement (COR2-02). Commit dates are not used: a repository can
     // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
-    // created later. A run without a replay of its library (`without_replay`) adds a run to the
+    // created later. A run whose library has no basis (`without_basis`) adds a run to the
     // history and leaves a theorem whose status rests on counted kernels (verified, conditional,
-    // open) on the run that gave it: after a new kernel binary, the daily sample's re-runs count no
-    // kernel until the new replay is sealed.
+    // open) on the run that gave it: after a new kernel binary, the daily sample's re-runs in an
+    // image QED does not take as given count no kernel until the new replay is sealed.
     let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
@@ -761,7 +764,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
     .bind(l.ancestry)
-    .bind(l.without_replay)
+    .bind(l.without_basis)
     .fetch_optional(&mut **tx)
     .await?;
     if moved.is_none() {
@@ -1038,7 +1041,7 @@ mod tests {
                         verification_id: vid,
                         visibility: "public",
                         ancestry: &[],
-                        without_replay: false,
+                        without_basis: false,
                     },
                 )
                 .await
@@ -1331,14 +1334,14 @@ mod tests {
             .environment
             .packages
             .insert("mathlib".into(), "a".repeat(40));
-        assert!(crate::listing::took_library_as_given(&library));
+        assert!(crate::listing::library_without_basis(&library));
         let counted = crate::listing::counted_kernels(&library);
         assert!(counted.is_empty());
         assert_eq!(crate::listing::judge(&[], &counted).status, "unchecked");
 
         let mut fresh = project_run("c1", "v4.33.1-fc", with_input("fresh"));
         fresh.environment.packages = library.environment.packages.clone();
-        assert!(!crate::listing::took_library_as_given(&fresh));
+        assert!(!crate::listing::library_without_basis(&fresh));
         assert_eq!(crate::listing::counted_kernels(&fresh).len(), 2);
 
         // An advisory module kernel would not decide the listing either.
@@ -1351,19 +1354,19 @@ mod tests {
             steps
         });
         advisory.environment.packages = library.environment.packages.clone();
-        assert!(!crate::listing::took_library_as_given(&advisory));
+        assert!(!crate::listing::library_without_basis(&advisory));
 
         // A counted kernel that does not say what it read is taken to have read modules.
         let mut unsaid = project_run("c1", "v4.33.1-fc", v433(StepVerdict::Ok));
         unsaid.environment.packages = library.environment.packages.clone();
-        assert!(crate::listing::took_library_as_given(&unsaid));
+        assert!(crate::listing::library_without_basis(&unsaid));
         let mut export = project_run("c1", "v4.33.1-fc", with_input("export"));
         export.environment.packages = library.environment.packages.clone();
-        assert!(!crate::listing::took_library_as_given(&export));
+        assert!(!crate::listing::library_without_basis(&export));
 
         let core = project_run("c1", "v4.33.1-core", with_input("module"));
         assert!(core.environment.packages.is_empty());
-        assert!(!crate::listing::took_library_as_given(&core));
+        assert!(!crate::listing::library_without_basis(&core));
         assert_eq!(crate::listing::counted_kernels(&core).len(), 2);
     }
 
@@ -1397,12 +1400,12 @@ mod tests {
         let named = library_run(&set, true);
         assert!(crate::listing::takes_library_modules(&named));
         assert!(crate::listing::names_library_replay(&named));
-        assert!(!crate::listing::took_library_as_given(&named));
+        assert!(!crate::listing::library_without_basis(&named));
         let counted = crate::listing::counted_kernels(&named);
         assert_eq!(counted.len(), 2);
         assert_eq!(crate::listing::judge(&[], &counted).status, "verified");
 
-        assert!(crate::listing::took_library_as_given(&library_run(
+        assert!(crate::listing::library_without_basis(&library_run(
             &set, false
         )));
         let changes: [fn(&mut Attestation); 5] = [
@@ -1428,7 +1431,7 @@ mod tests {
             change(&mut a);
             let a = a.seal().unwrap();
             assert!(
-                crate::listing::took_library_as_given(&a),
+                crate::listing::library_without_basis(&a),
                 "{:?}",
                 a.steps[1]
             );
@@ -1450,22 +1453,88 @@ mod tests {
         // A set nobody recorded: the run's kernels count for nothing.
         record_run(&pool, pid, &library_run(&local, true), &rows).await;
         assert_eq!(theorem(&pool, "Demo.t").await.unwrap().0, "unchecked");
-        let assert_note = |pool: sqlx::PgPool, v: Uuid, want: bool| async move {
-            assert_eq!(
-                crate::read::verifications::took_library_as_given(&pool, v)
-                    .await
-                    .unwrap(),
-                want
-            );
+        let library = |pool: sqlx::PgPool, v: Uuid| async move {
+            crate::read::verifications::run_library(&pool, v)
+                .await
+                .unwrap()
         };
         let v = theorem(&pool, "Demo.t").await.unwrap().1;
-        assert_note(pool.clone(), v, true).await;
+        assert_eq!(
+            library(pool.clone(), v).await,
+            crate::read::verifications::RunLibrary::WithoutBasis
+        );
 
         let sealed = sealed_replay(&pool, &local).await;
         record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
         let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
         assert_eq!(status, "verified");
-        assert_note(pool.clone(), v, false).await;
+        assert!(matches!(
+            library(pool.clone(), v).await,
+            crate::read::verifications::RunLibrary::Replayed { .. }
+        ));
+    }
+
+    /// A run in the library environment QED takes as given (ADR 0058), with its counted module
+    /// kernels' verdicts `steps`, and no replay set.
+    fn given_library_run(steps: Vec<StepRecord>) -> Attestation {
+        let image = crate::library_basis::tests::given_image();
+        let mut steps = steps;
+        for s in steps.iter_mut().filter(|s| s.counts) {
+            s.outputs
+                .insert("input".into(), serde_json::json!("module"));
+        }
+        let mut a = project_run("c1", "v4.33.1-fc-9097e2f9", steps);
+        a.environment.packages.insert(
+            "mathlib".into(),
+            "0df444a360eaa60ab8c11dca51a86af692955474".into(),
+        );
+        a.environment
+            .images
+            .insert("environment".into(), image.clone());
+        a.environment.kernel_profile = "v4.33-module-replay+v4.36-advisory".into();
+        a.environment.library =
+            crate::library_basis::LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        a.claim.result = RunResult::of_steps(&a.steps);
+        a.seal().unwrap()
+    }
+
+    /// The record path lists a run on a library QED takes as given without a replay set, when its
+    /// counted kernels accept it; a run that a counted kernel rejected or faulted lists nothing
+    /// (ADR 0058).
+    #[tokio::test]
+    async fn a_run_on_a_library_taken_as_given_lists_without_a_replay_set() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        crate::db::library_replay::tests::environment(&pool, "v4.33.1-fc-9097e2f9").await;
+        let given = given_library_run(v433(StepVerdict::Ok));
+        assert!(given.library_replay.is_none());
+        record_run(&pool, pid, &given, &[theorem_row("Demo.t", None, "True")]).await;
+        let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
+        assert_eq!(status, "verified");
+        let crate::read::verifications::RunLibrary::Given {
+            record,
+            replay_set_sha256,
+        } = crate::read::verifications::run_library(&pool, v)
+            .await
+            .unwrap()
+        else {
+            panic!("the run's library is taken as given");
+        };
+        assert_eq!(record.image, crate::library_basis::tests::given_image());
+        assert!(replay_set_sha256.is_none());
+
+        for (name, verdict) in [
+            ("Demo.r", StepVerdict::Rejected),
+            ("Demo.f", StepVerdict::Fault),
+        ] {
+            let a = given_library_run(v433(verdict));
+            assert_ne!(a.claim.result, RunResult::Pass);
+            record_run(&pool, pid, &a, &[theorem_row(name, None, "True")]).await;
+            assert!(theorem(&pool, name).await.is_none(), "{name}");
+        }
     }
 
     /// The replay of `local`'s image passes over its one root, and the worker seals the set.

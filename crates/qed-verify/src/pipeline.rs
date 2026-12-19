@@ -1145,6 +1145,12 @@ impl<'a> Context<'a> {
             verifier: format!("qed-verify {VERSION}"),
             verifier_sha256,
             kernel_profile: self.env.kernel_profile.clone(),
+            // The library image QED takes as given, when it is one (ADR 0058): the record says
+            // so, so that the trust basis of the run's kernels is in what the log seals.
+            library: qed_core::library_basis::LibraryRecord::of(
+                &self.env.id,
+                self.env.images.get("environment").map(String::as_str),
+            ),
         }
     }
 

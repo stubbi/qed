@@ -1816,3 +1816,84 @@ fn the_replay_gauges_are_registered() {
         );
     }
 }
+
+/// Where QED takes the image as given (ADR 0058), the replay holds no verify job and keeps no
+/// room: a job held before is let go on the loop's first pass, the job loops lease every run,
+/// and a root is claimed only while no verify job is ready.
+#[tokio::test]
+async fn a_replay_of_an_image_taken_as_given_holds_no_job_and_waits_for_spare_room() {
+    let Some(pool) = crate::testing::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, rt) = app(&pool, t.path(), 3).await;
+    drop(app.library_replay.take());
+    let rt = Arc::new(Runtime {
+        given: true,
+        pending: AtomicBool::new(false),
+        reserve: AtomicU32::new(0),
+        ..Arc::try_unwrap(rt).unwrap_or_else(|_| panic!("one runtime"))
+    });
+    app.library_replay = Some(rt.clone());
+    let env = app.environments.by_id["v4.33.1-fc-test"].0.clone();
+    assert!(!rt.holds(&env), "no job waits for it");
+    assert_eq!(rt.reserved(), 0, "the job loops keep every run");
+
+    // A verify job of the environment, held by a worker of the time before the decision.
+    sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', 'e', 'pair', '{}', 'queued') returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let job: Uuid =
+        sqlx::query_scalar("insert into jobs (kind, payload) values ('verify', $1) returning id")
+            .bind(serde_json::json!({"candidate": candidate.to_string()}))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let claimed = qed_core::db::jobs::claim(
+        &pool,
+        &app.config.worker_id,
+        &["verify".to_string()],
+        &["M".to_string()],
+        60,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.id, job);
+    assert!(
+        db::hold_job(&pool, job, &app.config.worker_id, &rt.identity.environment)
+            .await
+            .unwrap()
+    );
+
+    // The first pass lets the held job go, and claims no root while that job is ready.
+    let claimed = claim_due(&app, &rt, 0).await.unwrap();
+    assert!(claimed.is_empty(), "a ready verify job goes first");
+    let due: bool = sqlx::query_scalar("select run_after <= now() from jobs where id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(due, "the held job is due at once");
+    assert!(!rt.holds(&env));
+    assert_eq!(rt.reserved(), 0);
+
+    // Once no verify job is ready, the replay runs in the room left.
+    sqlx::query("update jobs set state = 'done' where id = $1")
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(run_all(&app, &rt).await, rt.plan.len());
+    assert!(!rt.holds(&env));
+    assert_eq!(rt.reserved(), 0);
+}
