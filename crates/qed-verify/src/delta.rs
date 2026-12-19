@@ -683,9 +683,9 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     x.settle_externs(|c| facts.get(&c.name).cloned())
         .map_err(Stop::Fault)?;
 
-    // Lean adds `X._unsafe_rec`, an unsafe definition, for its compiler alone when it defines X by
-    // well-founded recursion. No kernel needs it, and nothing safe may mention it, so it is left
-    // out of the canonical export. The `_unsafe_rec` of a `partial def` X, where X is an opaque,
+    // Lean adds `X._unsafe_rec`, an unchecked definition, for its compiler alone when it defines X
+    // by recursion. No kernel needs it, and nothing safe may mention it, so it is left out of the
+    // canonical export. The `_unsafe_rec` of a `partial def` X, where X is an opaque,
     // is refused as decision 4 has it, and so is one that a kept declaration mentions.
     let mut compiler_only: HashSet<usize> = HashSet::new();
     for &i in &own {
@@ -693,7 +693,9 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
         let Some(base) = c.name.strip_suffix("._unsafe_rec") else {
             continue;
         };
-        let unsafe_def = c.kind == Kind::Def && (c.is_unsafe || c.safety == "unsafe");
+        // Lean 4.33 writes it with `partial` safety; earlier versions wrote `unsafe`.
+        let unsafe_def =
+            c.kind == Kind::Def && (c.is_unsafe || c.safety == "unsafe" || c.safety == "partial");
         let by_recursion = x
             .index_of(base)
             .is_some_and(|b| x.consts[b].kind == Kind::Def && !x.is_unchecked(b));
@@ -759,7 +761,7 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
                     Some(b) if x.is_unchecked(b) => format!("; {base} is unsafe or partial too"),
                     Some(_) => match own.iter().find(|&&j| x.refs(j).any(|r| r == i)) {
                         Some(&j) => format!("; {} mentions it", x.consts[j].name),
-                        None => String::new(),
+                        None => format!("; it is a {} with {} safety", c.kind.as_str(), c.safety),
                     },
                 },
             };
@@ -1660,6 +1662,11 @@ mod tests {
         assert_eq!(r.left_out_unsafe, vec!["wf._unsafe_rec".to_string()]);
         assert_eq!(r.declarations.len(), 1);
         assert_eq!(r.canonical.declarations, 1);
+        // Lean 4.33 writes it with `partial` safety.
+        let partial = text.replace(r#""safety":"unsafe""#, r#""safety":"partial""#);
+        assert_ne!(partial, text);
+        let r = reading(s.read(&partial));
+        assert_eq!(r.left_out_unsafe, vec!["wf._unsafe_rec".to_string()]);
         // A partial def f: an opaque, and loop._unsafe_rec.
         let mut w = sub(&[]);
         let prop = w.prop();

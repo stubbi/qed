@@ -270,9 +270,9 @@ it has a code, a message and, where there is one, the constant it is about.
 | `entry_not_counted` | an imported entry that does not count in this environment |
 | `cyclic` | declarations that mention each other where no kernel can add them in order |
 
-Lean also adds `X._unsafe_rec`, an unsafe definition, for its compiler alone when it defines `X` by
-well-founded recursion, not only for a `partial def`: `Init.Data.List.Lemmas` has
-`List.foldlRecOn._unsafe_rec`. When `X` is a safe definition and no kept declaration mentions it,
+Lean also adds `X._unsafe_rec`, a definition with `partial` safety (`unsafe` before), for its
+compiler alone when it defines `X` by recursion, not only for a `partial def`:
+`Init.Data.List.Lemmas` has `List.foldlRecOn._unsafe_rec`. When `X` is a safe definition and no kept declaration mentions it,
 the reader leaves it out of the canonical export, and the reading names it in `left_out_unsafe`.
 The `_unsafe_rec` of a `partial def`, whose `X` is an opaque, is refused, as decision 4 has it.
 No kernel sees an unsafe declaration either way.
