@@ -655,7 +655,7 @@ pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<
 /// How often housekeeping removes what ended runs left in the cluster and in the work root.
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The most one housekeeping step that may be cut short takes. One that takes longer is tried again
+/// The most one housekeeping step takes. One that takes longer is tried again
 /// on the next pass, so that a pass ends well within `health::STALE` even while the database or
 /// the API server does not answer.
 const HOUSEKEEPING_STEP: Duration = Duration::from_secs(60);
@@ -663,15 +663,42 @@ const HOUSEKEEPING_STEP: Duration = Duration::from_secs(60);
 /// How often a job loop with every slot busy passes all the same, to show it is alive.
 const LOOP_PASS_EVERY: Duration = Duration::from_secs(30);
 
-/// Housekeeping made progress: `/healthz` and the metrics say so.
-fn housekeeping_progress() {
-    crate::health::HEALTH.housekeeping_done();
-    crate::metrics::loop_progress("housekeeping");
+/// What housekeeping uses beside the App. Tests shorten the waits and replace the signing pass.
+pub(crate) struct Keeper {
+    /// Where its progress is stamped: [`crate::health::HEALTH`].
+    pub health: &'static crate::health::Health,
+    /// [`HOUSEKEEPING_STEP`].
+    pub step: Duration,
+    /// Between passes: 15 seconds.
+    pub pause: Duration,
+    /// One signing pass: [`crate::signer::sign_and_anchor`].
+    pub sign: fn(Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>>,
 }
 
-/// `step`, cut short after [`HOUSEKEEPING_STEP`]; `None` when it was.
-async fn bounded<T>(step: impl std::future::Future<Output = T>) -> Option<T> {
-    tokio::time::timeout(HOUSEKEEPING_STEP, step).await.ok()
+impl Keeper {
+    fn worker() -> Keeper {
+        Keeper {
+            health: &crate::health::HEALTH,
+            step: HOUSEKEEPING_STEP,
+            pause: Duration::from_secs(15),
+            sign: |app| {
+                futures::FutureExt::boxed(async move {
+                    crate::signer::sign_and_anchor(&app).await.map(|_| ())
+                })
+            },
+        }
+    }
+
+    /// Housekeeping made progress: `/healthz` and the metrics say so.
+    fn progress(&self) {
+        self.health.housekeeping_done();
+        crate::metrics::loop_progress("housekeeping");
+    }
+
+    /// `step`, cut short after [`Keeper::step`]; `None` when it was.
+    async fn bounded<T>(&self, step: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(self.step, step).await.ok()
+    }
 }
 
 /// Release expired leases every 15 seconds, sign the log head when due, and remove what ended runs
@@ -682,17 +709,26 @@ async fn bounded<T>(step: impl std::future::Future<Output = T>) -> Option<T> {
 /// runs beside them in a task of its own. A pass that does not end within `health::STALE` means
 /// the worker is stuck.
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, serve: bool) {
+    keep_house(app, stop, serve, Keeper::worker()).await
+}
+
+pub(crate) async fn keep_house(
+    app: Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    serve: bool,
+    keeper: Keeper,
+) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
     let mut last_reap = std::time::Instant::now() - REAP_INTERVAL;
-    let started = crate::health::HEALTH.started();
+    let started = keeper.health.started();
     let mut signing: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         if *stop.borrow() {
             break;
         }
-        housekeeping_progress();
-        match bounded(jobs::release_expired(&app.pool)).await {
+        keeper.progress();
+        match keeper.bounded(jobs::release_expired(&app.pool)).await {
             Some(Ok(n)) if n > 0 => {
                 tracing::info!(released = n, "released jobs whose lease ran out")
             }
@@ -700,7 +736,7 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             Some(Err(e)) => tracing::warn!(error = %e, "releasing expired leases failed"),
             None => tracing::warn!("releasing expired leases took too long; trying again"),
         }
-        housekeeping_progress();
+        keeper.progress();
         // Signing runs in a task of its own, one pass at a time: a pass that anchors a head records
         // it before it returns, so it is never cut short, and a slow one never holds housekeeping.
         if signing.as_ref().is_some_and(|pass| pass.is_finished())
@@ -710,32 +746,33 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
         {
             let why = crate::health::panic_message(&*e.into_panic());
             crate::metrics::task_panicked("signing");
+            keeper.health.side_panicked("signing", &why);
             tracing::error!(panic = %why, "signing the log head panicked; it is tried again when due");
         }
         if signing.is_none()
             && last_sign.elapsed() >= Duration::from_secs(app.config.head_interval_secs)
         {
             last_sign = std::time::Instant::now();
-            let app = app.clone();
+            let pass = (keeper.sign)(app.clone());
             signing = Some(tokio::spawn(async move {
-                if let Err(e) = crate::signer::sign_and_anchor(&app).await {
+                if let Err(e) = pass.await {
                     tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
                 }
             }));
         }
         if serve {
-            match bounded(crate::sweep::schedule(&app)).await {
+            match keeper.bounded(crate::sweep::schedule(&app)).await {
                 Some(Ok(n)) if n > 0 => tracing::info!(queued = n, "re-verification sweeps queued"),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
                 None => tracing::warn!("queueing sweeps took too long; trying again"),
             }
-            housekeeping_progress();
+            keeper.progress();
         }
         if last_reap.elapsed() >= REAP_INTERVAL {
             last_reap = std::time::Instant::now();
             if let Some(k) = &app.kube {
-                match bounded(reap(&app, k)).await {
+                match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
                         tracing::info!(removed = n, "removed Jobs and volumes of runs that ended")
                     }
@@ -745,22 +782,118 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                     }
                     None => tracing::warn!("reaping Jobs and volumes took too long; trying again"),
                 }
-                housekeeping_progress();
+                keeper.progress();
             }
             if serve {
-                match bounded(clean_work_root(&app, started)).await {
-                    Some(Ok(left)) => left.log("an earlier worker"),
+                match keeper.bounded(clean_work_root(&app, started)).await {
+                    Some(Ok(Some(left))) => left.log("an earlier worker"),
+                    Some(Ok(None)) => tracing::info!(
+                        "the last removal of what earlier workers left in the work root still runs"
+                    ),
                     Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"),
                         "removing what earlier workers left in the work root failed"),
                     None => tracing::warn!(
-                        "removing what earlier workers left in the work root took too long"
+                        "removing what earlier workers left in the work root takes long; it goes on"
                     ),
                 }
-                housekeeping_progress();
+                keeper.progress();
             }
         }
-        crate::health::HEALTH.alive();
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        keeper.health.alive();
+        tokio::time::sleep(keeper.pause).await;
+    }
+}
+
+/// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
+/// their runs left in the cluster, and then their work directories. With the default grace of
+/// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
+/// deploy/apps/qed/worker.yaml).
+const ABORT_WAIT: Duration = Duration::from_secs(5);
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+const REAP_WAIT: Duration = Duration::from_secs(10);
+const CLEAN_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a job went back when its worker stopped.
+const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
+
+/// Wait up to `grace` for the job loops, which were told to stop, to finish their jobs. Then abort
+/// the jobs still running (`cancel`), put back the jobs this worker holds without using their
+/// attempts, remove what their runs left in the cluster, and for `serve` the run directories in
+/// the work root whose runs are not running. Every wait is bounded. Returns whether jobs were
+/// still running at the end of `grace`.
+pub async fn shut_down(
+    app: &App,
+    job_loops: &mut JoinSet<()>,
+    cancel: &tokio::sync::watch::Sender<bool>,
+    grace: Duration,
+    serve: bool,
+) -> bool {
+    let drained = async {
+        while let Some(result) = job_loops.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(%error, "job loop stopped unexpectedly");
+            }
+        }
+    };
+    let late = tokio::time::timeout(grace, drained).await.is_err();
+    if late {
+        tracing::warn!("jobs still running after the grace period go back to the queue");
+        let _ = cancel.send(true);
+        let _ = tokio::time::timeout(ABORT_WAIT, async {
+            while job_loops.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    release(app).await;
+    if serve {
+        clean(app).await;
+    }
+    late
+}
+
+/// Remove the run directories and staged archives in the work root whose runs are not running
+/// now: those of jobs aborted at the deadline, whose tasks may not have removed them.
+async fn clean(app: &App) {
+    match tokio::time::timeout(
+        CLEAN_WAIT,
+        clean_work_root(app, std::time::SystemTime::now()),
+    )
+    .await
+    {
+        Ok(Ok(Some(left))) => left.log("this worker"),
+        Ok(Ok(None)) => tracing::warn!("housekeeping's removal in the work root still runs"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "removing what runs left in the work root failed")
+        }
+        Err(_) => tracing::warn!("removing what runs left in the work root took too long"),
+    }
+}
+
+/// Put back the jobs this worker still holds, without using their attempts, and remove what their
+/// runs left in the cluster, so that the next worker finds the quota free. What fails here the
+/// lease expiry and the next worker's reaper recover.
+async fn release(app: &App) {
+    match tokio::time::timeout(RELEASE_WAIT, release_held(app, STOPPED)).await {
+        Ok(Ok(0)) => return,
+        Ok(Ok(n)) => tracing::info!(released = n, "put back the jobs that were still running"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "putting back the running jobs failed; their leases will run out");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "putting back the running jobs took too long; their leases will run out"
+            );
+            return;
+        }
+    }
+    let Some(k) = &app.kube else { return };
+    match tokio::time::timeout(REAP_WAIT, reap(app, k)).await {
+        Ok(Ok(n)) => tracing::info!(removed = n, "removed the Jobs and volumes of those runs"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "removing the Jobs and volumes of those runs failed")
+        }
+        Err(_) => tracing::warn!("removing the Jobs and volumes of those runs took too long"),
     }
 }
 
@@ -802,10 +935,48 @@ impl Leftovers {
 pub async fn clean_work_root(
     app: &App,
     before: std::time::SystemTime,
-) -> anyhow::Result<Leftovers> {
+) -> anyhow::Result<Option<Leftovers>> {
     let running = running_runs(&app.pool).await?;
     let root = app.config.work_root.clone();
-    Ok(tokio::task::spawn_blocking(move || clean_dir(&root, &running, before)).await?)
+    // A removal that a caller stopped waiting for goes on in its thread; until it ends, another
+    // would race it over the same entries.
+    let Some(cleaning) = Cleaning::start(&root) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        tokio::task::spawn_blocking(move || {
+            let left = clean_dir(&root, &running, before);
+            drop(cleaning);
+            left
+        })
+        .await?,
+    ))
+}
+
+/// The work roots a removal runs in now.
+static CLEANING: std::sync::LazyLock<std::sync::Mutex<HashSet<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A removal under way in a work root; it ends when dropped.
+struct Cleaning(std::path::PathBuf);
+
+impl Cleaning {
+    /// `None` while another removal runs in `root`.
+    fn start(root: &Path) -> Option<Cleaning> {
+        let mut roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        roots
+            .insert(root.to_path_buf())
+            .then(|| Cleaning(root.to_path_buf()))
+    }
+}
+
+impl Drop for Cleaning {
+    fn drop(&mut self) {
+        CLEANING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
 }
 
 fn clean_dir(root: &Path, running: &HashSet<String>, before: std::time::SystemTime) -> Leftovers {
@@ -1567,6 +1738,7 @@ mod tests {
         }
         let left = clean_work_root(&app, std::time::SystemTime::now() + Duration::from_secs(60))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!((left.removed, left.kept), (1, 1));
         assert!(work.join(format!("qed-run-{running}/src")).exists());
@@ -1740,5 +1912,245 @@ mod tests {
             .unwrap();
         assert!(stamped.is_ok(), "housekeeping stamped no progress");
         assert!(crate::health::HEALTH.check().healthy);
+    }
+
+    /// While a removal runs in a work root, one that housekeeping stopped waiting for, say, no
+    /// other starts there; one starts in another root, and again once the first has ended.
+    #[test]
+    fn a_removal_in_the_work_root_runs_alone() {
+        let (root, other) = (temp(), temp());
+        let first = Cleaning::start(root.path()).unwrap();
+        assert!(Cleaning::start(root.path()).is_none());
+        assert!(Cleaning::start(other.path()).is_some());
+        drop(first);
+        assert!(Cleaning::start(root.path()).is_some());
+    }
+
+    /// A namespace whose API server never answers a list of what runs left, so that a reap hangs.
+    struct NeverLists;
+
+    #[async_trait]
+    impl Cluster for NeverLists {
+        async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run_job(
+            &self,
+            _job: &Job,
+            _wait: Duration,
+            _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
+            _fast_terminal_poll: bool,
+        ) -> anyhow::Result<Ran> {
+            anyhow::bail!("the steps run elsewhere in this test")
+        }
+        async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+            std::future::pending().await
+        }
+        async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+            Ok(vec![])
+        }
+        async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+            Ok(vec![])
+        }
+    }
+
+    /// A Keeper with its own health, short waits and the signing pass `sign`.
+    fn keeper(
+        sign: fn(Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>>,
+    ) -> (&'static crate::health::Health, Keeper) {
+        let health: &'static crate::health::Health =
+            Box::leak(Box::new(crate::health::Health::new()));
+        let keeper = Keeper {
+            health,
+            step: Duration::from_millis(100),
+            pause: Duration::from_millis(20),
+            sign,
+        };
+        (health, keeper)
+    }
+
+    /// Wait up to five seconds for `health` to have a stamp later than `after`.
+    async fn stamped_after(health: &crate::health::Health, after: std::time::Instant) -> bool {
+        let wait = async {
+            while health.housekeeping_at() <= after {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .is_ok()
+    }
+
+    fn signs_nothing(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+        futures::FutureExt::boxed(async { Ok(()) })
+    }
+
+    /// A step that never returns (here a reap whose API server does not answer) is cut short, and
+    /// housekeeping goes on stamping.
+    #[tokio::test]
+    async fn a_hung_housekeeping_step_is_cut_short_and_housekeeping_stamps_on() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(NeverLists), Arc::new(NoStaging), settings);
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "M=1",
+        ));
+        let (health, keeper) = keeper(signs_nothing);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let began = std::time::Instant::now();
+        let house = tokio::spawn(keep_house(app, stopped, false, keeper));
+        // The first pass reaps; the reap hangs and is cut short after 100 ms.
+        let stamped = stamped_after(health, began + Duration::from_millis(150)).await;
+        let _ = stop.send(true);
+        house.abort();
+        assert!(stamped, "no stamp after the hung reap");
+        assert!(health.check().healthy);
+    }
+
+    static SIGNING_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+        SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        futures::FutureExt::boxed(std::future::pending())
+    }
+
+    fn signing_panics(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+        futures::FutureExt::boxed(async { panic!("the signing pass broke") })
+    }
+
+    /// A signing pass that never returns holds neither housekeeping nor its stamps, and no second
+    /// pass starts beside it, though one is due on every pass.
+    #[tokio::test]
+    async fn a_hung_signing_pass_does_not_hold_housekeeping() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        app.config.head_interval_secs = 0;
+        let (health, keeper) = keeper(signs_for_ever);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let began = std::time::Instant::now();
+        let house = tokio::spawn(keep_house(Arc::new(app), stopped, false, keeper));
+        let stamped = stamped_after(health, began + Duration::from_millis(200)).await;
+        let _ = stop.send(true);
+        house.abort();
+        assert!(stamped, "housekeeping waited for the signing pass");
+        assert_eq!(SIGNING_PASSES.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A signing pass that panics is counted and shown on `/healthz` under `loop_panics`, and the
+    /// worker stays healthy.
+    #[tokio::test]
+    async fn a_signing_pass_that_panics_shows_on_healthz() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        app.config.head_interval_secs = 0;
+        let (health, keeper) = keeper(signing_panics);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let before = crate::metrics::task_panics("signing");
+        let house = tokio::spawn(keep_house(Arc::new(app), stopped, false, keeper));
+        let shown = async {
+            loop {
+                let body = health.body(&health.check());
+                if body["loop_panics"]["signing"]["count"].as_u64() >= Some(1) {
+                    return body;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let body = tokio::time::timeout(Duration::from_secs(5), shown).await;
+        let _ = stop.send(true);
+        house.abort();
+        let body = body.expect("the signing panic is not shown");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(
+            body["loop_panics"]["signing"]["last"],
+            "the signing pass broke"
+        );
+        assert!(crate::metrics::task_panics("signing") > before);
+    }
+
+    /// At the end of the grace period the jobs still running are aborted and go back to the queue
+    /// without using an attempt, and the work root keeps nothing of runs that are not running. All
+    /// of it within the waits that keep a stop under the pod's grace period.
+    #[tokio::test]
+    async fn the_grace_deadline_puts_jobs_back_and_cleans_the_work_root() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            None,
+            "M=1",
+        ));
+        let (_, job) = crate::testing::pair(&pool, "stuck at the deadline").await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let mut loops = take_jobs(&app, stopped, cancelled);
+        let running = async {
+            loop {
+                let state: String = sqlx::query_scalar("select state from jobs where id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                if state == "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .unwrap();
+        let left = app
+            .config
+            .work_root
+            .join(format!("qed-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(left.join("build")).unwrap();
+        let _ = stop.send(true);
+        let began = std::time::Instant::now();
+        let late = shut_down(&app, &mut loops, &cancel, Duration::from_millis(200), true).await;
+        assert!(late, "the stuck job was still running at the deadline");
+        assert!(began.elapsed() < Duration::from_secs(25));
+        assert!(loops.is_empty());
+        let (state, attempts): (String, i32) =
+            sqlx::query_as("select state, attempts from jobs where id = $1")
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((state.as_str(), attempts), ("queued", 0));
+        assert!(!left.exists(), "a run directory was left in the work root");
+        let runs = std::fs::read_dir(&app.config.work_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("qed-run-"))
+            .count();
+        assert_eq!(runs, 0);
     }
 }

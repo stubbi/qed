@@ -14,18 +14,6 @@ use tokio::task::JoinSet;
 /// How long the worker waits for `qed-worker migrate` at start.
 const SCHEMA_WAIT: Duration = Duration::from_secs(90);
 
-/// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
-/// their runs left in the cluster, and then their work directories. With the default grace of
-/// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
-/// deploy/apps/qed/worker.yaml).
-const ABORT_WAIT: Duration = Duration::from_secs(5);
-const RELEASE_WAIT: Duration = Duration::from_secs(5);
-const REAP_WAIT: Duration = Duration::from_secs(10);
-const CLEAN_WAIT: Duration = Duration::from_secs(5);
-
-/// Why a job went back when its worker stopped.
-const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
-
 pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
     if !serve {
@@ -67,10 +55,20 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         HEALTH.stopped(result.as_ref().map_or("error", Stop::marker));
     }
     servers.abort_all();
-    match result? {
-        Stop::LoopFailed(why) => Err(anyhow::anyhow!("{why}")),
-        Stop::Signal(_) | Stop::Drained => Ok(()),
-    }
+    // Exit here on every path: on drop, Tokio's runtime waits without limit for blocking tasks,
+    // such as a local verification step, and the stop must end within the pod's grace period.
+    let code = match &result {
+        Ok(Stop::LoopFailed(why)) => {
+            tracing::error!(%why, "stopped");
+            1
+        }
+        Ok(stop) => stop.exit_code(),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "stopped");
+            1
+        }
+    };
+    std::process::exit(code)
 }
 
 async fn serve_until_stopped(
@@ -190,88 +188,15 @@ async fn serve_until_stopped(
         Stop::LoopFailed(_) => tracing::info!(grace_secs, "waiting for running jobs"),
         Stop::Drained => {}
     }
-
-    let drained = async {
-        while let Some(result) = job_loops.join_next().await {
-            if let Err(error) = result {
-                tracing::error!(%error, "job loop stopped unexpectedly");
-            }
-        }
-    };
-    if tokio::time::timeout(Duration::from_secs(grace_secs), drained)
-        .await
-        .is_err()
-    {
-        tracing::warn!("jobs still running after the grace period go back to the queue");
-        let _ = cancel.send(true);
-        let _ = tokio::time::timeout(ABORT_WAIT, async {
-            while job_loops.join_next().await.is_some() {}
-        })
-        .await;
-        release(&app).await;
-        if serve {
-            clean(&app).await;
-        }
-        // Tokio's runtime waits for blocking local verification steps on drop. Exit at the
-        // deadline so they cannot hold the worker open.
-        if serve {
-            HEALTH.stopped(why.marker());
-        }
-        if let Stop::LoopFailed(failed) = &why {
-            tracing::error!(why = %failed, "stopped");
-        }
-        std::process::exit(why.exit_code());
-    }
-    release(&app).await;
-    if serve {
-        clean(&app).await;
-    }
-    Ok(why)
-}
-
-/// Remove the run directories and staged archives in the work root whose runs are not running
-/// now: those of jobs aborted at the deadline, whose tasks may not have removed them.
-async fn clean(app: &app::App) {
-    match tokio::time::timeout(
-        CLEAN_WAIT,
-        app::clean_work_root(app, std::time::SystemTime::now()),
+    app::shut_down(
+        &app,
+        &mut job_loops,
+        &cancel,
+        Duration::from_secs(grace_secs),
+        serve,
     )
-    .await
-    {
-        Ok(Ok(left)) => left.log("this worker"),
-        Ok(Err(error)) => {
-            tracing::warn!(error = %format!("{error:#}"), "removing what runs left in the work root failed")
-        }
-        Err(_) => tracing::warn!("removing what runs left in the work root took too long"),
-    }
-}
-
-/// Put back the jobs this worker still holds, without using their attempts, and remove what their
-/// runs left in the cluster, so that the next worker finds the quota free. What fails here the
-/// lease expiry and the next worker's reaper recover.
-async fn release(app: &app::App) {
-    match tokio::time::timeout(RELEASE_WAIT, app::release_held(app, STOPPED)).await {
-        Ok(Ok(0)) => return,
-        Ok(Ok(n)) => tracing::info!(released = n, "put back the jobs that were still running"),
-        Ok(Err(error)) => {
-            tracing::warn!(error = %format!("{error:#}"), "putting back the running jobs failed; their leases will run out");
-            return;
-        }
-        Err(_) => {
-            tracing::warn!(
-                "putting back the running jobs took too long; their leases will run out"
-            );
-            return;
-        }
-    }
-    let Some(k) = &app.kube else { return };
-    match tokio::time::timeout(REAP_WAIT, app::reap(app, k)).await {
-        Ok(Ok(n)) => tracing::info!(removed = n, "removed the Jobs and volumes of those runs"),
-        Ok(Err(error)) => {
-            tracing::warn!(error = %format!("{error:#}"), "removing the Jobs and volumes of those runs failed")
-        }
-        Err(_) => tracing::warn!("removing the Jobs and volumes of those runs took too long"),
-    }
+    .await;
+    Ok(why)
 }
 
 async fn drain_queue(app: &app::App) -> anyhow::Result<()> {
