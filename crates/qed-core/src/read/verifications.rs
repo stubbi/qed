@@ -63,7 +63,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         where v.id = $1 and v.visibility = 'public'",
+         where v.id = $1 and v.visibility = 'public' and v.kind <> 'export'",
     )
     .bind(id)
     .fetch_optional(pool)

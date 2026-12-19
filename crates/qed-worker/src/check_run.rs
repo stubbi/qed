@@ -13,10 +13,12 @@
 //! 5. opens the run, and runs no kernel when every new declaration is a known entry
 //!    ([`seams::Registry`]);
 //! 6. runs the counted kernels in a warm slot ([`seams::Kernels`] on the lane) or, when no slot
-//!    can take it, with slots off, or after a fault in the lane, as one-shot step pods
-//!    ([`steps::StepKernels`]), by decision 4's rules (`export_check::rules`): 30 s of CPU per
-//!    counted kernel, or the step limit for a request with the opt-in, reserved from the account's
-//!    budget at each start;
+//!    can take it, with slots off, or after a fault in the lane, as one-shot kernel pods with no
+//!    volume claim ([`steps::OneShotPods`]), by decision 4's rules (`export_check::rules`): 30 s of
+//!    CPU per counted kernel, or the step limit for a request with the opt-in, reserved from the
+//!    account's budget at each start. A pass needs exactly the environment's counted kernels, each
+//!    accepting once. A cluster with no room for a kernel puts the check's job back to wait for
+//!    room, as every job waits, and the check stays started;
 //! 7. journals the counted result ([`seams::CountedJournal`]; until the journal exists the answer
 //!    waits for the seal), runs the advisory steps with 30 s of CPU each, trimmed while the
 //!    backlog passes an hour ([`seams::Advisory`]), and seals and records the run, which ends
@@ -37,7 +39,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use prometheus::{
-    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 use qed_core::attestation::{
     self, Attestation, CanonicalExport, EnvironmentRecord, Evidence, ExportAttempt,
@@ -60,12 +62,22 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use seams::{
-    Advisory, CountedJournal, KernelJob, KernelRun, Kernels, Read, ReadError, Reader, Registry,
-    Reuse,
+    Advisory, Attempted, CountedJournal, Given, KernelJob, KernelRun, Kernels, Read, ReadError,
+    Reader, Registry, Reuse,
 };
 
-/// The cost class of a check job: checks are small, and the claim names it alone.
+/// The role of the library image in an environment's images (`environments.image_digest`).
+pub const LIBRARY_ROLE: &str = "environment";
+
+/// The axioms a check of this kind may rest on (decision 4).
+pub const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// The cost class of a check job without the opt-in (`db::job_class`).
 const CLASS: &str = "S";
+/// The cost class of a check job with the opt-in, which takes at most a quarter of the places.
+const OPT_IN_CLASS: &str = "L";
+/// How often the gauges of open checks are read.
+const GAUGES: Duration = Duration::from_secs(5);
 /// How often the loop looks for check jobs without a notification.
 const POLL: Duration = Duration::from_secs(2);
 /// How often the queue's deadlines, promotions and lost checks are looked at.
@@ -101,9 +113,18 @@ pub struct Checker {
     pub work_root: PathBuf,
     pub serving: Serving,
     pub blobs: Arc<dyn BlobStore>,
-    pub kube: Option<Arc<crate::kube::KubeExecutor>>,
     /// Each environment the worker mounts, as an attestation names it.
     pub environments: BTreeMap<String, EnvironmentRecord>,
+    /// Each environment's counted kernels: the name and the SHA-256 of the binary of each. A pass
+    /// needs exactly these, each once (decision 5).
+    pub counted: BTreeMap<String, Vec<(String, String)>>,
+    /// ADR 0058's table of the library images taken as given.
+    pub given: Arc<dyn Given>,
+    /// How long a check's job may wait for room in all, as every job's (`QED_ROOM_WAIT_SECS`).
+    pub room_wait_secs: i64,
+    /// The verify runs of the room held for checks on the lane (`QED_INTERACTIVE_RESERVED`): batch
+    /// items never take them (`lane::split`).
+    pub reserved: u32,
     pub defects: &'static [defects::DefectRecord],
     pub reader: Arc<dyn Reader>,
     pub slots: Arc<dyn Kernels>,
@@ -122,9 +143,17 @@ impl Checker {
     pub fn of_app(app: &crate::app::App, serving: Serving) -> Checker {
         let mut environments = BTreeMap::new();
         let mut kernels = BTreeMap::new();
+        let mut counted = BTreeMap::new();
+        let mut images = BTreeMap::new();
         for (id, (env, reference, _)) in &app.environments.by_id {
-            environments.insert(id.clone(), environment_record(env, &reference.lean_githash));
-            kernels.insert(id.clone(), steps::counted(&env.kernels));
+            let record = environment_record(env, &reference.lean_githash);
+            let these = steps::counted(&env.kernels);
+            counted.insert(id.clone(), counted_binaries(&these, &record));
+            if let Some(image) = record.images.get(LIBRARY_ROLE) {
+                images.insert(id.clone(), image.clone());
+            }
+            environments.insert(id.clone(), record);
+            kernels.insert(id.clone(), these);
         }
         Checker {
             pool: app.pool.clone(),
@@ -133,14 +162,23 @@ impl Checker {
             work_root: app.config.work_root.clone(),
             serving,
             blobs: app.blobs.clone(),
-            kube: app.kube.clone(),
             environments,
+            counted,
+            given: Arc::new(seams::NoneGiven),
+            room_wait_secs: app.config.room_wait_secs,
+            reserved: app.config.interactive.reserved,
             defects: defects::RECORDS,
             reader: Arc::new(seams::NoReader),
             slots: Arc::new(seams::NoSlots),
-            steps: Arc::new(steps::StepKernels {
-                executor: app.executor.clone(),
+            steps: Arc::new(steps::OneShotPods {
+                cluster: Arc::new(steps::NoPods),
+                settings: app
+                    .kube
+                    .as_ref()
+                    .map(|k| steps::PodSettings::of(&k.settings))
+                    .unwrap_or_default(),
                 kernels,
+                images,
                 input: Arc::new(steps::NoExportInput),
             }),
             registry: Arc::new(seams::NoRegistry),
@@ -201,6 +239,14 @@ impl Checker {
     ) -> anyhow::Result<Option<(CheckPath, Outcome)>> {
         let outcome = end.outcome;
         let ended = db::end(&self.pool, claim, check.id, &end).await?;
+        if ended && outcome == Outcome::Refused {
+            let code = end
+                .reader_code
+                .clone()
+                .or_else(|| end.code.map(|c| c.as_str().to_string()))
+                .unwrap_or_default();
+            REFUSALS.with_label_values(&["check", &code]).inc();
+        }
         Ok(ended.then_some((path, outcome)))
     }
 
@@ -241,6 +287,21 @@ impl Checker {
             let refusal = defects::refusal(record, &req.environment);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
+        // The library image is the mounted environment's, and ADR 0058 must take it as given.
+        let image = environment
+            .images
+            .get(LIBRARY_ROLE)
+            .cloned()
+            .unwrap_or_default();
+        if !self.given.given(&req.environment, &image) {
+            let refusal = Refusal::library_not_given(&req.environment, &image);
+            return self.end(claim, check, first, End::refused(&refusal)).await;
+        }
+        let expected = self
+            .counted
+            .get(&req.environment)
+            .cloned()
+            .unwrap_or_default();
         // The export as stored.
         let export = scratch.join("submitted.export");
         if let Err(why) = self.fetch(req, &export).await {
@@ -270,8 +331,41 @@ impl Checker {
                 return self.end(claim, check, first, fault(Code::Fault, why)).await;
             }
         };
+        // The analysis is a counted step, whatever the reader says of it.
+        read.step.counts = true;
+        read.step.kind = StepKind::Analyze;
+        if read.image != image {
+            let why = format!(
+                "the reader resolved names against {}, not the environment's image {image}",
+                read.image
+            );
+            return self.end(claim, check, first, fault(Code::Fault, why)).await;
+        }
+        let beyond: Vec<String> = read
+            .claim
+            .axioms
+            .iter()
+            .filter(|a| !ALLOWED_AXIOMS.contains(&a.as_str()))
+            .cloned()
+            .collect();
+        if read.claim.conditional || !beyond.is_empty() {
+            let refusal = Refusal::axiom_not_allowed(&beyond);
+            return self.end(claim, check, first, End::refused(&refusal)).await;
+        }
         // A repeated private request.
-        let spec = reuse::spec_sha256(req, &read.canonical_sha256, read.target_sha256.as_deref())?;
+        let basis = reuse::Basis {
+            library_modules: &read.library_modules,
+            image: &image,
+            verifier: &environment.verifier,
+            verifier_sha256: &environment.verifier_sha256,
+            kernels: &expected,
+        };
+        let spec = reuse::spec_sha256(
+            req,
+            &read.canonical_sha256,
+            read.target_sha256.as_deref(),
+            &basis,
+        )?;
         if reuse::may_take(req)
             && let Some(hit) = self
                 .reuse
@@ -291,20 +385,18 @@ impl Checker {
             return self.end(claim, check, first, end).await;
         }
         // The run.
-        let subject = Subject::Export(export_subject(req, &read));
+        let subject = Subject::Export(export_subject(req, &read, &image));
         let Some(run) = db::open_run(&self.pool, claim, check, &subject.digest()?).await? else {
             return Ok(None);
         };
         let started_at = steps::now();
-        let dir = crate::verify::WorkDir::create(self.work_root.join(format!("qed-run-{run}")))?;
+        // Not `qed-run-…`: no executor ever takes it for a run's volume.
+        let dir =
+            crate::verify::WorkDir::create(self.work_root.join(format!("qed-kernels-{run}")))?;
         let canonical = dir.path().join("canonical.export");
         std::fs::rename(&read.canonical, &canonical)
             .or_else(|_| std::fs::copy(&read.canonical, &canonical).map(|_| ()))?;
         read.canonical = canonical;
-        let _registered = match &self.kube {
-            Some(k) => Some(k.fence(dir.path(), lease.fence())?),
-            None => None,
-        };
         let observer = crate::verify::DbObserver::new(self.pool.clone(), run, lease.fence());
         read.step.idx = 0;
         observer
@@ -319,7 +411,7 @@ impl Checker {
         let mut path = first;
         if read.step.verdict == StepVerdict::Rejected {
             // The submission does not state what the request asks: no kernel needs to run.
-        } else if let Some(entries) = self.known(req, &read).await? {
+        } else if let Some(entries) = self.known(req, &read, &expected).await? {
             reused = entries;
         } else {
             let mut attempt = rules::first(req, self.slots.ready(req).await);
@@ -335,6 +427,7 @@ impl Checker {
                         dir.path(),
                         &observer,
                         lease,
+                        &expected,
                     )
                     .await?
                 else {
@@ -377,9 +470,12 @@ impl Checker {
         }
         // The counted result, before the advisory steps and the seal.
         let answer = self.journal.journal(check.id, run, &kernels).await?;
-        if !db::mark_counted(&self.pool, claim, check.id).await? {
+        let Some(took) = db::mark_counted(&self.pool, claim, check.id).await? else {
             return Ok(None);
-        }
+        };
+        COUNTED_SECONDS
+            .with_label_values(&[path.as_str()])
+            .observe(took.as_secs_f64());
         let backlog = db::counted_backlog(&self.pool).await?;
         BACKLOG.set(backlog.map_or(0, |b| b.as_secs() as i64));
         let mode = rules::advisory_mode(backlog, self.trimmed_qualified);
@@ -397,7 +493,24 @@ impl Checker {
                 .unwrap_or_else(|| "no counted kernel ran".into());
             steps.push(no_kernel(steps.len() as u32, &why));
         }
-        let advisory = self
+        // A pass needs exactly the environment's counted kernels, each accepting once (decision 5).
+        if RunResult::of_steps(&steps) == RunResult::Pass {
+            let names: Vec<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+            let accepted: Vec<&str> = steps
+                .iter()
+                .filter(|s| s.counts && s.kind == StepKind::Kernel && s.verdict == StepVerdict::Ok)
+                .filter_map(|s| s.name.strip_prefix("kernel:"))
+                .collect();
+            if !rules::pass_holds(&names, &accepted) {
+                let why = format!(
+                    "the kernels that accepted ({}) are not the environment's counted kernels ({})",
+                    accepted.join(", "),
+                    names.join(", ")
+                );
+                steps.push(no_kernel(steps.len() as u32, &why));
+            }
+        }
+        let advised = self
             .advisory
             .run(
                 req,
@@ -408,7 +521,7 @@ impl Checker {
                 &observer,
             )
             .await;
-        steps.extend(advisory.into_iter().map(|mut s| {
+        steps.extend(advised.steps.into_iter().map(|mut s| {
             s.counts = false;
             s
         }));
@@ -494,7 +607,7 @@ impl Checker {
                     .unwrap_or_default()
                     .to_string(),
                 attempts,
-                advisory: mode.as_str().into(),
+                advisory: advised.mode,
                 counted_result: answer.as_str().into(),
                 reused,
             }),
@@ -541,6 +654,7 @@ impl Checker {
                 "the run's registry entries could not be recorded; its verdict stands");
         }
         if reuse::may_answer(req)
+            && reuse::may_record(result)
             && let Err(error) = self
                 .reuse
                 .record(check.owner, &spec, &read.name_table_sha256, verification)
@@ -553,15 +667,32 @@ impl Checker {
     }
 
     /// The entries every new declaration already is, when a known-declarations run may answer.
-    async fn known(&self, req: &Request, read: &Read) -> anyhow::Result<Option<Vec<ReusedEntry>>> {
+    /// Only when the entries cover every declaration of the submission by its `entry_sha256`, each
+    /// with exactly the environment's counted kernels, by name and binary, `expected`: kernels are
+    /// never merged across entries.
+    async fn known(
+        &self,
+        req: &Request,
+        read: &Read,
+        expected: &[(String, String)],
+    ) -> anyhow::Result<Option<Vec<ReusedEntry>>> {
         if req.fresh {
             return Ok(None);
         }
+        let declared: Vec<&str> = read
+            .declarations
+            .iter()
+            .map(|d| d.entry_sha256.as_str())
+            .collect();
+        let expected: Vec<(&str, &str)> = expected
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
         Ok(self
             .registry
             .known(req, read)
             .await?
-            .filter(|entries| !entries.is_empty() && entries.iter().all(|e| !e.kernels.is_empty())))
+            .filter(|entries| reuse::known_covers(&declared, entries, &expected)))
     }
 
     /// One attempt of the counted kernels: reserve when its limit reserves, run, settle.
@@ -576,6 +707,7 @@ impl Checker {
         dir: &Path,
         observer: &dyn Observer,
         lease: &Lease,
+        expected: &[(String, String)],
     ) -> anyhow::Result<Option<Ran>> {
         let reserved = if attempt.limit.reserves() {
             match db::reserve(&self.pool, claim, check.id).await? {
@@ -611,17 +743,40 @@ impl Checker {
             CheckPath::Batch => &self.steps,
         };
         let limit = attempt.kernel_limit();
-        let mut done = kernels
+        let first_idx = 1 + 100 * u32::from(attempt.number - 1);
+        let Attempted { runs, no_room } = kernels
             .run(KernelJob {
                 request: &check.request,
                 read,
                 limit: attempt.limit,
                 work: dir,
-                first_idx: 1 + 100 * u32::from(attempt.number - 1),
+                run,
+                first_idx,
                 observer,
                 fence: Some(lease.fence()),
             })
             .await;
+        let used: Vec<u64> = runs.iter().map(|k| k.ended.used_ms(limit)).collect();
+        if let Some(refusal) = no_room {
+            // The cluster is full: the job waits for room as every job does, and the check stays
+            // started. Never `in_flight_cap`, never a fault (docs/verification.md).
+            ROOM_WAITS.inc();
+            let used = if reserved { used } else { Vec::new() };
+            let wait = db::wait_for_room(
+                &self.pool,
+                claim,
+                check.id,
+                &used,
+                &refusal.why,
+                i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX),
+                self.room_wait_secs,
+            )
+            .await?;
+            tracing::info!(check = %check.id, why = %refusal.why, ?wait,
+                "the check waits for room in the cluster");
+            return Ok(None);
+        }
+        let mut done = matched_runs(runs, expected, first_idx + 50);
         let ends: Vec<KernelEnd> = done
             .iter_mut()
             .map(|k| {
@@ -647,8 +802,9 @@ impl Checker {
             })
             .collect();
         if reserved {
-            let cpu: Vec<u64> = done.iter().map(|k| k.ended.cpu_ms).collect();
-            if db::settle(&self.pool, claim, check.id, &cpu)
+            // Charged on the larger of CPU and wall time; a kernel ended at its deadline, its limit.
+            let used: Vec<u64> = done.iter().map(|k| k.ended.used_ms(limit)).collect();
+            if db::settle(&self.pool, claim, check.id, &used)
                 .await?
                 .is_none()
             {
@@ -667,7 +823,7 @@ impl Checker {
                     name: k.step.name.clone(),
                     end: end_str(*e).into(),
                     cpu_ms: k.ended.cpu_ms,
-                    wall_ms: k.step.wall_ms,
+                    wall_ms: k.ended.wall_ms,
                     slot: k.slot.clone(),
                 })
                 .collect(),
@@ -709,6 +865,70 @@ fn end_str(e: KernelEnd) -> &'static str {
         KernelEnd::TimeLimit => "time_limit",
         KernelEnd::Fault => "fault",
     }
+}
+
+/// `runs` as the environment's counted kernels, `expected`: a report that is not one of them, or
+/// repeats one, counts as a fault; each one no report stands for is a fault step, numbered from
+/// `missing_idx` (decision 5: never a pass without each).
+fn matched_runs(
+    mut runs: Vec<KernelRun>,
+    expected: &[(String, String)],
+    missing_idx: u32,
+) -> Vec<KernelRun> {
+    let names: Vec<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    let reported: Vec<String> = runs
+        .iter()
+        .map(|k| {
+            k.step
+                .name
+                .strip_prefix("kernel:")
+                .unwrap_or(&k.step.name)
+                .to_string()
+        })
+        .collect();
+    let reported: Vec<&str> = reported.iter().map(String::as_str).collect();
+    let m = rules::matched(&names, &reported);
+    for (k, counts) in runs.iter_mut().zip(&m.counts) {
+        if !counts {
+            k.ended.fault = true;
+            k.step.reason = format!(
+                "{} is not a counted kernel of the environment, or ran twice",
+                k.step.name
+            );
+        }
+    }
+    for (i, name) in m.missing.iter().enumerate() {
+        let mut step = no_kernel(missing_idx + i as u32, "the attempt did not run it");
+        step.name = format!("kernel:{name}");
+        runs.push(KernelRun {
+            step,
+            ended: rules::Ended {
+                fault: true,
+                ..rules::Ended::default()
+            },
+            slot: None,
+            finalize: None,
+        });
+    }
+    runs
+}
+
+/// Each of `kernels` with the SHA-256 of its binary as `record` names it.
+fn counted_binaries(
+    kernels: &[qed_verify::env::KernelSpec],
+    record: &EnvironmentRecord,
+) -> Vec<(String, String)> {
+    kernels
+        .iter()
+        .map(|k| {
+            let sha = record
+                .tools
+                .iter()
+                .find(|t| t.name == k.name)
+                .map_or_else(|| "missing".to_string(), |t| t.sha256.clone());
+            (k.name.clone(), sha)
+        })
+        .collect()
 }
 
 fn fault(code: Code, reason: String) -> End {
@@ -788,7 +1008,8 @@ fn reused_steps(entries: &[ReusedEntry]) -> Vec<StepRecord> {
         .collect()
 }
 
-fn export_subject(req: &Request, read: &Read) -> ExportSubject {
+/// The subject of a check whose library image is `image`, the mounted environment's.
+fn export_subject(req: &Request, read: &Read, image: &str) -> ExportSubject {
     ExportSubject {
         module: req.module.clone(),
         submitted: req.export.clone(),
@@ -801,7 +1022,7 @@ fn export_subject(req: &Request, read: &Read) -> ExportSubject {
         library_modules: read.library_modules.clone(),
         imports: req.imports.clone(),
         library: ExportLibrary {
-            image: read.image.clone(),
+            image: image.to_string(),
             name_table_sha256: read.name_table_sha256.clone(),
             basis: attestation::LIBRARY_GIVEN.into(),
         },
@@ -904,34 +1125,86 @@ impl Drop for Lease {
     }
 }
 
-/// Claim check jobs until `stop`, running at most `at_once` at a time; after `cancel`, abort the
-/// running ones (their jobs go back with the worker's other holds). Woken by `wake` for each new
-/// check job, and looks every 2 s besides.
+/// The places of a worker's checks: `at_once` in all, at most [`opt_in_places`] of them for
+/// checks with the opt-in, so that those never take every place from checks without it.
+pub struct Places {
+    all: Arc<tokio::sync::Semaphore>,
+    opt_in: Arc<tokio::sync::Semaphore>,
+}
+
+/// The places checks with the opt-in may take of `at_once`: a quarter, at least one.
+pub fn opt_in_places(at_once: usize) -> usize {
+    (at_once / 4).max(1)
+}
+
+impl Places {
+    pub fn new(at_once: usize) -> Places {
+        Places {
+            all: Arc::new(tokio::sync::Semaphore::new(at_once)),
+            opt_in: Arc::new(tokio::sync::Semaphore::new(opt_in_places(at_once))),
+        }
+    }
+
+    /// A place, and an opt-in place with it when one is free: the classes the claim may take.
+    async fn take(
+        &self,
+    ) -> (
+        tokio::sync::OwnedSemaphorePermit,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        let place = self
+            .all
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        (place, self.opt_in.clone().try_acquire_owned().ok())
+    }
+}
+
+/// The classes a claim with an opt-in place (`opt_in`) or without one may take.
+pub fn classes(opt_in: bool) -> Vec<String> {
+    if opt_in {
+        vec![CLASS.to_string(), OPT_IN_CLASS.to_string()]
+    } else {
+        vec![CLASS.to_string()]
+    }
+}
+
+/// Claim check jobs until `stop`, running at most `at_once` at a time, within the room the
+/// worker's other loops lease from (`rooms`): a running check counts as a verify run, checks on
+/// the lane may take the room held for them, and batch items may not (`jobs::claim_counted`).
+/// After `cancel`, abort the running ones (their jobs go back with the worker's other holds).
+/// Woken by `wake` for each new check job and each new reading of the room, and looks every 2 s
+/// besides.
 pub async fn check_loop(
     checker: Arc<Checker>,
     at_once: usize,
+    mut rooms: watch::Receiver<crate::room::Lease>,
     mut stop: watch::Receiver<bool>,
     mut cancel: watch::Receiver<bool>,
     wake: Arc<Notify>,
 ) {
-    let places = Arc::new(tokio::sync::Semaphore::new(at_once));
+    let places = Places::new(at_once);
     let mut running = tokio::task::JoinSet::new();
     let kinds = [JOB_KIND.to_string()];
-    let classes = [CLASS.to_string()];
     loop {
         if *stop.borrow() {
             break;
         }
-        let place = tokio::select! {
-            p = places.clone().acquire_owned() => p.expect("the semaphore is never closed"),
+        let (place, opt_in) = tokio::select! {
+            p = places.take() => p,
             _ = stop.changed() => break,
         };
-        let job = match jobs::claim(
+        let (budget, for_checks) = crate::lane::split(*rooms.borrow(), checker.reserved);
+        let job = match jobs::claim_counted(
             &checker.pool,
             &checker.worker,
             &kinds,
-            &classes,
+            &classes(opt_in.is_some()),
             checker.lease_secs,
+            budget,
+            for_checks,
         )
         .await
         {
@@ -944,8 +1217,10 @@ pub async fn check_loop(
         match job {
             Some(job) => {
                 let checker = checker.clone();
+                // An opt-in place is held only by a check with the opt-in.
+                let opt_in = opt_in.filter(|_| job.payload["class"] == OPT_IN_CLASS);
                 running.spawn(async move {
-                    let _place = place;
+                    let _places = (place, opt_in);
                     if let Err(error) = checker.run(&job).await {
                         let message = format!("{error:#}");
                         tracing::warn!(job = %job.id, error = %message, "export check failed");
@@ -964,9 +1239,10 @@ pub async fn check_loop(
                 });
             }
             None => {
-                drop(place);
+                drop((place, opt_in));
                 tokio::select! {
                     _ = wake.notified() => {}
+                    _ = room_read(&mut rooms) => {}
                     _ = tokio::time::sleep(POLL) => {}
                     _ = stop.changed() => break,
                 }
@@ -980,15 +1256,29 @@ pub async fn check_loop(
     }
 }
 
+/// A new reading of the room. A worker without a cluster reads none, and its sender is gone: never.
+async fn room_read(rooms: &mut watch::Receiver<crate::room::Lease>) {
+    if rooms.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The queue's housekeeping until `stop`: queued checks past their deadline end, queued checks
 /// that fit start, checks whose job was lost end, and the metrics of the queue are set.
 pub async fn housekeeping(pool: PgPool, mut stop: watch::Receiver<bool>) {
+    let mut gauges_read: Option<Instant> = None;
     loop {
         if *stop.borrow() {
             return;
         }
         match db::expire_queued(&pool).await {
-            Ok(n) => QUEUE_EXPIRED.inc_by(n),
+            Ok(expired) => {
+                QUEUE_EXPIRED.inc_by(expired.ended);
+                QUEUE_MOVED.inc_by(expired.moved);
+                REFUSALS
+                    .with_label_values(&["check", Code::InFlightCap.as_str()])
+                    .inc_by(expired.ended);
+            }
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "expiring queued checks failed")
             }
@@ -1003,13 +1293,14 @@ pub async fn housekeeping(pool: PgPool, mut stop: watch::Receiver<bool>) {
                 tracing::warn!(error = %format!("{error:#}"), "ending lost checks failed")
             }
         }
-        if let Ok(queued) = sqlx::query_scalar::<_, i64>(
-            "select count(*) from export_checks where state = 'queued'",
-        )
-        .fetch_one(&pool)
-        .await
-        {
-            QUEUED.set(queued);
+        if gauges_read.is_none_or(|at| at.elapsed() >= GAUGES) {
+            gauges_read = Some(Instant::now());
+            match db::open_counts(&pool).await {
+                Ok(counts) => set_open_gauges(&counts),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "counting open checks failed")
+                }
+            }
         }
         tokio::select! {
             _ = stop.changed() => {}
@@ -1024,6 +1315,7 @@ pub fn start(
     app: &Arc<crate::app::App>,
     serving: Serving,
     at_once: usize,
+    rooms: watch::Receiver<crate::room::Lease>,
     stop: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
     loops: &mut tokio::task::JoinSet<()>,
@@ -1039,6 +1331,7 @@ pub fn start(
     loops.spawn(check_loop(
         checker.clone(),
         at_once,
+        rooms,
         stop.clone(),
         cancel,
         wake.clone(),
@@ -1128,15 +1421,94 @@ static BUDGET_SHORT: LazyLock<IntCounter> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
-static QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
+static QUEUE_MOVED: LazyLock<IntCounter> = LazyLock::new(|| {
     register(
-        IntGauge::new(
-            "qed_export_checks_queued",
-            "Checks waiting under their account's cap",
+        IntCounter::new(
+            "qed_export_check_queue_moved_total",
+            "Queued checks past their deadline whose wait was the cluster's, so their deadline moved on",
         )
         .expect("valid metric"),
     )
 });
+static RUNNING: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_export_checks_running",
+                "Checks of submitted exports whose job runs, by path",
+            ),
+            &["path"],
+        )
+        .expect("valid metric"),
+    )
+});
+static WAITING: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_export_checks_waiting",
+                "Open checks of submitted exports that wait, by what for (room: a place in the cluster; cap: their account's cap of checks in flight) and path",
+            ),
+            &["wait", "path"],
+        )
+        .expect("valid metric"),
+    )
+});
+static COUNTED_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register(
+        HistogramVec::new(
+            HistogramOpts::new(
+                "qed_export_check_counted_seconds",
+                "Time of a check from its request to its counted result, by the database's clock, every wait included, by the path that decided it",
+            )
+            .buckets(vec![
+                0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0, 300.0, 900.0,
+                3600.0,
+            ]),
+            &["path"],
+        )
+        .expect("valid metric"),
+    )
+});
+static ROOM_WAITS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::new(
+            "qed_export_check_room_waits_total",
+            "Attempts whose kernels the cluster had no room for, so the check's job went back to wait for room",
+        )
+        .expect("valid metric"),
+    )
+});
+static REFUSALS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_export_check_refusals_total",
+                "Checks refused, by where (check: by the worker) and code; the site counts those refused at intake",
+            ),
+            &["at", "code"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Set the gauges of open checks from `counts` (`db::open_counts`): each wait and path not in it
+/// is 0.
+fn set_open_gauges(counts: &[(String, String, i64)]) {
+    for path in ["lane", "batch"] {
+        RUNNING.with_label_values(&[path]).set(0);
+        for wait in ["room", "cap"] {
+            WAITING.with_label_values(&[wait, path]).set(0);
+        }
+    }
+    for (wait, path, n) in counts {
+        if wait == "running" {
+            RUNNING.with_label_values(&[path]).set(*n);
+        } else {
+            WAITING.with_label_values(&[wait, path]).set(*n);
+        }
+    }
+}
 static BACKLOG: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -1173,7 +1545,11 @@ pub fn describe_metrics() {
     LazyLock::force(&FALLBACKS);
     LazyLock::force(&QUEUE_EXPIRED);
     LazyLock::force(&BUDGET_SHORT);
-    LazyLock::force(&QUEUED);
+    LazyLock::force(&QUEUE_MOVED);
+    LazyLock::force(&COUNTED_SECONDS);
+    LazyLock::force(&ROOM_WAITS);
+    LazyLock::force(&REFUSALS);
+    set_open_gauges(&[]);
     LazyLock::force(&BACKLOG);
     LazyLock::force(&ADVISORY_TRIMMED);
     LISTENING.set(0);

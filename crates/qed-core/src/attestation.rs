@@ -468,8 +468,36 @@ impl Attestation {
         if self.library_replay.as_ref().is_some_and(|r| !r.valid()) {
             return Err(SealError::LibraryReplay);
         }
+        if !self.export_library_holds() {
+            return Err(SealError::ExportLibrary);
+        }
         self.attestation_sha256 = self.compute_digest()?;
         Ok(self)
+    }
+
+    /// For a check of a submitted export: its library is taken as given (ADR 0058), by an image
+    /// pinned by digest that is one of the images of the environment it ran in, with a name table.
+    /// The image comes from the mounted environment, never from the submission or the reader. True
+    /// for every other kind.
+    fn export_library_holds(&self) -> bool {
+        let Subject::Export(s) = &self.subject else {
+            return true;
+        };
+        let pinned = s
+            .library
+            .image
+            .rsplit_once("@sha256:")
+            .is_some_and(|(_, hex)| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+        s.library.basis == LIBRARY_GIVEN
+            && pinned
+            && !s.library.name_table_sha256.is_empty()
+            && self
+                .environment
+                .images
+                .values()
+                .any(|i| *i == s.library.image)
     }
 
     /// True when the record's digest is the one it carries.
@@ -481,6 +509,7 @@ impl Attestation {
                 .library_replay
                 .as_ref()
                 .is_none_or(LibraryReplayRef::valid)
+            && self.export_library_holds()
             && matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
     }
 
@@ -503,6 +532,10 @@ pub enum SealError {
     ResearchDependency,
     #[error("the library replay the run names is not well formed")]
     LibraryReplay,
+    #[error(
+        "the export check's library is not an image of its environment, pinned by digest and taken as given"
+    )]
+    ExportLibrary,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -511,6 +544,77 @@ pub enum SealError {
 pub(crate) mod tests {
     use super::*;
     use crate::run::{StepKind, StepRecord};
+
+    /// [`sample`] as a check of a submitted export whose library is `image` and whose environment
+    /// holds `env_image`.
+    fn export_sample(image: &str, env_image: &str, basis: &str) -> Attestation {
+        let mut a = sample();
+        a.environment
+            .images
+            .insert("environment".into(), env_image.into());
+        a.subject = Subject::Export(ExportSubject {
+            module: "OMA.Solution".into(),
+            submitted: crate::export_check::Stored {
+                sha256: "a".repeat(64),
+                bytes: 10,
+            },
+            canonical: CanonicalExport {
+                sha256: "b".repeat(64),
+                bytes: 9,
+                form: "qed.canonical-export/v1".into(),
+            },
+            source: None,
+            library_modules: vec!["Init".into()],
+            imports: Vec::new(),
+            library: ExportLibrary {
+                image: image.into(),
+                name_table_sha256: "c".repeat(64),
+                basis: basis.into(),
+            },
+            asks: crate::export_check::Subject::Module,
+            target_sha256: None,
+            namespace: "n".into(),
+            visibility: crate::export_check::Visibility::Private,
+        });
+        a
+    }
+
+    #[test]
+    fn an_export_check_seals_only_on_its_environments_own_image_taken_as_given() {
+        let pinned = format!("ghcr.io/stubbi/qed-env@sha256:{}", "e".repeat(64));
+        let other = format!("ghcr.io/stubbi/qed-env@sha256:{}", "f".repeat(64));
+        let sealed = export_sample(&pinned, &pinned, LIBRARY_GIVEN)
+            .seal()
+            .unwrap();
+        assert!(sealed.check_seal());
+        // The reader's or the client's image, not the environment's.
+        assert!(matches!(
+            export_sample(&other, &pinned, LIBRARY_GIVEN).seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // Not pinned by digest.
+        assert!(matches!(
+            export_sample(
+                "ghcr.io/stubbi/qed-env:latest",
+                "ghcr.io/stubbi/qed-env:latest",
+                LIBRARY_GIVEN
+            )
+            .seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // Any other basis.
+        assert!(matches!(
+            export_sample(&pinned, &pinned, "replayed").seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // A record whose digest was made again over another image does not check either.
+        let mut changed = sealed.clone();
+        if let Subject::Export(s) = &mut changed.subject {
+            s.library.image = other.clone();
+        }
+        changed.attestation_sha256 = changed.compute_digest().unwrap();
+        assert!(!changed.check_seal());
+    }
 
     pub fn sample() -> Attestation {
         let step = StepRecord {

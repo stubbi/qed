@@ -145,26 +145,47 @@ pub enum KernelEnd {
     Fault,
 }
 
-/// What the executor or the slot reports of one kernel process.
+/// What the executor or the slot reports of one kernel process. Both times are measured outside
+/// the kernel's sandbox: `cpu_ms` where the executor can read it (0 where it cannot, as on
+/// Kubernetes), `wall_ms` from the container's or the process's start to its end. A kernel step
+/// has one CPU, so its CPU time never passes its wall time; the larger of the two is what it used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ended {
     pub exit_code: Option<i32>,
     pub cpu_ms: u64,
+    pub wall_ms: u64,
     /// The executor ended it at its deadline.
     pub timed_out: bool,
     /// The sandbox, the slot or the transport failed, or it ran out of memory.
     pub fault: bool,
 }
 
+impl Ended {
+    /// What the kernel used of its limit `limit`, as it is judged and charged: the larger of its
+    /// CPU and wall times, and the whole limit when the executor ended it at its deadline.
+    pub fn used_ms(&self, limit: Duration) -> u64 {
+        let used = self.cpu_ms.max(self.wall_ms);
+        if self.timed_out {
+            used.max(millis(limit))
+        } else {
+            used
+        }
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// [`KernelEnd`] of a kernel that ran with a CPU limit of `limit`. A kernel that used its whole
-/// limit, or that the executor ended at its deadline, reached the limit; that is checked before
-/// its exit code, since a kernel killed at its limit may report any code.
+/// limit by [`Ended::used_ms`], or that the executor ended at its deadline, reached the limit; that
+/// is checked before its exit code, since a kernel killed at its limit may report any code. A
+/// report without a CPU time is judged by its wall time.
 pub fn classify(e: Ended, limit: Duration) -> KernelEnd {
     if e.fault {
         return KernelEnd::Fault;
     }
-    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-    if e.timed_out || e.cpu_ms >= limit_ms {
+    if e.timed_out || e.used_ms(limit) >= millis(limit) {
         return KernelEnd::TimeLimit;
     }
     match e.exit_code {
@@ -260,6 +281,50 @@ fn time_limit_reason(limit: Limit, kernel_time: KernelTime) -> String {
             format!("a counted kernel reached {KERNEL_CPU_SECS} s of CPU")
         }
     }
+}
+
+/// How an attempt's reports meet the environment's counted kernels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Matched {
+    /// For each report, in order: whether it stands for one of the expected kernels that no report
+    /// before it stood for. A report that does not counts as a fault.
+    pub counts: Vec<bool>,
+    /// The expected kernels no report stands for: each counts as a fault.
+    pub missing: Vec<String>,
+}
+
+/// Match the names an attempt's path reported (`reported`) to the environment's counted kernels
+/// (`expected`). Every expected kernel must report exactly once; a missing kernel, a second report
+/// of one, and a report of a kernel the environment does not count are each a fault, so a path
+/// that reports fewer kernels, or other ones, never decides a pass (decision 5).
+pub fn matched(expected: &[&str], reported: &[&str]) -> Matched {
+    let mut seen: Vec<&str> = Vec::new();
+    let counts = reported
+        .iter()
+        .map(|r| {
+            let fits = expected.contains(r) && !seen.contains(r);
+            seen.push(r);
+            fits
+        })
+        .collect();
+    let missing = expected
+        .iter()
+        .filter(|e| !reported.contains(e))
+        .map(|e| (*e).to_string())
+        .collect();
+    Matched { counts, missing }
+}
+
+/// Whether a run may be a pass by its counted kernels: the kernels that accepted (`accepted`, by
+/// name, as many times as they accepted) are exactly the environment's counted kernels
+/// (`expected`), each once, and there is at least one.
+pub fn pass_holds(expected: &[&str], accepted: &[&str]) -> bool {
+    let mut a: Vec<&str> = accepted.to_vec();
+    a.sort_unstable();
+    let mut e: Vec<&str> = expected.to_vec();
+    e.sort_unstable();
+    let distinct = e.windows(2).all(|w| w[0] != w[1]);
+    !e.is_empty() && distinct && a == e
 }
 
 /// The advisory kernels' mode (decision 10, owner question 4).
@@ -460,6 +525,7 @@ mod tests {
         let e = |exit_code, cpu_ms, timed_out, fault| Ended {
             exit_code,
             cpu_ms,
+            wall_ms: 0,
             timed_out,
             fault,
         };
@@ -471,6 +537,96 @@ mod tests {
         assert_eq!(classify(e(None, 10, false, false), limit), Fault);
         assert_eq!(classify(e(Some(0), 10, false, true), limit), Fault);
         assert_eq!(classify(e(Some(1), 40_000, true, true), limit), Fault);
+    }
+
+    #[test]
+    fn a_kernel_without_a_cpu_time_is_judged_and_charged_by_its_wall_time() {
+        let limit = Duration::from_secs(30);
+        // Kubernetes reports no CPU time: a kernel that took 50 s of wall time and exited 0 did
+        // not accept within its limit.
+        let slow = Ended {
+            exit_code: Some(0),
+            cpu_ms: 0,
+            wall_ms: 50_000,
+            timed_out: false,
+            fault: false,
+        };
+        assert_eq!(classify(slow, limit), TimeLimit);
+        assert_eq!(slow.used_ms(limit), 50_000);
+        let quick = Ended {
+            wall_ms: 1_200,
+            ..slow
+        };
+        assert_eq!(classify(quick, limit), Accepted);
+        assert_eq!(quick.used_ms(limit), 1_200);
+        // CPU past wall time (more than one thread) is what it used.
+        let threads = Ended {
+            cpu_ms: 31_000,
+            wall_ms: 20_000,
+            ..slow
+        };
+        assert_eq!(classify(threads, limit), TimeLimit);
+        assert_eq!(threads.used_ms(limit), 31_000);
+        // Ended at its deadline before either time says so: charged the whole limit.
+        let killed = Ended {
+            exit_code: None,
+            cpu_ms: 0,
+            wall_ms: 12_000,
+            timed_out: true,
+            fault: false,
+        };
+        assert_eq!(classify(killed, limit), TimeLimit);
+        assert_eq!(killed.used_ms(Duration::from_secs(1800)), 1_800_000);
+    }
+
+    #[test]
+    fn every_counted_kernel_reports_exactly_once() {
+        let expected = ["lean4checker", "nanoda"];
+        assert_eq!(
+            matched(&expected, &["nanoda", "lean4checker"]),
+            Matched {
+                counts: vec![true, true],
+                missing: vec![]
+            }
+        );
+        // A path that reports one kernel leaves the other missing.
+        assert_eq!(
+            matched(&expected, &["lean4checker"]),
+            Matched {
+                counts: vec![true],
+                missing: vec!["nanoda".into()]
+            }
+        );
+        // A second report of one kernel, and a kernel the environment does not count.
+        assert_eq!(
+            matched(&expected, &["lean4checker", "lean4checker", "other"]),
+            Matched {
+                counts: vec![true, false, false],
+                missing: vec!["nanoda".into()]
+            }
+        );
+        assert_eq!(
+            matched(&expected, &[]),
+            Matched {
+                counts: vec![],
+                missing: vec!["lean4checker".into(), "nanoda".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_pass_needs_every_counted_kernel_and_no_other() {
+        let expected = ["lean4checker", "nanoda"];
+        assert!(pass_holds(&expected, &["nanoda", "lean4checker"]));
+        assert!(!pass_holds(&expected, &["lean4checker"]));
+        assert!(!pass_holds(&expected, &["lean4checker", "lean4checker"]));
+        assert!(!pass_holds(&expected, &["lean4checker", "nanoda", "other"]));
+        assert!(!pass_holds(
+            &expected,
+            &["lean4checker", "nanoda", "nanoda"]
+        ));
+        assert!(!pass_holds(&[], &[]));
+        assert!(!pass_holds(&["a", "a"], &["a", "a"]));
     }
 
     #[test]

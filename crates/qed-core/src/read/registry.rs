@@ -431,12 +431,12 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
             .fetch_all(pool)
             .await?;
     let last_verification: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "select max(finished_at) from verifications where visibility = 'public'",
+        "select max(finished_at) from verifications where visibility = 'public' and kind <> 'export'",
     )
     .fetch_one(pool)
     .await?;
     let verifications_last_day: i64 = sqlx::query_scalar(
-        "select count(*) from verifications where visibility = 'public' and finished_at > now() - interval '1 day'",
+        "select count(*) from verifications where visibility = 'public' and kind <> 'export' and finished_at > now() - interval '1 day'",
     )
     .fetch_one(pool)
     .await?;
