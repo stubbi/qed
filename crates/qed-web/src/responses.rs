@@ -726,7 +726,8 @@ pub struct RunCounts {
     /// Public runs that failed.
     pub public_fail: i64,
     /// Runs of every visibility that ended without a verdict: a check that could not run. The job
-    /// is tried again while it has attempts left.
+    /// is tried again while it has attempts left, except after a refusal, a fault QED's input
+    /// policy decided from the inputs alone, which is not tried again.
     pub fault: i64,
     /// Cut off without a result: its worker stopped or lost the job's lease, or put the job back.
     pub abandoned: i64,

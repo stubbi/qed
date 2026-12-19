@@ -93,14 +93,12 @@ mod tests {
     }
 
     /// A release that changes the capture policy ships a new verify image. That moves the
-    /// verifier and the registry build profile together, as `RegistryRuntime::load` derives the
-    /// profile from the core environment's verify image, which is `QED_VERIFY_IMAGE`
-    /// (`Environments::bind_verify_image`). So a capture's refusal needs no verifier of its own:
-    /// the profile its ledger row is keyed by already names the image.
+    /// verifier and the registry build profile together: `RegistryRuntime::load` takes the profile
+    /// from `registry_packages::build_profile`, which reads the core environment's verify image,
+    /// `QED_VERIFY_IMAGE` (`Environments::bind_verify_image`). So a capture's refusal needs no
+    /// verifier of its own: the profile its ledger row is keyed by already names the image.
     #[test]
     fn a_new_verify_image_moves_the_verifier_and_the_capture_profile_together() {
-        use qed_core::package::{RegistryBuildProfile, StrictDependencyReadback};
-
         let core: qed_verify::env::Environment = serde_json::from_str(include_str!(
             "../../../deploy/verify/environments/env-v4.33.1-core.json"
         ))
@@ -120,9 +118,7 @@ mod tests {
                 (core.clone(), reference.clone(), String::new()),
             );
             environments.bind_verify_image(image).unwrap();
-            let (env, _, _) = &environments.by_id[&core.id];
-            let digest = StrictDependencyReadback::pinned_digest(&env.images["verify"]).unwrap();
-            let profile = RegistryBuildProfile::new("leanprover/lean4:v4.33.1", digest)
+            let profile = crate::registry_packages::build_profile(&environments)
                 .unwrap()
                 .digest()
                 .unwrap();

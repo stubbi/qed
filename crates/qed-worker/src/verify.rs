@@ -736,8 +736,12 @@ pub(crate) async fn record_run(
         }
         _ => None,
     };
-    // A refusal ends the job at once, recorded under the verifier this worker runs; any other
-    // fault is tried again while attempts remain.
+    // A refusal ends the job at once; any other fault is tried again while attempts remain. The
+    // refusal is recorded under the verifier this worker runs, for the fault sweep, only when the
+    // job let the candidate choose its environment as the sweep does. A job that names one, such
+    // as an environment sweep's, may have been refused where the candidate would not run.
+    let verifier = crate::refusal::verifier(app);
+    let chose = job.payload["environment"].as_str().is_none();
     let finished = qed_core::db::refusals::finish_job(
         &mut tx,
         job.id,
@@ -745,7 +749,7 @@ pub(crate) async fn record_run(
         input,
         recorded.verification_id,
         att,
-        &crate::refusal::verifier(app),
+        chose.then_some(verifier.as_str()),
     )
     .await?;
     if !finished {

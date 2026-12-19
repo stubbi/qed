@@ -533,8 +533,18 @@ limit, and starts with reason `killed`, mean the limit is too low.
 
   A capture the capture policy refused ends `refused` in `registry_package_capture_retries`, and
   `qed_registry_capture_outcomes_total{outcome="refused"}` counts it. The proof's pass stands, and
-  no recapture follows. A release that changes the capture policy is a new build profile, and the
-  next passing run of the candidate captures under it.
+  no recapture follows. A release that changes the capture policy is a new build profile, but
+  nothing queues a run under it: the candidate passed, so the fault sweep leaves it alone, and only
+  the daily sample or an environment sweep would run it. To capture under the new profile now,
+  queue one verify job for the candidate. Its run captures as any run of a selected source does:
+
+  ```sql
+  insert into jobs (kind, payload, priority, idempotency_key, max_attempts, cost_class)
+  select 'verify', jsonb_build_object('candidate', id::text, 'input_generation', input_generation),
+         150, 'verify:' || id || ':recapture:' || to_char(now(), 'YYYYMMDDHH24MI'), 1,
+         case when cost_class in ('S', 'L', 'XL') then cost_class else 'M' end
+  from candidates where id = '<candidate>';
+  ```
 - **`QedVerificationStagingFailing`.** Copies of step files to or from the run volumes fail, and
   each faults its step: "the step ran, but its outputs could not be copied back: …" or "the step's inputs could
   not be copied to its volume: …". The alert counts `cause="storage"` of

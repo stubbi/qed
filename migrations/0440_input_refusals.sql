@@ -3,10 +3,11 @@
 -- views the capture policy refuses (`qed_core::refusal`, docs/verification.md, "Refusals"). The
 -- same inputs are refused again under the same policy and verifier.
 --
--- `input_refusals` holds a run's refusal: the candidate's inputs, the policy the refusing step
--- named, the verifier the worker ran (`qed_worker::refusal::verifier`) and the run's verification.
--- The fault sweep skips a candidate whose current inputs have a row under the policy and verifier
--- it runs. The primary key serves that lookup.
+-- `input_refusals` holds the latest refusal of a candidate's inputs under a policy: the policy the
+-- refusing step named, the verifier the worker ran (`qed_worker::refusal::verifier`) and the run's
+-- verification. A refusal under a new verifier replaces the row, so the table keeps one row per
+-- inputs and policy. The fault sweep skips a candidate whose current inputs have a row under the
+-- policy and the verifier it runs. The primary key serves that lookup.
 create table input_refusals (
     candidate_id uuid not null references candidates(id),
     input_generation bigint not null check (input_generation >= 0),
@@ -14,7 +15,7 @@ create table input_refusals (
     verifier text not null check (verifier ~ '^[0-9a-f]{64}$'),
     verification_id uuid not null references verifications(id),
     recorded_at timestamptz not null default now(),
-    primary key (candidate_id, input_generation, policy, verifier)
+    primary key (candidate_id, input_generation, policy)
 );
 
 -- A capture the capture policy refused ends its ledger row in `refused`, for good: the row's build

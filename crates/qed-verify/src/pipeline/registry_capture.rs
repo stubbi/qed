@@ -58,7 +58,8 @@ pub const CAPTURE_STEP: &str = "capture:registry-package";
 /// A capture that the registry capture policy refused (`qed_core::refusal::CAPTURE_POLICY`): an
 /// import view that the observers read in full does not have the roles or the order the policy
 /// requires. Decided from the package's own views alone, so the same source, inputs and profile
-/// are refused again, and the capture is not scheduled again under the same policy and verifier.
+/// are refused again: a refused capture is final for its build profile, which names the verify
+/// image that holds the policy (`qed_core::db::package_capture_retry`).
 /// Every other capture error, an observer that did not finish or storage that failed among them,
 /// may go otherwise another time.
 #[derive(Debug, thiserror::Error)]

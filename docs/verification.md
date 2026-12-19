@@ -471,6 +471,11 @@ that refuses names the policy and its version in its output `refusal_policy`:
 A run is refused when its first counted fault is a refusal at a fetch step. Its job ends at once,
 whatever attempts it has left (`jobs::finish_refused`), and `input_refusals` records the
 candidate's inputs (its id and input generation), the policy, the verifier and the verification.
+The row holds the latest refusal of those inputs under that policy, so a refusal under a new
+verifier replaces it. Only a job that let the candidate choose its environment, as the fault sweep
+does, records its refusal. A job that names one, such as an environment sweep's, may have been
+refused where the candidate itself would not run, so it ends without a record and the fault sweep
+runs the candidate as before.
 The fault sweep leaves out each candidate whose current inputs have a row under the input policy
 and the sweeping worker's verifier, in its list and again under the candidate's lock
 ("Re-verification"). Under another verifier the candidate runs once more, and a second refusal
@@ -501,8 +506,11 @@ A capture refusal leaves the proof's pass as it is. Its row in the capture ledge
 (`registry_package_capture_retries`) ends `refused`, for good: the ledger schedules no recapture of
 it. The ledger keys its rows by the registry build profile, which names the verify image
 (`RegistryBuildProfile`), so a release that changes the capture policy is a new profile. A row of
-an earlier profile is no longer read, as before for every state. The next passing run of the
-candidate under the new profile records its capture in a row of its own.
+an earlier profile is no longer read, as before for every state. Nothing queues a run to capture
+under the new profile: the ledger schedules no recapture of a refused row, and the fault sweep
+does not run a candidate whose proof passed. The capture waits for the candidate's next run, from
+the daily sample or an environment sweep, which records it in a row of its own. An operator who
+wants it sooner queues a verify job for the candidate (docs/operations.md, "Refused inputs").
 
 Every other fault is retried as before: a scan that could not read a directory, a linked package
 the fetch step replaced, a toolchain or a package revision the environment does not have, a time
