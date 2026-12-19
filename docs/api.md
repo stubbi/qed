@@ -475,8 +475,10 @@ ratelimit-reset: 51
 - Lists return `items`, `total`, `total_is_lower_bound`, `order` and `next_cursor`; send the cursor
   back as `cursor` with the same `q` and filters. A cursor is a keyset position (a search score and
   id, or a date and id), so it stays valid while theorems are added and a deep page costs the same
-  as the first. With `q`, QED ranks at most 2,000 matches; `total_is_lower_bound` is true when more
-  match. Without `q`, theorems come newest first and `total` is the field's or the registry's count
+  as the first. `q` takes at most 300 characters; a longer one gets 400, with a
+  next step to `POST /api/v1/statements/find` for a Lean statement. With `q`, QED ranks at most
+  2,000 matches by words, and up to 1,000 more that name the query's rarer constants;
+  `total_is_lower_bound` is true when more match by words. Without `q`, theorems come newest first and `total` is the field's or the registry's count
   when only one of those applies, else `null`. The log uses `after` and `next_after`.
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.

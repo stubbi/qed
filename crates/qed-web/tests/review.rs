@@ -47,6 +47,61 @@ fn keys(v: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Search takes `q` up to the 300 characters the API documents, and refuses a longer one with the
+/// next step, over REST and MCP, before it reads a word.
+#[tokio::test]
+async fn search_refuses_a_query_longer_than_it_takes() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let longest: String = "prime ".repeat(60).chars().take(300).collect();
+    let too_long = format!("{longest}s");
+    let r = a
+        .get(&format!(
+            "/api/v1/theorems?q={}",
+            qed_web::util::q(&longest)
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = a
+        .get(&format!(
+            "/api/v1/theorems?q={}",
+            qed_web::util::q(&too_long)
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let e = &json(&r)["error"];
+    assert!(
+        e["message"].as_str().is_some_and(|m| m.contains("301")),
+        "{e}"
+    );
+    assert!(
+        e["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("/api/v1/statements/find")),
+        "{e}"
+    );
+    let v = tool(
+        &a,
+        "search_theorems",
+        serde_json::json!({"query": too_long}),
+    )
+    .await;
+    assert_eq!(v["isError"], true, "{v}");
+    let next = v["structuredContent"]["error"]["next"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        next.contains("find_statement") && !next.contains("GET /api"),
+        "{v}"
+    );
+    let v = tool(&a, "search_theorems", serde_json::json!({"query": longest})).await;
+    assert_ne!(v["isError"], true, "{v}");
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn what_the_first_review_found() {
     let Some(db) = fresh_db().await else {

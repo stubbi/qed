@@ -89,7 +89,8 @@ fn output<T: JsonSchema>() -> Arc<serde_json::Map<String, Value>> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes".
+    /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes",
+    /// in at most 300 characters; send a longer Lean statement to find_statement.
     pub query: Option<String>,
     /// A field id, such as mathematics/number-theory. list_fields names them.
     pub field: Option<String>,
@@ -257,7 +258,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Symbols and plain words also match the tokens Lean names use for them: ≤ or less than or equal finds le, divides finds dvd. \"Quoted words\" must stand together; -word leaves a word out. When nothing matches, QED corrects misspelt words and returns the query it searched as corrected_query; as_typed: true turns that off. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Symbols and plain words also match the tokens Lean names use for them: ≤ or less than or equal finds le, divides finds dvd. \"Quoted words\" must stand together; -word leaves a word out. A Lean statement or part of one also finds theorems whose statements name the same constants (Nat.Prime, IsClosed, ⁻¹'), ranked higher the more of its rarer constants they name. When nothing matches, QED corrects misspelt words and returns the query it searched as corrected_query; as_typed: true turns that off. Without a query, theorems come newest first. query takes at most 300 characters; for a longer Lean statement, call find_statement. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words, and up to 1,000 more by constants; total_is_lower_bound says when more match by words, and next_cursor gives the next page.",
             input::<SearchArgs>(),
         )
         .with_title("Search verified theorems")
