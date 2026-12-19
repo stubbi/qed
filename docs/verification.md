@@ -1736,17 +1736,45 @@ waits without using an attempt ("Waiting for room").
 ### Interactive checks
 
 A person waits at the screen for some runs: a course check, and a draft sent from the
-workspace, the API or the MCP server. `native::enqueue` queues their verify jobs at
-`jobs::INTERACTIVE_PRIORITY` (-100). When the same draft is sent again before its verdict, any
-queued verify job of it becomes interactive, its own or one a sweep queued; a sweep that verifies
-a draft with its verdict again stays batch work. The fault sweep (`retry_faults`) queues a
+workspace, the API or the MCP server. Their verify jobs are interactive: a priority below zero.
+Batch work is queued at zero or more, from 50 for an operator's `submit-project` to 300 for a
+sweep job; the registry's at 100. `prioritize-batch` takes 0 to 1000. Course checks were queued at
+300 until 19 Dec 2026, behind every ready registry job. With about three runs at once and 25
+batch runs an hour, a learner waited 2,070 s and more.
+
+Two bands of interactive work, each first in, first out:
+
+| Priority | What | Set by |
+| --- | --- | --- |
+| -100 (`jobs::INTERACTIVE_PRIORITY`) | a sender's jobs within their share | `native::enqueue`, `learn::submit` |
+| -50 (`jobs::OVERFLOW_PRIORITY`) | a sender's jobs past their share | the same |
+| 0 and more | batch work | the registry, sweeps, batches, operators |
+
+A job that takes up a suspended run ("Taking up a run") goes before both bands and on batch work's
+turn too, within the verify budget: its run already holds its memory and its volume.
+
+A share is how many interactive verify jobs one sender may have queued or running at -100: three
+for a draft's owner (`native::OWNER_SHARE`), two for a learner, guests included
+(`learn::LEARNER_SHARE`). The course's identity owns every course draft, so a course check counts
+its learner's checks, not the owner's. Past the share a job waits behind everyone else's share,
+and still before all batch work. It is not queued as batch work: the elastic claim orders batch
+work across classes by ready time, so it would wait behind the older registry backlog. One sender
+can still hold back others' jobs past their share, which are first in, first out; that is the
+trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
+process, bound how fast a sender fills the bands: 20 drafts an hour per account
+(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
+60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+
+When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
+raised to the sender's band, its own or one a sweep queued; a course check also marks every
+queued job of its draft to ask for what the course's rules follow (`course: true`). A sweep that
+verifies a draft with its verdict again stays batch work, and a course check of such a draft
+reads the verdict it has at once (`learn::finished`). The fault sweep (`retry_faults`) queues a
 draft's next attempt as batch work: nobody is known to watch it, since a learner's check stays
 open until its page is read again, and a draft that always faults would otherwise take a slot
-ahead of new checks on every sweep. A priority below zero marks a job interactive. Batch work is queued at zero or more, from
-50 for an operator's `submit-project` to 300 for a sweep job; the registry's at 100.
-`prioritize-batch` takes 0 to 1000. Course checks were queued at 300 until 19 Dec 2026, behind
-every ready registry job. With about three runs at once and 25 batch runs an hour, a learner
-waited 2,070 s and more. Migration 0438 moved the ones still queued to -100.
+ahead of new checks on every sweep. Migration 0438 moved the course checks and drafts still
+queued to -100, and for an hour after it starts the worker moves those that site pods of the
+earlier release queued after it (`jobs::RAISE_EARLIER_DRAFTS`).
 
 The elastic claim takes a ready interactive job before batch work of every class, and lends it an
 idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first
@@ -1759,7 +1787,8 @@ one batch job to end. With a room of one run, checks and batch work alternate. N
 empty for checks: one idle slot of about three would cost the registry a third of its runs.
 The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
 batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
-against a room of one and of three runs.
+against a room of one and of three runs. Tests in `db/native.rs` and `qed-web/tests/learn.rs`
+check that one owner's or one learner's many jobs wait behind another sender's first.
 
 ### Elastic small jobs
 

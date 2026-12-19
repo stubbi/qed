@@ -692,6 +692,11 @@ pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<
 /// How often housekeeping removes what ended runs left in the cluster and in the work root.
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long after it starts the worker raises drafts that site pods of the release before
+/// interactive checks queued as batch work (`jobs::RAISE_EARLIER_DRAFTS`): by then the site's
+/// rolling update has replaced them.
+const EARLIER_DRAFTS_FOR: Duration = Duration::from_secs(3600);
+
 /// The most one housekeeping step takes. One that takes longer is tried again
 /// on the next pass, so that a pass ends well within `health::STALE` even while the database or
 /// the API server does not answer.
@@ -741,7 +746,8 @@ impl Keeper {
 /// Release expired leases every 15 seconds, sign the log head when due, and remove what ended runs
 /// left in the cluster every minute. `serve` (the long-running worker; `drain`, which stops when
 /// the queue is empty, does not): also queue the re-verification sweeps that are due, and remove
-/// every minute what earlier workers left in the work root ([`clean_work_root`]). Each step stamps
+/// every minute what earlier workers left in the work root ([`clean_work_root`]), and for its first
+/// hour raise the drafts that earlier site pods queued as batch work. Each step stamps
 /// the worker's liveness (`crate::health`) and is cut short after [`HOUSEKEEPING_STEP`]; signing
 /// runs beside them in a task of its own. A pass that does not end within `health::STALE` means
 /// the worker is stuck.
@@ -850,6 +856,20 @@ pub(crate) async fn keep_house(
                         tracing::warn!(error = %format!("{e:#}"), "reaping Jobs and volumes failed")
                     }
                     None => tracing::warn!("reaping Jobs and volumes took too long; trying again"),
+                }
+                keeper.progress();
+            }
+            if serve && started.elapsed().is_ok_and(|e| e < EARLIER_DRAFTS_FOR) {
+                match keeper.bounded(jobs::raise_earlier_drafts(&app.pool)).await {
+                    Some(Ok(n)) if n > 0 => tracing::info!(
+                        raised = n,
+                        "drafts an earlier site queued as batch work are interactive now"
+                    ),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "raising drafts an earlier site queued failed")
+                    }
+                    None => tracing::warn!("raising drafts an earlier site queued took too long"),
                 }
                 keeper.progress();
             }

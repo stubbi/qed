@@ -45,10 +45,15 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      packages: read # pulls the Postgres image below from ghcr.io with this job's token
     services:
       postgres:
-        # The major version production runs (stubbi/cloud deploy/apps/qed/db.yaml: 18.6).
-        image: public.ecr.aws/docker/library/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        # The major version production runs (stubbi/cloud deploy/apps/qed/db.yaml: 18.6). The copy of
+        # public.ecr.aws/docker/library/postgres in scripts/ci/mirrored-images.txt, same digest.
+        image: ghcr.io/stubbi/qed-mirror/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
         env:
           POSTGRES_USER: qed
           POSTGRES_PASSWORD: qed
@@ -207,6 +212,7 @@ jobs:
     permissions:
       contents: read
       actions: read # proves that the ancestor baseline passed the complete CI contract
+      packages: read # pulls BuildKit and the base images from ghcr.io with this job's token
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,6 +232,14 @@ jobs:
       - name: Make room for the verify image
         if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
         run: scripts/free-runner-disk.sh
+
+      # BuildKit, the Dockerfile frontend and the base images are copies in ghcr.io/stubbi/qed-mirror
+      # (scripts/ci/mirrored-images.txt). A pull with the job's token is not an anonymous one.
+      - name: Log in to ghcr.io
+        if: steps.inputs.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
       - name: Install buildx with the pinned BuildKit
         if: steps.inputs.outputs.build == 'true'

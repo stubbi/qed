@@ -9,7 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
-use crate::db::jobs::INTERACTIVE_PRIORITY;
+use crate::db::jobs::{interactive_active, share_priority};
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -127,14 +127,51 @@ pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Er
         .await
 }
 
+/// How many of an owner's drafts may wait or run at `jobs::INTERACTIVE_PRIORITY` at once. Past
+/// it their drafts are queued at `jobs::OVERFLOW_PRIORITY`, behind every other sender's share.
+pub const OWNER_SHARE: i64 = 3;
+
+/// How many interactive verify jobs of the owner `$1`'s drafts are queued or running.
+pub const OWNER_ACTIVE: &str = concat!(
+    "select count(*) from ",
+    interactive_active!(),
+    " j join candidates c on c.id = case when pg_input_is_valid(j.payload->>'candidate', 'uuid')
+                                       then (j.payload->>'candidate')::uuid end
+    where c.owner_id = $1"
+);
+
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
-/// screen, so its verify job is interactive (`jobs::INTERACTIVE_PRIORITY`), and so is any queued
-/// verify job of a draft sent again before its verdict.
+/// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
     project: &str,
     revision: &Revision,
+) -> Result<(Uuid, bool), Error> {
+    let active: i64 = sqlx::query_scalar(OWNER_ACTIVE)
+        .bind(owner.id)
+        .fetch_one(pool)
+        .await?;
+    let priority = share_priority(active, OWNER_SHARE);
+    enqueue_at(pool, owner, project, revision, priority, &json!({})).await
+}
+
+/// [`enqueue`] at the interactive `priority` the caller chose, with `extra` in the payload of the
+/// draft's verify jobs. A course check chooses by its learner's share, not the course's, which
+/// owns every course draft, and asks for what the course's rules follow (`learn::submit`).
+///
+/// A draft sent again before its verdict waits for whichever verify job of it is queued, its own
+/// or one a sweep queued after a fault (`retry_faults`): each is raised to `priority`. A draft
+/// with its verdict, pass or fail, waits for nothing, so a sweep that verifies it again stays
+/// batch work. Every queued verify job of the draft gets `extra` either way.
+pub async fn enqueue_at(
+    pool: &PgPool,
+    owner: &Account,
+    project: &str,
+    revision: &Revision,
+    priority: i32,
+    extra: &Value,
 ) -> Result<(Uuid, bool), Error> {
     if !is_name(project) {
         return Err(Error::InvalidName);
@@ -162,29 +199,31 @@ pub async fn enqueue(
     .await?;
 
     let key = format!("{project_id}/{}", revision.id());
-    if let Some((id, state)) = sqlx::query_as::<_, (Uuid, String)>(
-        "select id, state from candidates
-         where source_id = 'native' and external_id = $1 and owner_id = $2",
+    if let Some((id, verdict)) = sqlx::query_as::<_, (Uuid, bool)>(
+        "select c.id, exists (select 1 from verifications v
+                              where v.candidate_id = c.id
+                                and v.candidate_input_generation = c.input_generation
+                                and v.runner = 'qed' and v.result in ('pass', 'fail'))
+         from candidates c
+         where c.source_id = 'native' and c.external_id = $1 and c.owner_id = $2",
     )
     .bind(&key)
     .bind(owner.id)
     .fetch_optional(&mut *tx)
     .await?
     {
-        // Sent again before its verdict: whichever verify job the draft waits for is interactive
-        // now, its own or one a sweep queued after a fault (`retry_faults`). A draft with its
-        // verdict waits for nothing, so a sweep that verifies it again stays batch work.
-        if matches!(state.as_str(), "new" | "queued" | "running" | "fault") {
-            sqlx::query(
-                "update jobs set priority = $2, updated_at = now()
-                 where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1
-                   and priority > $2",
-            )
-            .bind(id.to_string())
-            .bind(INTERACTIVE_PRIORITY)
-            .execute(&mut *tx)
-            .await?;
-        }
+        sqlx::query(
+            "update jobs set priority = case when $4 then least(priority, $2) else priority end,
+                             payload = payload || $3, updated_at = now()
+             where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1
+               and (($4 and priority > $2) or not payload @> $3)",
+        )
+        .bind(id.to_string())
+        .bind(priority)
+        .bind(extra)
+        .bind(!verdict)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         return Ok((id, false));
     }
@@ -211,11 +250,12 @@ pub async fn enqueue(
     .await?;
     sqlx::query(
         "insert into jobs (kind, payload, idempotency_key, cost_class, priority)
-         values ('verify', $1, $2, 'S', $3)",
+         values ('verify', $1 || $4, $2, 'S', $3)",
     )
     .bind(json!({"candidate":id,"via":"native"}))
     .bind(format!("verify:{id}:native"))
-    .bind(INTERACTIVE_PRIORITY)
+    .bind(priority)
+    .bind(extra)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -975,6 +1015,158 @@ mod tests {
             crate::read::verifications::get(&pool, verification)
                 .await?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    /// An account `name` and, once, an environment for the sample toolchain.
+    async fn sender(pool: &PgPool, name: &str) -> anyhow::Result<Account> {
+        let env = crate::attestation::tests::sample().environment;
+        sqlx::query(
+            "insert into environments (id, toolchain) values ($1, $2) on conflict do nothing",
+        )
+        .bind(&env.id)
+        .bind(&env.toolchain)
+        .execute(pool)
+        .await?;
+        let id = sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name) values ('person', $1, $2)
+             returning id",
+        )
+        .bind(format!("qed:{name}"))
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
+        Ok(Account {
+            id,
+            name: name.into(),
+        })
+    }
+
+    /// The `n`th draft of a sender: a file of its own.
+    fn nth_draft(n: usize) -> anyhow::Result<Revision> {
+        Revision::new(
+            crate::attestation::tests::sample().environment.toolchain,
+            format!("theorem t{n} : True := trivial\n"),
+            None,
+        )
+    }
+
+    async fn priority_of(pool: &PgPool, candidate: Uuid) -> anyhow::Result<i32> {
+        Ok(sqlx::query_scalar(
+            "select priority from jobs where idempotency_key = 'verify:' || $1 || ':native'",
+        )
+        .bind(candidate.to_string())
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// One owner sends five drafts, then another owner one. The first owner's share goes first,
+    /// then the second owner's draft, then the first owner's other two: one sender cannot push
+    /// another's first draft behind all of theirs.
+    #[tokio::test]
+    async fn one_owners_drafts_do_not_hold_back_anothers_first() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native queue tests");
+            return Ok(());
+        };
+        let (agent, person) = (
+            sender(&pool, "agent").await?,
+            sender(&pool, "person").await?,
+        );
+        let mut sent = Vec::new();
+        for n in 0..5 {
+            sent.push(enqueue(&pool, &agent, "flood", &nth_draft(n)?).await?.0);
+        }
+        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?).await?;
+        let mut priorities = Vec::new();
+        for &c in &sent {
+            priorities.push(priority_of(&pool, c).await?);
+        }
+        let (i, o) = (
+            crate::db::jobs::INTERACTIVE_PRIORITY,
+            crate::db::jobs::OVERFLOW_PRIORITY,
+        );
+        assert_eq!(priorities, [i, i, i, o, o]);
+        assert_eq!(priority_of(&pool, first).await?, i);
+
+        let mut order = Vec::new();
+        while let Some(job) = crate::db::jobs::claim_within(
+            &pool,
+            "w",
+            &["verify".into()],
+            &["S".into()],
+            60,
+            Some(10),
+        )
+        .await?
+        {
+            order.push(Uuid::parse_str(job.payload["candidate"].as_str().unwrap())?);
+        }
+        assert_eq!(
+            order,
+            [sent[0], sent[1], sent[2], first, sent[3], sent[4]],
+            "the second owner's first draft waits for the first owner's share only"
+        );
+        Ok(())
+    }
+
+    /// A draft sent again before its verdict raises the job it waits for, even one a sweep queued
+    /// after a fault. A draft that failed has its verdict: an environment sweep that queued it
+    /// again, setting it `queued`, stays batch work when its owner pushes the same file.
+    #[tokio::test]
+    async fn a_resend_raises_only_a_draft_without_its_verdict() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native queue tests");
+            return Ok(());
+        };
+        let owner = sender(&pool, "client").await?;
+        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
+        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        sqlx::query("update jobs set state = 'done', finished_at = now() where kind = 'verify'")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                 result, attestation, attestation_sha256, visibility)
+             values ($1, 'test', now(), now(), 'fail', '{}', $2, 'private'),
+                    ($3, 'test', now(), now(), 'fault', '{}', $4, 'private')",
+        )
+        .bind(failed)
+        .bind("a".repeat(64))
+        .bind(faulted)
+        .bind("b".repeat(64))
+        .execute(&pool)
+        .await?;
+        // What `sweep::enqueue_verify` and `sweep::retry_faults` leave: a job under the sweep's
+        // key and the draft `queued`.
+        for (c, priority) in [(failed, 200), (faulted, 150)] {
+            sqlx::query(
+                "insert into jobs (kind, payload, priority, idempotency_key, cost_class)
+                 values ('verify', $1, $2, $3, 'S')",
+            )
+            .bind(json!({"candidate": c, "input_generation": 0}))
+            .bind(priority)
+            .bind(format!("verify:{c}:sweep:0"))
+            .execute(&pool)
+            .await?;
+            sqlx::query("update candidates set state = 'queued' where id = $1")
+                .bind(c)
+                .execute(&pool)
+                .await?;
+        }
+        enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        let swept = |c: Uuid| {
+            sqlx::query_scalar::<_, i32>("select priority from jobs where idempotency_key = $1")
+                .bind(format!("verify:{c}:sweep:0"))
+                .fetch_one(&pool)
+        };
+        assert_eq!(swept(failed).await?, 200, "a draft with its verdict");
+        assert_eq!(
+            swept(faulted).await?,
+            crate::db::jobs::INTERACTIVE_PRIORITY,
+            "a draft a fault left without one"
         );
         Ok(())
     }

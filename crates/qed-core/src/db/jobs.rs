@@ -81,6 +81,55 @@ pub struct Job {
 /// 1000. Interactive jobs are claimed first, except for one turn of batch work ([`BATCH_TURN`]).
 pub const INTERACTIVE_PRIORITY: i32 = -100;
 
+/// The priority of a sender's interactive verify job past their share: after every job within
+/// its sender's share, and still before all batch work. A share is the jobs one sender may have
+/// queued or running at [`INTERACTIVE_PRIORITY`] at once: three for a draft's owner
+/// (`native::OWNER_SHARE`), two for a learner (`learn::LEARNER_SHARE`). So one sender cannot
+/// push every other person's checks back. Not batch priority: elastic claims order batch work
+/// across classes by ready time, so a job at 0 would wait behind the older registry backlog.
+pub const OVERFLOW_PRIORITY: i32 = -50;
+
+/// The priority of a sender's next interactive verify job, who has `active` of them queued or
+/// running at a priority below zero, with a share of `share` ([`OVERFLOW_PRIORITY`]).
+pub fn share_priority(active: i64, share: i64) -> i32 {
+    if active < share {
+        INTERACTIVE_PRIORITY
+    } else {
+        OVERFLOW_PRIORITY
+    }
+}
+
+/// The interactive verify jobs queued or running, with their payloads (SQL, a subquery): read
+/// along `jobs_ready` and `jobs_running_kind`, so its cost follows the interactive jobs and not
+/// the batch backlog. A sender's share counts its rows.
+macro_rules! interactive_active {
+    () => {
+        "(select payload from jobs where state = 'queued' and kind = 'verify' and priority < 0
+          union all
+          select payload from jobs where state = 'running' and kind = 'verify' and priority < 0)"
+    };
+}
+pub(crate) use interactive_active;
+
+/// Verify jobs of drafts that a site of the release before interactive checks queued as batch
+/// work: course checks at 300, drafts at 100. Migration 0438 moved those queued when it ran, but
+/// old site pods serve until the new ones are ready (docs/deployment.md, "Migrations"), so the
+/// worker runs this again for the first hour after it starts. Every job a site queues says `via:
+/// native` and is small; no job of this release says so at zero or more, so this never undoes a
+/// share. A sweep's job of a draft keeps its priority even when a resend marked it a course job.
+/// Idempotent; it reads the small jobs that are queued as batch work.
+pub const RAISE_EARLIER_DRAFTS: &str = "update jobs set priority = -100, updated_at = now()
+    where state = 'queued' and kind = 'verify' and cost_class = 'S' and priority >= 0
+      and payload->>'via' = 'native'";
+
+/// Run [`RAISE_EARLIER_DRAFTS`]; returns how many jobs moved.
+pub async fn raise_earlier_drafts(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(RAISE_EARLIER_DRAFTS)
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
 #[derive(Debug, Clone)]
 pub struct NewJob<'a> {
     pub kind: &'a str,
@@ -1594,7 +1643,8 @@ mod tests {
 
     /// A job that takes up a suspended run goes before a check a person waits for, by both claim
     /// paths, and on batch work's turn too: its run holds its volume and step Jobs only until
-    /// `QED_ADOPT_SECS` after its worker stopped. The check goes next.
+    /// `QED_ADOPT_SECS` after its worker stopped. The check within its sender's share goes next,
+    /// then the one past it.
     #[tokio::test]
     async fn a_resumed_run_goes_before_interactive_work() {
         for (elastic, batch_turn) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1625,6 +1675,10 @@ mod tests {
             check.cost_class = "S";
             check.priority = INTERACTIVE_PRIORITY;
             let check = enqueue(&pool, check).await.unwrap();
+            let mut overflow = NewJob::new("verify", json!({"via": "native"}));
+            overflow.cost_class = "S";
+            overflow.priority = OVERFLOW_PRIORITY;
+            let overflow = enqueue(&pool, overflow).await.unwrap();
             if batch_turn {
                 // The verify job that ended last was interactive, and no batch job runs.
                 sqlx::query(
@@ -1662,6 +1716,7 @@ mod tests {
             if !elastic {
                 // The S class has one slot in the elastic claim, which the resumed run holds.
                 assert_eq!(claim().await.unwrap().id, check);
+                assert_eq!(claim().await.unwrap().id, overflow);
             }
         }
     }
