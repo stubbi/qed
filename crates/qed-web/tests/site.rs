@@ -566,6 +566,15 @@ async fn the_site_the_api_and_mcp() {
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
         ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
+        // The structural lane (qed_core::read::constants and search): candidates by their rare
+        // constants, a query's mentions by name and by last part, and the most common count.
+        ("statement_shapes_constants", "select sh.declaration_id from statement_shapes sh
+             where sh.constants && array['Nat.Prime', 'ZMod']::text[] limit 1000".to_string()),
+        ("web_search_constants_key", "select name, last, n::int8 from web_search_constants
+             where name = any(array['Nat.Prime']::text[]) or last = any(array['prime']::text[])".to_string()),
+        ("web_search_constants_last", "select name, last, n::int8 from web_search_constants
+             where name = any(array['Nat.Prime']::text[]) or last = any(array['prime']::text[])".to_string()),
+        ("web_search_constants_n", "select greatest(coalesce(max(n), 0), 1)::float8 from web_search_constants".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
