@@ -9,6 +9,7 @@
 //! API server, never from the step.
 
 mod assignment_observation;
+mod batch;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
 mod first_spread;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use object_store::signer::Method;
-use qed_verify::collect::{Index, Plan, PlanLimits};
+use qed_verify::collect::{Failure as CollectFailure, Index, Plan, PlanLimits};
 use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
@@ -81,6 +82,14 @@ struct Run {
     prestage_checked: tokio::sync::Mutex<HashSet<Prestage>>,
     steps: places::Steps,
     placement: places::Placement,
+    /// At most one batch pod of a group runs on its volume at a time (ADR 0046, threat model item
+    /// 4): a member's free space is checked before it starts and after it ends, which holds only
+    /// while no other submitted code writes the volume.
+    batch_pod: tokio::sync::Mutex<()>,
+    /// A batch pod of the run that may still run on its volume: the worker did not see it end (an
+    /// error from the API server, its own wait ran out). It may run until its deadline, so no
+    /// later batch pod of the run starts beside it, and their members run alone.
+    batch_pod_lost: Mutex<Option<batch::LostPod>>,
 }
 
 /// What the executor knows of one run's volume.
@@ -181,17 +190,9 @@ impl KubeExecutor {
                 _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
             },
             stage_codec_canary: config.stage_codec_canary,
-            warm_library: match &config.shared_module_replay {
-                crate::config::SharedModuleReplay::Canary {
-                    environment,
-                    library_image,
-                    ..
-                } if config.warm_placement_canary => {
-                    Some((environment.clone(), library_image.clone()))
-                }
-                _ => None,
-            },
+            warm_library: config.warm_library(),
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
+            batch_step: config.pair_groups.step,
         };
         if config.replay_memory_canary {
             anyhow::ensure!(
@@ -346,6 +347,8 @@ impl KubeExecutor {
             prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
+            batch_pod: tokio::sync::Mutex::new(()),
+            batch_pod_lost: Mutex::new(None),
         });
         // Two first steps of a run at once both get the one that went in first. Check the
         // winning codec too; a concurrent mismatch may not stage anything on this volume.
@@ -589,7 +592,8 @@ impl KubeExecutor {
         Ok(ran.outcome)
     }
 
-    /// Run a `collect` Job with `plan`. Returns its log when it did not succeed.
+    /// Run a `collect` Job with `plan`. Returns what failed and the end of its log when it did not
+    /// succeed.
     async fn collect(
         &self,
         run: &Run,
@@ -598,7 +602,7 @@ impl KubeExecutor {
         placement: (places::Place, places::Entered<'_>),
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<(), String>> {
+    ) -> anyhow::Result<Result<(), NotCopied>> {
         let (place, _live) = placement;
         let bytes = serde_json::to_vec(plan)?;
         let sha = hex::encode(Sha256::digest(&bytes));
@@ -644,7 +648,7 @@ impl KubeExecutor {
         let (outcome, ()) = tokio::join!(run, drain);
         measurement.collected(started, outcome.as_ref().ok(), assignment_evidence);
         let o = outcome?;
-        if o.exit_code == Some(0) && !o.timed_out {
+        if o.ok() {
             return Ok(Ok(()));
         }
         let bytes = tail.make_contiguous();
@@ -666,11 +670,23 @@ impl KubeExecutor {
             .rev()
             .collect::<Vec<_>>()
             .join(" / ");
-        Ok(Err(match (o.timed_out, &o.sandbox_error, o.exit_code) {
+        let why = match (o.timed_out, &o.sandbox_error, o.exit_code) {
             (true, ..) => "it did not finish in time".to_string(),
             (_, Some(e), _) => without_query_strings(e),
             (_, _, c) => format!("exit {c:?}: {}", without_query_strings(&tail)),
-        }))
+        };
+        // Only the collector's own exit code says what failed; its log is the step's to shape.
+        let failure = match (o.timed_out, &o.sandbox_error, o.exit_code) {
+            (false, None, Some(code)) => CollectFailure::of_exit_code(code),
+            _ => None,
+        };
+        let cause = match failure {
+            Some(CollectFailure::Transfer) => StagingCause::Storage,
+            Some(CollectFailure::Refused) => StagingCause::Outputs,
+            Some(CollectFailure::Volume) => StagingCause::Volume,
+            None => StagingCause::Collector,
+        };
+        Ok(Err(NotCopied { cause, why }))
     }
 
     fn limits(&self, max_file_bytes: u64) -> PlanLimits {
@@ -694,7 +710,7 @@ impl KubeExecutor {
         preparation: Prestage,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
+    ) -> anyhow::Result<Result<Option<StageArchiveSize>, NotCopied>> {
         let start = Instant::now();
         let mut checked = run.prestage_checked.lock().await;
         measurement.copy_wait(start);
@@ -777,7 +793,7 @@ impl KubeExecutor {
         seed: Option<&early_reader_seed::Seed>,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
+    ) -> anyhow::Result<Result<Option<StageArchiveSize>, NotCopied>> {
         let (_turn, send, removed, additions) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
@@ -923,7 +939,9 @@ impl KubeExecutor {
     }
 
     /// Copy back into the run's directory what the step left under `paths`, after moving its
-    /// standard output to `place`.
+    /// standard output to `place`. Returns the archive's size and the paths of the FIFOs, sockets
+    /// and devices the step left, which are listed and never made. Anything else means that
+    /// nothing the step wrote may be read: the step is a fault.
     #[allow(clippy::too_many_arguments)]
     async fn stage_out(
         &self,
@@ -935,7 +953,7 @@ impl KubeExecutor {
         max_file_bytes: u64,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<StageArchiveSize, String>> {
+    ) -> anyhow::Result<Result<(StageArchiveSize, Vec<PathBuf>), NotCopied>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
             .settings
@@ -1007,12 +1025,20 @@ impl KubeExecutor {
             let limits = Limits::from(self.limits(max_file_bytes));
             transfer::read_archive(&mut r, dir, Some(paths), &limits)?
         };
+        let special = items
+            .iter()
+            .filter(|(_, item)| **item == Item::Other)
+            .map(|(rel, _)| dir.join(rel))
+            .collect();
         run.volume.lock().await.on_volume.extend(items);
-        Ok(Ok(StageArchiveSize {
-            codec,
-            raw_bytes: index.size,
-            wire_bytes: wire_size,
-        }))
+        Ok(Ok((
+            StageArchiveSize {
+                codec,
+                raw_bytes: index.size,
+                wire_bytes: wire_size,
+            },
+            special,
+        )))
     }
 
     async fn fetch_chunks(
@@ -1202,6 +1228,7 @@ impl KubeExecutor {
                 )
                 .await;
             let phase = measurement.finish();
+            staging_failure(phase.phase, &prepared);
             timing.stage_in_elapsed_ms = Some(phase.elapsed_ms);
             timing.staging.push(phase);
             match prepared? {
@@ -1257,6 +1284,7 @@ impl KubeExecutor {
             )
             .await;
         let phase = measurement.finish();
+        staging_failure(phase.phase, &staged);
         timing.stage_in_elapsed_ms = Some(
             timing
                 .stage_in_elapsed_ms
@@ -1317,22 +1345,35 @@ impl KubeExecutor {
             )
             .await;
         let phase = measurement.finish();
+        // Only a lost output that faults the step counts. A step that failed is judged by its exit
+        // code, and its outputs are not read.
+        if outcome.exit_code == Some(0) {
+            staging_failure(phase.phase, &staged);
+        }
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
         match staged {
-            Ok(Ok(size)) => {
+            Ok(Ok((size, special_files))) => {
                 timing.stage_out_archive = Some(size);
-                Ok(outcome)
+                Ok(Outcome {
+                    special_files,
+                    ..outcome
+                })
             }
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
             Err(e) if crate::room::no_room(&e).is_some() => Err(e),
+            // After exit 0 a lost output is a fault, never a missing file: the pipeline reads no
+            // output of a step with a sandbox error (`Outcome::ok`). The step ran, and its reason
+            // says so.
             Ok(Err(why)) => Ok(Outcome {
-                sandbox_error: Some(format!("the step's outputs could not be collected: {why}")),
+                sandbox_error: Some(why.to_string()),
+                copy_back_failed: true,
                 ..outcome
             }),
             Err(e) => Ok(Outcome {
-                sandbox_error: Some(format!("the step's outputs could not be collected: {e}")),
+                sandbox_error: Some(e.to_string()),
+                copy_back_failed: true,
                 ..outcome
             }),
         }
@@ -1375,32 +1416,31 @@ impl KubeExecutor {
                 .await;
         }
         let first = self.run_once(&cmd, log, asked, timings, policy).await?;
-        if first.out_of_memory.is_none() {
+        if !first.may_be_out_of_memory() {
             return Ok(first);
         }
         if asked >= most {
             return Ok(Outcome {
-                out_of_memory: Some(asked),
+                out_of_memory: first.out_of_memory.map(|_| asked),
                 ..first
             });
         }
-        // A step that asked for less than a step may ask for, its measured need, and ran out of it
-        // runs once more with the most: what it asked for was too little, which says nothing about
-        // the step's inputs.
-        let _ = log
-            .send(
-                format!(
-                    "[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
-                    asked >> 20,
-                    most >> 20
-                )
-                .into_bytes(),
-            )
-            .await;
-        let again = self
+        // A step that asked for less than it may use, its measured need or the step memory where
+        // its command names more, and ran out of it runs once more with the most: what it asked
+        // for was too little, which says nothing about the step's inputs. An end with
+        // `RUNTIME_ERROR_EXIT` may be such a kill, and the step runs once more after it too. Its
+        // record says what it was.
+        let notice = if first.out_of_memory.is_some() {
+            local::memory_retry_notice(asked, most)
+        } else {
+            local::runtime_error_retry_notice(asked, most)
+        };
+        let _ = log.send(notice).await;
+        let above_step_memory = most > spec::memory_bytes(&self.settings.step_memory)?;
+        let again = match self
             .run_once(
                 &Command {
-                    memory: None,
+                    memory: Some(most),
                     ..cmd
                 },
                 log,
@@ -1408,10 +1448,27 @@ impl KubeExecutor {
                 timings,
                 policy,
             )
-            .await?;
+            .await
+        {
+            Ok(again) => again,
+            // More than a step asks for needs a node with that much free. A refusal says how much,
+            // so that a library replay root counts it (ADR 0048).
+            Err(e) if above_step_memory => {
+                return Err(match crate::room::no_room(&e) {
+                    Some(refusal) => crate::room::NoRoom {
+                        retry_memory: Some(most),
+                        ..refusal.clone()
+                    }
+                    .into(),
+                    None => e,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Outcome {
             out_of_memory: again.out_of_memory.map(|_| most),
-            ran_out_of_memory_at: Some(asked),
+            ran_out_of_memory_at: first.out_of_memory.map(|_| asked),
+            ran_again_after_runtime_error_at: first.runtime_error_exit.then_some(asked),
             wall_ms: first.wall_ms + again.wall_ms,
             ..again
         })
@@ -1523,6 +1580,79 @@ fn fault(why: String) -> Outcome {
     }
 }
 
+/// What failed in a copy to or from a run's volume. A submitted file decides what its step leaves,
+/// so it can cause `Outputs` and `Volume`; only `Storage` says that the staging bucket is unwell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingCause {
+    /// A request to the staging bucket failed: the worker's own, or the `collect` Job's.
+    Storage,
+    /// What the step left cannot be archived: the `collect` Job or the worker refused it.
+    Outputs,
+    /// The `collect` Job could not read or write the volume.
+    Volume,
+    /// The `collect` Job did not start, did not finish, or failed some other way.
+    Collector,
+    /// Anything else: an archive or index that does not check out, the worker's disk, the API
+    /// server.
+    Other,
+}
+
+impl StagingCause {
+    fn label(self) -> &'static str {
+        match self {
+            StagingCause::Storage => "storage",
+            StagingCause::Outputs => "outputs",
+            StagingCause::Volume => "volume",
+            StagingCause::Collector => "collector",
+            StagingCause::Other => "other",
+        }
+    }
+
+    /// The cause of an error of the worker's own part of a copy.
+    fn of_worker_error(phase: StagingPhase, e: &anyhow::Error) -> StagingCause {
+        if e.chain().any(|c| c.is::<object_store::Error>()) {
+            StagingCause::Storage
+        } else if phase == StagingPhase::Out
+            && e.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<transfer::TransferError>(),
+                    Some(transfer::TransferError::Refused(_))
+                )
+            })
+        {
+            StagingCause::Outputs
+        } else {
+            StagingCause::Other
+        }
+    }
+}
+
+/// A copy to or from a run's volume that did not complete: what failed, and why.
+#[derive(Debug)]
+struct NotCopied {
+    cause: StagingCause,
+    why: String,
+}
+
+impl std::fmt::Display for NotCopied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// Count a copy to or from a run's volume that did not complete and so faults its step, by what
+/// failed ([`StagingCause`]). A refusal for room is none of these: its run waits without a
+/// verdict.
+fn staging_failure<T>(phase: StagingPhase, result: &anyhow::Result<Result<T, NotCopied>>) {
+    let cause = match result {
+        Ok(Ok(_)) => return,
+        Ok(Err(not)) => not.cause,
+        Err(e) if crate::room::no_room(e).is_some() => return,
+        Err(e) => StagingCause::of_worker_error(phase, e),
+    };
+    crate::metrics::staging_failed(phase, cause.label());
+}
+
 impl KubeExecutor {
     async fn run_with_policy(
         &self,
@@ -1531,7 +1661,7 @@ impl KubeExecutor {
         policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
-        let most = spec::memory_bytes(&self.settings.step_memory)?;
+        let most = self.settings.most_memory_of(&cmd)?;
         let mut timings = KubernetesStepTiming::default();
         let result = self
             .run_with_memory_retry(cmd, &log, asked, most, &mut timings, policy)
@@ -1550,6 +1680,31 @@ impl KubeExecutor {
 impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         self.run_with_policy(cmd, log, &RunPolicy::default()).await
+    }
+
+    /// A batch of a pair group runs in one pod, each member in a sandbox of its own (ADR 0046,
+    /// decision 3).
+    async fn run_batch(
+        &self,
+        batch: Vec<qed_verify::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        self.run_shared(batch).await
+    }
+
+    fn batches_share_a_sandbox(&self) -> bool {
+        true
+    }
+
+    /// The batch pod's gVisor sandbox and each member's own inside it. Not `job:`: another member
+    /// runs before a member's outputs are copied back, so its modules are never recorded for reuse
+    /// across accounts (ADR 0023, `module::BATCH_SANDBOX_PREFIX`).
+    fn batch_sandbox(&self) -> String {
+        format!(
+            "{}{}+{}",
+            qed_core::module::BATCH_SANDBOX_PREFIX,
+            self.settings.runtime_class,
+            local::Sandbox::Nested.short()
+        )
     }
 
     async fn finish(&self, work: &Path) {

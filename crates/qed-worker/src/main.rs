@@ -52,6 +52,16 @@ enum Cmd {
     },
     /// Revoke a verification-only credential by its identifier.
     RevokeVerificationToken { id: uuid::Uuid },
+    /// Give the queued jobs of one verification batch a priority, so that a qualification cohort
+    /// runs ahead of a backlog of its class (ADR 0047). Lower runs first; a batch item is queued
+    /// at 120.
+    PrioritizeBatch {
+        batch: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i32).range(0..=1000))]
+        priority: i32,
+    },
+    /// Qualify one non-sensitive exact immutable allocation on the configured artifact store.
+    QualifyRegistryStore,
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
@@ -61,78 +71,6 @@ enum Cmd {
     Sign,
     /// Make a log signing key. Prints the seed (keep it secret) and the public key.
     Keygen,
-    /// Read a statement catalogue checkout and enqueue its candidates.
-    IngestCatalogue {
-        #[arg(long)]
-        repo: PathBuf,
-        #[arg(long)]
-        feed: Option<PathBuf>,
-        #[arg(long)]
-        source_id: String,
-        #[arg(long)]
-        source_name: String,
-        #[arg(long)]
-        repo_url: String,
-        #[arg(long)]
-        licence: String,
-        #[arg(long)]
-        environment: String,
-        /// `<statement prefix>,<reduction prefix>,<namespace>`.
-        #[arg(long)]
-        layout: String,
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Only these proof ids.
-        #[arg(long)]
-        only: Vec<String>,
-    },
-    /// Read a clone of the Reservoir index and enqueue every buildable package version.
-    IngestReservoir {
-        #[arg(long)]
-        index: PathBuf,
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Store candidates without enqueueing runs.
-        #[arg(long)]
-        dry: bool,
-    },
-    /// Read the formalizations a public registry lists (internal label: palomar; docs/sources.md)
-    /// and enqueue each entry as a project at its pinned commit, in its directory, with its
-    /// comparator configuration.
-    #[command(name = "ingest-formalizations")]
-    IngestPalomar {
-        #[command(flatten)]
-        run: IngestRun,
-    },
-    /// Read the Lean solutions a problem database links (internal label: erdos; docs/sources.md)
-    /// from its problems.yaml at a commit, and enqueue each linked Lake project with an open
-    /// licence at its commit.
-    #[command(name = "ingest-linked-solutions")]
-    IngestErdos {
-        /// The database's commit to read.
-        #[arg(long, default_value = ingest::erdos::DATABASE_COMMIT)]
-        database_commit: String,
-        #[command(flatten)]
-        run: IngestRun,
-    },
-    /// List a library's release tags (git ls-remote) and enqueue each new one as a project.
-    IngestReleases {
-        #[arg(long)]
-        source_id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        licence: String,
-        #[arg(long, default_value = "v4.")]
-        tag_prefix: String,
-        /// Module roots that are not the library's results (`MathlibTest`).
-        #[arg(long)]
-        exclude_root: Vec<String>,
-        #[arg(long)]
-        limit: Option<usize>,
-    },
     /// Enqueue a project at a commit (what a submission does).
     SubmitProject {
         #[arg(long)]
@@ -198,90 +136,6 @@ enum Cmd {
     },
 }
 
-/// How an ingest from a source on the network runs.
-#[derive(clap::Args, Debug, Clone)]
-struct IngestRun {
-    #[arg(long)]
-    limit: Option<usize>,
-    /// Print what would be queued, skipped and refused, and stop. Needs no database and stores
-    /// nothing.
-    #[arg(long)]
-    dry_run: bool,
-    /// With --dry-run, print every candidate too.
-    #[arg(long)]
-    list: bool,
-    /// Read every entry again, not only those the source's cursor has not seen.
-    #[arg(long)]
-    full: bool,
-    /// Answer from responses recorded in this directory (its index.json) instead of the network.
-    #[arg(long)]
-    recorded: Option<PathBuf>,
-    /// With --dry-run, the environments to match: env-*.json files in a directory or a JSON list
-    /// of {id, toolchain, packages}. Default: QED_ENVIRONMENTS, else /opt/qed/environments.
-    #[arg(long)]
-    environments: Option<PathBuf>,
-    /// Milliseconds between two requests to the source.
-    #[arg(long, default_value_t = 500)]
-    interval_ms: u64,
-}
-
-impl IngestRun {
-    /// The fetcher, and the recorded one again when there is one, to report what it lacked.
-    fn fetch(&self) -> anyhow::Result<Fetchers> {
-        match &self.recorded {
-            Some(dir) => {
-                let r = Arc::new(ingest::fetch::RecordedFetch::open(dir)?);
-                Ok((r.clone(), Some(r)))
-            }
-            None => Ok((
-                Arc::new(ingest::fetch::HttpFetch::new(
-                    std::time::Duration::from_millis(self.interval_ms),
-                )?),
-                None,
-            )),
-        }
-    }
-
-    fn dry_environments(&self) -> anyhow::Result<Vec<ingest::environments::EnvSummary>> {
-        let path = self.environments.clone().unwrap_or_else(|| {
-            PathBuf::from(
-                std::env::var("QED_ENVIRONMENTS")
-                    .unwrap_or_else(|_| "/opt/qed/environments".into()),
-            )
-        });
-        ingest::environments::EnvSummary::load(&path)
-    }
-}
-
-/// A source's fetcher, and the recorded responses behind it when it reads them.
-type Fetchers = (
-    Arc<dyn ingest::fetch::Fetch>,
-    Option<Arc<ingest::fetch::RecordedFetch>>,
-);
-
-/// Run an adapter without a database and print what it would do.
-async fn dry_run(
-    adapter: &dyn ingest::SourceAdapter,
-    run: &IngestRun,
-    recorded: Option<&ingest::fetch::RecordedFetch>,
-) -> anyhow::Result<()> {
-    let d = adapter.discover(&serde_json::json!({}), run.limit).await?;
-    print!(
-        "{}",
-        ingest::report::summary(&adapter.info().id, &d, run.list)
-    );
-    if let Some(r) = recorded {
-        let missing = r.missing();
-        if !missing.is_empty() {
-            println!("not among the recorded responses: {}", missing.len());
-            for u in missing {
-                println!("  {u}");
-            }
-        }
-    }
-    Ok(())
-}
-
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -302,37 +156,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     init_tracing();
+    // The process's start time, for `/healthz` and qed_worker_start_time_seconds.
+    std::sync::LazyLock::force(&qed_worker::health::HEALTH);
     metrics::init();
     let cli = Cli::parse();
-    if let Cmd::IngestPalomar { run } = &cli.cmd
-        && run.dry_run
-    {
-        let (fetch, recorded) = run.fetch()?;
-        let adapter = ingest::palomar::Registry {
-            source: ingest::palomar::source(),
-            fetch,
-            base: ingest::palomar::BASE.into(),
-            environments: run.dry_environments()?,
-            full: true,
-        };
-        return dry_run(&adapter, run, recorded.as_deref()).await;
-    }
-    if let Cmd::IngestErdos {
-        database_commit,
-        run,
-    } = &cli.cmd
-        && run.dry_run
-    {
-        let (fetch, recorded) = run.fetch()?;
-        let adapter = ingest::erdos::ErdosProblems {
-            full: run.full,
-            source: ingest::erdos::source(),
-            fetch,
-            commit: database_commit.clone(),
-            environments: run.dry_environments()?,
-        };
-        return dry_run(&adapter, run, recorded.as_deref()).await;
-    }
     if let Cmd::BackupManifest(options) = &cli.cmd {
         return backup::write_manifest(options).await;
     }
@@ -354,6 +181,13 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = config::Config::from_env()?;
     match &cli.cmd {
+        Cmd::QualifyRegistryStore => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let storage = qed_worker::registry_packages::RegistryStorage::new(&config, pool)?;
+            storage.qualify().await?;
+            println!("qualified registry store {}", storage.store_id());
+            return Ok(());
+        }
         Cmd::IssueVerificationToken {
             owner,
             environment,
@@ -379,6 +213,20 @@ async fn main() -> anyhow::Result<()> {
                 "no active verification credential with id {id}"
             );
             eprintln!("Revoked verification credential {id}.");
+            return Ok(());
+        }
+        Cmd::PrioritizeBatch { batch, priority } => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let changed =
+                qed_core::db::verification_batches::set_queued_priority(&pool, *batch, *priority)
+                    .await?;
+            anyhow::ensure!(
+                changed > 0,
+                "verification batch {batch} has no queued job: check its ID; jobs that started keep their priority"
+            );
+            eprintln!(
+                "{changed} queued jobs of verification batch {batch} now have priority {priority}."
+            );
             return Ok(());
         }
         Cmd::IssueNativeToken { account, out } => {
@@ -415,125 +263,6 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve | Cmd::Drain | Cmd::Sign | Cmd::SignHead => {
             unreachable!("service commands return before command dispatch")
-        }
-        Cmd::IngestCatalogue {
-            repo,
-            feed,
-            source_id,
-            source_name,
-            repo_url,
-            licence,
-            environment,
-            layout,
-            limit,
-            only,
-        } => {
-            let parts: Vec<&str> = layout.split(',').collect();
-            anyhow::ensure!(
-                parts.len() == 3,
-                "--layout is <statement prefix>,<reduction prefix>,<namespace>"
-            );
-            let roots = app
-                .environments
-                .by_id
-                .get(&environment)
-                .map(|(e, _, _)| e.roots.clone())
-                .ok_or_else(|| anyhow::anyhow!("unknown environment {environment}"))?;
-            let adapter = ingest::catalogue::Catalogue {
-                source: ingest::SourceInfo {
-                    id: source_id.clone(),
-                    name: source_name,
-                    kind: "catalogue".into(),
-                    url: Some(repo_url.clone()),
-                    licence: Some(licence),
-                },
-                repo_url,
-                layout: ingest::catalogue::Layout {
-                    statement_prefix: parts[0].into(),
-                    reduction_prefix: parts[1].into(),
-                    namespace: parts[2].into(),
-                    candidates: vec![
-                        format!("{}.solution", parts[2]),
-                        format!("{}.disproof", parts[2]),
-                    ],
-                },
-                repo,
-                feed,
-                environment,
-                env_roots: roots,
-                only,
-            };
-            run_ingest(&app, &adapter, limit, false).await?;
-        }
-        Cmd::IngestReservoir { index, limit, dry } => {
-            let adapter = ingest::reservoir::Reservoir {
-                source: ingest::SourceInfo {
-                    id: "reservoir".into(),
-                    name: "Reservoir package index".into(),
-                    kind: "repository".into(),
-                    url: Some("https://github.com/leanprover/reservoir-index".into()),
-                    licence: Some("per package (OSI-approved)".into()),
-                },
-                index,
-            };
-            run_ingest(&app, &adapter, limit, dry).await?;
-        }
-        Cmd::IngestPalomar { run } => {
-            anyhow::ensure!(
-                run.environments.is_none(),
-                "--environments is for --dry-run; a real run matches the worker's own environments"
-            );
-            let (fetch, _) = run.fetch()?;
-            let adapter = ingest::palomar::Registry {
-                source: ingest::palomar::source(),
-                fetch,
-                base: ingest::palomar::BASE.into(),
-                environments: ingest::environments::EnvSummary::of(&app.environments),
-                full: run.full,
-            };
-            run_ingest(&app, &adapter, run.limit, false).await?;
-        }
-        Cmd::IngestErdos {
-            database_commit,
-            run,
-        } => {
-            anyhow::ensure!(
-                run.environments.is_none(),
-                "--environments is for --dry-run; a real run matches the worker's own environments"
-            );
-            let (fetch, _) = run.fetch()?;
-            let adapter = ingest::erdos::ErdosProblems {
-                full: run.full,
-                source: ingest::erdos::source(),
-                fetch,
-                commit: database_commit,
-                environments: ingest::environments::EnvSummary::of(&app.environments),
-            };
-            run_ingest(&app, &adapter, run.limit, false).await?;
-        }
-        Cmd::IngestReleases {
-            source_id,
-            name,
-            repo,
-            licence,
-            tag_prefix,
-            exclude_root,
-            limit,
-        } => {
-            let adapter = ingest::git_repo::ReleaseTags {
-                source: ingest::SourceInfo {
-                    id: source_id.clone(),
-                    name: name.clone(),
-                    kind: "library".into(),
-                    url: Some(repo.clone()),
-                    licence: Some(licence),
-                },
-                project: ingest::ProjectInfo::registered(&source_id, &name, Some(&repo))?,
-                repo,
-                tag_prefix,
-                exclude_roots: exclude_root,
-            };
-            run_ingest(&app, &adapter, limit, false).await?;
         }
         Cmd::SubmitProject {
             source_id,
@@ -574,9 +303,7 @@ async fn main() -> anyhow::Result<()> {
                 &ingest::Discovery {
                     project: None,
                     candidates: vec![adapter.1.clone()],
-                    catalogue: vec![],
                     cursor: serde_json::json!({}),
-                    refused: vec![],
                 },
             )
             .await?;
@@ -697,6 +424,8 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueVerificationToken { .. }
         | Cmd::RevokeVerificationToken { .. }
+        | Cmd::PrioritizeBatch { .. }
+        | Cmd::QualifyRegistryStore
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
     }
@@ -724,33 +453,9 @@ impl ingest::SourceAdapter for Single {
         Ok(ingest::Discovery {
             project: None,
             candidates: vec![self.1.clone()],
-            catalogue: vec![],
             cursor: serde_json::json!({}),
-            refused: vec![],
         })
     }
-}
-
-async fn run_ingest(
-    app: &app::App,
-    adapter: &dyn ingest::SourceAdapter,
-    limit: Option<usize>,
-    dry: bool,
-) -> anyhow::Result<()> {
-    let info = adapter.info();
-    let cursor = qed_core::db::registry::cursor(&app.pool, &info.id).await?;
-    let d = adapter.discover(&cursor, limit).await?;
-    let n = ingest::store_and_enqueue(&app.pool, adapter, &cursor, &d, dry).await?;
-    let skipped = d.candidates.iter().filter(|c| c.skip.is_some()).count();
-    println!(
-        "{}: {} candidates found, {} skipped, {} enqueued, {} catalogue items",
-        info.id,
-        d.candidates.len(),
-        skipped,
-        n,
-        d.catalogue.len()
-    );
-    Ok(())
 }
 
 async fn issue_native_token(
@@ -921,6 +626,38 @@ mod verification_token_tests {
         .unwrap();
         assert!(
             matches!(cli.cmd, Cmd::IssueVerificationToken { out, .. } if out == std::path::Path::new("-"))
+        );
+    }
+
+    #[test]
+    fn a_batch_priority_names_one_batch_and_a_bounded_priority() {
+        let batch = "00000000-0000-0000-0000-000000000002";
+        let parse = |priority: &str| {
+            Cli::try_parse_from([
+                "qed-worker",
+                "prioritize-batch",
+                batch,
+                "--priority",
+                priority,
+            ])
+        };
+        assert!(matches!(
+            parse("110").unwrap().cmd,
+            Cmd::PrioritizeBatch { batch: b, priority: 110 } if b.to_string() == batch
+        ));
+        for refused in ["-1", "1001", "high"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert!(Cli::try_parse_from(["qed-worker", "prioritize-batch", batch]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "qed-worker",
+                "prioritize-batch",
+                "cohort",
+                "--priority",
+                "110"
+            ])
+            .is_err()
         );
     }
 }

@@ -1,7 +1,7 @@
 # Exact scoped dependency log evidence (held)
 
-This is a read adapter over the existing module registry, sealed runs, and
-signed log. No verifier, worker, API, MCP, schema, privilege or public
+These held read adapters use the existing module registry, repository
+projects, sealed runs and signed log. No verifier, worker, API, MCP, schema, privilege or public
 listing changes. It has no caller in a running service.
 
 ## Existing records and access
@@ -44,6 +44,35 @@ or ineligible records produce the same absent result. Other private
 native-source records are outside this initial read path. The SQL
 does not infer authority from a UUID supplied by a request; the caller
 must resolve a currently authorized identity before calling it.
+
+## Public repository projects
+
+`public_project_log_evidence` names an exact verification ID and sealed
+digest without a v1 module key. The candidate must be a public repository
+build and the candidate and build must identify the same public project.
+The build, verification and matching finished QED run must also be public.
+The read excludes native-source candidates, verification-request candidates,
+private batch associations on either the candidate or run job, and sealed
+research dependency markers. Only `Subject::Project` is eligible.
+
+The exact sealed source name and external ID must match the candidate. The
+HTTPS repository identity and selected project directory must match the
+project's recorded repository URL and canonical repository-directory key.
+The full lowercase Git SHA-1 and lockfile SHA-256 must match the build;
+missing historical pins are ineligible evidence for this adapter. The
+sealed environment identity, toolchain file, toolchain and package map must
+agree with the recorded build and environment. The repository verifier records
+the actual fetched HEAD, toolchain file, manifest digest and optional path in
+`fetch:source`. Exactly one successful counted Fetch step must carry those
+same values; the requested subject alone is insufficient. The check is conservative:
+historical rows whose mutable registry bindings have changed are refused.
+The source/path and environment fields selected from SQL are bounded before
+transfer. The environment package map is limited to 1 MiB of JSON text.
+
+Both readers share the exact signed log projection, matching-run predicate,
+typed seal check and inclusion verifier. The public project adapter is held
+for the prospective package admission coordinator; it does not select a
+preferred/current build or establish coverage of exact artifact parts.
 
 ## Exact evidence
 
@@ -90,9 +119,9 @@ skip an invalid nearest covering head. An unsigned entry must
 wait for a legitimate signed head before this read succeeds.
 The caller's key selection and rotation policy remains external.
 
-A successful value retains the exact verification ID and module
-key, its scope at read time, immutable typed attestation, full
-suffix, and verified inclusion locator. It is not serializable
+A successful value retains the exact verification ID, immutable typed
+attestation, full suffix and verified inclusion locator. The module reader
+also retains its module key and scope at read time. It is not serializable
 as a public response or a transferable authorization token. Keep it
 within its authorized scope, and resolve access again for any later
 request.
@@ -100,8 +129,10 @@ request.
 ## Remaining gate
 
 This adapter retrieves a genuine sealed passing QED verification
-and verifies inclusion under a supplied trusted key. The registry
-module key remains a locator, not proof that a particular compiled
+and verifies inclusion under a supplied trusted key. A repository project
+attestation alone does not identify the complete tracked source tree, exact
+compiled package parts or per-view checker coverage. The registry module key
+remains a locator, not proof that a particular compiled
 view or checker was covered. An old `unchecked` module record may
 locate this evidence. The sealed v3 result and the existence of a
 module record cannot establish the module-view identities in

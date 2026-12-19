@@ -79,6 +79,7 @@ fn base_attestation(run: Uuid, sha: &str, b_sha: &str) -> Attestation {
     Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: "s".into(),
             external_id: "base".into(),

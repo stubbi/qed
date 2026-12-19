@@ -1,18 +1,64 @@
 {% extends "layout.html" %}
 {% block root %}qed-learn{% endblock %}
+{% block extra_head %}{% if refresh %}<meta http-equiv="refresh" content="15">{% endif %}{% endblock %}
 {% block main_class %} class="qa-gutter lr-narrow"{% endblock %}
 {% block main %}
     <p class="lr-label">Task {{ task }}</p>
     <h1>{{ title }}</h1>
     {%- if state != "done" %}
-    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> QED is checking your proof{% if !step.is_empty() %}: {{ step }}{% endif %}. A check takes a minute or two.</p>
+    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> {% if state == "queued" %}Your code waits for a sandbox.{% else %}QED is checking your code.{% endif %} A check takes a minute or two.</p>
+    {%- if !steps.is_empty() %}
+    <ol class="lr-steps">{% for s in steps %}<li><span>{{ s.0 }}</span> <span class="lr-code">{{ s.1 }}</span></li>{% endfor %}</ol>
+    {%- endif %}
+    {%- if refresh %}
+    <p class="lr-small">This page reloads every 15 seconds. Sent at {{ sent }} UTC. <a href="{{ stop }}">Stop refreshing</a></p>
+    {%- else %}
+    <p class="lr-small">This page does not reload by itself. Sent at {{ sent }} UTC.</p>
+    {%- endif %}
     <p class="lr-cta"><a class="xp-btn solid" href="{{ again }}">Look again</a></p>
     {%- else if outcome == "solved" %}
-    <p class="lr-lead lr-ok" role="status"><span class="lr-sq done" aria-hidden="true"></span> Solved. {{ detail }}</p>
-    {%- else %}
-    <p class="lr-lead" role="status">Not solved yet.</p>
-    <pre class="lr-bad">{{ detail }}</pre>
+    <div class="lr-solved">
+      <p class="lr-lead lr-ok">Solved.</p>
+      {% include "parts/learn_asked.html" %}
+      <p class="lr-p">{{ lean }} built {% if theorems.is_empty() %}your code{% else %}{% for n in theorems %}{% if loop.index > 1 %}, {% endif %}<code>{{ n }}</code>{% endfor %}{% endif %}.</p>
+      {%- if !marks.is_empty() %}
+      <p class="lr-ev"><span class="strip" role="img" aria-label="{{ kernels_text }}">{% for k in marks %}<i class="k {{ k.class }}{% if k.advisory %} adv{% endif %}"></i>{% endfor %}</span> {{ accepted }}.</p>
+      {%- endif %}
+      <p class="lr-p">{{ axioms_text }}</p>
+      {%- if let Some(seq) = log %}<p class="lr-p"><a href="/api/v1/log/entries/{{ seq }}">Log entry {{ seq }}</a></p>{% endif %}
+      <p class="lr-small">QED checked the Lean statement as written. Whether it says what you meant is for you to read{% if let Some(href) = statements_episode %} (<a href="{{ href }}">episode 4.1</a>){% endif %}.</p>
+    </div>
+    {%- if !outputs.is_empty() %}
+    <p class="lr-fixed" id="lr-out">What <code>#eval</code> printed</p>
+    <pre class="lr-code" tabindex="0" aria-labelledby="lr-out">{% for o in outputs %}{{ o }}
+{% endfor %}</pre>
     {%- endif %}
-    {%- if let Some(seq) = log %}<p class="lr-small">QED's log has this check as <a href="/api/v1/log/entries/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}
+    {%- if !detail.is_empty() %}<p class="lr-p">{{ detail }}</p>{% endif %}
+    <p class="lr-small">Checked the version you sent at {{ sent }} UTC.</p>
+    {%- else %}
+    {%- if let Some(e) = error %}
+    <p class="lr-lead lr-bad">Not solved. {{ e.plain }}</p>
+    {% include "parts/learn_asked.html" %}
+    {%- if !excerpt.is_empty() %}
+    <p class="lr-fixed" id="lr-mine">{% if e.at_end %}The end of your code{% else %}Your code{% endif %}</p>
+    <pre class="lr-code lr-lines" tabindex="0" aria-labelledby="lr-mine">{% for l in excerpt %}{% if l.2 %}<mark><span class="lr-ln"><span class="sr-only">Error on line </span>{{ l.0 }}</span>{{ l.1 }}</mark>{% else %}<span class="lr-ln">{{ l.0 }}</span>{{ l.1 }}{% endif %}
+{% endfor %}</pre>
+    {%- endif %}
+    <p class="lr-fixed" id="lr-msg">Lean's message{% if goal_in_message %}, with the goal still to prove{% endif %}</p>
+    <pre class="lr-code lr-err" tabindex="0" aria-labelledby="lr-msg">{{ e.message }}</pre>
+    {%- if let Some(g) = e.goal %}{% if !goal_in_message %}
+    <p class="lr-fixed" id="lr-goal">Still to prove</p>
+    <pre class="lr-code" tabindex="0" aria-labelledby="lr-goal">{{ g }}</pre>
+    {%- endif %}{% endif %}
+    {%- else if outcome == "fault" %}
+    <p class="lr-lead">QED could not finish this check. Try again in a minute.</p>
+    {%- if !detail.is_empty() %}<p class="lr-p">{{ detail }}</p>{% endif %}
+    {%- else %}
+    <p class="lr-lead lr-bad">Not solved. {{ detail }}</p>
+    {% include "parts/learn_asked.html" %}
+    {%- endif %}
+    <p class="lr-small">Checked the version you sent at {{ sent }} UTC.</p>
+    {%- endif %}
+    {%- if outcome != "solved" %}{% if let Some(seq) = log %}<p class="lr-small">QED's log has this check as <a href="/api/v1/log/entries/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}{% endif %}
     <p class="lr-cta"><a class="xp-btn" href="{{ back }}">Back to the task</a></p>
 {% endblock %}

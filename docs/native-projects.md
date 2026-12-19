@@ -3,8 +3,8 @@
 QED owns the project namespace, revision history and verification records. A researcher
 starts with a Lean file or Lake project and can publish from the browser, the CLI or the
 API. A Git import runs on the contributor's computer and produces the same source input.
-Existing records keep their source links, and scheduled ingestion can keep fetching upstream
-libraries and catalogues.
+Existing records keep their source links. Outside sources submit through the verification-batch
+API (ADR 0017), and the operator declares projects in `QED_PROJECTS` (ADR 0043).
 
 ## Source and verification
 
@@ -131,8 +131,7 @@ be revoked there. Signing out ends the browser session.
    existing verifier, record the revision identity in the attestation, and verify read access
    across all surfaces. Authenticate CLI writes through a QED token.
 3. Publish the verified revision from the browser, API and CLI. Replace repository URL
-   submission in the same rollout. Keep existing run and theorem URLs valid and keep
-   scheduled ingestion on its existing adapters.
+   submission in the same rollout. Keep existing run and theorem URLs valid.
 4. Reusable releases and dependency views. Add lineage after creation from a pinned source
    revision works end to end.
 

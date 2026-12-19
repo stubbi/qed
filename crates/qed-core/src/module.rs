@@ -175,6 +175,13 @@ pub const ENVIRONMENT_IMAGE: &str = "environment";
 /// modules are never recorded.
 pub const JOB_SANDBOX_PREFIX: &str = "job:";
 
+/// The sandbox of a step a batch pod ran (ADR 0046): a Job shared by several members of one
+/// account's pair group, each member in a sandbox of its own. A build there reads only its own
+/// paths, but another member of the pod runs before its outputs are copied back, so a member that
+/// got out of its own sandbox could change them. Its modules are never recorded for reuse, which
+/// would reach every account's runs of that source (ADR 0023).
+pub const BATCH_SANDBOX_PREFIX: &str = "batch:";
+
 /// The challenge modules a pair's run sealed, in build order, each with its key. The list ends at
 /// the first module that was not sealed: a later module's key needs every earlier one's.
 pub fn challenge_modules(a: &Attestation) -> Vec<BuiltModule> {
@@ -460,6 +467,7 @@ mod tests {
         Attestation {
             schema: SCHEMA.into(),
             research_dependency: None,
+            library_replay: None,
             subject: Subject::Pair(PairSubject {
                 source: "s".into(),
                 external_id: "e".into(),
@@ -673,6 +681,19 @@ mod tests {
             "ghcr.io/stubbi/qed-env@sha256:1"
         );
         assert_ne!(challenge_modules(&b)[0].key, challenge_modules(&a)[0].key);
+    }
+
+    /// Review of #281, round 1 (M2): a module built in a batch pod is never recorded for reuse.
+    #[test]
+    fn modules_built_in_a_batch_pod_are_not_recorded() {
+        let mut s = steps(json!({"olean_sha256": OLEAN_B}));
+        s[2].sandbox = format!("{BATCH_SANDBOX_PREFIX}gvisor-qed+bwrap-userns");
+        assert!(!s[2].sandbox.starts_with(JOB_SANDBOX_PREFIX));
+        let a = pair(s);
+        let r = recordable(&a);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].inputs.module, "Statements.A");
+        assert!(!challenge_modules(&a)[1].isolated);
     }
 
     #[test]

@@ -76,7 +76,11 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let registry_packages = qed_web::packages::RegistryServing::from_values(db.clone(), &|name| {
+        std::env::var(name).ok()
+    })?;
     let mut state = AppState::new(db, cfg);
+    state.registry_packages = registry_packages;
     if let Some(b) = blobs {
         state = state.with_blobs(b);
     }

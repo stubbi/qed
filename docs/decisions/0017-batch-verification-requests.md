@@ -1,6 +1,9 @@
 # 0017 Verification requests from independent clients
 
-Status: proposed, 6 Dec 2026.
+Status: proposed, 6 Dec 2026. Amended by [ADR 0045](0045-publish-verified-batch-items.md) on 13
+Dec 2026: the publication operation publishes an item's own private verification. A public
+verification carries its sealed attestation, and a log entry seals a record that binds it to the
+public repository and commit holding the same files; the private rows stay as they are.
 
 ## Context
 
@@ -98,7 +101,9 @@ The first implementation only verifies privately, including benchmarks. A separa
 publication operation can later use a proven public-source licence, reported contributor attribution and a passing exact verification. It must not grant the observer
 ownership of the contributor's identity or their projects. No publication in the private pilot or
 third-party repository mutation is implied by submitting a batch. Published results use
-normal QED theorem and attestation URLs.
+normal QED theorem and attestation URLs. ADR 0045 is that operation: it publishes the passing
+private verification itself, by adding a public verification that carries its attestation, and
+never runs the item again.
 
 Keep batch upload and polling separate from ordinary API reads. Use a scoped, revocable
 integration credential; per-account job, in-flight and byte limits are durable and shared

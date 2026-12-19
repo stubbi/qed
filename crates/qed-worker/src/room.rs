@@ -26,6 +26,10 @@ pub struct NoRoom {
     pub why: String,
     /// Time spent waiting for the refused operation, excluding successful work and cleanup.
     pub waited: Duration,
+    /// The memory of a refused step that ran out of the step memory and asked for more to run
+    /// again (`Command::retry_memory`), in bytes. A library replay root counts such a refusal as
+    /// an interruption (ADR 0048).
+    pub retry_memory: Option<u64>,
 }
 
 impl NoRoom {
@@ -33,6 +37,7 @@ impl NoRoom {
         Self {
             why: why.into(),
             waited,
+            retry_memory: None,
         }
     }
 }
@@ -74,6 +79,17 @@ impl<'a> Watched<'a> {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn remember(&self, result: &anyhow::Result<Outcome>) {
+        if let Err(e) = result
+            && let Some(refusal) = no_room(e)
+        {
+            self.refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| refusal.clone());
+        }
+    }
 }
 
 #[async_trait]
@@ -83,15 +99,30 @@ impl Executor for Watched<'_> {
             return Err(r.into());
         }
         let result = self.inner.run(cmd, log).await;
-        if let Err(e) = &result
-            && let Some(refusal) = no_room(e)
-        {
-            self.refused
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| refusal.clone());
-        }
+        self.remember(&result);
         result
+    }
+
+    async fn run_batch(
+        &self,
+        batch: Vec<qed_verify::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        if let Some(r) = self.refused() {
+            return batch.iter().map(|_| Err(r.clone().into())).collect();
+        }
+        let outcomes = self.inner.run_batch(batch).await;
+        for o in &outcomes {
+            self.remember(o);
+        }
+        outcomes
+    }
+
+    fn batches_share_a_sandbox(&self) -> bool {
+        self.inner.batches_share_a_sandbox()
+    }
+
+    fn batch_sandbox(&self) -> String {
+        self.inner.batch_sandbox()
     }
 
     async fn finish(&self, work: &Path) {
@@ -391,6 +422,84 @@ mod tests {
         let watched = Watched::new(&inner);
         assert!(no_room(&step(&watched).await.unwrap_err()).is_none());
         assert_eq!(watched.refused(), None);
+    }
+
+    /// Runs batches in a sandbox they share, answering each command from `script`.
+    struct Shared(Scripted);
+
+    #[async_trait]
+    impl Executor for Shared {
+        async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            self.0.run(cmd, log).await
+        }
+        async fn run_batch(
+            &self,
+            batch: Vec<qed_verify::group::BatchCommand>,
+        ) -> Vec<anyhow::Result<Outcome>> {
+            let mut out = Vec::new();
+            for c in batch {
+                let mut o = self.0.run(c.cmd, c.log).await;
+                if let Ok(o) = &mut o {
+                    o.exit_code = Some(7);
+                }
+                out.push(o);
+            }
+            out
+        }
+        fn batches_share_a_sandbox(&self) -> bool {
+            true
+        }
+        fn batch_sandbox(&self) -> String {
+            "shared".into()
+        }
+        fn sandbox(&self) -> String {
+            self.0.sandbox()
+        }
+        fn image(&self) -> String {
+            self.0.image()
+        }
+        fn host(&self) -> String {
+            self.0.host()
+        }
+    }
+
+    fn batch(n: usize) -> Vec<qed_verify::group::BatchCommand> {
+        (0..n)
+            .map(|_| qed_verify::group::BatchCommand {
+                cmd: cmd(),
+                log: tokio::sync::mpsc::channel(1).0,
+                batch: "b".into(),
+            })
+            .collect()
+    }
+
+    /// A watched executor's batches reach its own `run_batch` and share its sandbox, and a
+    /// refusal in a batch is remembered as one of a step alone is.
+    #[tokio::test]
+    async fn batches_pass_through_and_their_refusals_are_remembered() {
+        let quota = "no node had room for the batch";
+        let inner = Shared(scripted(vec![
+            Ok(Outcome::default()),
+            Err(NoRoom::new(quota, Duration::ZERO).into()),
+        ]));
+        let watched = Watched::new(&inner);
+        assert!(watched.batches_share_a_sandbox());
+        assert_eq!(watched.batch_sandbox(), "shared");
+        let out = watched.run_batch(batch(2)).await;
+        assert_eq!(out[0].as_ref().unwrap().exit_code, Some(7));
+        assert!(no_room(out[1].as_ref().unwrap_err()).is_some());
+        assert_eq!(watched.refused().map(|r| r.why).as_deref(), Some(quota));
+        let out = watched.run_batch(batch(3)).await;
+        assert_eq!(out.len(), 3);
+        assert!(
+            out.iter()
+                .all(|o| o.as_ref().is_err_and(|e| no_room(e).is_some()))
+        );
+        assert_eq!(
+            inner.0.asked.load(Ordering::SeqCst),
+            2,
+            "nothing is asked after"
+        );
     }
 
     /// Waits as a step does for room, then gives up for lack of it.

@@ -28,6 +28,9 @@ pub struct DeclarationRow {
     pub sorry_in_statement: bool,
     /// Its own proof mentions `sorryAx`.
     pub sorry_in_proof: bool,
+    /// For a course draft: the closure hash of the constant (`qed-verify`,
+    /// `Listed::closure_sha256`). None for other runs.
+    pub closure_sha256: Option<String>,
 }
 
 pub struct Recorded {
@@ -100,6 +103,7 @@ async fn insert_declarations(
         let docs: Vec<Option<String>> = chunk.iter().map(|d| d.docstring.clone()).collect();
         let uses: Vec<serde_json::Value> =
             chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
+        let closure: Vec<Option<String>> = chunk.iter().map(|d| d.closure_sha256.clone()).collect();
         let stmts = col(&|d| d.statement_sha256.clone());
         let kernels: Vec<serde_json::Value> = js
             .iter()
@@ -112,13 +116,14 @@ async fn insert_declarations(
         // Names are unique in one export, so the returned rows are matched by name.
         let got: Vec<(String, Uuid)> = sqlx::query_as(
             "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256, kernels)
+                                       docstring, uses, statement_sha256, kernels, closure_sha256)
              select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
                     array(select jsonb_array_elements_text(u.axioms)), u.doc,
-                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels, u.closure
              from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
-                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
-                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[], $14::text[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels,
+                       closure)
              returning name, id",
         )
         .bind(vid)
@@ -134,6 +139,7 @@ async fn insert_declarations(
         .bind(&uses)
         .bind(&stmts)
         .bind(&kernels)
+        .bind(&closure)
         .fetch_all(&mut **tx)
         .await?;
         let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
@@ -174,6 +180,18 @@ pub enum RecordIntent<'a> {
         job_id: Uuid,
         expected: Option<&'a ResearchDependencyEvidence>,
     },
+    /// A private batch pass published from a checked public source (ADR 0045): a public row that
+    /// carries the private verification's sealed attestation, whose log entry seals the
+    /// publication record. The private rows and the private run are left as they are.
+    Publication(Publication<'a>),
+}
+
+/// What a publication records besides its public verification.
+#[derive(Debug, Clone, Copy)]
+pub struct Publication<'a> {
+    pub record: &'a crate::publication::PublicationRecord,
+    pub private_verification_id: Uuid,
+    pub source_id: Uuid,
 }
 
 impl RecordIntent<'_> {
@@ -225,6 +243,17 @@ impl RecordIntent<'_> {
                     );
                 }
             }
+            Self::Publication(p) => anyhow::ensure!(
+                a.research_dependency.is_none()
+                    && capture.is_none()
+                    && matches!(&a.subject, Subject::Pair(pair) if pair.source == "verification-requests")
+                    && a.run.runner == "qed"
+                    && a.run.operated_by == "qed"
+                    && a.claim.result == RunResult::Pass
+                    && RunResult::of_steps(&a.steps) == a.claim.result
+                    && p.record.names(a),
+                "a publication carries a private QED pass of a pair that its record names"
+            ),
             Self::PrivateDependencyTrial { expected, .. } => {
                 let expected = expected.ok_or_else(|| {
                     anyhow::anyhow!("the selected dependency trial has no qualified report")
@@ -261,7 +290,7 @@ async fn private_dependency_owner(
     current: bool,
 ) -> anyhow::Result<Option<Uuid>> {
     let (owner_id, job_id) = match intent {
-        RecordIntent::Ordinary => return Ok(None),
+        RecordIntent::Ordinary | RecordIntent::Publication(_) => return Ok(None),
         RecordIntent::PrivateBaseCapture { owner_id, job_id }
         | RecordIntent::PrivateDependencyTrial {
             owner_id, job_id, ..
@@ -306,6 +335,21 @@ async fn private_dependency_owner(
         "the selected dependency trial has no matching private owner, batch, job and run"
     );
     Ok(Some(owner_id))
+}
+
+/// Record what the constants of a course draft's own module refer to, beside its verification
+/// and in the same transaction (`qed-verify`, `analysis::module_graph`; ADR 0014).
+pub async fn insert_module_graph(
+    tx: &mut Transaction<'_, Postgres>,
+    verification: Uuid,
+    graph: &crate::learn_rules::ModuleGraph,
+) -> anyhow::Result<()> {
+    sqlx::query("insert into module_graphs (verification_id, graph) values ($1, $2)")
+        .bind(verification)
+        .bind(serde_json::to_value(graph)?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Record a sealed run. `project_id` is the project the candidate belongs to (for a pair, the
@@ -451,7 +495,16 @@ pub async fn record_with_intent(
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
-    let counted = if a.claim.result == RunResult::Pass {
+    // A run that took its library's compiled modules as given counts its kernels only when it
+    // names a replay of that library that QED holds (ADR 0048).
+    let without_replay = listing::takes_library_modules(a)
+        && match &a.library_replay {
+            Some(r) if listing::names_library_replay(a) => {
+                !super::library_replay::set_holds(&mut **tx, r).await?
+            }
+            _ => true,
+        };
+    let counted = if a.claim.result == RunResult::Pass && !without_replay {
         listing::counted_kernels(a)
     } else {
         Vec::new()
@@ -503,6 +556,7 @@ pub async fn record_with_intent(
                             verification_id: vid,
                             visibility: &visibility,
                             ancestry,
+                            without_replay,
                         },
                     )
                     .await?;
@@ -525,6 +579,7 @@ pub async fn record_with_intent(
                                 verification_id: vid,
                                 visibility: &visibility,
                                 ancestry,
+                                without_replay,
                             },
                         )
                         .await?;
@@ -554,28 +609,42 @@ pub async fn record_with_intent(
         && update_projection
         && !batch_only
     {
+        // A published item is listed by the public copy of its private run, whose subject names
+        // the batch; a re-check of its public candidate runs the same files under the
+        // candidate's own spec, so it is matched by the candidate (ADR 0045).
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
              where t.latest_verification_id = v.id and v.result = 'pass' and v.runner = 'qed'
-               and v.subject_sha256 = $2 and v.environment_id = $3 and $4 = 'qed'",
+               and v.environment_id = $3 and $4 = 'qed'
+               and (v.subject_sha256 = $2
+                    or (v.candidate_id = $5
+                        and exists (select 1 from publication_records p where p.verification_id = v.id)))",
         )
         .bind(vid)
         .bind(a.subject.digest()?)
         .bind(&a.environment.id)
         .bind(&a.run.runner)
+        .bind(candidate_id)
         .execute(&mut **tx)
         .await?;
     }
-    let entry = append_log(tx, vid, &a.attestation_sha256).await?;
-    sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
-        .bind(run_id)
-        .bind(a.claim.result.as_str())
-        .bind(vid)
-        .bind(a.subject.digest()?)
-        .bind(trial_owner)
-        .execute(&mut **tx)
-        .await?;
+    let sealed = match intent {
+        RecordIntent::Publication(p) => record_publication(tx, vid, p).await?,
+        _ => a.attestation_sha256.clone(),
+    };
+    let entry = append_log(tx, vid, &sealed).await?;
+    // A publication has no run of its own: `run_id` names the private run, which stays as it is.
+    if !matches!(intent, RecordIntent::Publication(_)) {
+        sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
+            .bind(run_id)
+            .bind(a.claim.result.as_str())
+            .bind(vid)
+            .bind(a.subject.digest()?)
+            .bind(trial_owner)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(c) = candidate_id.filter(|_| update_projection) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
@@ -600,6 +669,28 @@ pub async fn record_with_intent(
     })
 }
 
+/// Store the record of publication `p`, whose public verification is `vid`, and return its
+/// SHA-256 for the log.
+async fn record_publication(
+    tx: &mut Transaction<'_, Postgres>,
+    vid: Uuid,
+    p: Publication<'_>,
+) -> anyhow::Result<String> {
+    let sha = p.record.sha256()?;
+    sqlx::query(
+        "insert into publication_records (verification_id, private_verification_id, source_id, record, record_sha256)
+         values ($1, $2, $3, $4, $5)",
+    )
+    .bind(vid)
+    .bind(p.private_verification_id)
+    .bind(p.source_id)
+    .bind(serde_json::to_value(p.record)?)
+    .bind(&sha)
+    .execute(&mut **tx)
+    .await?;
+    Ok(sha)
+}
+
 /// What a passing run lists for one theorem.
 struct Listing<'a> {
     project_id: Uuid,
@@ -614,6 +705,10 @@ struct Listing<'a> {
     visibility: &'a str,
     /// The run's commit's ancestors (`RunOutput::ancestry`).
     ancestry: &'a [String],
+    /// The run took its library's compiled modules as given and names no replay of them that QED
+    /// holds, so it counts no kernel (ADR 0048). Its kernels did accept it: like a fault, it takes
+    /// the place of no theorem whose status rests on counted kernels.
+    without_replay: bool,
 }
 
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
@@ -624,7 +719,10 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     // whoever submitted it and whenever, adds a run to the history and never takes the theorem
     // back to that commit's statement (COR2-02). Commit dates are not used: a repository can
     // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
-    // created later.
+    // created later. A run without a replay of its library (`without_replay`) adds a run to the
+    // history and leaves a theorem whose status rests on counted kernels (verified, conditional,
+    // open) on the run that gave it: after a new kernel binary, the daily sample's re-runs count no
+    // kernel until the new replay is sealed.
     let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
@@ -649,6 +747,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
              where cur.id = theorems.latest_verification_id and cc.id <> nc.id
                and (cur.build_id is null or nv.build_id is null)
                and cc.created_at > nc.created_at)
+           and not ($12 and theorems.status in ('verified', 'conditional', 'open'))
          returning id",
     )
     .bind(l.project_id)
@@ -662,6 +761,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
     .bind(l.ancestry)
+    .bind(l.without_replay)
     .fetch_optional(&mut **tx)
     .await?;
     if moved.is_none() {
@@ -718,13 +818,17 @@ pub struct LogCheck {
 
 /// Re-check every link of the log, and that every entry's attestation, as stored with its
 /// verification, still has the digest the log sealed. An attestation edited in the database after
-/// the fact is found here.
+/// the fact is found here. An entry of a publication seals its record (ADR 0045): the record must
+/// hash to the entry and name the attestation its verification carries.
 pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
     let entries = all_entries(pool).await?;
     let head = crate::log::verify_chain(&entries)
         .map_err(|e| anyhow::anyhow!("the chain is broken: {e}"))?;
     let rows = sqlx::query(
-        "select e.seq, e.attestation_sha256, v.attestation from log_entries e join verifications v on v.id = e.verification_id order by e.seq",
+        "select e.seq, e.attestation_sha256, v.attestation, p.record, p.record_sha256
+         from log_entries e join verifications v on v.id = e.verification_id
+         left join publication_records p on p.verification_id = v.id
+         order by e.seq",
     )
     .fetch_all(pool)
     .await?;
@@ -744,6 +848,28 @@ pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
             att.check_seal(),
             "entry {seq}: the stored attestation's content does not match its own digest"
         );
+        let record: Option<serde_json::Value> = r.try_get("record")?;
+        let sealed = match record {
+            None => sealed,
+            Some(record) => {
+                let stored: Option<String> = r.try_get("record_sha256")?;
+                let record: crate::publication::PublicationRecord = serde_json::from_value(record)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "entry {seq}: the stored publication record does not parse: {e}"
+                        )
+                    })?;
+                anyhow::ensure!(
+                    stored.as_deref() == Some(sealed.as_str()) && record.sha256()? == sealed,
+                    "entry {seq}: the stored publication record is not the one the log sealed"
+                );
+                anyhow::ensure!(
+                    record.names(&att),
+                    "entry {seq}: the publication record names another attestation"
+                );
+                att.attestation_sha256.clone()
+            }
+        };
         anyhow::ensure!(
             att.attestation_sha256 == sealed,
             "entry {seq}: the stored attestation is not the one the log sealed"
@@ -805,6 +931,7 @@ mod tests {
                 uses: vec!["True".into()],
                 sorry_in_statement: false,
                 sorry_in_proof: false,
+                closure_sha256: None,
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -871,6 +998,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         };
         let mut tx = worker_tx(&pool).await;
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -913,6 +1041,7 @@ mod tests {
                         verification_id: vid,
                         visibility: "public",
                         ancestry: &[],
+                        without_replay: false,
                     },
                 )
                 .await
@@ -976,6 +1105,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         }];
         let r = record(&mut tx, run, None, None, &a, &rows, &[])
             .await
@@ -1076,6 +1206,7 @@ mod tests {
             uses: vec![],
             sorry_in_statement: false,
             sorry_in_proof: false,
+            closure_sha256: None,
         }
     }
 
@@ -1237,6 +1368,215 @@ mod tests {
         assert!(core.environment.packages.is_empty());
         assert!(!crate::listing::took_library_as_given(&core));
         assert_eq!(crate::listing::counted_kernels(&core).len(), 2);
+    }
+
+    /// A library run whose counted module kernels are the kernels of the replay set it names.
+    fn library_run(set: &crate::library_replay::LibraryReplaySet, named: bool) -> Attestation {
+        let mut steps = v433(StepVerdict::Ok);
+        for s in steps.iter_mut().filter(|s| s.counts) {
+            s.outputs
+                .insert("input".into(), serde_json::json!("module"));
+            let name = s.name.strip_prefix("kernel:").unwrap();
+            s.outputs
+                .insert("binary_sha256".into(), serde_json::json!(set.kernels[name]));
+        }
+        let mut a = project_run("c1", &set.environment, steps);
+        a.environment
+            .packages
+            .insert("mathlib".into(), "a".repeat(40));
+        a.environment
+            .images
+            .insert("environment".into(), set.image.clone());
+        a.environment.kernel_profile = set.kernel_profile.clone();
+        a.library_replay = named.then(|| set.reference().unwrap());
+        a.seal().unwrap()
+    }
+
+    /// A library run that names a replay of its own image by its own kernel binaries counts its
+    /// kernels (ADR 0048). Any difference in what the replay was of, or by, takes that back.
+    #[test]
+    fn a_library_run_that_names_its_replay_counts_its_kernels() {
+        let set = crate::library_replay::tests::set();
+        let named = library_run(&set, true);
+        assert!(crate::listing::takes_library_modules(&named));
+        assert!(crate::listing::names_library_replay(&named));
+        assert!(!crate::listing::took_library_as_given(&named));
+        let counted = crate::listing::counted_kernels(&named);
+        assert_eq!(counted.len(), 2);
+        assert_eq!(crate::listing::judge(&[], &counted).status, "verified");
+
+        assert!(crate::listing::took_library_as_given(&library_run(
+            &set, false
+        )));
+        let changes: [fn(&mut Attestation); 5] = [
+            |a| {
+                a.environment.images.insert(
+                    "environment".into(),
+                    format!("ghcr.io/stubbi/qed-env@sha256:{}", "9".repeat(64)),
+                );
+            },
+            |a| a.environment.kernel_profile = "v4.33-fresh+v4.36-advisory".into(),
+            |a| {
+                a.steps[1]
+                    .outputs
+                    .insert("binary_sha256".into(), serde_json::json!("9".repeat(64)));
+            },
+            |a| {
+                a.steps[1].outputs.remove("binary_sha256");
+            },
+            |a| a.steps[1].name = "kernel:lean4lean-4.36".into(),
+        ];
+        for change in changes {
+            let mut a = named.clone();
+            change(&mut a);
+            let a = a.seal().unwrap();
+            assert!(
+                crate::listing::took_library_as_given(&a),
+                "{:?}",
+                a.steps[1]
+            );
+            assert!(crate::listing::counted_kernels(&a).is_empty());
+        }
+    }
+
+    /// The record path lists a library run only on a replay set the database holds.
+    #[tokio::test]
+    async fn a_library_run_lists_only_on_a_replay_the_database_holds() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let local = crate::library_replay::tests::set();
+        crate::db::library_replay::tests::environment(&pool, &local.environment).await;
+        let rows = [theorem_row("Demo.t", None, "True")];
+        // A set nobody recorded: the run's kernels count for nothing.
+        record_run(&pool, pid, &library_run(&local, true), &rows).await;
+        assert_eq!(theorem(&pool, "Demo.t").await.unwrap().0, "unchecked");
+        let assert_note = |pool: sqlx::PgPool, v: Uuid, want: bool| async move {
+            assert_eq!(
+                crate::read::verifications::took_library_as_given(&pool, v)
+                    .await
+                    .unwrap(),
+                want
+            );
+        };
+        let v = theorem(&pool, "Demo.t").await.unwrap().1;
+        assert_note(pool.clone(), v, true).await;
+
+        let sealed = sealed_replay(&pool, &local).await;
+        record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
+        let (status, v) = theorem(&pool, "Demo.t").await.unwrap();
+        assert_eq!(status, "verified");
+        assert_note(pool.clone(), v, false).await;
+    }
+
+    /// The replay of `local`'s image passes over its one root, and the worker seals the set.
+    async fn sealed_replay(
+        pool: &sqlx::PgPool,
+        local: &crate::library_replay::LibraryReplaySet,
+    ) -> crate::library_replay::LibraryReplaySet {
+        let modules: Vec<String> = vec!["A".into(), "B".into()];
+        let image = crate::library_replay::image_sha256(&local.image)
+            .unwrap()
+            .to_string();
+        let root = crate::db::library_replay::Root {
+            image_sha256: &image,
+            kernels_sha256: &local.kernels_sha256,
+            root: "A..B",
+            modules_sha256: &local.modules_sha256,
+            environment_id: &local.environment,
+            kernel_profile: &local.kernel_profile,
+            modules: &modules,
+            mode: "per-module",
+        };
+        let run = Uuid::new_v4();
+        crate::db::library_replay::claim(pool, &root, run, "w", 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = serde_json::json!({"root": "A..B", "result": "pass"});
+        let sha = crate::canonical::sha256_of(&record).unwrap();
+        assert!(
+            crate::db::library_replay::finish(pool, run, "w", "pass", "", &sha, &record)
+                .await
+                .unwrap()
+        );
+        let template = crate::library_replay::LibraryReplaySet {
+            records: vec![],
+            ..local.clone()
+        };
+        crate::db::library_replay::seal(pool, &template, &image, &modules)
+            .await
+            .unwrap()
+            .unwrap()
+            .set
+    }
+
+    /// A passing library run that counts no kernel only because it names no replay QED holds for
+    /// its kernels, as the daily sample's re-run after a new kernel binary does, takes the place of
+    /// no theorem whose status rests on counted kernels (ADR 0048). It still replaces an unlisted
+    /// one.
+    #[tokio::test]
+    async fn a_run_without_a_replay_of_its_kernels_changes_no_listing() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let local = crate::library_replay::tests::set();
+        crate::db::library_replay::tests::environment(&pool, &local.environment).await;
+        let sealed = sealed_replay(&pool, &local).await;
+        let mut open = theorem_row("Demo.u", None, "True");
+        open.axioms = vec!["sorryAx".into()];
+        open.sorry_in_proof = true;
+        let rows = [
+            theorem_row("Demo.t", None, "True"),
+            open,
+            theorem_row("Demo.w", None, "True"),
+        ];
+        let listed = record_run(&pool, pid, &library_run(&sealed, true), &rows[..2]).await;
+        let kept = [("Demo.t", "verified"), ("Demo.u", "open")];
+        for (name, status) in kept {
+            assert_eq!(theorem(&pool, name).await.unwrap(), (status.into(), listed));
+        }
+
+        // A new binary of a counted kernel: no sealed set names it yet.
+        let mut rebuilt = library_run(&sealed, true);
+        rebuilt.steps[1]
+            .outputs
+            .insert("binary_sha256".into(), serde_json::json!("9".repeat(64)));
+        let rebuilt = rebuilt.seal().unwrap();
+        // A run that names no set, and one that names a set QED does not hold.
+        let unnamed = library_run(&sealed, false);
+        let mut unheld_set = sealed.clone();
+        unheld_set.kernels_sha256 = "8".repeat(64);
+        let unheld = library_run(&unheld_set, true);
+        for a in [rebuilt, unnamed, unheld] {
+            let v = record_run(&pool, pid, &a, &rows).await;
+            for (name, status) in kept {
+                assert_eq!(
+                    theorem(&pool, name).await.unwrap(),
+                    (status.into(), listed),
+                    "{name} stays on the run that gave its status"
+                );
+            }
+            assert_eq!(
+                theorem(&pool, "Demo.w").await.unwrap(),
+                ("unchecked".into(), v),
+                "an unlisted theorem moves to the newer run"
+            );
+        }
+
+        // A run that names the held set moves them all, as before.
+        let v = record_run(&pool, pid, &library_run(&sealed, true), &rows).await;
+        for (name, status) in [
+            ("Demo.t", "verified"),
+            ("Demo.u", "open"),
+            ("Demo.w", "verified"),
+        ] {
+            assert_eq!(theorem(&pool, name).await.unwrap(), (status.into(), v));
+        }
     }
 
     #[tokio::test]

@@ -26,6 +26,8 @@ pub struct AppState {
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
     /// and the attestation hold.
     pub blobs: Option<Arc<dyn BlobStore>>,
+    /// The separately pinned, public exact-version package reader.
+    pub registry_packages: Option<crate::packages::RegistryServing>,
     /// The compiled-module downloads under way, and their bounds.
     pub downloads: Arc<crate::downloads::Downloads>,
     /// One verified, bounded private dependency report at a time, including its response bytes.
@@ -38,16 +40,44 @@ pub struct AppState {
     pub github: Option<Arc<dyn crate::identity::GitHub>>,
     /// Sign-in with an email code, when a mail service is configured.
     pub mailer: Option<Arc<dyn crate::identity::Mailer>>,
+    /// GitHub's pull requests, for the course's pull-request tasks. Without the App's
+    /// credentials it asks GitHub unauthenticated.
+    pub pulls: Arc<dyn crate::pulls::PullRequests>,
     /// The log signing keys the worker published in `signing_keys`.
     published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
+    profile_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
     /// When QED last asked GitHub about a login's unclaimed work, by login.
     claim_checks: Mutex<HashMap<String, Instant>>,
+    /// When QED may next fetch an owner's picture from GitHub, by owner.
+    avatar_fetches: Mutex<HashMap<crate::avatar::AvatarOwner, Instant>>,
+    /// Pictures decoded at once: a few at a time bound the memory an upload or a fetch needs.
+    pub avatar_decodes: Arc<tokio::sync::Semaphore>,
+    /// How many pictures the process fetches from GitHub, an hour and at once.
+    pub avatar_budget: crate::avatar::budget::FetchBudget,
+    /// When QED last asked GitHub again about a course finding that waits, by finding.
+    finding_retries: Mutex<HashMap<uuid::Uuid, Instant>>,
 }
+
+/// Pictures QED decodes at the same time.
+pub const AVATAR_DECODES: usize = 2;
+
+/// The key of an owner in the fetch map: a GitHub login is in lower case, as in the database.
+fn fetch_key(owner: &crate::avatar::AvatarOwner) -> crate::avatar::AvatarOwner {
+    match owner {
+        crate::avatar::AvatarOwner::GitHub(login) => {
+            crate::avatar::AvatarOwner::GitHub(login.to_ascii_lowercase())
+        }
+        other => other.clone(),
+    }
+}
+
+const AVATAR_RETRY: Duration = Duration::from_secs(3600);
+const AVATAR_WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A value and when it was read.
 type Cached<T> = Mutex<Option<(Instant, T)>>;
@@ -64,8 +94,14 @@ impl AppState {
             Arc::new(crate::identity::Resend::new(key, cfg.mail_from.clone()))
                 as Arc<dyn crate::identity::Mailer>
         });
+        // Start-up: a site that cannot build an HTTP client with a timeout must not start.
+        let pulls = Arc::new(
+            crate::pulls::GitHubPulls::new(cfg.github_app.clone())
+                .expect("an HTTP client for GitHub with a timeout"),
+        ) as Arc<dyn crate::pulls::PullRequests>;
         AppState {
             github,
+            pulls,
             mailer,
             db,
             cfg,
@@ -74,18 +110,45 @@ impl AppState {
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
+            registry_packages: None,
             downloads: Arc::default(),
             dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            course: Arc::new(crate::course::Course::builtin()),
+            course: Arc::new(crate::course::Course::for_site()),
             live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
+            profile_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
             claim_checks: Mutex::new(HashMap::new()),
+            avatar_fetches: Mutex::new(HashMap::new()),
+            avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
+            avatar_budget: crate::avatar::budget::FetchBudget::default(),
+            finding_retries: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether to ask GitHub again about a waiting finding now: at most once a minute each, so
+    /// that an outage does not slow every progress read.
+    pub fn finding_retry_due(&self, finding: uuid::Uuid) -> bool {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut m = self
+            .finding_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, t| now.duration_since(*t) < MINUTE);
+        }
+        if m.get(&finding)
+            .is_some_and(|t| now.duration_since(*t) < MINUTE)
+        {
+            return false;
+        }
+        m.insert(finding, now);
+        true
     }
 
     /// Whether to ask GitHub about `login`'s unclaimed work now: at most once an hour per login.
@@ -102,6 +165,45 @@ impl AppState {
         }
         m.insert(key, now);
         true
+    }
+
+    /// Whether to fetch `owner`'s picture from GitHub now. A fetch that is due holds the owner for
+    /// an hour, so that pages read meanwhile start no second one; [`AppState::avatar_fetched`]
+    /// then holds it for a week.
+    pub fn avatar_fetch_due(&self, owner: &crate::avatar::AvatarOwner) -> bool {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, next| *next > now);
+        }
+        let key = fetch_key(owner);
+        if m.get(&key).is_some_and(|next| *next > now) {
+            return false;
+        }
+        m.insert(key, now + AVATAR_RETRY);
+        true
+    }
+
+    /// A fetch of `owner`'s picture ended: the next is due in a week, or after an hour when this
+    /// one failed.
+    pub fn avatar_fetched(&self, owner: &crate::avatar::AvatarOwner, ok: bool) {
+        let mut m = self
+            .avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wait = if ok { AVATAR_WEEK } else { AVATAR_RETRY };
+        m.insert(fetch_key(owner), Instant::now() + wait);
+    }
+
+    /// A fetch of `owner`'s picture was skipped by a limit: the next page read may try again.
+    pub fn avatar_fetch_skipped(&self, owner: &crate::avatar::AvatarOwner) {
+        self.avatar_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fetch_key(owner));
     }
 
     /// Home and status counts, cached for 60 seconds.
@@ -193,6 +295,21 @@ impl AppState {
         }
         let b = Arc::new(qed_core::read::theorems::sitemap_bounds(&self.db, size).await?);
         if let Ok(mut guard) = self.sitemap_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first handle of each profile sitemap shard, cached like [`AppState::sitemap_bounds`].
+    pub async fn profile_bounds(&self, size: i64) -> Result<Arc<Vec<String>>, sqlx::Error> {
+        if let Ok(guard) = self.profile_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::read::owners::indexed_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.profile_bounds.lock() {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)

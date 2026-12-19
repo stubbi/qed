@@ -53,6 +53,11 @@ pub struct Command {
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,
+    /// Trusted pipeline metadata: the memory, in bytes, a step that used all of its memory runs
+    /// with once more, where that is more than the step memory. The Kubernetes executor bounds it
+    /// by the run's memory; a local sandbox has no memory limit and ignores it. Only a library
+    /// replay root's steps set it (ADR 0048).
+    pub retry_memory: Option<u64>,
     /// Trusted pipeline-only canary. A reduced-memory failure cannot settle a counted replay.
     pub replay_memory_canary: bool,
     /// Trusted absolute deadline for a full-limit retry of this replay canary.
@@ -63,6 +68,10 @@ pub struct Command {
     pub warm_placement_canary: bool,
     /// Trusted selected private base/trial only; never a submitted proof option.
     pub strict_dependency_readback: bool,
+    /// Directories a [`Sandbox::Nested`] covers with an empty tmpfs before it binds the command's
+    /// own paths: a batch pod's other members and its report (ADR 0046). Set only by the trusted
+    /// batch plan; the other sandboxes and the Kubernetes executor ignore it.
+    pub hide: Vec<PathBuf>,
 }
 
 /// Fixed sets of files the trusted pipeline can prepare together before independent steps.
@@ -105,6 +114,16 @@ pub struct Outcome {
     /// An earlier attempt of the step was ended for using all of this much memory, and the step ran
     /// again with more; this outcome is the second attempt's.
     pub ran_out_of_memory_at: Option<u64>,
+    /// The Kubernetes executor's container ended with [`RUNTIME_ERROR_EXIT`], no signal, and the
+    /// reason `Error` or none. The cluster's runtime reports a memory kill so, so a step that runs
+    /// again after a memory kill runs again after this end too ([`Outcome::may_be_out_of_memory`]).
+    /// It is never recorded as a memory kill: the runtime may have failed otherwise, or the process
+    /// may have exited with 128 itself.
+    pub runtime_error_exit: bool,
+    /// An earlier attempt of the step with this memory limit ended with [`RUNTIME_ERROR_EXIT`]
+    /// ([`Outcome::runtime_error_exit`]), and the step ran again with more; this outcome is the
+    /// later attempt's.
+    pub ran_again_after_runtime_error_at: Option<u64>,
     /// For Kubernetes: the main container's reported time between start and termination. Null
     /// when either timestamp is unavailable; not the legacy worker/API wall interval. After a
     /// retry, this is the last attempt's value; see `kubernetes_timing` for all attempts.
@@ -116,12 +135,73 @@ pub struct Outcome {
     /// Bounded diagnostic prefix from the final retry only; the authoritative log contains all
     /// attempts. Never derive this boundary from the contents of a process's log.
     pub retry_log_head: Option<Vec<u8>>,
+    /// Paths where the step left a FIFO, socket or device. The Kubernetes executor lists such a
+    /// file among a step's outputs and never makes it in the run's directory, so a reader finds
+    /// nothing there; this records that the step put something there.
+    pub special_files: Vec<PathBuf>,
+    /// The batch of a pair group that ran this command (ADR 0046), recorded as `outputs.batch`.
+    pub batch: Option<crate::group::BatchPlacement>,
+    /// The step ran to its end, and the executor could not copy back what it wrote. Set with
+    /// `sandbox_error`, which then says why the copy failed.
+    pub copy_back_failed: bool,
 }
 
 impl Outcome {
+    /// The step ended with exit 0 within its limits, and the executor brought back what it wrote.
+    /// Only then may the pipeline read the step's outputs. A sandbox error after exit 0 is an
+    /// executor that could not collect them, which says nothing about the step's inputs.
     pub fn ok(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out
+        self.exit_code == Some(0)
+            && !self.timed_out
+            && self.sandbox_error.is_none()
+            && !self.copy_back_failed
+            && self.out_of_memory.is_none()
     }
+
+    /// The step was ended for using all of its memory, or ended as the cluster's runtime reports
+    /// that ([`Outcome::runtime_error_exit`]). This decides only whether a step runs again with
+    /// more memory, or with one process per module (ADR 0026). It is never a verdict.
+    pub fn may_be_out_of_memory(&self) -> bool {
+        self.out_of_memory.is_some() || self.runtime_error_exit
+    }
+}
+
+/// The exit code containerd and runsc give a container they could not start or whose end they
+/// could not read. runsc 20261012.0, which the cluster runs under the systemd cgroup driver, gives
+/// it a memory kill too: systemd removes the container's scope as soon as its process dies, so the
+/// shim's exit-time check for a memory kill fails with ENOENT, and the kill is reported as 128
+/// instead of 137 with the reason `OOMKilled` (google/gvisor#14905 and #15753, merged
+/// 14 Oct 2026). Remove this, with [`Outcome::runtime_error_exit`] and what reads it, once the
+/// cluster's runtime reports such a kill as 137.
+pub const RUNTIME_ERROR_EXIT: i32 = 128;
+
+/// Why a step that ended with [`RUNTIME_ERROR_EXIT`] runs again as after a memory kill, for its
+/// log and its reason.
+pub const RUNTIME_ERROR_WHY: &str = "128 is the container runtime's internal error code, which \
+    runsc 20261012.0 also gives a memory kill under the systemd cgroup driver";
+
+/// What the log of a step that used all of `used` bytes of memory says before the step runs again
+/// with `again` bytes. It starts with a newline: the killed attempt's last line may lack its own,
+/// and a root's kernel step reads the lines of its log (ADR 0048).
+pub fn memory_retry_notice(used: u64, again: u64) -> Vec<u8> {
+    format!(
+        "\n[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
+        used >> 20,
+        again >> 20
+    )
+    .into_bytes()
+}
+
+/// What the log of a step that ended with [`RUNTIME_ERROR_EXIT`] with `limit` bytes says before
+/// the step runs again with `again` bytes. Like [`memory_retry_notice`], it starts with a newline.
+pub fn runtime_error_retry_notice(limit: u64, again: u64) -> Vec<u8> {
+    format!(
+        "\n[qed: the step ended with exit code 128 at {} MiB. {RUNTIME_ERROR_WHY}. It runs again \
+         with {} MiB]\n",
+        limit >> 20,
+        again >> 20
+    )
+    .into_bytes()
 }
 
 /// Capture the final invocation's diagnostic prefix while preserving every byte in the
@@ -160,6 +240,11 @@ where
 pub enum Sandbox {
     /// bubblewrap + setpriv, as described above. Needs root.
     Bwrap,
+    /// bubblewrap in a user namespace of its own, for a member of a batch pod, which runs as
+    /// uid 65534 without privilege (ADR 0046): user, pid, network, ipc, uts and cgroup
+    /// namespaces, uid and gid 65534 inside, no further user namespaces, the root read-only with
+    /// [`Command::hide`] covered as well, and only the command's own paths bound back.
+    Nested,
     /// No isolation: only for a machine that is thrown away. Recorded as `none`.
     None,
 }
@@ -170,6 +255,9 @@ impl Sandbox {
             Sandbox::Bwrap => {
                 "bwrap: pid+net+ipc+uts+cgroup namespaces, read-only root, nobody, no capabilities"
             }
+            Sandbox::Nested => {
+                "bwrap-userns: user+pid+net+ipc+uts+cgroup namespaces, read-only root, other members hidden, nobody"
+            }
             Sandbox::None => "none",
         }
     }
@@ -177,8 +265,25 @@ impl Sandbox {
     pub fn short(self) -> &'static str {
         match self {
             Sandbox::Bwrap => "bwrap",
+            Sandbox::Nested => "bwrap-userns",
             Sandbox::None => "none",
         }
+    }
+
+    /// Whether [`Sandbox::Nested`] works here: `bwrap` present, user namespaces allowed, and a
+    /// trial run passes. It needs no privilege.
+    pub fn nested_available() -> bool {
+        let trial = Command {
+            argv: vec!["/bin/true".into()],
+            cwd: PathBuf::from("/"),
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        matches!(run(Sandbox::Nested, &trial, &mut |_| {}), Ok(o) if o.ok())
+    }
+
+    fn is_bwrap(self) -> bool {
+        matches!(self, Sandbox::Bwrap | Sandbox::Nested)
     }
 
     /// Whether bubblewrap works here: root, `bwrap` and `setpriv` present, and a trial run passes.
@@ -198,6 +303,70 @@ impl Sandbox {
 
 /// Covered with an empty tmpfs inside the sandbox.
 const COVERED: [&str; 5] = ["/home", "/root", "/tmp", "/run", "/var/tmp"];
+
+/// Whether `path` is under a directory every bubblewrap sandbox covers with an empty tmpfs.
+pub fn covered(path: &Path) -> bool {
+    COVERED.iter().any(|c| path.starts_with(c))
+}
+
+/// The directories of [`Command::hide`] a nested sandbox covers itself (those not already
+/// covered), checked so that hiding fails closed: each is a real directory, never a link, none of
+/// the command's own paths equals or contains one, and every path the command binds under a
+/// hidden or covered directory is its own canonical path.
+///
+/// bubblewrap follows links when it opens a bind's source, so a member that left a link in a
+/// directory it could write (`out/up -> ../..`) would get the real tree under it mounted over the
+/// hide when a later step binds the link. A text comparison of paths cannot see that; this check
+/// resolves each such bind. Members of a batch run one after another and the next one starts only
+/// after this check, so nothing can change a path between the check and the mount.
+pub fn nested_hidden(cmd: &Command) -> anyhow::Result<Vec<PathBuf>> {
+    let mut hidden = Vec::new();
+    for h in &cmd.hide {
+        anyhow::ensure!(
+            h.is_absolute() && h.parent().is_some(),
+            "{} cannot be hidden",
+            h.display()
+        );
+        if let Some(b) = cmd
+            .ro
+            .iter()
+            .chain(&cmd.rw)
+            .chain(&cmd.scratch)
+            .find(|b| h.starts_with(b))
+        {
+            anyhow::bail!(
+                "the step binds {}, which holds {}, a path it must not see",
+                b.display(),
+                h.display()
+            );
+        }
+        let is_dir = std::fs::symlink_metadata(h).is_ok_and(|m| m.file_type().is_dir());
+        anyhow::ensure!(is_dir, "{} is not a directory to hide", h.display());
+        if !covered(h) {
+            hidden.push(h.clone());
+        }
+    }
+    let shared = |p: &Path| covered(p) || cmd.hide.iter().any(|h| p.starts_with(h));
+    for b in cmd
+        .ro
+        .iter()
+        .chain(&cmd.rw)
+        .chain(&cmd.scratch)
+        .map(PathBuf::as_path)
+        .chain(cmd.stdout_to.iter().filter_map(|p| p.parent()))
+        .filter(|b| shared(b))
+    {
+        let canonical = std::fs::canonicalize(b)
+            .map_err(|e| anyhow::anyhow!("{} cannot be resolved: {e}", b.display()))?;
+        anyhow::ensure!(
+            canonical == b,
+            "{} is reached through a link, to {}; the step does not run",
+            b.display(),
+            canonical.display()
+        );
+    }
+    Ok(hidden)
+}
 
 fn ancestors_to_create(path: &Path, covered: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -354,30 +523,54 @@ fn write_measurement(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The bubblewrap command line for `cmd`.
 pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
-    let mut a: Vec<String> = [
-        "bwrap",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--unshare-cgroup-try",
-        "--die-with-parent",
-        "--new-session",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    sandbox_argv(cmd, Sandbox::Bwrap, &[])
+}
+
+/// The bubblewrap command line for `cmd` in `sandbox`, [`Sandbox::Bwrap`] or [`Sandbox::Nested`],
+/// with `hidden` from [`nested_hidden`] covered in a nested sandbox.
+fn sandbox_argv(cmd: &Command, sandbox: Sandbox, hidden: &[PathBuf]) -> Vec<String> {
+    let nested = sandbox == Sandbox::Nested;
+    let mut a: Vec<String> = vec!["bwrap".into()];
+    if nested {
+        // The batch supervisor has no privilege: the member gets a user namespace of its own,
+        // is nobody inside it, and may not make another.
+        a.extend(
+            [
+                "--unshare-user",
+                "--uid",
+                "65534",
+                "--gid",
+                "65534",
+                "--disable-userns",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
+    a.extend(
+        [
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
     // Every step has a network namespace of its own. A step with a network gets an outbound-only
     // interface from slirp4netns ([`run`]); bubblewrap waits on fd 4 until it is up and reports
     // its child's pid on fd 3.
     a.push("--unshare-net".into());
-    if cmd.network {
+    if cmd.network && !nested {
         a.extend([
             "--info-fd".into(),
             "3".into(),
@@ -390,13 +583,27 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
             a.extend(["--perms".into(), "0755".into(), "--tmpfs".into(), c.into()]);
         }
     }
+    let hidden = if nested { hidden } else { &[] };
+    for h in hidden {
+        a.extend([
+            "--perms".into(),
+            "0755".into(),
+            "--tmpfs".into(),
+            h.display().to_string(),
+        ]);
+    }
+    let covered: Vec<&str> = COVERED
+        .iter()
+        .copied()
+        .chain(hidden.iter().filter_map(|h| h.to_str()))
+        .collect();
     let mut made: Vec<PathBuf> = Vec::new();
     let mut binds: Vec<(&PathBuf, bool)> = cmd.ro.iter().map(|p| (p, false)).collect();
     binds.extend(cmd.rw.iter().chain(&cmd.scratch).map(|p| (p, true)));
     // Parents first, so that a writable directory inside a read-only one stays writable.
     binds.sort_by_key(|(p, _)| p.components().count());
     for (p, rw) in binds {
-        for anc in ancestors_to_create(p, &COVERED) {
+        for anc in ancestors_to_create(p, &covered) {
             if !made.contains(&anc) {
                 a.extend([
                     "--perms".into(),
@@ -424,6 +631,11 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
         a.extend(["--setenv".into(), k.clone(), v.clone()]);
     }
     a.extend(["--setenv".into(), "HOME".into(), "/tmp".into()]);
+    if nested {
+        a.push("--".into());
+        a.extend(cmd.argv.iter().cloned());
+        return a;
+    }
     a.extend(
         [
             "--",
@@ -615,6 +827,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     };
     let cmd = &cmd;
     let argv = match sandbox {
+        Sandbox::Nested => sandbox_argv(cmd, Sandbox::Nested, &nested_hidden(cmd)?),
         Sandbox::Bwrap => {
             let mut a = bwrap_argv(cmd);
             if let Some(f) = &resolv
@@ -852,10 +1065,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         + (ru.ru_stime.tv_sec as u64 * 1000 + ru.ru_stime.tv_usec as u64 / 1000);
     let sandbox_error = if network_error.is_some() {
         network_error
-    } else if sandbox == Sandbox::Bwrap
-        && exit_code == Some(1)
-        && sandbox_log.starts_with(b"bwrap: ")
-    {
+    } else if sandbox.is_bwrap() && exit_code == Some(1) && sandbox_log.starts_with(b"bwrap: ") {
         Some(
             String::from_utf8_lossy(&sandbox_log)
                 .lines()
@@ -889,10 +1099,17 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         // A local sandbox has no memory limit of its own.
         out_of_memory: None,
         ran_out_of_memory_at: None,
+        runtime_error_exit: false,
+        ran_again_after_runtime_error_at: None,
         container_wall_ms: None,
         kubernetes_pod_timing: None,
         kubernetes_timing: None,
         retry_log_head: None,
+        // Special files stay where the step left them, and a reader finds them there.
+        special_files: Vec::new(),
+        batch: None,
+        // A local step writes its outputs in place.
+        copy_back_failed: false,
     })
 }
 
@@ -937,53 +1154,91 @@ pub fn measure_main(stats: &Path, argv: &[String]) -> ! {
     }
 }
 
+/// Why [`seal_file`] sealed nothing. Which of these it is decides whose doing it was.
+#[derive(Debug, thiserror::Error)]
+pub enum SealError {
+    /// Nothing is at the path.
+    #[error("{0} was not found")]
+    Missing(String),
+    /// What is at the path cannot be used: a link, a FIFO, a socket, a directory, a file with more
+    /// than one name or one over the limit. The step that wrote it can make each of these.
+    #[error("{0}")]
+    Unusable(String),
+    /// QED could not read the file or write its copy.
+    #[error("{0}")]
+    Copy(String),
+}
+
+/// What it means that `src` could not be opened for sealing. The step that wrote it can cause a
+/// link (`ELOOP`), a file where a directory belongs (`ENOTDIR`), a directory (`EISDIR`) and a socket
+/// (`ENXIO`): those are what it left. Nothing there is [`SealError::Missing`]. Every other error is
+/// the host's, so QED could not make the copy: `EMFILE`, `ENFILE`, `EIO`, `ENOMEM`, `ENOSPC`, and
+/// also `EACCES` and `EPERM`. No permission a step sets stops the worker: beside bubblewrap the
+/// worker runs as root, and in Kubernetes it makes every output itself, 0644 or 0755. Only a local
+/// run without a sandbox, as a user who is not root, lets a step make its module unreadable; that
+/// faults, and a fault is no verdict.
+fn open_error(src: &Path, e: std::io::Error) -> SealError {
+    let path = src.display();
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => SealError::Missing(path.to_string()),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO) => {
+            SealError::Unusable(format!("{path} is a link or cannot be opened ({e})"))
+        }
+        _ => SealError::Copy(format!("{path}: {e}")),
+    }
+}
+
 /// Copy a file a sandboxed step wrote into a directory it cannot write, refusing links, pipes,
 /// directories, files with more than one name and files over `max_bytes`. Returns the SHA-256.
-pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> anyhow::Result<String> {
+pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<String, SealError> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = src.display();
+    let copy = |e: std::io::Error| SealError::Copy(format!("{path}: {e}"));
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(src)
-        .map_err(|e| anyhow::anyhow!("{} is missing or is a link ({e})", src.display()))?;
-    let md = f.metadata()?;
-    anyhow::ensure!(
-        md.file_type().is_file(),
-        "{} is not a regular file",
-        src.display()
-    );
-    anyhow::ensure!(
-        md.nlink() == 1,
-        "{} has more than one name (a hard link)",
-        src.display()
-    );
-    anyhow::ensure!(
-        md.len() <= max_bytes,
-        "{} is larger than {max_bytes} bytes",
-        src.display()
-    );
+        .map_err(|e| open_error(src, e))?;
+    let md = f.metadata().map_err(copy)?;
+    if !md.file_type().is_file() {
+        return Err(SealError::Unusable(format!("{path} is not a regular file")));
+    }
+    if md.nlink() != 1 {
+        return Err(SealError::Unusable(format!(
+            "{path} has more than one name (a hard link)"
+        )));
+    }
+    if md.len() > max_bytes {
+        return Err(SealError::Unusable(format!(
+            "{path} is larger than {max_bytes} bytes"
+        )));
+    }
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(copy)?;
     }
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dst)?;
+        .open(dst)
+        .map_err(copy)?;
     let mut h = Sha256::new();
     let mut left = md.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut f = f;
     while left > 0 {
-        let n = f.read(&mut buf[..(left.min(1 << 20)) as usize])?;
+        let n = f
+            .read(&mut buf[..(left.min(1 << 20)) as usize])
+            .map_err(copy)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
-        std::io::Write::write_all(&mut out, &buf[..n])?;
+        std::io::Write::write_all(&mut out, &buf[..n]).map_err(copy)?;
         left -= n as u64;
     }
-    std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .map_err(copy)?;
     Ok(hex::encode(h.finalize()))
 }
 
@@ -999,6 +1254,126 @@ mod tests {
             timeout: Duration::from_secs(30),
             ..Default::default()
         }
+    }
+
+    /// A batch member's sandbox covers what the plan hides before it binds the member's own
+    /// paths, needs no privilege, and has no network.
+    #[test]
+    fn a_nested_sandbox_hides_what_the_plan_hides_then_binds_the_members_paths() {
+        let c = Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/etc/m0/out"),
+            ro: vec![PathBuf::from("/etc/m0/in")],
+            rw: vec![PathBuf::from("/etc/m0/out")],
+            hide: vec![PathBuf::from("/etc")],
+            network: true,
+            ..Default::default()
+        };
+        // `nested_hidden` checks the paths on disk; here only the command line is built.
+        let a = sandbox_argv(&c, Sandbox::Nested, &[PathBuf::from("/etc")]);
+        let at = |w: &[&str]| a.windows(w.len()).position(|x| x == w);
+        let hidden = at(&["--tmpfs", "/etc"]).expect("the hidden directory is covered");
+        let bind = at(&["--bind", "/etc/m0/out", "/etc/m0/out"]).expect("its writable path");
+        assert!(hidden < bind, "{a:?}");
+        assert!(at(&["--ro-bind", "/etc/m0/in", "/etc/m0/in"]).is_some());
+        assert!(at(&["--dir", "/etc/m0"]).is_some());
+        for flag in [
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--unshare-net",
+        ] {
+            assert!(a.iter().any(|x| x == flag), "{flag}: {a:?}");
+        }
+        assert!(at(&["--uid", "65534"]).is_some() && at(&["--gid", "65534"]).is_some());
+        assert!(
+            !a.iter().any(|x| x == "setpriv" || x == "--info-fd"),
+            "{a:?}"
+        );
+        let plain = sandbox_argv(&c, Sandbox::Bwrap, &[PathBuf::from("/etc")]);
+        assert!(
+            !plain.windows(2).any(|x| x == ["--tmpfs", "/etc"]),
+            "only a nested sandbox reads `hide`"
+        );
+    }
+
+    /// Review of #268, round 1, finding 3: what a member must not see is never skipped. A path to
+    /// hide that is a file, a link or missing, or that one of the member's own paths holds,
+    /// stops the sandbox before anything runs.
+    #[test]
+    fn hiding_fails_closed() {
+        let dir = tempfile::tempdir_in("/var/lib")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = dir.path().join("group");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("plan.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&root, dir.path().join("link")).unwrap();
+        let member = |hide: &Path, ro: &[&Path]| Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/"),
+            ro: ro.iter().map(|p| p.to_path_buf()).collect(),
+            hide: vec![hide.to_path_buf()],
+            ..Default::default()
+        };
+        let expected: Vec<PathBuf> = if covered(&root) {
+            vec![]
+        } else {
+            vec![root.clone()]
+        };
+        assert_eq!(nested_hidden(&member(&root, &[])).unwrap(), expected);
+        for bad in ["plan.json", "link", "missing"] {
+            assert!(
+                nested_hidden(&member(&dir.path().join(bad), &[])).is_err(),
+                "{bad}"
+            );
+        }
+        for ancestor in [Path::new("/"), dir.path(), &root] {
+            assert!(
+                nested_hidden(&member(&root, &[ancestor])).is_err(),
+                "{}",
+                ancestor.display()
+            );
+        }
+        assert!(nested_hidden(&member(Path::new("/"), &[])).is_err());
+    }
+
+    /// Review of #268, round 2, L1: a bind that a member's own link leads elsewhere stops the
+    /// sandbox, wherever the link is on its path.
+    #[test]
+    fn a_bind_through_a_link_stops_the_sandbox() {
+        let dir = tempfile::tempdir_in("/var/lib")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let root = dir.path().join("group");
+        let out = root.join("m1/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink("../..", out.join("up")).unwrap();
+        std::fs::create_dir(out.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", out.join("alias")).unwrap();
+        let member = |ro: PathBuf| Command {
+            argv: vec!["true".into()],
+            cwd: PathBuf::from("/"),
+            ro: vec![ro],
+            rw: vec![out.clone()],
+            hide: vec![root.clone()],
+            ..Default::default()
+        };
+        assert!(nested_hidden(&member(out.join("real"))).is_ok());
+        for through in [out.join("up"), out.join("up/m1"), out.join("alias")] {
+            let e = nested_hidden(&member(through.clone())).unwrap_err();
+            assert!(
+                e.to_string().contains("through a link"),
+                "{}: {e}",
+                through.display()
+            );
+        }
+        let mut writes = member(out.join("real"));
+        writes.stdout_to = Some(out.join("alias/stdout"));
+        assert!(
+            nested_hidden(&writes).is_err(),
+            "the directory of its standard output"
+        );
     }
 
     #[test]
@@ -1102,12 +1477,61 @@ mod tests {
             (&dir, "regular"),
             (&fifo, "regular"),
         ] {
-            let e = seal_file(bad, &d.path().join("sealed/x"), 1 << 20)
-                .unwrap_err()
-                .to_string();
-            assert!(e.contains(word), "{bad:?}: {e}");
+            let e = seal_file(bad, &d.path().join("sealed/x"), 1 << 20).unwrap_err();
+            assert!(matches!(e, SealError::Unusable(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(word), "{bad:?}: {e}");
         }
-        assert!(seal_file(&good, &d.path().join("sealed/y"), 3).is_err());
+        assert!(matches!(
+            seal_file(&good, &d.path().join("sealed/y"), 3),
+            Err(SealError::Unusable(_))
+        ));
+        // Nothing there is told apart: the step may not have written it, or it was lost.
+        assert!(matches!(
+            seal_file(&d.path().join("none"), &d.path().join("sealed/z"), 1 << 20),
+            Err(SealError::Missing(_))
+        ));
+        // The copy's own failure is QED's.
+        assert!(matches!(
+            seal_file(&good, &d.path().join("sealed/good"), 1 << 20),
+            Err(SealError::Copy(_))
+        ));
+        // A file where a directory belongs, and a socket, are the step's doing.
+        let socket = d.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for bad in [good.join("out.olean"), socket] {
+            assert!(
+                matches!(
+                    seal_file(&bad, &d.path().join("sealed/w"), 1 << 20),
+                    Err(SealError::Unusable(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An open error the step can cause is its rejection; one of the host's is QED's fault.
+    #[test]
+    fn seal_tells_the_steps_open_errors_from_the_hosts() {
+        let src = Path::new("/work/build/solution/out.olean");
+        let of = |errno| open_error(src, std::io::Error::from_raw_os_error(errno));
+        assert!(matches!(of(libc::ENOENT), SealError::Missing(_)));
+        for errno in [libc::ELOOP, libc::ENOTDIR, libc::EISDIR, libc::ENXIO] {
+            assert!(matches!(of(errno), SealError::Unusable(_)), "{errno}");
+        }
+        // No permission a step sets stops the worker: it runs as root beside bubblewrap, and in
+        // Kubernetes it makes every output itself, 0644 or 0755.
+        for errno in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EIO,
+            libc::ENOMEM,
+            libc::ENOSPC,
+            libc::EINTR,
+        ] {
+            assert!(matches!(of(errno), SealError::Copy(_)), "{errno}");
+        }
     }
 
     #[test]

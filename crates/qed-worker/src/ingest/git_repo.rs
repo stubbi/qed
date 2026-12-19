@@ -1,21 +1,10 @@
-//! A git repository at a commit, as a project candidate: what a submission is, what each release
-//! tag of a library is (Mathlib, Physlib, CSLib), and what each version of an indexed package is.
+//! A git repository at a commit, as a project candidate: what a submission is, and what each
+//! project the operator declares in `QED_PROJECTS` is.
 
-use async_trait::async_trait;
 use qed_verify::spec::{ProjectSpec, Spec};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{Discovery, Found, ProjectInfo, SourceAdapter, SourceInfo};
-
-/// A project candidate for `repo` (an https URL) at `commit`.
-pub fn project_candidate(
-    source: &str,
-    repo: &str,
-    commit: &str,
-    provenance: Value,
-) -> anyhow::Result<Found> {
-    project_candidate_at(source, repo, commit, None, &[], provenance)
-}
+use super::{Found, ProjectInfo};
 
 /// A project candidate for the Lake project in directory `path` of `repo` at `commit` (the root
 /// when `None`), running the comparator configurations `comparators` (paths inside that
@@ -37,18 +26,9 @@ pub fn project_candidate_at(
     candidate(source, repo, commit, path, comparators, provenance, project)
 }
 
-/// A project candidate for a repository on this machine, for local runs: the operator chose the
-/// path, and the fetch step mounts it read-only.
-pub fn local_project_candidate(
-    source: &str,
-    repo: &std::path::Path,
-    commit: &str,
-    provenance: Value,
-) -> anyhow::Result<Found> {
-    local_project_candidate_at(source, repo, commit, None, &[], provenance)
-}
-
-/// [`local_project_candidate`] for the Lake project in directory `path` of the repository.
+/// A project candidate for the Lake project in directory `path` (the root when `None`) of a
+/// repository on this machine, for local runs: the operator chose the path, and the fetch step
+/// mounts it read-only.
 pub fn local_project_candidate_at(
     source: &str,
     repo: &std::path::Path,
@@ -110,117 +90,19 @@ fn candidate(
     Ok(f)
 }
 
-/// Release tags of one repository, listed with `git ls-remote --tags` (no checkout, no code run).
-pub struct ReleaseTags {
-    pub source: SourceInfo,
-    pub project: ProjectInfo,
-    pub repo: String,
-    /// Tags to take: those starting with this prefix (`v4.`), release candidates left out.
-    pub tag_prefix: String,
-    /// Module roots that are not part of the library (`MathlibTest`); recorded for the run.
-    pub exclude_roots: Vec<String>,
-}
-
-/// Parse `git ls-remote --tags` output into (tag, commit), peeled tags preferred.
-pub fn parse_ls_remote(out: &str) -> Vec<(String, String)> {
-    let mut tags: std::collections::BTreeMap<String, String> = Default::default();
-    for line in out.lines() {
-        let Some((sha, r)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(tag) = r.strip_prefix("refs/tags/") else {
-            continue;
-        };
-        match tag.strip_suffix("^{}") {
-            Some(t) => {
-                tags.insert(t.to_string(), sha.to_string());
-            }
-            None => {
-                tags.entry(tag.to_string())
-                    .or_insert_with(|| sha.to_string());
-            }
-        }
-    }
-    tags.into_iter().collect()
-}
-
-#[async_trait]
-impl SourceAdapter for ReleaseTags {
-    fn info(&self) -> SourceInfo {
-        self.source.clone()
-    }
-
-    async fn discover(&self, cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            tokio::process::Command::new("git")
-                .args([
-                    "-c",
-                    "protocol.allow=never",
-                    "-c",
-                    "protocol.https.allow=always",
-                    "ls-remote",
-                    "--tags",
-                    &self.repo,
-                ])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output(),
-        )
-        .await??;
-        anyhow::ensure!(
-            out.status.success(),
-            "git ls-remote {} failed: {}",
-            self.repo,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let seen: Vec<String> = cursor["tags"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|t| t.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut found = Vec::new();
-        let mut all = seen.clone();
-        for (tag, commit) in parse_ls_remote(&String::from_utf8_lossy(&out.stdout)) {
-            if !tag.starts_with(&self.tag_prefix) || tag.contains("-rc") || seen.contains(&tag) {
-                continue;
-            }
-            if found.len() >= limit.unwrap_or(usize::MAX) {
-                break;
-            }
-            let prov = json!({"repository": self.repo, "tag": tag, "commit": commit, "licence": self.source.licence,
-                "exclude_roots": self.exclude_roots});
-            let mut f = project_candidate(&self.source.id, &self.repo, &commit, prov)?;
-            f.project = Some(self.project.clone());
-            found.push(f);
-            all.push(tag);
-        }
-        Ok(Discovery {
-            project: Some(self.project.clone()),
-            candidates: found,
-            catalogue: vec![],
-            cursor: json!({"tags": all}),
-            refused: vec![],
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn peeled_tags_win() {
-        let out = "aaa\trefs/tags/v4.36.0\nbbb\trefs/tags/v4.36.0^{}\nccc\trefs/tags/v4.35.0\n";
-        assert_eq!(
-            parse_ls_remote(out),
-            vec![
-                ("v4.35.0".into(), "ccc".into()),
-                ("v4.36.0".into(), "bbb".into())
-            ]
-        );
+    /// A candidate for the root of `repo` with no comparator configuration.
+    fn project_candidate(
+        source: &str,
+        repo: &str,
+        commit: &str,
+        provenance: Value,
+    ) -> anyhow::Result<Found> {
+        project_candidate_at(source, repo, commit, None, &[], provenance)
     }
 
     #[test]
@@ -239,10 +121,12 @@ mod tests {
             (repo.key(), repo.slug()),
             ("github.com/owner/carleson", "owner.carleson")
         );
-        let local = local_project_candidate(
+        let local = local_project_candidate_at(
             "s",
             std::path::Path::new("/home/x/demo"),
             &"a".repeat(40),
+            None,
+            &[],
             json!({}),
         )
         .unwrap();

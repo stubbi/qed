@@ -46,7 +46,7 @@ mod tests {
             for path in [
                 "/",
                 "/home",
-                "/@leanprover-community",
+                "/leanprover-community",
                 "/explore?q=Lean%20proof#results",
                 "/%2F%2Fevil.example",
                 "/home?q=%09",

@@ -16,6 +16,7 @@ use qed_core::read::owners;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::filters;
 use crate::net::{Peer, client_ip};
 use crate::pages::{Chrome, Meta, html_status};
 use crate::ratelimit;
@@ -337,7 +338,7 @@ pub async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
                 .unwrap_or_default();
             axum::Json(serde_json::json!({
                 "handle": a.name,
-                "url": format!("/@{}", a.name),
+                "url": qed_core::read::owners::page(&a.name),
                 "follows": follows,
             }))
             .into_response()
@@ -479,7 +480,26 @@ pub async fn github_callback(
             {
                 return failed(&st, e);
             }
-            signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
+            // Credit reported for this login since the last sign-in (ADR 0045). A failure here
+            // costs no sign-in: the next one claims it.
+            if let Err(e) = qed_core::db::batch_publications::claim_reported(
+                &st.db,
+                account.id,
+                &subject,
+                &user.login,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "could not claim reported credit");
+            }
+            queue_github_picture(&st, account.id, &subject);
+            signed_in(
+                &st,
+                &headers,
+                &account,
+                &qed_core::read::owners::page(&account.name),
+            )
+            .await
         }
         Ok(None) => {
             // An address this browser proved a moment ago, before its handle turned out to be
@@ -518,12 +538,25 @@ pub async fn github_callback(
                 if let Err(e) = linked.await {
                     return failed(&st, e);
                 }
+                if let Some(subject) = &proof.subject {
+                    queue_github_picture(&st, account.id, subject);
+                }
                 return signed_in(&st, &headers, &account, "/settings").await;
             }
             hold(&st, &proof).await
         }
         Err(e) => failed(&st, e),
     }
+}
+
+/// Fetch the account's GitHub picture in the background after a sign-in with GitHub. The
+/// sign-in does not wait for it; an uploaded picture stays.
+fn queue_github_picture(st: &Shared, account: uuid::Uuid, github_id: &str) {
+    crate::avatar::refresh_github(
+        st.clone(),
+        crate::avatar::AvatarOwner::Identity(account),
+        Some(github_id.to_string()),
+    );
 }
 
 /// The login whose repositories this GitHub account owns now, if QED lists any: GitHub must say
@@ -674,7 +707,13 @@ pub async fn code_post(
     match signin::use_code(&st.db, id, &code).await {
         Ok(CodeCheck::Proved(email)) => match signin::account_for_email(&st.db, &email).await {
             Ok(Some(account)) => {
-                signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
+                signed_in(
+                    &st,
+                    &headers,
+                    &account,
+                    &qed_core::read::owners::page(&account.name),
+                )
+                .await
             }
             Ok(None) => {
                 let proof = Proof {
@@ -717,7 +756,7 @@ pub async fn code_post(
     }
 }
 
-/// A handle and a GitHub login share `/@name`, where QED attributes that login's repositories. So
+/// A handle and a GitHub login share `/name`, where QED attributes that login's repositories. So
 /// a name that is a GitHub login now goes only to the account that signed in as it, even before
 /// QED lists any of its repositories. A server without GitHub sign-in cannot ask and does not.
 async fn github_name_free(
@@ -844,7 +883,20 @@ pub async fn new_post(
         return again(msg, reserved);
     }
     match signin::create_account(&st.db, &digest, &handle, &name).await {
-        Ok(account) => signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await,
+        Ok(account) => {
+            if proof.provider.as_deref() == Some("github")
+                && let Some(subject) = &proof.subject
+            {
+                queue_github_picture(&st, account.id, subject);
+            }
+            signed_in(
+                &st,
+                &headers,
+                &account,
+                &qed_core::read::owners::page(&account.name),
+            )
+            .await
+        }
         Err(signin::Error::Database(e)) => failed(&st, e),
         Err(e) => again(e.to_string(), matches!(e, signin::Error::HandleReserved)),
     }

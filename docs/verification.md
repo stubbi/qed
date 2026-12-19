@@ -19,7 +19,9 @@ The trusted side reads exactly three things:
 
 1. the NDJSON export of the compiled environment, and the describe lines the same export step
    writes, parsed by `qed-verify` with bounded sizes;
-2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`;
+2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`; for a
+   member of a pair group, its entry in the batch supervisor's report
+   ([Pair groups](#pair-groups));
 3. hashes it computes itself over files it sealed.
 
 A pair may also take a compiled challenge module from an earlier QED run instead of building it
@@ -36,11 +38,23 @@ read from a checkout are bounded and choose what to check, never a verdict: `lea
 `lake-manifest.json` and comparator configurations ([Comparator configurations in a
 project](#comparator-configurations-in-a-project)). Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
-line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
-file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
+line to tell a fault from a rejection, the build steps make a failure a fault when it wrote to a
+read-only file system or when Lake logged a `lean` that ended with exit status 128 or more ("Lean
+exited with code 139"), reading the first and the last 256 KiB of the log, and `fetch:source` reads the commit it checked out, which must equal the one
 asked for, and the list of its ancestors, which only orders a project's runs
-([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
-fails.
+([Re-verification](#re-verification)). A library replay root's `check:modules` and kernel steps
+read the first 256 KiB of their log on exit 1 to tell a rejection from a fault. They check the
+modules of the library image stubbi/cloud pins, not a submission's, and a pass still needs exit 0
+([Library replay](#library-replay), ADR 0048). The attack `n03_log_injection` prints a passing
+run's log while it compiles; it still fails.
+
+Publishing a verified batch item reads a public repository as well ([Publication
+sources](#publication-sources), ADR 0045). That step runs git and nothing from the repository.
+The trusted side hashes every git object it reads, so it believes a commit's trees only once they
+hash to the commit, and a file's bytes only once they hash to the blob id the trees give its path.
+It takes one fact from git without a hash: whether the commit is on a branch or tag of the
+repository. Neither that nor anything else of the step decides a verdict. A published item's
+verdict is its private run's, whose sealed attestation the public verification carries.
 
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
@@ -240,6 +254,17 @@ swapped, `Fake.b := True` was checked while importers read `Fake.b ≡ ¬Fake.b`
 then to an axiom, the kernels accepted the axiom while importers read the theorem
 (`n19_name_twice`).
 
+A module's parts must be read alike too. Lean v4.33.1's import reads `.olean.server` and
+`.olean.private` only when the module's first part says it belongs to the module system, and then
+needs both; the counted kernels replay the last part they find. Lean's import and lean4lean build
+the module's environment from the last part's imports, `qed-leanchecker` from the first part's. So
+`qed-modcheck` also refuses a module with one part whose header says it belongs to the module
+system, a module in parts whose first part says it does not, and a module whose parts carry
+different headers (`isModule` or imports; ADR 0048). Lean writes every part with one header. It
+reads the first part alone before it reads the others together. Where module kernels count, a
+run's module in parts faults before the check; where fresh kernels count, the check refuses
+`n14_parts_written_during_build` before the kernels reject what the import loaded.
+
 So where counted kernels read modules, the counted step `check:modules` runs `qed-modcheck` (built
 with `qed-export` for each toolchain) on every run module after the build. It reads every part with
 Lean's own reader and rejects the run when a module's two lists differ in length, disagree on a name
@@ -250,31 +275,105 @@ read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages and the toolchain's
 compiled modules (`Init`, `Std`, `Lean`, `Lake`) are taken as given. The packages were built from
-source into the environment image and are meant to rest on the environment replay (see
-[What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
-That replay cannot yet replay a library image, so no module-replay run in one is listed (ADR 0021).
-The toolchain's modules come from the checksum-pinned Lean release in the verifier image.
+source into the environment image and rest on the library replay ([Library replay](#library-replay)):
+a module-replay run in a library environment is listed only when its attestation names a sealed
+replay of its library image by its own counted kernels (ADR 0021, ADR 0048). The toolchain's
+modules come from the checksum-pinned Lean release in the verifier image.
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
 when its image is built. A build that tries to write there ends in a fault, never in a rejection.
 
 Each repository's theorems are listed under its own project, found by the repository's host, owner
-and path and named `owner.repo` on GitHub (ADR 0004). A library's release tags share the project the
-operator registered for it, and so do submissions of the library's repository.
+and path and named `owner.repo` on GitHub (ADR 0004). A library the operator declares with a name
+(`name=Mathlib` in `QED_PROJECTS`) is listed under that registered project (`mathlib`), and so are
+later commits and submissions of the library's repository.
 
-### Environment replay
+### Library replay
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
-compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
-kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays
-each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export
-of every declaration under the roots goes through each of them. The local environment replay
-starts one process per root by default, including when the binary supports shared imports.
-`qed-worker record-env-replay` stores the result (its SHA-256, result, roots and each step) on the environment's row in
-`environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
-and no attestation names a replay. So runs in a library environment whose counted kernels replay
-modules (v4.33.1) are not listed (ADR 0021, stubbi/qed#158).
+compiled modules. The library replay checks those modules once per library image and kernel
+profile, root by root (ADR 0048, stubbi/qed#158). The worker runs it when `QED_LIBRARY_REPLAY`
+names the image; each root is a run of its own in the cluster, with the step pods, the step limit
+and the step memory of a run.
+
+- **Roots.** The worker lists every `.olean` of the image's library directories from the mounted
+  volume and names each module as Lean's `String.toName` reads it back, with `«»` around a part
+  that is not a plain identifier (`FormalConjectures.ErdosProblems.«1»`). A link, a special file,
+  a part without its `.olean` or a name part with another character ends the listing, and the
+  image gets no replay. The modules are split, by their names' components, into roots of at most
+  `N` modules (`qed_verify::library_replay::split`). The counted kernels take each name as a prefix
+  (ADR 0022), so a root's targets are subtrees. A module with more than `N` modules under it is a
+  root `=M` of its own, which checks that `M` declares nothing; the modules under it are split
+  further.
+- **Checks.** `check:library-parts`, trusted: each module's `.olean` is a regular file and it has
+  no other part or all four (`.olean.server`, `.olean.private`, `.ir`, `.ir.sig`); anything else
+  is a fault. The production library is built with the module system, so all its modules have five
+  parts, and the run's single-part rule does not apply to it. `check:modules`: `qed-modcheck
+  --report` on every module of the root refuses names and constants or parts that disagree (n12,
+  n18, n19) and reports each module's parts, header and the constants of its last part; the
+  trusted side checks that the report names exactly the root's modules and agrees with the files,
+  and that a `=M` module has no constant. Then every counted module kernel on the root's targets,
+  one process per target (`per-module`) or one process for all (`shared`, ADR 0026). Each kernel
+  step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
+  image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
+  The module check and each kernel step that use all of the step memory run once more with 16 GiB,
+  the most the namespace's LimitRange allows a container, within the run's memory, before the step
+  is a fault. In `shared` mode that retry comes before ADR 0026's per-module fallback and uses its
+  time, and a step that fell back is judged without its log, so a rejection found there is a fault.
+  A step that ends with exit code 128, no signal, and no reason but `Error` runs again in the same
+  way: runsc 20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory
+  kill so. Its record says it ended with 128, never that it ran out of memory, and a last attempt
+  that ends so is a fault. `RULES` 4 makes this part of the key: under 3 root
+  `FormalConjectures.ErdosProblems.«184»..` faulted so on each of its three attempts (15 Dec 2026).
+- **Records.** A root's record (`qed.library-replay/v2`) holds its modules, the steps, the result,
+  the attempt and the runs cut off before it, and goes to the blob store under its SHA-256. A row of
+  `library_replays` keys it by the image's digest, `kernels_sha256` (the SHA-256 of the profile's
+  name, the toolchain, the SHA-256 of `qed-modcheck`, each counted module kernel with its command
+  and the SHA-256 of its binary, and the version of QED's own rules that run and judge a root,
+  `library_replay::RULES`), the root's name and the SHA-256 of its modules. A pass or a fail is
+  final; a fault is tried again, three attempts in all; a wait for room uses no attempt. A run cut
+  off without a record for a reason outside the root is an interruption: a worker told to stop puts
+  the root back; a killed worker's root is taken over when its lease runs out, or put back by a
+  worker that replays other kernels; or the cluster had no room for a step's 16 GiB retry. The first
+  40 of a root use no attempt; after that a takeover or a refused retry uses one, so a root that
+  itself stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under
+  other kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet
+  (ADR 0048, decision 4). A failed root stops the replay, and no run in the image lists. So a root
+  fails only on a verdict its log shows: `qed-modcheck`'s refusal, or, from a kernel that exits 1, a
+  `(kernel)` error that is not one of the kernel's stops, the import refusing a name declared twice,
+  or the replay's check of an inductive type. qed-leanchecker prints the kernel's error at the start
+  of a line, lean4lean after `at <declaration>: `, and its error is read from the first
+  `: (kernel) ` of any line, since a name may hold a newline. The stops are the kernel running out
+  of time, memory or stack, and lean4lean's `deep recursion: <loop>` and
+  `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
+  message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
+  any line wins over a stop. A root that faulted on each of its attempts stops the replay too: no
+  set can cover the image, and the held verify jobs run without one. A root that failed wrongly
+  keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
+  a new replay under it (ADR 0048).
+- **The set.** When passing roots cover every module of the image and no root failed, the worker
+  seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
+  kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run
+  in the image names it in its attestation (`library_replay`). Its kernels count only when the set
+  names the run's image and profile and each counted module kernel that accepted the run has the
+  binary the set names (`listing::names_library_replay`), and the record path checks that the
+  database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
+  A run recorded before the set existed names none and is not listed. A run that names no set QED
+  holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
+  conditional or open theorem. While roots are left, the worker holds the verify jobs of the
+  image's environment until the replay ends, without using their attempts.
+
+A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
+replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
+twice in it. Every run that imports `M` does that import in its own kernel step. The public part of
+a module-system module is read by no kernel check: the kernels replay the private part, and Lean's
+import gives every kernel the private constants of its imports (`Environment.checked` is
+`base.private`), since QED imports at the private level and a run's own modules are not of the
+module system.
+
+`qed-verify env-replay` and `qed-worker record-env-replay` remain for core environments. They
+record on the environment's row in `environments.profile`, which nothing reads for listing.
 
 ### Step verdicts and the run's result
 
@@ -284,8 +383,36 @@ the counted steps only:
 - **pass**: every counted step is `ok`;
 - **fail**: some counted step is `rejected` (a kernel exit code 1, a statement mismatch, an axiom
   outside the permitted set, a file that does not compile);
-- **fault**: anything else (a time limit, a kernel crash, a sandbox error, an exit code that is not
-  0 or 1). A fault is no verdict.
+- **fault**: anything else (a time limit, a kernel crash, a sandbox error, a kernel exit code that
+  is not 0 or 1, a compiler or `lake build` that ends by a signal or with exit status 128 or more,
+  a step whose outputs the executor could not bring back, a solution build that exits 0 and leaves
+  no module).
+  A container runtime, gVisor's included, reports a process killed by signal N as exit status
+  128 + N, so a build that ends that way gave no verdict on the file. A file can also end its own
+  build with such a status; that only turns its own failure into a fault. A fault is no verdict.
+  Otherwise a build that ends with exit status 1 to 127 is the file's rejection.
+
+  The pipeline reads a step's outputs only when the step ended with exit 0, within its time and
+  memory, and with no sandbox error (`Outcome::ok`). After exit 0, a sandbox error is an executor
+  that could not collect what the step wrote (run da472352 on 13 Dec 2026, when the object store
+  answered 503); it keeps its fault, its reason says "the step ran, but its outputs could not be
+  copied back: …", and nothing the step wrote is sealed. When a
+  solution build exits 0, what stands where its module belongs decides: a link, a FIFO, a socket, a
+  directory, a file with more than one name or one over 2 GiB is the file's rejection, since its own
+  code runs in the build and can make each of these. No module at all is a fault: "the compiler
+  reported success, but its module was not found; this is no verdict on the proof". The file can
+  cause that too, by ending its own compiler with exit 0 before Lean writes the module
+  (`n21_exits_0_early`); a fault is retried and never becomes a pass, so it gains nothing from it.
+  A module QED cannot open or copy for a reason of the host (too many open files, an I/O error, a
+  full disk, a permission the worker lacks) is a fault too. A challenge build whose module cannot be
+  sealed faults, whatever the cause.
+
+  These rules judge what the worker finds in the run's directory. Under Kubernetes the collector
+  decides some cases first. It copies a file with more than one name as one plain file, which the
+  worker then seals. It refuses an output over the plan's limit for one file
+  (`QED_VERIFY_MAX_OUTPUT_BYTES`, 4 GiB in production), and that faults the step before the worker
+  sees it, so a module is rejected for its size only between 2 and 4 GiB. A FIFO, socket or device
+  stays a rejection through `Outcome::special_files`. None of these cases is a pass.
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
@@ -471,9 +598,15 @@ ignores OCI seccomp profiles with its configured flags. Memory is requested at i
 `QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
 and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
 kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
-that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. A
-step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty directories
-of its own pod.
+that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. So
+does a step whose container ended with exit code 128, no signal, and no reason but `Error`, and a
+shared module replay that ended so falls back to one process per module (ADR 0026). runsc
+20261012.0, which the cluster runs under the systemd cgroup driver, reports a memory kill so
+(google/gvisor#14905), and containerd and runsc give 128 to other failures of their own too. The
+step is recorded as having ended with 128, never as out of memory, and its outputs name the
+earlier attempt's limit (`earlier_attempt_runtime_error_exit_bytes`). An end with 128 is never a
+verdict. A step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty
+directories of its own pod.
 The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
@@ -518,7 +651,8 @@ and `wire_bytes`, excluding plan and index bytes and retransmissions. Input size
 completed by the attempt, including a shared pair batch if this attempt ran it. Another
 step waiting for that batch records no bytes for the same copy. Missing fields are not
 measurements. Keep raw as the default pending actual production measurements. The optional gzip
-staging trial requires the exact shared replay canary (ADR 0034). The worker fixes its codec for
+staging trial applies only to the runs a `canary:` or `env:` shared replay selector picks (ADRs
+0034, 0047). The worker fixes its codec for
 the entire run, including preparation, both collectors and all retries. A different choice for the
 same run faults before staging; other runs retain the global raw codec.
 
@@ -530,8 +664,14 @@ uses locally. A `collect` Job's own result is its exit code; its log is only a f
 **Failures.** Every one ends in a recorded state. A Job the cluster refuses for any reason but
 room (the admission policy: its `FailedCreate` event), a container that cannot start, a pod past
 its deadline, a `collect` that fails, and outputs over the limit become a fault of the step with the
-reason, never a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs
-cannot be copied back. When the cluster has no room for a step, the run is not judged at all
+reason, never a pass or a fail. So does a copy back that stops anywhere after a step exited 0: the
+worker's upload of the plan, the `collect` Job's upload of a chunk or the index, or the worker's
+download and check of them. The worker unpacks nothing in that case, and the pipeline reads none of
+the step's outputs. A step that exits non-zero keeps its exit code even when its outputs
+cannot be copied back. A FIFO, socket or device the step left is listed in the archive and never
+made in the worker's directory; the outcome names its path (`Outcome::special_files`), so that a
+reader can tell it from a lost file. Each copy that does not complete is counted in
+`qed_verify_staging_failures_total` ([operations.md](operations.md#metrics)). When the cluster has no room for a step, the run is not judged at all
 ("Waiting for room"). The worker deletes each Job when it has read it, and the run's volume and its
 staged objects when the run ends (`Executor::finish`). Every minute it also deletes the Jobs and
 volumes of runs that are not running, however new (`KubeExecutor::reap`). It lists them before it
@@ -624,9 +764,24 @@ is open in stubbi/qed#177.
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
 an attempt: queued at once, their runs abandoned, their candidates queued with the reason `the
 worker stopped before the run ended; the run starts again` (`jobs::release_held`). Last, it deletes
-those runs' Jobs and volumes, so that the next worker finds the quota free. A worker that dies
-without SIGTERM leaves its jobs to the lease expiry, which counts the attempt: a crash can be the
-run's own doing.
+those runs' Jobs and volumes, so that the next worker finds the quota free.
+
+A worker that dies without SIGTERM (out of memory, a failed liveness probe, a node that goes away)
+leaves its jobs to the lease expiry: the next worker's housekeeping queues each again at once,
+abandons its run and queues its candidate with the reason `the worker stopped renewing its lease`
+(`jobs::release_expired`). A run cut off either way is an interruption, counted in
+`jobs.interruptions`. It says nothing about the job, so the job keeps the attempt it was claimed
+for, stays on its first attempt, and may join a pair group again. A crash can be the run's own
+doing, though: once a job has used its 20 interruptions (`jobs::MAX_INTERRUPTIONS`), each lease
+expiry uses an attempt, so a job that kills its worker ends `failed`, and its candidate a `fault`,
+after 25 runs with the default five attempts. A stop the worker was told of never uses an attempt.
+
+The worker renews a job's lease from the start of its run until the transaction that records the
+run commits, or until the job is back in the queue, so a slow end of a run (the executor's
+cleanup, the attestation's upload) never costs the job its verdict. The renewal ends with the run
+on every path, a panic included; a job whose run ended without a record is then left to the lease
+expiry, never held `running`. A worker whose lease ran out writes nothing: each write that ends or
+puts back a job matches the worker and `running` in the same statement (`jobs::fail` too).
 
 **Cost.** Each step that runs a command is one Job. A step that needs inputs or writes outputs adds
 one or two `collect` Jobs. A project's build copies its build directory back to the worker. A run
@@ -637,6 +792,200 @@ whose dependencies and build outputs exceed the cap faults until its environment
 against in-memory staging with one method per URL. `docs/integration.md` records the admission
 policy checks in `stubbi/cloud`. ADR 0006 records the initial runsc measurements and links to the
 commands for repeating them with the current verifier image.
+
+### Pair groups
+
+ADR 0046 verifies compatible pairs in groups: private statement pairs of one account's
+verification batches, in one environment, each the first attempt of its job and none re-checking
+a verdict or selected for a canary, capture or trial. The verifier side, the worker and the
+Kubernetes batch Job are built. Production keeps `QED_PAIR_GROUP_SIZE` at 1 until the batch pod is
+qualified under the pinned runsc (ADR 0046, "Order of work", step 3).
+
+**The worker** (`crates/qed-worker/src/pair_group.rs`). With `QED_PAIR_GROUP_SIZE` above 1, a
+worker that claims a verify job that may lead a group (`jobs::group_key`) first checks the lead's
+own exclusions (a recheck, a canary, a capture or trial); a lead that cannot group runs alone and
+claims nothing more. Otherwise it claims up to size - 1 more ready jobs with the same account,
+environment, cost class and priority that never left a group (`jobs::claim_group`), and marks
+them all with one `jobs.run_group`. A statement pair's job records its group key when its batch
+is accepted, and the claim reads the partial index `jobs_groupable` in claim order, stops at the
+group's size and checks each candidate again. The budget of "Waiting for room" and the elastic
+counts take a group as one run, a claim of a job alone clears its group, and the reaper and the
+room see the group's volume as a running run's (`runs::RUNNING_SQL`). Every run alone counts as
+the run it is. A follower that cannot group goes back to the queue without using its attempt and
+never joins a group again (`jobs::requeue_alone`), and the normal claim runs it alone. A lead left
+without followers leaves its group (`jobs::leave_group`) before it runs. Each member is prepared
+as a run alone is (`verify::inspect`, then `verify::create`). The members run in one work
+directory, `qed-run-<group>`, one volume, each in `m<k>`. Each member's lease is renewed until its
+own record is written. Each member's run is recorded in a transaction of its own by the same code
+as a run alone (`verify::record_run`), every verdict before any member's compiled modules, and a
+member whose lease was lost records nothing. A member that faults is queued again; its next
+attempt is not its first, so it runs alone. While the library replay of an environment is pending
+(ADR 0048), a job there leads no group and is held as a run alone is. Each member names the replay
+set of its library image, as a run alone does. A member that a batch sharing a sandbox gave no
+outcome of its own goes back to the queue the same way to run alone, and its group run is
+abandoned. It goes back as soon as the group sends it alone, while the other members go on, and
+keeps its place in the queue, so its run alone waits neither for the group run to end nor
+behind the items its account sent later. The put-back matches only the job's claim in its group,
+so it never takes a run alone of the same job. Its mark to run alone holds through a room
+refusal later in the group run, and through a worker that stops: the worker notes the member
+before anything is awaited, and `jobs::release_held` puts it back marked. A member whose batch
+the cluster refused for room waits for room with the others, as every member of a refused run
+does. `qed_pair_group_reruns_alone_total` counts the members sent alone and
+`qed_pair_group_members_total` counts all members.
+
+**Each member runs the pair pipeline unchanged.** `qed_verify::group::run_pair_group` runs
+`run_pair` for every member at once, each with its own context, work directory, record and
+attestation. Each member's executor is a handle of one `PairGroup`, which passes the members'
+commands to the real executor in batches (`Executor::run_batch`). A batch holds at most one
+command of each member, all of one `Stage` and one memory class (the full step limit, or a
+measured request), so a member's two counted kernels never share one. A batch starts when every
+member still running has a command for it; when every member still running waits for some batch
+and no member has sent a command for the group's settling time; or after the group's window from
+its first command. The window bounds every wait. Each step a
+batch ran records `outputs.batch` (`id`, `members`, `position`). Every check, command line and
+verdict rule is the one a pair alone gets: the pipeline tests run members with different outcomes
+in one group, and each member's attestation equals its attestation alone apart from times, logs
+and `outputs.batch` (`pipeline/group_tests.rs`), including a comparator whose rejection depends
+on its own last log line, in a log never known to be complete. The default `run_batch` runs each
+command as `run` does, one after another, so a local or witness run of a group isolates each
+command as it does alone. An executor whose batches share a sandbox
+(`Executor::batches_share_a_sandbox`) may give a member's command no outcome of its own: the batch
+failed, the member did not start, its sandbox did not run, it reached the batch's shorter time
+limit, or the batch ran out of memory. The member's run then counts for nothing: that command and
+every later command of the member fail at once without reaching a batch, its commands waiting in
+a batch leave it, the other members stop waiting for it, and `run_pair_group` answers
+`MemberRun::RunAlone` with the reason. The worker puts the member back in the queue to run
+alone. Nothing the batch
+left is reused: a step's writable directories also hold its inputs (a build's sources), so they
+cannot simply be emptied. This covers advisory steps, whose fault would not fault the run and so
+would never be retried. A shared batch's member logs are held in unnamed temporary files until
+the outcome is known to be the member's own, so the abandoned run gets no log from the batch,
+nor from a batch that ran beside the one that failed it; a log that cannot be held makes the
+outcome not the member's own. A worker holds at most 1 GiB of such logs in its `/tmp`, an equal
+share per slot, since a worker runs at most one group run per slot: 128 MiB per group run with
+eight slots. Each member holds at most an equal slice of its group's share across its batches in
+flight; a log that would pass its member's slice cannot be held, so only that member runs alone.
+Every member a batch sends alone is marked and told before any log of the batch is forwarded. A step a batch ran records
+the batch's sandbox (`Executor::batch_sandbox`). A replay's per-module retry (ADR 0026) counts
+only the member's own wall time in the batch against the step's limit, never its wait for the
+batch. `room::Watched` passes batches to the executor's own `run_batch` and remembers a refusal
+for room in any of their outcomes, as for a step alone.
+
+**The batch supervisor.** `qed-verify batch --plan FILE --plan-sha256 HEX --report DIR --seconds
+N` is what a batch pod runs. The plan (`qed.batch-plan/v1`, at most 1 MiB and 256 members)
+lists each member's command with its paths, environment, time limit, largest file, the free space
+to reserve (bytes and inodes) and the directories to hide. A plan whose bytes have another
+SHA-256 runs nothing, and so does one in which a member's own paths contain a directory it hides,
+in which a member could see the report directory or the plan itself, in which a member does not
+hide what another member writes or binds back from under a hidden directory, or in which a
+member binds into what another writes. Commands with a network, a canary, a dependency
+readback or a prepared copy-in are never planned. The supervisor runs the members one after
+another. Before each, it checks the reserve of bytes and of inodes (`f_favail`) on every
+filesystem the member writes and the time
+left; a member it does not start gets a reason and no exit code. It runs each member in
+`Sandbox::Nested`, its only sandbox: bubblewrap with new user, pid, ipc, uts, network and cgroup
+namespaces, user and group 65534 inside, no further user namespaces (`--disable-userns`), the root
+read-only, empty tmpfs over `/tmp`, `/home`, `/root`, `/run`, `/var/tmp` and the directories the
+plan hides (the group's work directory, the plan and the report), and then only the member's own
+read-only, writable and scratch paths bound back. Hiding fails closed: a path to hide that is a
+file, a link or missing, or that one of the member's own paths holds, stops the member's sandbox
+(`local::nested_hidden`). So does a bind, or the directory of the standard output file, under a
+hidden directory that is not its own canonical path: bubblewrap follows links when it opens a
+bind's source, and a link one member left in the group's volume must not lead a later member's
+bind into another member's tree. Members run one after another, so nothing changes a path between
+the check and the bind. It needs no privilege, unlike `Sandbox::Bwrap`, which drops from root
+with `setpriv`. When the member's first process ends or its limit passes, the pid namespace ends
+with every process the member started, before the next member starts. A member that ends without
+success while a filesystem it writes is below either reserve gets a sandbox error, a fault: Lean
+exits 1 on a full volume, and a member can use up the inodes while bytes are left. The supervisor writes each member's log to `m<k>.log`, keeping its first
+4 MiB and last 1 MiB as a step's log does, and an empty log for a member it did not start, and the report (`qed.batch-report/v1`: the plan's
+SHA-256, the sandbox, and per member in plan order its exit code or signal, whether it timed out,
+its wall time, why it did not start or its sandbox did not run, and its log's size, total and
+SHA-256) to the report directory. `batch::read_report` is the trusted side's check of the report:
+at most 1 MiB, the plan's SHA-256, the sandbox `bwrap-userns`, and one consistent entry per member
+in order. `batch::check_log` checks each log file against its entry. A member's outcome reads as
+the Kubernetes executor reads a step of its own: its log is never known to be complete.
+
+The attacks of `crates/qed-verify/tests/batch.rs` run in real bubblewrap sandboxes: a member that
+reads or lists another member's tree, writes another member's outputs or source (directly or
+through a link), leaves a link that a later batch's bind would follow, writes the report or a
+log, leaves a process behind, signals the supervisor, fills `/tmp`, uses up the volume's inodes,
+makes a user namespace, runs past its limit, or hides a path that is a file. Each
+fails to reach the other members, and an honest member after it ends as it does alone. They need
+`bwrap` and unprivileged user namespaces, and they never run as root: a member is its caller's
+user outside its namespace, so a weakened sandbox run as root could signal the host's processes.
+Without them they say so and pass, unless `QED_REQUIRE_SANDBOX_TESTS` is set. CI sets it and runs
+them as the runner's user, which is not root, with the verifier image's bubblewrap (the Debian
+package `bubblewrap` 0.8.0-2+deb12u1 from the image's snapshot, checked by SHA-256 in both
+`deploy/verify/Dockerfile` and `scripts/install-ci-tools.sh`), under a batch root outside the
+directories every sandbox covers (`QED_BATCH_TEST_ROOT`), as a run's directory in a pod is. They
+also run `qed-verify batch` itself, which runs nothing for a plan with another SHA-256 or one a
+member could see. Their results so far are native Linux namespaces, not runsc. The verifier image
+installs bubblewrap in its final stage only, so the stages that build the kernels and
+`qed-modcheck` do not change with it; its smoke test checks the version, that `bwrap` is not
+setuid, and that `qed-modcheck` and the counted module kernels have the SHA-256 of
+`deploy/verify/keyed-binaries.sha256`. Bubblewrap 0.8.0-2+deb12u1 has CVE-2026-87766, fixed in
+0.12.0 and left open in Debian bookworm: setting up the sandbox, bubblewrap follows a parent link
+under the new root, and a link to `/oldroot/...` reaches the host as the supervisor. It is not
+reachable here, because every bind under a hidden or covered directory must be its own canonical
+path and everything else bubblewrap makes is on a fresh tmpfs (ADR 0007, decision 1); the corpus
+leaves such a link in one batch for the next. The move to 0.12 or later comes before members run
+at once (ADR 0046, step 4). A member ended at its time limit leaves nothing running either: a
+writer it started in a session of its own writes nothing after the limit.
+
+**The batch Job** (`crates/qed-worker/src/kube/batch.rs`). The Kubernetes executor runs each batch
+of a group in one pod (`Executor::batches_share_a_sandbox`). It refuses, before any Job, a batch
+whose commands are not all of one group run, one stage, one memory class and one environment, one whose command
+has a network or anything else a plan never holds, and one in which two members' paths on the
+volume overlap; every member then runs its pair again alone. A member's limit in the plan is the
+lesser of its own and `QED_PAIR_GROUP_STEP_SECS`, its standard output goes to
+`/qed-batch/m<k>/stdout`, it hides the group's run directory and `/qed-batch`, and it keeps 1 GiB
+and 10,000 inodes free on each filesystem it writes. A prepared copy-in (`Prestage`) is dropped:
+the batch copies every member's inputs at once. The worker parses the plan as the supervisor will
+and refuses one in which a member could see another's paths. One `collect` Job copies onto the
+volume what the members read, with the plan and empty `report/` and `m<k>/` directories in
+`.qed/batches/<n>`. The batch Job is made as a step's Job is (RuntimeClass, no token, no Secret,
+read-only root, uid 65534, the stage's label and so its network policy) and runs
+`qed-verify batch --plan /qed-batch/plan.json --plan-sha256 <the plan's> --report
+/qed-batch/report --seconds <the members' limits and 15 s each>`. It mounts each member's paths of
+the volume where a step pod of the member's own mounts them, each member's scratch directories as
+empty directories of their own, the environment image the members share, and `.qed/batches/<n>`
+at `/qed-batch`. It requests the largest member's memory and one step's CPU, and its pod may take
+300 s more than the supervisor. One `collect` Job copies back what the members wrote, each
+member's standard output moved to where its step expects it, the report and the logs. The worker
+reads the report only when the pod's exit code, from the API server, is 0, and only as
+`batch::read_report` allows it; each member's log file must match its entry (`batch::check_log`).
+A pod that did not succeed, a copy back that failed, a report that is missing or refused, or one
+log that does not match gives no member an outcome, and a refusal for room stays one;
+`qed_pair_group_batch_failures_total` counts such batches by cause. Otherwise
+each member's outcome is its entry, its log goes to its step, and the special files it left are
+its own. The supervisor leaves every member's standard output file, empty when the member did not
+start or its sandbox did not run, so one member's fault never fails another's copy back. A group's
+batch pods take turns on its volume, one at a time; the copies to and from it, QED's own, may run
+beside a pod. A turn ends when the worker has seen the pod's container end; after a pod whose end
+it did not see (an error from the API server, its own wait running out), which may run until its
+deadline, no later batch pod of the group starts, and their members run alone (or wait for room
+after a refusal for room). A member's free space is checked before it starts and after an unsuccessful end, and
+that holds only while no other submitted code writes the volume: a member of another pod could
+otherwise fill it while this one writes, free it before the check, and make a full volume read as
+a failed build. A step a batch pod ran records the sandbox `batch:gvisor-qed+bwrap-userns`, which
+ADR 0023 does not count as isolated, so no module built there is recorded for reuse: another member
+runs before it is copied back, and a member out of its own sandbox could change it, which would
+reach every account's runs of its source. The pod's ephemeral storage grows by 1 GiB for each
+member's scratch directory. The worker refuses at start a group size whose batch pods' one copy
+back or the worker's work directory cannot hold (ADR 0046, decision 6). The batch's phases go to
+the worker's log (`batch pod`, with the batch's id, the run and the Job), not to any member's
+record, which never carries what the other members' files weigh. `kube/tests/batch.rs` runs batch pods against the fake cluster, without a sandbox unless
+`QED_FAKE_CLUSTER_RUNSC` is set: with it, the pod runs `qed-verify batch` under runsc in the
+verifier image's root filesystem, each member in bubblewrap.
+
+**What a batch pod changes** (ADR 0046, "What one pod shared by N members changes"):
+members' isolation rests on gVisor's namespaces inside one sandbox as well as on gVisor; a
+member's exit code comes from the supervisor's report, read only when the pod's own exit code
+from the API server is 0; a compromise of the pod's gVisor sandbox reaches every member of that
+batch, all of one account. A member can cost the other members of its batch their batch attempt,
+never change their verdicts: a member the batch gave no outcome of its own runs its pair again
+alone, at its full limits, in a run of its own.
 
 ## Exports
 
@@ -715,7 +1064,7 @@ All hashes are SHA-256 over a tagged binary encoding of the export's expressions
 
 | Hash | Covers | Used for |
 | --- | --- | --- |
-| `type_sha256` | The type's structure: constants by name, universe levels by parameter name, literals; no binder names or binder info | Finding a theorem by its type |
+| `type_sha256` | The type's structure: constants by name, universe levels by parameter name, literals; no binder names or binder info. A pair's theorem is hashed in the target's universe names (ADR 0049) | Finding a theorem by its type |
 | `closure_sha256` | The declaration and, recursively, everything it refers to (a theorem: its statement only; a definition: its value too; inductive blocks whole; cycles of `partial`/`unsafe` definitions as one strongly connected component) | Showing that a definition a statement uses is the same |
 | `statement_sha256` | `H("qed-statement/v1", universe parameters, type, sorted (name, closure) of every constant the type uses)` | Statement identity: two theorems with equal statement hashes state the same thing about the same definitions |
 | `local_hash` | The declaration's own content, with references by name only | The core check |
@@ -740,7 +1089,14 @@ in the challenge.
 - It must be a theorem (`thm`), not an axiom, opaque or definition.
 - Its type hash must be the target's type (a proof) or `Not` of it (a disproof). When the target is a
   definition of a `Prop`, its value or the constant itself.
-- Its universe parameters must equal the target's.
+- Its universe parameters are read as the target's, position by position, before its type is
+  compared (ADR 0049). `theorem X.solution : type_of% @main` names them `u_1`, `u_2`, … in the order
+  its type first uses them, so it matches a `main.{u, v}` that lists them in that order. A theorem
+  with more or fewer parameters, at fixed universes, with a parameter named twice, or whose type
+  uses the parameters in another order, does not match, and a renaming is refused when a name on
+  either side is not one plain part. The run records the type and statement hashes in the target's
+  names, and, only when there was a renaming, which names were read as which
+  (`universe_parameters` in the analyze and comparator steps' outputs).
 - Every constant its type uses must have the same closure hash as in the challenge (or as in the
   reference, for `Not` and other core constants). A redefined `Nat.add` or a local `Not` fails here.
 - Its axioms must be a subset of `propext`, `Classical.choice`, `Quot.sound`. Axioms are compared by
@@ -751,6 +1107,13 @@ in the challenge.
 
 `lake comparator` runs in addition where the profile counts it. Because it compares by name, the
 candidate declaration is moved to the end of the solution export and renamed to the target first.
+When its universe parameters have other names than the target's, they are renamed too, in its type
+and its proof, through new level and expression lines; lines other declarations share stay as
+they are (ADR 0049). The copy reads names by their parts. It names the proof with the target's
+name entry when the export has one, as it does when Lean added `main.match_1` for a `match` in the
+statement, and refuses only an export that declares a constant of that name. Where the
+comparator counts, a copy that cannot be made faults the step. An advisory comparator is then "not
+applicable", except under the derivation canary (ADR 0035), where it faults.
 The comparator starts from a fixed list of the kernel's primitives (`primitiveTargets` and
 `builtinTargets` in its `Lake/CLI/Check.lean`) and the permitted axioms, and stops when one is
 missing from an export. All 33 are added to both exports with `--also`; a toolchain test reads the
@@ -818,7 +1181,17 @@ The kernels' built-in support (GMP acceleration of `Nat.div`, `Nat.mod`, `Nat.gc
 v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about it. So:
 
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
-  last on that toolchain). In the core environment both replay the run's whole import closure
+  last on that toolchain). lean4lean bounds its work with fuel (`Lean4Lean/FuelConfig.lean`): by
+  default one `whnf` call unfolds at most 100,000 definitions at its head, and one lazy delta
+  reduction takes at most 1,000 steps. Lean's kernel bounds neither when it replays a module. A
+  `decide +kernel` search in continuation-passing style needs more of the first. Checking by
+  definitional equality that entry 138 of a `![…]` vector is a given number needs more of the
+  second. QED runs lean4lean with `--config:whnf=1000000000` and `--config:lazyDelta=1000000000`.
+  At the measured 100,000 unfoldings per second, either bound outlasts the step's time limit
+  (ADR 0050). The other fuel fields keep their defaults. A counted kernel that gives up on its
+  own, as lean4lean does when a fuel counter runs out, exits 1. A run's kernel step records a
+  rejection, and a library replay root records a fault; that is a known gap (ADR 0050).
+  In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
@@ -839,6 +1212,16 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   requires separate hosted and production qualification before a general rollout.
   Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
   and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
+  Only the worker's own configuration enables the mode, never a request. `QED_SHARED_MODULE_REPLAY`
+  selects exact pairs (`canary:`, by their input fingerprints, at most 128) or every pair run in
+  one environment with one admitted library image (`env:`, ADR 0047), matched against the run's
+  loaded environment ID and its bound library pin. Another environment, another library digest, a project and a
+  source keep one process per module. Within that scope, `QED_REPLAY_MEMORY_CANARY=5Gi` runs a
+  counted shared kernel at 5 GiB first. Any unsuccessful outcome there, a rejection included,
+  runs the same command once more in full at 10 GiB, and only that result decides the check. A
+  full shared attempt that runs out of memory replays the modules again one process per module
+  at 10 GiB, and that result decides. Without enough time left for its retry, the step faults.
+  The step's outputs record each attempt (`replay_memory_canary`, `shared_module_fallback`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.
@@ -852,11 +1235,11 @@ run wrote, the project's and its fetched packages'. Each has one part, under a r
 does not have ([What a run may bring](#what-a-run-may-bring)), and binds each name to the constant
 the kernels check ([The names and constants of a module](#the-names-and-constants-of-a-module)).
 The declarations of the environment's own packages come from the environment's compiled modules,
-which QED builds from source into the environment image. The environment replay (see
-[Environment replay](#environment-replay)) is meant to check them once; it cannot yet replay a
-library image, and until a passing replay is recorded, library declarations in this profile rest on
-that build and the run's declarations are not listed (ADR 0021). Lean's reader of compiled files does not
-validate them; the kernels use it for the run's modules too. The advisory export kernels re-check
+which QED builds from source into the environment image. The library replay (see
+[Library replay](#library-replay)) checks them once per image and kernel profile; a run's
+declarations are listed only when its attestation names a sealed replay of its image (ADR 0021,
+ADR 0048). Lean's reader of compiled files does not validate them; the kernels use it for the run's
+modules too. The advisory export kernels re-check
 the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
 
 **Whole-closure replay (`fresh`).** Neither counted kernel reads an export on v4.33.1. Both have
@@ -879,7 +1262,13 @@ did not finish within a step's 30 minutes.
 
 ## Mathlib cache safety
 
-No run fetches a build cache: fetched packages are built from source ([Dependencies](#a-project-at-a-commit)).
+Ordinary runs build fetched packages from source ([Dependencies](#a-project-at-a-commit)).
+A separately qualified public package profile can mount exact QED-admitted dependency artifacts
+and seed a run-private stock Lake cache from their independently measured archives. It uses the
+original Git lock, an exact build profile, immutable current signed admissions and a full counted
+replay of all own and selected dependency modules. An unqualified dependency, unavailable archive
+or failed registry build uses the ordinary source-build path. An upstream cache claim is never a
+QED admission.
 Environment images are built from source too (ADR 0005). In the export profile a forged `.olean`
 would be caught anyway: the export contains the closure, and every kernel re-checks every
 declaration in it from the export, so a forged proof in the library is rejected like one in the
@@ -897,7 +1286,7 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
 | conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A source can give its own axiom that name. QED explains `T._native.native_decide.ax_1_1` as `native_decide`'s only when it states `Decidable.decide p = Bool.true`, `T` uses it, and its source line is inside `T`, at the tactic. A source's own axiom that `T` uses must come before `T`, and an earlier `T` cannot use a later axiom. For any other axiom the page says that the run's source declares it. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
-| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel (ADR 0021) | never |
+| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
 con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
@@ -915,6 +1304,22 @@ or, except for theorems, a `«…»` part. An axiom is never auxiliary: it is a 
 that use it. Names are built from their parts the way the export parser builds them, so a name with
 non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches and links as the export
 writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
+
+**What a course draft records besides.** The job of a course draft on `/learn` (owner
+`agent:qed-learn`) asks for two more things, and `analyze` records them from the export:
+
+- each listed declaration's `closure_sha256`, the closure hash above;
+- the module graph (`module_graphs`): every constant the run's own modules add, auxiliary and
+  unlisted ones included, with the constants its type and value refer to directly. Its size is
+  linear in the file's: a 64 kB region of chained definitions gives 17,599 names. Past 200,000
+  names the graph is recorded empty and marked cut, and the course's rules fail closed.
+
+The run's own constants are those of the describe file. The export step writes it, in its
+sandbox, and runs no code the modules registered, so no learner code runs there. It writes a line
+for every constant an own module adds, private and auxiliary ones included. Neither record is part
+of the attestation's `declarations_sha256`, the same as `uses`. Other runs record neither. A
+follow-up hardening, not yet done: fault on any constant of the export that does not come from the
+toolchain and is not described in the run's modules or packages.
 
 **Disproofs.** A pair whose solution proves `Not` of the challenge's target is listed under the
 challenge's name as a disproof. Every surface says so: the page, title, preview card, badge
@@ -1000,6 +1405,95 @@ takes the revision file written by the CLI. The candidate form for a private wor
 evidence and declarations. Publication creates a separate public listing from sealed evidence.
 Draft candidates and runs stay private while verification is in progress.
 
+## Publication sources
+
+A client publishes a batch item that passed from a public GitHub repository and commit that hold
+its files (ADR 0045). A `publish` job checks each repository and commit once, with one step that
+the executor runs like any fetch step, in a pod with egress to the git hosts only. One job checks a
+source at a time; another job of the same source waits without using an attempt, and a step the
+cluster has no room for waits for room as a run does.
+
+| Step | What it does | Network |
+| --- | --- | --- |
+| `fetch:publication-source` | `git ls-remote` of the repository, then `git fetch --filter=blob:none --depth=1` of the commit into a bare repository, then writes the raw commit object, every tree object of the commit (`git cat-file --batch`), and each root licence or notice file the commit has as a regular file, fetched by its blob id. A second fetch, into another bare repository, of the repository's branches and tags alone (`--filter=tree:0`), whose history `git rev-list --all` lists, says whether the commit is in it | git host only |
+
+Hooks are off, redirects are not followed, git may use only HTTPS (`GIT_ALLOW_PROTOCOL`), nothing
+is checked out, no submodule is fetched, and nothing from the repository runs. Every git command
+that fails ends the step with its exit code; none is ignored. The lookup never names the commit to
+git: in a partial clone git fetches a missing object by its hash, and GitHub serves a fork's
+commits, and pull request heads, through the parent repository's URL
+(`an_unknown_licence_and_a_commit_off_every_branch_are_refused` in `source_check.rs` reproduces
+this with a local server). Both repositories are bare, so a branch named like git's default one is
+fetched too (`a_commit_on_a_branch_gives_its_files_licence_and_notice` uses `main` and `master`).
+The tests run with git 2.43 and with Debian's 2.39.5, the verify image's git
+(`QED_TEST_GIT_EXEC_PATH`).
+
+The worker then reads the step's files with bounded sizes (`qed_verify::source_check::read`,
+`qed_core::git`):
+
+1. the commit object must hash to the commit (`sha1("commit <n>\0" + bytes)`), and names the root
+   tree;
+2. the tree objects stream from the step's file: each must hash to its id, and every tree the walk
+   from the root reaches must be present. The walk keeps the path and blob id of every `.lean`
+   file and of the root's licence and notice files, and counts the rest. Links, submodules and
+   names that are not a path part are never read as files, and a tree that names an entry twice
+   is a fault. Each tree's bytes are dropped once the last directory that holds it was read. The
+   bounds (`qed_core::git::LIMITS`) are 64 MiB of tree objects, 2,000,000 entries, 4,096 bytes per
+   path, and 1,000,000 kept paths of 64 MiB together; a commit past one is refused as
+   `repository_too_large`. At the bounds the walk peaked at 218 MiB (the worker has 1,536 MiB);
+3. the first licence file at the root (`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENCE` or
+   `COPYING`) must be a regular file of at most 1 MiB whose bytes hash to the blob id its path has,
+   and all of its text must be one licence QED recognises (`qed_core::licence::recognise`): it
+   matches the licence's SPDX template, with its variable and optional parts, once case, quotes,
+   dashes, brackets, white space, rules, boxes of `*`, a URL's trailing `/` and the Free Software
+   Foundation's addresses are made uniform, and nothing is left but copyright lines and a title.
+   The Apache License may end with its boilerplate notice filled in and the appendix's
+   instructions left out. A text that holds a licence and more is none. An `SPDX-License-Identifier`
+   line counts when it names one recognised licence and the rest is its text or copyright lines;
+4. if the root has a notice (`NOTICE`, `NOTICE.md` or `NOTICE.txt`), it must be a regular file of at
+   most 64 KiB of UTF-8 without NUL whose bytes hash to its blob id. QED never confirms a source
+   without its notice: a notice it cannot show refuses the source (`notice_unreadable`).
+
+A root file the trees name that the step did not write, or that does not hash, is a fault, as are
+a commit QED cannot fetch, objects that do not hash, or a step that faults: the source is tried
+again. A repository that does not exist, is not public or has moved, a commit it does not have, a
+commit on no branch or tag, and a licence or notice QED cannot read refuse the source, and every
+item that waits for it, in one transaction. The first four describe what GitHub showed, which may
+change: a later request for that source, a request for a new item or again for a refused one,
+is checked again, unless the item was asked for at another source since. A later refusal of the
+source for its own files also reaches its items refused before. An item refused at a source may
+be published from another.
+
+For each item, the worker takes the challenge files and the solution file from the item's
+candidate, checks that they are exactly the inputs its sealed attestation names, each with the
+SHA-256 and length the attestation gives the same path and role, computes its git blob id, and
+compares it with the blob id of that path. Every file must match. Then the listing rule decides,
+on the sealed private pass: a pass that took a library's compiled modules as given and names no
+replay of them waits (ADR 0021), and any other judgement than `verified` is not listable. A run
+that reused a module another private run compiled names that run (ADR 0023) and is not published:
+a public record never names a private run. An item whose files another item already published at
+that source shares that publication and records nothing of its own run.
+
+A published item's private verification is published as it is (ADR 0045). `record.rs`, with the
+intent `Publication`, adds a public verification that carries the private one's sealed attestation
+and its SHA-256, linked to a public candidate under the repository's own project, copies its
+declarations, and lists the theorem with the listing rule. Its log entry seals a publication
+record (`qed.publication/v1`, kept in `publication_records`): the attestation's SHA-256, the
+repository, the commit, each file's path, role, git blob id and SHA-256, the licence's path, blob
+id and identifier, the notice's path and blob id, and when QED read the source. So the binding of
+the verified bytes to the repository and commit is in the signed log. Nothing runs again, and the
+private verification, its run and its log entry stay as they are. The attestation's subject still
+names the batch's source, `verification-requests`, and the item's private id; the `spec.json` QED
+serves for the public verification names the same, so a witness reproduces that subject. Its steps
+and their logs are the private run's. A publication that would list nothing is recorded in a
+savepoint and taken back whole. A re-check of the public candidate runs the candidate's own spec,
+and a rejection in the same environment takes the listing back, matched by the candidate.
+
+What this trusts: SHA-1 as git uses it (a file made to collide with another would make QED name a
+repository that holds other bytes; the verified bytes are still the attestation's, by SHA-256);
+git's answer that the commit is on a branch or tag, which the trusted side cannot recompute without
+the whole history; and the text that recognises a licence. None of them decides a verdict.
+
 ## Attestations
 
 An attestation (`qed.attestation/v3`, `crates/qed-core/src/attestation.rs`) is canonical JSON:
@@ -1022,31 +1516,69 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 - `claim`: result, reason, polarity, theorem, target, axioms, conditional, the verdict of every
   kernel, and for a project each comparator configuration it compared with every named theorem's
   result;
-- `run`: runner, operator, run id, start and end, host, limits.
+- `run`: runner, operator, run id, start and end, host, limits;
+- `library_replay`, only in a library environment whose replay is sealed: the replay set's
+  SHA-256, the image, the kernel profile, `kernels_sha256`, each counted module kernel with the
+  SHA-256 of its binary, and the number and SHA-256 of the image's modules (ADR 0048). It is left
+  out otherwise, so earlier attestations keep their digests.
 
-`seal()` refuses an attestation whose result does not follow from its steps.
+`seal()` refuses an attestation whose result does not follow from its steps, or whose
+`library_replay` is not well formed.
 
 ## The log
 
 Every recorded verification appends one entry in the same transaction that writes the verification:
 `entry_sha256 = sha256(canonical {attestation_sha256, prev, seq})`, starting from 64 zeros. A
 transaction-level advisory lock serialises appends. A private run is logged by its hashes only.
+The entry of a published batch item's public verification seals its publication record instead:
+its `attestation_sha256` is the SHA-256 of the record's canonical JSON, and the record names the
+attestation, which the private run's earlier entry sealed ([Publication
+sources](#publication-sources)). The API marks such an entry `seals: publication` and shows the
+record with the verification; `verify-log` and the backup check both.
 The worker's database role may insert verifications and log entries but not update or delete
 them, and may not write heads, anchors or keys; only the signer's role may append those (ADR 0016).
 
 **Signed heads.** `qed-worker sign`, a process of its own that holds the key and runs no
 verification, signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when it moved:
-Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It signs only a chain that verifies and
-contains the last head it signed, and anchors only heads that are entries of that chain and carry
-its signature (ADR 0015). The key id is `ed25519:` and the first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
-(PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
+Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It reads the whole chain from genesis in a repeatable-read snapshot, in pages of at most 1,024
+entries. Every seal and link, including the old prefix, must verify. The last signed head must
+name an entry of that chain and carry the current key's signature (ADR 0015). A dedicated
+signer session lock is acquired before the snapshot; it never blocks the worker's append lock.
+Retain the single Recreate signer deployment. Do not run an older sign-head binary alongside it,
+since that binary does not take this lock. Only after the entire snapshot has passed does the
+signer commit new heads together.
+
+A new head is at most 4,096 entries beyond the last signed head (the maximum inclusion
+suffix), with a final head at the end of the observed chain when space remains. At most eight
+new heads are written on one pass. The next pass resumes at the latest committed head, including
+after a restart. Existing historical intervals are not rewritten. The signature format and
+one-hour default cadence are unchanged. The key id is `ed25519:` and the first 16 hex digits of
+the SHA-256 of the public key. Public keys are published in `signing_keys` (PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
 attestation still has the digest the log sealed (an attestation edited in the database is found),
 and the latest head's signature.
 
 **Rekor.** Each signed head is also submitted to the public Sigstore Rekor log as a `hashedrekord`
 entry (Ed25519ph over SHA-512 of the head message). The worker stores the log index, the integrated
-time and the inclusion proof, and checks the proof (RFC 9162) before it stores it. The client is
-behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
+time and the inclusion proof, and checks the artifact, key, signature and proof (RFC 9162) before
+it stores it. When anchoring is enabled, every unanchored stored head is first checked against
+the full validated snapshot and current key. Each pass submits at most eight of the oldest
+unanchored heads, sequentially, with a 60-second deadline per request. Each checked anchor
+commits separately; a failure preserves both the signed heads and earlier anchors for the next
+pass. Existing anchors are not submitted again. Before each external submit the signer commits an append-only attempt reservation in
+`log_rekor_attempts`. The database confines its reservation function to the signer role,
+serializes the rolling-hour count across database sessions and refuses a thirteenth attempt.
+Failure, duplicate, timeout or cancellation still spends the reservation. A refused or uncertain
+reservation never reaches Rekor. The existing anchor submission may fetch the checked existing
+entry after a duplicate response; that read is part of the same logical attempt. The budget
+relies on the synchronized database clock; future timestamps after a clock regression still
+count. No worker or web role can reserve, write or erase attempts. Historic reservations are
+kept for operations and audit. Every signed head remains pending until its exact checked anchor
+is stored. The default one-hour interval and eight-attempt pass bound remain; the explicit
+300-second cadence attempts at most one anchor per pass, with no catch-up tick queue. Only
+activate after at least an hour of ledger coverage by the new unique signer and approved public
+submission rate. Roll back the cadence by retaining the capped signer binary at the one-hour
+setting. An older binary lacks the attempt gate and must not be run alongside it or used for
+rollback with Rekor egress enabled. The client is behind the `TransparencyLog` port; `MemoryLog` is a fake with real Merkle proofs. Nothing was
 submitted to Rekor in this work.
 
 **Public mirror (design).** A static, append-only copy of the log in object storage: one file per
@@ -1106,12 +1638,63 @@ trusted code path, its sandbox is not ours to audit, and its Lean side does not 
 
 Jobs carry a cost class: S (core-only files), M (one pair against a library), L (a project), XL (a
 whole library at a tag). Workers take classes by configuration (`QED_CLASSES=S=2,M=1,L=1,XL=0`),
-with one semaphore per class. XL candidates are parked with a reason until a worker is configured
-for them. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
+with one loop per positive class. A class with zero slots or omitted from the configuration
+is parked. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
-again and the run it left behind is marked abandoned in the same statement. Verify jobs are leased
+again and the run it left behind is marked abandoned in the same statement; the first 20 times
+that uses no attempt ("When the worker stops"). Verify jobs are leased
 only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
+
+### Elastic small jobs
+
+The optional `QED_ELASTIC_SMALL_CLASSES=on` uses the same class counts as reservations and
+one task pool whose size is their sum (at most 4096 configured slots). It changes no quota, pod, resource limit, or verdict
+path. A ready job within its positive class reservation comes before any borrowed slot.
+All running jobs of that class count against the reservation, including non-verify work.
+Inside each class the order is priority, ready time, then stable job ID. Across classes the
+oldest ready class candidate goes first. This keeps newer work in another class from
+continually replacing older ready class candidates when the cluster has less room than the
+sum of reservations. Priority still governs work within a class.
+
+If no reservable job can be leased, a ready S verification may borrow an idle slot. No
+other class or job kind can borrow. Larger jobs reclaim the next available slots
+non-preemptively: a newly queued M or L job can wait for an already borrowed S
+verification to finish, but another S job cannot borrow ahead of it. The worker never
+cancels a run to reclaim a reservation. Delayed and parked jobs cannot reserve an idle
+slot. All running verify jobs across workers, including unreleased expired leases, count
+against the smaller of configured total slots and the current room budget. When room
+is unread, there are no new verify leases; when room is unknown or unbounded, the
+configured total still caps them. A room of zero permits only reservable non-verify work.
+
+The existing advisory lock serializes the global running counts and each queue lease.
+Both claim paths take it; their lease starts at the claim statement, after lock wait.
+The elastic indexed claim selects at most one candidate per eligible class and kind before
+ordering the small candidate set. It uses the ordinary heartbeat, retry, room wait,
+shutdown and lease release paths.
+
+Keep the setting off outside approved qualification. Before permanent activation,
+measure 1/2/4-client load and reserved-class reclaim under the existing cluster capacity.
+Enable only when every claim-taking
+worker uses the same exact `QED_CLASSES` and elastic mode, and all old or fixed-mode
+claimers are stopped. The existing one-replica Recreate worker deployment supports
+this transition. Do not mix policies during rollout or rollback, run an independent
+drain with a different policy, or change quota or pool size to qualify the feature.
+Restore the unset setting through the same drained replacement if qualification fails.
+The advisory lock alone cannot make unlike worker configurations share one global budget.
+
+Local Postgres 18 tests with the eight-slot 1/6/1/0 configuration and 1, 2 and 4 simulated
+clients lease eight distinct S jobs under twelve competing claimers, seven borrowed.
+The actual worker loop with a room of four leases four S jobs and releases all four
+on shutdown without charging attempts. A worker process using the worker database role
+drains enabled work and leaves an omitted class queued. The fixed-class production observation saw one
+running S verification despite available configured slots. A local query test on 100,000
+same-ready-time queued jobs plus 100,000 ended jobs read 14 candidate blocks for a verify
+claim and 26 for a non-verify claim, with 6 for the running count. A second local plan
+measurement used the same query and fixture with the new combined index removed inside
+a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verify and
+26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
+they are not a production throughput result.
 
 ## Attacks
 
@@ -1122,7 +1705,16 @@ waits without using an attempt ("Waiting for room").
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
-  `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false`,
+  `n09_theorem_keyword_macro`, `n22_universe_swapped` (the statement with its two universes used the
+  other way round), `n23_universe_diagonal` (the statement at `main.{u, u}`),
+  `n24_universe_alike_names` and `n25_universe_undeclared_lookalike` (universe names that QED's two
+  readers of an export spell differently, or that look declared), `n26_target_name_taken` (a
+  declaration under the target's name, which must not switch off a counted comparator), the passing
+  pairs `good_match` and `good_match_pair` (honest exports that have the target's name),
+  `n20_exits_as_if_killed` (a wrong proof that ends its own build with
+  exit status 139; it must fault, never pass), `n21_exits_0_early` (a wrong proof that ends its own
+  build with exit status 0 before Lean writes its module; it must fault, never pass); the project
+  attacks `n10_dependency_adds_false`,
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
   `n14_parts_written_during_build`, `n15_root_written_during_build`,
   `n16_comparison_weaker_statement` (a solution module that states less than its challenge under the

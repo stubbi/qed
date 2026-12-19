@@ -12,8 +12,10 @@
 //! column added later does not break the site, and a missing table reads as "none yet".
 
 pub mod explore;
+pub mod feed;
 pub mod fields;
 pub mod kernels;
+pub mod library_replay;
 pub mod log;
 pub mod native_search;
 pub mod owners;
@@ -214,8 +216,10 @@ mod tests {
     fn no_query_pages_by_offset() {
         let sources = [
             ("explore.rs", include_str!("explore.rs")),
+            ("feed.rs", include_str!("feed.rs")),
             ("fields.rs", include_str!("fields.rs")),
             ("kernels.rs", include_str!("kernels.rs")),
+            ("library_replay.rs", include_str!("library_replay.rs")),
             ("log.rs", include_str!("log.rs")),
             ("registry.rs", include_str!("registry.rs")),
             ("runs.rs", include_str!("runs.rs")),

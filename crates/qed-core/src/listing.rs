@@ -12,7 +12,8 @@
 //! - **incomplete**: it rests on `sorryAx` in any other way, such as through a lemma it uses that
 //!   is open. Never listed;
 //! - **unchecked**: fewer kernels accepted it than the rule needs, or its run took a library's
-//!   compiled modules as given and so counts no kernel ([`took_library_as_given`]). Never listed.
+//!   compiled modules as given without naming a passing replay of them, and so counts no kernel
+//!   ([`took_library_as_given`]). Never listed.
 //!
 //! Only a passing run is judged; a run that did not pass lists nothing.
 
@@ -48,8 +49,8 @@ pub struct CountedKernel {
 }
 
 /// The counting kernels that accepted a passing run, read from its steps. None, when the run took
-/// a library's compiled modules as given ([`took_library_as_given`]), or is a marked private
-/// research dependency trial that has not been qualified for public listing.
+/// a library's compiled modules as given and names no replay of them ([`took_library_as_given`]),
+/// or is a marked private research dependency trial that has not been qualified for public listing.
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
     if a.research_dependency.is_some() || took_library_as_given(a) {
         return Vec::new();
@@ -79,12 +80,11 @@ pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
         .collect()
 }
 
-/// Whether a counted kernel of a run in a library environment may have taken the library's
-/// compiled modules as given: its input is anything but `export` or `fresh`, which check the
-/// library declarations a run uses in the run itself. Module replay (`input: module`) checks only
-/// the run's own modules, and QED records no environment replay in an attestation yet, so the
-/// run's declarations are judged as checked by no kernel and are not listed (ADR 0021).
-pub fn took_library_as_given(a: &Attestation) -> bool {
+/// Whether a counted kernel of a run in a library environment took the library's compiled modules
+/// as given: its input is anything but `export` or `fresh`, which check the library declarations a
+/// run uses in the run itself. Module replay (`input: module`) checks only the run's own modules
+/// (ADR 0021).
+pub fn takes_library_modules(a: &Attestation) -> bool {
     !a.environment.packages.is_empty()
         && a.steps.iter().any(|s| {
             s.kind == StepKind::Kernel
@@ -94,6 +94,45 @@ pub fn took_library_as_given(a: &Attestation) -> bool {
                     Some("export" | "fresh")
                 )
         })
+}
+
+/// Whether the run names a replay of its own library image by its own counted module kernels
+/// (ADR 0048): the replay set is well formed, its image is the run's library image, its kernel
+/// profile is the run's, and every counted module kernel that accepted the run is a kernel of the
+/// set with the same binary. The worker names a set only once the database holds its passing
+/// records; `db::library_replay::set_holds` checks that again when the run is recorded.
+pub fn names_library_replay(a: &Attestation) -> bool {
+    let Some(r) = &a.library_replay else {
+        return false;
+    };
+    r.valid()
+        && a.environment.images.get("environment") == Some(&r.image)
+        && a.environment.kernel_profile == r.kernel_profile
+        && a.steps
+            .iter()
+            .filter(|s| {
+                s.kind == StepKind::Kernel
+                    && s.counts
+                    && s.verdict == StepVerdict::Ok
+                    && !matches!(
+                        s.outputs.get("input").and_then(|v| v.as_str()),
+                        Some("export" | "fresh")
+                    )
+            })
+            .all(|s| {
+                let binary = s.outputs.get("binary_sha256").and_then(|v| v.as_str());
+                s.name
+                    .strip_prefix("kernel:")
+                    .and_then(|name| r.kernels.get(name))
+                    .is_some_and(|sha| Some(sha.as_str()) == binary)
+            })
+}
+
+/// Whether the run's declarations count no kernel because the run took its library's compiled
+/// modules as given and names no replay of them ([`takes_library_modules`],
+/// [`names_library_replay`]). Such declarations are `unchecked` and never listed (ADR 0021).
+pub fn took_library_as_given(a: &Attestation) -> bool {
+    takes_library_modules(a) && !names_library_replay(a)
 }
 
 /// The judgement on one declaration.
@@ -131,9 +170,56 @@ pub fn judge_declaration(
     j
 }
 
+/// The last name parts Lean gives its own generated constants. A declaration whose last part is
+/// one of these, or of the form `eq_N`, `match_N` or `proof_N`, is not listed ([`auxiliary`]).
+pub const AUXILIARY_LAST: &[&str] = &[
+    "rec",
+    "recOn",
+    "casesOn",
+    "below",
+    "brecOn",
+    "binductionOn",
+    "ibelow",
+    "noConfusion",
+    "noConfusionType",
+    "injEq",
+    "inj",
+    "sizeOf_spec",
+    "eq_def",
+    "eq_unfold",
+    "ind",
+    "mk",
+];
+pub const AUXILIARY_NUMBERED: &[&str] = &["eq_", "match_", "proof_"];
+
+/// Names Lean generates for its own bookkeeping, which are checked but not listed. `kind` is the
+/// export's kind (`theorem`, `axiom`, ...). A part quoted with « » is Lean's own (`«term_+_»`,
+/// `«_aux…»`) unless it names a theorem: a person may call a theorem `«théorème de l'addition»`.
+/// The verifier lists declarations by this rule; the course's checks use it to know which
+/// constants of a file QED cannot see into.
+pub fn auxiliary(name: &str, kind: &str) -> bool {
+    // An axiom is a premise of every theorem that uses it, so the page shows its statement, even
+    // one Lean made (`native_decide`'s `…._native.native_decide.ax_1_1`).
+    if kind == "axiom" {
+        return false;
+    }
+    let theorem = kind == "theorem";
+    name.split('.')
+        .any(|p| p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && !theorem))
+        || auxiliary_last(name.rsplit('.').next().unwrap_or(name))
+}
+
+/// Whether a last name part is one Lean gives its generated constants.
+fn auxiliary_last(last: &str) -> bool {
+    AUXILIARY_NUMBERED.iter().any(|prefix| {
+        last.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    }) || AUXILIARY_LAST.contains(&last)
+}
+
 /// Whether the accepting kernels meet the listing rule: the toolchain's own checker and one of
 /// another family.
-fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
+pub fn enough(checks: &BTreeMap<String, KernelCheck>, kernels: &[CountedKernel]) -> bool {
     let accepted: Vec<&CountedKernel> = kernels
         .iter()
         .filter(|k| checks.get(&k.name) == Some(&KernelCheck::Accepted))

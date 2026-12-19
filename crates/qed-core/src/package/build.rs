@@ -28,6 +28,7 @@ pub struct BuildInputs {
     pub repository: String,
     pub commit: String,
     pub subdirectory: String,
+    /// Digest of the canonical `SourceTree` observed on the frozen staged source mount.
     pub source_tree_sha256: String,
     pub toolchain_manifest_sha256: String,
     pub platform: Platform,

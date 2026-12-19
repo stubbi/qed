@@ -11,7 +11,7 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, ResourceQuota};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
-use qed_verify::local::Outcome;
+use qed_verify::local::{Outcome, RUNTIME_ERROR_EXIT};
 use tokio::sync::mpsc::Sender;
 
 use crate::room::NoRoom;
@@ -777,7 +777,9 @@ fn start_failure(p: &Pod) -> Option<String> {
 }
 
 /// How a finished pod's container ended, from its status: exit code, or signal (`OOMKilled` is
-/// signal 9), or the pod's deadline. API log completeness remains unverified.
+/// signal 9), or the pod's deadline. Exit code 128 with no reason but `Error` is also the cluster's
+/// runtime's report of a memory kill (`RUNTIME_ERROR_EXIT`). API log completeness remains
+/// unverified.
 pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
     let term = pod
         .status
@@ -792,6 +794,12 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
         Some(t) => {
             let oom = t.reason.as_deref() == Some("OOMKilled");
             let signal = t.signal.or(if oom { Some(9) } else { None });
+            // containerd's reason for an exit code other than 0 is `Error`, unless it knows more.
+            // A task that never started also ends with 128, as `StartError`: no process of the
+            // step ran, so none used memory.
+            let runtime_error_exit = signal.is_none()
+                && t.exit_code == RUNTIME_ERROR_EXIT
+                && matches!(t.reason.as_deref(), None | Some("Error"));
             let container_wall_ms = (|| {
                 let start = t.started_at.as_ref()?.0;
                 let finish = t.finished_at.as_ref()?.0;
@@ -810,6 +818,7 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
                 },
                 signal,
                 out_of_memory: oom.then_some(0),
+                runtime_error_exit,
                 timed_out: deadline,
                 wall_ms,
                 container_wall_ms,
@@ -1597,6 +1606,7 @@ mod tests {
         )
         .unwrap();
         assert!(outcome_of(&late, 5, false).timed_out);
+        assert!(!o.runtime_error_exit);
         let bad: Pod = serde_json::from_value(json!({"status": {"phase": "Pending", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "CreateContainerConfigError", "message": "no such path"}}}]}}))
         .unwrap();
@@ -1605,6 +1615,46 @@ mod tests {
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "ContainerCreating"}}}]}}))
         .unwrap();
         assert_eq!(start_failure(&pulling), None);
+    }
+
+    /// runsc 20261012.0 under the systemd cgroup driver reports a memory kill as exit code 128
+    /// with containerd's generic reason, `Error` (google/gvisor#14905). Only such an end may be
+    /// one, and it stays exit code 128.
+    #[test]
+    fn exit_128_with_no_reason_but_error_may_be_a_memory_kill() {
+        let ended = |terminated: serde_json::Value| {
+            let pod: Pod =
+                serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
+                {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                 "state": {"terminated": terminated}}]}}))
+                .unwrap();
+            outcome_of(&pod, 5, true)
+        };
+        for t in [
+            json!({"exitCode": 128}),
+            json!({"exitCode": 128, "reason": "Error"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(o.runtime_error_exit && o.may_be_out_of_memory(), "{t}");
+            assert_eq!(
+                (o.exit_code, o.signal, o.out_of_memory),
+                (Some(128), None, None),
+                "{t}"
+            );
+        }
+        for t in [
+            json!({"exitCode": 128, "reason": "StartError"}),
+            json!({"exitCode": 128, "signal": 9}),
+            json!({"exitCode": 128, "reason": "ContainerCannotRun"}),
+            json!({"exitCode": 137, "reason": "Error"}),
+            json!({"exitCode": 1, "reason": "Error"}),
+            json!({"exitCode": 0, "reason": "Completed"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(!o.runtime_error_exit && !o.may_be_out_of_memory(), "{t}");
+        }
+        let oom = ended(json!({"exitCode": 137, "reason": "OOMKilled"}));
+        assert!(!oom.runtime_error_exit && oom.may_be_out_of_memory());
     }
 
     fn quick(api: axum::Router, placement: Duration) -> KubeCluster {

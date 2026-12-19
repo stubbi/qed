@@ -6,7 +6,7 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 
 | Thing | What it is | URL |
 | --- | --- | --- |
-| Source | Where candidates come from: a library (Mathlib), a package index (Reservoir), a public repository, an upload from the workspace. Internal | |
+| Source | Where candidates come from: a repository the operator declares (`QED_PROJECTS`), a client's verification batch through the API (ADR 0017), an upload from the workspace. Internal | |
 | Project | A Lean project: a git repository, or a directory of one (ADR 0009), with a `lean-toolchain` and a Lake manifest. Internal; its slug is the first part of a theorem's address | |
 | Build | A project at one commit, built in one environment. Internal | |
 | Declaration | One theorem, lemma or definition in a build, with its exact type, axioms and source position | |
@@ -64,11 +64,13 @@ image digests of every component.
 ```
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
-- `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
+- `qed-worker`: the projects declared in `QED_PROJECTS`, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
   verification orchestration, re-verification sweeps (once per new environment unless its runs
   take a library as given, a daily sample,
-  and a retry of faulted runs every six hours and when a new worker or verifier starts). It parses what verification steps return and, in
-  production, holds no signing key.
+  and a retry of faulted runs every six hours and when a new worker or verifier starts), and
+  `publish` jobs that check a public repository at a commit for batch items and publish their
+  private verifications (ADR 0045).
+  It parses what verification steps return and, in production, holds no signing key.
 - `qed-signer` (`qed-worker sign`): signs the log head every hour and anchors it in Rekor. It is
   the only process with the key. It re-checks the chain and every head it anchors before it signs
   (ADR 0015).
@@ -89,8 +91,12 @@ image digests of every component.
 Breadth first: every theorem in Mathlib, Physlib and CSLib at each release tag, and every package in
 Reservoir with an open licence. Then public repositories with large results, such as FLT, Carleson,
 sphere packing, PFR, the Equational Theories Project and the Navier–Stokes and Euler repositories.
-docs/sources.md lists each source with its licence, size and cost class. Contributors upload
-Lean source to private drafts through the browser workspace, CLI or API.
+docs/sources.md lists each source with its licence, size and cost class. The worker has no
+importers (ADR 0043). A client can verify a source's proofs through the verification-batch API
+(ADR 0017), but those results stay private until its publication step exists. Until then a project
+from an outside source reaches a public listing only when the operator declares it in
+`QED_PROJECTS`. Contributors upload Lean source to private drafts through the browser workspace,
+CLI or API.
 
 ## Hosting
 

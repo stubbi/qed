@@ -380,6 +380,7 @@ mod tests {
             roots: vec![],
             exporter: PathBuf::from("/opt/test/qed-export"),
             module_check: Some(PathBuf::from("/opt/test/qed-modcheck")),
+            module_check_parts: false,
             reference: temp.path().join("reference.json"),
             kernel_profile: "test".into(),
             kernels: vec![
@@ -447,6 +448,7 @@ mod tests {
             comparator_derive_canary: true,
             warm_placement_canary: false,
             pair_readers_prestage_canary: true,
+            library_replay: None,
             modules: None,
         };
         let result = run_pair(&ctx, &pair).await.unwrap();

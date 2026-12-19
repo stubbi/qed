@@ -6,7 +6,7 @@ use super::{
     Scope, ScopedBuildKey, digest, module::ALL_PARTS, module_name, path, platform_token, token,
 };
 use crate::canonical;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
@@ -63,7 +63,8 @@ pub struct SelectedPackage<'a> {
 }
 
 /// The exact toolchain parts named by its independently qualified immutable manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolchainModuleParts {
     pub module: String,
     pub parts: Vec<ImportPart>,
@@ -153,7 +154,7 @@ impl PlannedPackage {
 /// profile has only integers and strings. Count the full descriptors, including file records,
 /// rather than just their digest strings. Input data is already typed by the trusted caller.
 #[derive(Default)]
-struct MetadataBudget(usize);
+pub(super) struct MetadataBudget(usize);
 
 impl Write for MetadataBudget {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -170,7 +171,7 @@ impl Write for MetadataBudget {
 }
 
 impl MetadataBudget {
-    fn add(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
+    pub(super) fn add(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
         serde_json::to_writer(&mut *self, value).map_err(|_| ClosureError::Budget("metadata bytes"))
     }
 }

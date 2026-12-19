@@ -5,6 +5,15 @@ use uuid::Uuid;
 
 use crate::run::{StepKind, StepRecord};
 
+/// The executor runs that are running, by id as text: verification runs, the roots of a library
+/// replay (ADR 0048), whose step Jobs and volumes are labelled with their run id too, and the
+/// running pair groups, whose volume is named after the group (ADR 0046). The worker's reaper
+/// keeps their Jobs and volumes, and its reading of the room counts them.
+pub const RUNNING_SQL: &str = "select id::text from runs where state = 'running'
+     union all select run_id::text from library_replays where state = 'running'
+     union all select distinct run_group::text from jobs
+         where state = 'running' and run_group is not null";
+
 pub async fn create_run(
     pool: &PgPool,
     id: Uuid,

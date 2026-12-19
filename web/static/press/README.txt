@@ -9,9 +9,10 @@ pixels wide and have transparent backgrounds.
 Use the compact mark for avatars and icons when there is too little room
 for the wordmark. Its PNG is 512 by 512 pixels.
 
-Write QED in capitals. Keep the lettering and the proof square together,
-preserve their proportions and leave at least one square's width of clear
-space around the mark. Use these assets to identify QED. They do not
+Write QED in capitals, with no square character or full stop after it.
+Keep the lettering and the proof square together, preserve their
+proportions and leave at least one square's width of clear space around
+the mark. Use these assets to identify QED. They do not
 indicate that QED has verified or endorsed another work.
 
 QED is a public registry of research results verified in Lean 4. Each

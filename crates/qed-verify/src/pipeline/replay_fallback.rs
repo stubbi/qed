@@ -1,6 +1,7 @@
 //! A resource fault in a shared module replay may reflect the size of the union of otherwise
 //! admissible import closures. Retry the complete list once as single-module processes, without
-//! changing the input, the memory limit, the binary, or what counts as acceptance.
+//! changing the input, the memory limit, the binary, or what counts as acceptance. An end the
+//! cluster's runtime also gives a memory kill (`Outcome::runtime_error_exit`) retries it too.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ fn attempt(outcome: &Outcome, mode: &str) -> Value {
         "exit_code": outcome.exit_code,
         "signal": outcome.signal,
         "out_of_memory_limit_bytes": outcome.out_of_memory,
+        "runtime_error_exit": outcome.runtime_error_exit,
         "timed_out": outcome.timed_out,
         "wall_ms": outcome.wall_ms,
         "cpu_ms": outcome.cpu_ms,
@@ -99,17 +101,23 @@ pub(super) async fn run(
         Ok(outcome) => outcome,
         Err(err) => return plain(Err(err)),
     };
-    if first.out_of_memory.is_none() || first.timed_out || first.sandbox_error.is_some() {
+    if !first.may_be_out_of_memory() || first.timed_out || first.sandbox_error.is_some() {
         return plain(Ok(first));
     }
 
     // The second attempt shares the first attempt's budget. Round down to whole seconds, as a
     // Kubernetes Job's deadline is specified in seconds. Some executors raise short deadlines;
     // do not retry when the remaining budget is below the executor's enforceable minimum.
+    // A member of a pair group waited for its batch before it ran; that wait is not the step's
+    // own time, so its budget counts only what it ran (ADR 0046).
     let observed = Instant::now();
-    let elapsed = observed
-        .saturating_duration_since(start)
-        .max(Duration::from_millis(first.wall_ms));
+    let elapsed = if first.batch.is_some() {
+        Duration::from_millis(first.wall_ms)
+    } else {
+        observed
+            .saturating_duration_since(start)
+            .max(Duration::from_millis(first.wall_ms))
+    };
     let remaining = cmd.timeout.saturating_sub(elapsed).as_secs();
     let tier = cmd.replay_memory_canary;
     let mut evidence = json!({
@@ -152,10 +160,18 @@ pub(super) async fn run(
         cmd.replay_retry_deadline
     };
 
+    let notice = if first.out_of_memory.is_some() {
+        "shared import exceeded the memory limit; replaying every module separately".to_string()
+    } else {
+        format!(
+            "the shared replay ended with exit code 128. {}. It replays every module separately",
+            crate::local::RUNTIME_ERROR_WHY
+        )
+    };
     let _ = log
         .send(
             format!(
-                "\n[qed: shared import exceeded the memory limit; replaying every module separately]\n$ {}\n",
+                "\n[qed: {notice}]\n$ {}\n",
                 fallback.recorded_argv.join(" ")
             )
             .into_bytes(),
@@ -227,11 +243,18 @@ mod tests {
         outcomes: Mutex<VecDeque<anyhow::Result<Outcome>>>,
         commands: Mutex<Vec<Command>>,
         minimum: Duration,
+        /// How long the first command waits before it runs, as a group member waits for its
+        /// batch.
+        wait: Duration,
     }
 
     #[async_trait]
     impl Executor for Fake {
         async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            let first = self.commands.lock().unwrap().is_empty();
+            if first {
+                tokio::time::sleep(self.wait).await;
+            }
             self.commands.lock().unwrap().push(cmd);
             self.outcomes
                 .lock()
@@ -299,6 +322,7 @@ mod tests {
             outcomes: Mutex::new(outcomes.into()),
             commands: Mutex::new(vec![]),
             minimum,
+            wait: Duration::ZERO,
         };
         let command = Command {
             argv: vec!["kernel".into(), "One".into(), "Two".into()],
@@ -316,6 +340,46 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let replay = run(&fake, command, fallback, tx).await;
         (replay, fake.commands.into_inner().unwrap())
+    }
+
+    /// Review of #268, round 2, L4: a group member's wait for its batch does not use up its own
+    /// budget for the per-module retry; a step alone's wait does, as before.
+    #[tokio::test]
+    async fn a_wait_for_the_batch_is_not_the_steps_own_time() {
+        for in_batch in [true, false] {
+            let mut first = oom(500);
+            if in_batch {
+                first.batch = Some(crate::group::BatchPlacement {
+                    id: "b".into(),
+                    members: 2,
+                    position: 0,
+                    sandbox: "fake".into(),
+                });
+            }
+            let fake = Fake {
+                outcomes: Mutex::new(vec![Ok(first), Ok(complete(0))].into()),
+                commands: Mutex::new(vec![]),
+                minimum: Duration::ZERO,
+                wait: Duration::from_millis(2500),
+            };
+            let command = Command {
+                argv: vec!["kernel".into(), "One".into()],
+                timeout: Duration::from_secs(3),
+                ..Command::default()
+            };
+            let fallback = Some(Fallback {
+                argv: vec!["single-module-loop".into(), "One".into()],
+                recorded_argv: vec!["single-module-loop".into(), "One".into()],
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let replay = run(&fake, command, fallback, tx).await;
+            let commands = fake.commands.into_inner().unwrap();
+            assert_eq!(commands.len(), if in_batch { 2 } else { 1 }, "{in_batch}");
+            if in_batch {
+                assert_eq!(commands[1].timeout, Duration::from_secs(2));
+                assert!(replay.outcome.unwrap().ok());
+            }
+        }
     }
 
     #[tokio::test]
@@ -376,6 +440,7 @@ mod tests {
             outcomes: Mutex::new([Ok(first), Ok(second)].into()),
             commands: Mutex::new(vec![]),
             minimum: Duration::ZERO,
+            wait: Duration::ZERO,
         };
         let command = Command {
             argv: vec!["kernel".into(), "One".into(), "Two".into()],
@@ -492,6 +557,44 @@ mod tests {
             assert!(!final_outcome.ok());
             assert!(run.retried);
         }
+    }
+
+    /// What runsc 20261012.0 under the systemd cgroup driver reports for a memory kill, as the
+    /// Kubernetes executor reads it (google/gvisor#14905).
+    fn runtime_error(wall_ms: u64) -> Outcome {
+        Outcome {
+            runtime_error_exit: true,
+            wall_ms,
+            ..complete(crate::local::RUNTIME_ERROR_EXIT)
+        }
+    }
+
+    /// An end the cluster's runtime also gives a memory kill retries the whole replay, as a memory
+    /// kill does, and is recorded as exit code 128. A second such end is final: no verdict.
+    #[tokio::test]
+    async fn a_runtime_error_exit_retries_the_whole_replay_and_a_second_is_final() {
+        let (run, commands) = execute(vec![runtime_error(3000), complete(0)], true).await;
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1].argv, ["single-module-loop", "One", "Two"]);
+        assert_eq!(commands[1].memory, commands[0].memory);
+        assert!(run.retried);
+        assert!(run.outcome.unwrap().ok());
+        let evidence = run.evidence.unwrap();
+        assert_eq!(evidence["first"]["exit_code"], 128);
+        assert_eq!(evidence["first"]["runtime_error_exit"], true);
+        assert_eq!(evidence["first"]["out_of_memory_limit_bytes"], Value::Null);
+        assert_eq!(evidence["second"]["runtime_error_exit"], false);
+
+        let (run, commands) = execute(vec![runtime_error(1000), runtime_error(1000)], true).await;
+        assert_eq!(commands.len(), 2);
+        let last = run.outcome.unwrap();
+        assert_eq!((last.exit_code, last.out_of_memory), (Some(128), None));
+        assert!(last.runtime_error_exit && !last.ok());
+
+        // Exit 128 that the executor does not report so, a local process's own, is final.
+        let (run, commands) = execute(vec![complete(128)], true).await;
+        assert_eq!(commands.len(), 1);
+        assert!(!run.retried);
     }
 
     #[tokio::test]

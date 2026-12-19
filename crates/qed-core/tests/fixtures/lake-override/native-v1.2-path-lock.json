@@ -1,0 +1,13 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "base",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../base",
+   "configFile": "lakefile.toml"}],
+ "name": "mid",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}
