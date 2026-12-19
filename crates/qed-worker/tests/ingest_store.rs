@@ -233,3 +233,71 @@ async fn background_sweeps_do_not_run_private_verification_requests_again() {
         0
     );
 }
+
+/// A fault retry is batch work, even for a draft or reference that an open learner check names:
+/// a check stays open until its page is read again, so an open check of a draft in fault is one
+/// nobody reads (a guest's stays open for good). Otherwise a draft that always faults would take a
+/// slot ahead of new checks on every sweep.
+#[tokio::test]
+async fn a_fault_retry_is_batch_work_even_for_an_abandoned_check() {
+    let Some(pool) = pool().await else {
+        return;
+    };
+    sqlx::query(
+        "insert into sources (id, name, kind) values ('native', 'QED projects', 'submissions')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut drafts = Vec::new();
+    for n in 0..4 {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, visibility, state, cost_class)
+             values ('native', $1, 'build', 'private', 'fault', 'S') returning id",
+        )
+        .bind(format!("d{n}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drafts.push(id);
+    }
+    let learner: uuid::Uuid = sqlx::query_scalar(
+        "insert into learners (guest_sha256) values (repeat('a', 64)) returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Open and abandoned: draft 0 and its reference 1. Settled: draft 2. Draft 3 has no check.
+    for (draft, reference, settled) in [(0, Some(1), false), (2, None, true)] {
+        sqlx::query(
+            "insert into learner_checks (learner_id, course, task, theorem, statement_sha256,
+                 candidate_id, reference_id, proof_line, settled_at)
+             values ($1, 'c', '1.1.1', 't', repeat('b', 64), $2, $3, 1,
+                     case when $4 then now() end)",
+        )
+        .bind(learner)
+        .bind(drafts[draft])
+        .bind(reference.map(|r: usize| drafts[r]))
+        .bind(settled)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        qed_worker::sweep::retry_faults(&pool, "sweep-learn", 200)
+            .await
+            .unwrap(),
+        4
+    );
+    for draft in &drafts {
+        let (priority, state): (i32, String) = sqlx::query_as(
+            "select j.priority, c.state from jobs j join candidates c on c.id = $1
+             where j.kind = 'verify' and j.payload->>'candidate' = $1::text",
+        )
+        .bind(draft)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((priority, state.as_str()), (150, "queued"), "{draft}");
+    }
+}

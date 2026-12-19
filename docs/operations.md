@@ -36,7 +36,9 @@ qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          give the queued jobs of one verification batch another
                                          priority; lower runs first, and batch items queue at 120.
                                          Jobs that started keep theirs. For a qualification cohort
-                                         (ADR 0047); in production, run it in the qed-worker pod
+                                         (ADR 0047); in production, run it in the qed-worker pod.
+                                         Below zero is for checks a person waits for
+                                         (docs/verification.md, "Interactive checks")
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
