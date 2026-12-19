@@ -49,7 +49,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
      and ask again.
 2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Symbols and plain words
    also match the tokens Lean names use (`≤` or `less than or equal` finds `le`, `divides` finds
-   `dvd`); quote words that must stand together and put `-` before a word to leave it out. When
+   `dvd`); quote words that must stand together and put `-` before a word to leave it out. A Lean
+   statement or part of one (`IsClosed s → IsClosed (f ⁻¹' s)`) also finds theorems whose
+   statements name the same constants. When
    nothing matches, QED corrects misspelt words and names the query it searched in
    `corrected_query`; pass `as_typed: true` to search only as written. Filter with `field` and
    `status`; page with `cursor`.
