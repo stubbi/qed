@@ -4014,3 +4014,68 @@ async fn a_fifo_the_step_leaves_is_named_and_never_made() {
     assert_eq!(out.special_files, std::slice::from_ref(&module));
     assert!(module.symlink_metadata().is_err());
 }
+
+fn ends_without_writing(_: &Path) -> i32 {
+    0
+}
+
+/// A step with a slot plan runs in a ready slot under its run's claim, with no Job. When the slot
+/// fails, the step runs as a Job and its outcome says why the slot did not serve it.
+#[tokio::test]
+async fn a_slot_serves_a_step_and_a_slot_fault_runs_it_as_a_job() {
+    use crate::slots::tests as fake;
+    use std::sync::atomic::Ordering;
+    for corrupt in [false, true] {
+        let setup = setup_simulated(ends_without_writing);
+        let slots_cluster = Arc::new(fake::FakeSlots::default());
+        slots_cluster.corrupt.store(corrupt, Ordering::SeqCst);
+        let leases = Arc::new(fake::MemoryLeases::default());
+        leases.hold(&fake::claim());
+        let slots = fake::slots(slots_cluster.clone(), leases);
+        let exec = setup.exec.with_slots(slots.clone());
+        let _claim = exec.slot_claim(&setup.dir, fake::claim());
+        let plan = fake::plan("cat {input:a}; echo checked >&2");
+        fake::warm(&slots, &plan).await;
+        let mut cmd = sh(&setup.dir, "true");
+        cmd.rw.clear();
+        cmd.cwd = setup.dir.join("in");
+        cmd.slot = Some(plan);
+        let (out, log) = run(&exec, cmd).await;
+        let jobs = setup.cluster.jobs.lock().unwrap().len();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        if corrupt {
+            assert!(out.slot.is_none());
+            assert!(out.slot_fault.is_some(), "{out:?}");
+            assert_eq!(jobs, 1, "the step ran as a Job");
+        } else {
+            let placement = out.slot.as_ref().unwrap();
+            assert!(placement.pod.starts_with("qed-slot-"));
+            assert!(out.slot_fault.is_none());
+            assert!(log.contains("checked"), "{log}");
+            assert_eq!(jobs, 0, "no Job for a step a slot served");
+        }
+    }
+}
+
+/// Without a claim registered for the run, or with slots off, a step with a slot plan runs as a
+/// Job and no slot is leased.
+#[tokio::test]
+async fn a_step_without_a_claim_runs_as_a_job() {
+    use crate::slots::tests as fake;
+    let setup = setup_simulated(ends_without_writing);
+    let slots_cluster = Arc::new(fake::FakeSlots::default());
+    let leases = Arc::new(fake::MemoryLeases::default());
+    leases.hold(&fake::claim());
+    let slots = fake::slots(slots_cluster.clone(), leases);
+    let exec = setup.exec.with_slots(slots.clone());
+    let plan = fake::plan("true");
+    fake::warm(&slots, &plan).await;
+    let mut cmd = sh(&setup.dir, "true");
+    cmd.rw.clear();
+    cmd.cwd = setup.dir.join("in");
+    cmd.slot = Some(plan);
+    let (out, _) = run(&exec, cmd).await;
+    assert!(out.slot.is_none() && out.slot_fault.is_none(), "{out:?}");
+    assert_eq!(setup.cluster.jobs.lock().unwrap().len(), 1);
+    assert_eq!(slots.ready_count(), 1, "the ready slot is untouched");
+}

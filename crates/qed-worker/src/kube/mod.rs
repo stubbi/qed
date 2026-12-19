@@ -2467,7 +2467,47 @@ impl Executor for KubeExecutor {
         &self,
         batch: Vec<qed_verify::group::BatchCommand>,
     ) -> Vec<anyhow::Result<Outcome>> {
-        self.run_shared(batch).await
+        if self.slots.is_none() {
+            return self.run_shared(batch).await;
+        }
+        // A member with a slot plan tries a slot first; the rest share the batch pod as before.
+        let tried =
+            futures::future::join_all(batch.iter().map(|c| self.try_slot(&c.cmd, &c.log))).await;
+        let mut served = Vec::with_capacity(tried.len());
+        let mut faults = Vec::new();
+        let mut rest = Vec::new();
+        for (c, t) in batch.into_iter().zip(tried) {
+            match t {
+                Some(Ok(outcome)) => served.push(Some(outcome)),
+                t => {
+                    served.push(None);
+                    faults.push(t.and_then(Result::err));
+                    rest.push(c);
+                }
+            }
+        }
+        let mut ran = if rest.is_empty() {
+            Vec::new()
+        } else {
+            self.run_shared(rest).await
+        }
+        .into_iter()
+        .zip(faults);
+        served
+            .into_iter()
+            .map(|s| match s {
+                Some(outcome) => Ok(outcome),
+                None => match ran.next() {
+                    Some((result, fault)) => result.map(|mut o| {
+                        o.slot_fault = fault;
+                        o
+                    }),
+                    None => Err(anyhow::anyhow!(
+                        "the batch pod gave fewer outcomes than members"
+                    )),
+                },
+            })
+            .collect()
     }
 
     fn batches_share_a_sandbox(&self) -> bool {

@@ -122,6 +122,33 @@ jobs:
           sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/qed-batch
           QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test -p qed-verify --test batch --locked
 
+      # Slots (docs/decisions/0055-interactive-tier.md, Work 4): the pod the allocator makes, run
+      # under the pinned runsc with this tree's qed-verify, then leased, fed and read as the worker
+      # does (crates/qed-worker/src/slots/runsc.rs). The job's summary keeps what each round trip
+      # took. The test must run here: a run that skipped it fails.
+      - name: Serve steps in slots under runsc
+        run: |
+          set -euo pipefail
+          runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
+          from pathlib import Path
+          from setup import install_runsc_tree, runsc
+          print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-slot-gvisor"), ("sudo", "install")))
+          ')"
+          "$runtime" --version
+          cargo build --locked -p qed-verify --bin qed-verify
+          sudo install -m 0755 target/debug/qed-verify /usr/local/bin/qed-verify
+          bin=$(cargo test --locked -p qed-worker --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "qed_worker") | .executable' | tail -1)
+          sudo env QED_SLOT_RUNSC="$runtime" "$bin" slots::runsc:: --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/slots.txt"
+          grep -q '^slot summary' "$RUNNER_TEMP/slots.txt"
+          {
+            echo '## Slots under runsc'
+            echo '```'
+            grep -E '^slot ' "$RUNNER_TEMP/slots.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
       - name: Check live run interactions
         run: |
           node --check web/static/site.js

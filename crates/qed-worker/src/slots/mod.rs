@@ -28,7 +28,9 @@
 pub mod cluster;
 pub mod metrics;
 #[cfg(test)]
-mod tests;
+mod runsc;
+#[cfg(test)]
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -57,6 +59,12 @@ pub const POOL_LABEL: &str = "qed.so/slot-pool";
 /// Every slot pod's name starts so; the admission policy requires it of a pod labelled
 /// `qed.so/step: slot` and of no other.
 pub const NAME_PREFIX: &str = "qed-slot-";
+
+/// The longest `activeDeadlineSeconds` the admission policy admits for a slot pod.
+pub const MAX_DEADLINE_SECS: u64 = 3600;
+
+/// What a slot pod's deadline allows beyond its age limit and one command.
+const DEADLINE_MARGIN_SECS: u64 = 120;
 
 /// How slots run, from the worker's environment (docs/operations.md, "Slots").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +147,15 @@ impl Settings {
             max_age_secs: number("QED_SLOT_MAX_AGE_SECS", d.max_age_secs, 86_400)?.max(60),
             idle_secs: number("QED_SLOT_IDLE_SECS", d.idle_secs, 86_400)?,
         };
+        anyhow::ensure!(
+            settings.deadline_secs() <= MAX_DEADLINE_SECS,
+            "QED_SLOT_MAX_AGE_SECS ({}) and QED_SLOT_STEP_SECS ({}) leave a slot pod {} s, and the \
+             admission policy allows at most {MAX_DEADLINE_SECS}: lower them to {} s together",
+            settings.max_age_secs,
+            settings.wall_secs,
+            settings.deadline_secs(),
+            MAX_DEADLINE_SECS - DEADLINE_MARGIN_SECS,
+        );
         crate::kube::spec::memory_bytes(&settings.memory)
             .map_err(|e| anyhow::anyhow!("QED_SLOT_MEMORY is {:?}: {e}", settings.memory))?;
         anyhow::ensure!(
@@ -147,6 +164,12 @@ impl Settings {
             settings.cpu
         );
         Ok(settings)
+    }
+
+    /// A slot pod's `activeDeadlineSeconds`: its age limit, one command's and a margin. Past it
+    /// the kubelet ends the pod, so a slot a gone worker left ends by itself.
+    pub fn deadline_secs(&self) -> u64 {
+        self.max_age_secs + self.wall_secs + DEADLINE_MARGIN_SECS
     }
 
     /// Whether slots may serve anything.
@@ -297,8 +320,8 @@ pub fn pod(
         "nodeSelector": {key: value},
         "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
         // A ready slot is replaced at its age limit; this is the backstop for a worker that is
-        // gone.
-        "activeDeadlineSeconds": settings.max_age_secs + settings.wall_secs + 120,
+        // gone. The admission policy allows 1 to 3600 s, which `Settings::from_vars` keeps.
+        "activeDeadlineSeconds": settings.deadline_secs().min(MAX_DEADLINE_SECS),
         "terminationGracePeriodSeconds": 5,
         "securityContext": {"runAsUser": 65534, "runAsGroup": 65534, "runAsNonRoot": true,
             "seccompProfile": {"type": "RuntimeDefault"}},
@@ -849,7 +872,7 @@ impl Slots {
             // This process deletes its own slots once it read their end; what it could not delete
             // goes once no step can still be reading it.
             if (foreign && (ended || p.age_secs > stale_secs))
-                || (!foreign && p.age_secs > stale_secs + 120)
+                || (!foreign && p.age_secs > stale_secs + DEADLINE_MARGIN_SECS)
             {
                 gone.push(p.name.clone());
             } else if ended {

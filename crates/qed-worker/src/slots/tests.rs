@@ -625,6 +625,11 @@ fn settings_are_off_by_default_and_checked() {
     assert!(Settings::from_vars(&vars("101")).is_err());
     let bad_memory = |k: &str| (k == "QED_SLOT_MEMORY").then(|| "lots".to_string());
     assert!(Settings::from_vars(&bad_memory).is_err());
+    // The admission policy admits a slot pod's deadline up to 3600 s.
+    let old = |k: &str| (k == "QED_SLOT_MAX_AGE_SECS").then(|| "3500".to_string());
+    assert!(Settings::from_vars(&old).is_err());
+    let oldest = |k: &str| (k == "QED_SLOT_MAX_AGE_SECS").then(|| "3420".to_string());
+    assert_eq!(Settings::from_vars(&oldest).unwrap().deadline_secs(), 3600);
 }
 
 #[test]
@@ -659,6 +664,9 @@ fn a_slot_pod_is_what_the_admission_policy_admits() {
     );
     let s = &v["spec"];
     assert_eq!(s["restartPolicy"], "Never");
+    let deadline = s["activeDeadlineSeconds"].as_u64().unwrap();
+    assert!((1..=3600).contains(&deadline), "{deadline}");
+    assert!(s.get("serviceAccountName").is_none());
     assert_eq!(s["runtimeClassName"], "gvisor-qed");
     assert_eq!(s["automountServiceAccountToken"], false);
     assert_eq!(s["priorityClassName"], "qed-verify");
@@ -672,6 +680,7 @@ fn a_slot_pod_is_what_the_admission_policy_admits() {
     assert_eq!(c["stdin"], true);
     assert_eq!(c["stdinOnce"], true);
     assert_eq!(c["tty"], false);
+    assert!(c["image"].as_str().unwrap().contains("@sha256:"));
     assert!(c.get("env").is_none());
     assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
