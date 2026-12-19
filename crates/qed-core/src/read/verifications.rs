@@ -570,3 +570,104 @@ mod tests {
         assert!(prefix_range("d88c56cz").is_none());
     }
 }
+
+/// What a run's title needs to know of the runs before it, and its project's address.
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct RunContext {
+    pub id: Uuid,
+    pub project_address: Option<String>,
+    /// An earlier public run of the same source: the same build, or without a build the same
+    /// candidate.
+    pub has_same: bool,
+    /// The toolchain of that earlier run of the same source.
+    pub same_toolchain: Option<String>,
+    /// An earlier public run of another source of the same project.
+    pub has_earlier: bool,
+    /// More earlier sources than the bounded look-up reads: a run with no earlier run found among
+    /// them may still have one, so it cannot be called the first.
+    pub window_full: bool,
+}
+
+/// How many of a project's earlier builds, and of its candidates, the look-up for an earlier run
+/// reads. A project's previous run is almost always in its newest build.
+pub const CONTEXT_WINDOW: i64 = 64;
+
+/// The runs before each run of `ids`. Every branch reads one index with a limit: the same
+/// build's or candidate's runs by `finished_at`, and the project's newest builds and candidates.
+pub const CONTEXT_SQL: &str = "with me as (
+        select v.id, v.build_id, v.candidate_id, coalesce(v.finished_at, v.started_at) as at,
+               coalesce(b.project_id, c.project_id) as project_id
+        from verifications v
+        left join builds b on b.id = v.build_id
+        left join candidates c on c.id = v.candidate_id
+        where v.id = any($1))
+     select me.id, p.address as project_address, same.id is not null as has_same,
+            coalesce(se.toolchain, sb.toolchain) as same_toolchain,
+            coalesce(other.found, false) as has_earlier, coalesce(other.full, false) as window_full
+     from me
+     left join projects p on p.id = me.project_id
+     left join lateral (
+        select x.id, x.environment_id, x.build_id from (
+            (select v2.id, v2.finished_at, v2.environment_id, v2.build_id from verifications v2
+             where me.build_id is not null and v2.build_id = me.build_id
+               and v2.finished_at < me.at and v2.id <> me.id and v2.visibility = 'public'
+             order by v2.finished_at desc limit 1)
+            union all
+            (select v2.id, v2.finished_at, v2.environment_id, v2.build_id from verifications v2
+             where me.build_id is null and v2.candidate_id = me.candidate_id
+               and v2.finished_at < me.at and v2.id <> me.id and v2.visibility = 'public'
+             order by v2.finished_at desc limit 1)) x
+        order by x.finished_at desc limit 1) same on true
+     left join builds sb on sb.id = same.build_id
+     left join environments se on se.id = coalesce(same.environment_id, sb.environment_id)
+     left join lateral (
+        select exists (
+                 select 1 from (select b3.id from builds b3
+                                where b3.project_id = me.project_id and b3.created_at <= me.at
+                                order by b3.created_at desc limit $2) w
+                 where w.id is distinct from me.build_id and exists (
+                     select 1 from verifications v3 where v3.build_id = w.id
+                       and v3.finished_at < me.at and v3.visibility = 'public'))
+               or exists (
+                 select 1 from (select c3.id from candidates c3
+                                where c3.project_id = me.project_id
+                                order by c3.updated_at desc limit $2) w
+                 where w.id is distinct from me.candidate_id and exists (
+                     select 1 from verifications v3 where v3.candidate_id = w.id
+                       and v3.finished_at < me.at and v3.visibility = 'public')) as found,
+               (select count(*) from (select 1 from builds b4
+                                      where b4.project_id = me.project_id and b4.created_at <= me.at
+                                      order by b4.created_at desc limit $2 + 1) n) > $2
+               or (select count(*) from (select 1 from candidates c4
+                                         where c4.project_id = me.project_id
+                                         order by c4.updated_at desc limit $2 + 1) n) > $2 as full
+        where me.project_id is not null) other on true";
+
+/// The context of each run of `ids` that QED recorded as a verification, in no order.
+pub async fn contexts(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<RunContext>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(CONTEXT_SQL)
+        .bind(ids)
+        .bind(CONTEXT_WINDOW)
+        .fetch_all(pool)
+        .await
+}
+
+/// The context of run `id`. A run QED has not recorded as a verification has none.
+pub async fn context(pool: &PgPool, id: Uuid) -> Result<RunContext, sqlx::Error> {
+    let found = contexts(pool, &[id]).await?.into_iter().next();
+    Ok(found.unwrap_or_default())
+}
+
+/// The plan of [`CONTEXT_SQL`] as JSON text, for the performance tests.
+pub async fn context_plan(conn: &mut sqlx::PgConnection, ids: &[Uuid]) -> sqlx::Result<String> {
+    let explain = format!("explain (format json) {CONTEXT_SQL}");
+    let plan: serde_json::Value = sqlx::query_scalar(&explain)
+        .bind(ids)
+        .bind(CONTEXT_WINDOW)
+        .fetch_one(conn)
+        .await?;
+    Ok(plan.to_string())
+}

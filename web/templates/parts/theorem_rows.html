@@ -1,0 +1,1 @@
+      <ul class="th-rows">{% for d in deps %}<li><a href="{{ d.href }}"><i class="sq {{ d.class }}" aria-hidden="true"></i>{{ d.name_html|safe }}</a><span class="th-st">{{ d.statement }}</span><span class="rc-muted">{{ d.status }} <time datetime="{{ d.date_iso }}">{{ d.date }}</time></span></li>{% endfor %}</ul>
