@@ -1,0 +1,83 @@
+diff --git a/Main.lean b/Main.lean
+index 417e97bd1..cb3692644 100644
+--- a/Main.lean
++++ b/Main.lean
+@@ -5,6 +5,7 @@ Authors: Scott Morrison
+ -/
+ import Lean4Lean.Replay
+ import Lake.Load.Manifest
++import Export.Parse
+ 
+ open Lean hiding Environment Exception
+ open Kernel Lean4Lean.Replay
+@@ -85,7 +86,6 @@ You can also use `lake exe lean4lean --fresh Mathlib.Data.Nat.Basic` to replay a
+ but this can only be used on a single file.
+ -/
+ unsafe def main (args : List String) : IO UInt32 := do
+-  initSearchPath (← findSysroot)
+   let (flags, args) := args.partition fun s => s.startsWith "-"
+   let verbose := "-v" ∈ flags || "--verbose" ∈ flags
+   let fresh : Bool := "--fresh" ∈ flags
+@@ -100,6 +100,23 @@ unsafe def main (args : List String) : IO UInt32 := do
+       match fuel.applyFlag field value with
+       | .ok f => fuel := f
+       | .error e => throw <| IO.userError e
++  let readImport : Bool := "--import" ∈ flags
++  if readImport then
++    if fresh then
++      throw <| IO.userError s!"--import and --fresh cannot be used together"
++    let [inputPath] := args |
++      throw <| IO.userError s!"--import expect a single file"
++    let handle ← IO.FS.Handle.mk inputPath .read
++    let solution ← Export.parseStream (.ofHandle handle)
++    let mut constMap := solution.constMap
++    -- Lean's kernel interprets just the addition of `Quot as adding all of these so adding them
++    -- multiple times leads to errors.
++    constMap := constMap.erase `Quot.mk |>.erase `Quot.lift |>.erase `Quot.ind
++    let (n, _) ← replay { newConstants := constMap, verbose, compare, checkQuot := false, fuel } (.empty .anonymous) none
++    println! "checked {n} declarations"
++    return 0
++
++  initSearchPath (← findSysroot)
+   let targets ← do
+     match args with
+     | [] => pure [← getCurrentModule]
+diff --git a/lake-manifest.json b/lake-manifest.json
+index e9206a891..f373e79e7 100644
+--- a/lake-manifest.json
++++ b/lake-manifest.json
+@@ -1,7 +1,17 @@
+ {"version": "1.3.0",
+  "packagesDir": ".lake/packages",
+  "packages":
+- [{"url": "https://github.com/leanprover-community/batteries",
++ [{"url": "https://github.com/leanprover/lean4export",
++   "type": "git",
++   "subDir": null,
++   "scope": "leanprover",
++   "rev": "5a9a355dc6c5fd82b69058d433e2ae2e8dfbf8fe",
++   "name": "lean4export",
++   "manifestFile": "lake-manifest.json",
++   "inputRev": "v4.35.0",
++   "inherited": false,
++   "configFile": "lakefile.toml"},
++  {"url": "https://github.com/leanprover-community/batteries",
+    "type": "git",
+    "subDir": null,
+    "scope": "",
+diff --git a/lakefile.toml b/lakefile.toml
+index 7a11ae076..c7b828483 100644
+--- a/lakefile.toml
++++ b/lakefile.toml
+@@ -6,6 +6,11 @@ name = "batteries"
+ git = "https://github.com/leanprover-community/batteries"
+ rev = "v4.35.0"
+ 
++[[require]]
++scope = "leanprover"
++name = "lean4export"
++rev = "v4.35.0"
++
+ [[lean_lib]]
+ name = "Lean4Lean"
+ 

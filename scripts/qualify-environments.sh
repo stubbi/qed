@@ -12,12 +12,19 @@
 #   good pair passes with every counted kernel and the comparator;
 # - the statement corpus must pass (`crates/qed-verify/tests/statements.rs`).
 #
+# When the change touches an input of the verify image other than an environment file
+# (`VERIFY_PATHS` of .github/workflows/ci.yaml: the verifier and its corpora, the programs built
+# against each toolchain, the Dockerfile), every other core environment runs both corpora too,
+# without the replays. ADR 0052, decision 3: the corpus runs again on every serving profile when it
+# grows or the verifier's trusted side changes.
+#
 # Both corpora are built with the Rust image of the verify image's own build stage. Everything runs
 # in the verify image with no network and a read-only root. The replays run as the step user.
 # The corpora run each step in bubblewrap, as `qed-verify run --sandbox bwrap` does: several attacks
 # check that the sandbox contains what they write. Bubblewrap needs root, CAP_SYS_ADMIN and
 # CAP_NET_ADMIN there, so the corpora get them, in a container of their own. The replays run one
-# at a time, and the corpora of the environments side by side. Run it from the repository's root:
+# at a time, and the corpora of the environments side by side; those of the environments that are
+# not replayed start with the replays. Run it from the repository's root:
 #
 #   scripts/qualify-environments.sh <image reference> <base commit> <head commit>
 #
@@ -38,7 +45,8 @@ head="$3"
 dir=deploy/verify/environments
 
 # Each pin of deploy/verify/Dockerfile that builds a kernel, an exporter or a comparator, and the
-# core environments that run what it builds. Every `ARG LEAN…` of the Dockerfile must be here.
+# core environments that run what it builds. Every `ARG LEAN…` and `ARG CON_LECHE…` of the
+# Dockerfile must be here.
 pins="LEAN_4_33_1_SHA256 v4.33.1-core
 LEAN_4_35_0_SHA256 v4.35.0-core
 LEAN_4_36_0_SHA256 v4.36.0-core v4.33.1-core
@@ -46,19 +54,25 @@ LEAN_4_37_1_SHA256 v4.37.1-core
 LEAN4EXPORT_COMMIT v4.33.1-core
 LEAN4LEAN_COMMIT v4.33.1-core
 LEAN4LEAN_V4_35_0_COMMIT v4.35.0-core
-LEAN4LEAN_V4_35_0_READER v4.35.0-core"
+LEAN4LEAN_V4_35_0_READER_BASE v4.35.0-core
+LEAN4LEAN_V4_35_0_READER_SHA256 v4.35.0-core
+LEAN4LEAN_V4_35_0_SHA256 v4.35.0-core
+CON_LECHE_V4_35_0_COMMIT v4.35.0-core"
 dockerfile=deploy/verify/Dockerfile
 # The value of the pin $1 in the Dockerfile at commit $2, empty when it has none.
 pin() { git show "$2:$dockerfile" 2>/dev/null | sed -n "s/^ARG $1=//p"; }
 while IFS= read -r name; do
   grep -q "^$name " <<<"$pins" || fail "$dockerfile pins $name, and no core environment is named for it here"
-done < <(sed -n 's/^ARG \(LEAN[A-Z0-9_]*\)=.*/\1/p' "$dockerfile")
+done < <(sed -En 's/^ARG ((LEAN|CON_LECHE)[A-Z0-9_]*)=.*/\1/p' "$dockerfile")
 
+# The environments to replay and run the corpora in, and those to run the corpora in alone.
 envs=()
+corpus_only=()
 if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+  # Without rename detection, a file renamed to an environment's name is added.
   while IFS= read -r path; do
     [[ "$path" =~ ^$dir/env-(v[0-9]+\.[0-9]+\.[0-9]+-core)\.json$ ]] && envs+=("${BASH_REMATCH[1]}")
-  done < <(git diff --name-only --diff-filter=AM "$base" "$head" -- "$dir")
+  done < <(git diff --no-renames --name-only --diff-filter=AM "$base" "$head" -- "$dir")
   while read -r name named; do
     [[ "$(pin "$name" "$base")" == "$(pin "$name" "$head")" ]] && continue
     for env in $named; do
@@ -67,17 +81,33 @@ if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/nu
       [[ " ${envs[*]-} " == *" $env "* ]] || envs+=("$env")
     done
   done <<<"$pins"
+  : "${VERIFY_PATHS:?set VERIFY_PATHS to the inputs of the verify image, as .github/workflows/ci.yaml does}"
+  # shellcheck source=scripts/paths.sh
+  source scripts/paths.sh
+  # An environment file is qualified on its own, above.
+  status=0
+  paths_changed "$VERIFY_PATHS"$'\n'"!$dir/**" "$base" "$head" || status=$?
+  ((status != 2)) || fail "git cannot compare $base and $head"
+  if ((status == 0)); then
+    for path in "$dir"/env-v*-core.json; do
+      name="${path##*/env-}"
+      name="${name%.json}"
+      [[ " ${envs[*]-} " == *" $name "* ]] || corpus_only+=("$name")
+    done
+  fi
 else
   for path in "$dir"/env-v*-core.json; do
     name="${path##*/env-}"
     envs+=("${name%.json}")
   done
 fi
-if ((${#envs[@]} == 0)); then
-  echo "no core environment changed; nothing to qualify"
+if ((${#envs[@]} + ${#corpus_only[@]} == 0)); then
+  echo "no core environment and no input of the verify image changed; nothing to qualify"
   exit 0
 fi
-echo "qualifying: ${envs[*]}"
+((${#envs[@]} == 0)) || echo "qualifying: ${envs[*]}"
+((${#corpus_only[@]} == 0)) ||
+  echo "an input of the verify image changed; the corpora alone run in: ${corpus_only[*]}"
 
 # The test binaries are built with the compiler of the image's own qed-verify, on the same Debian,
 # so they run in the image. Their fixtures are read from /src, where they were compiled.
@@ -178,40 +208,58 @@ corpora() {
 }
 
 failed=()
-for env in "${envs[@]}"; do
+# In the order their corpora start.
+all=("${corpus_only[@]}" "${envs[@]}")
+for env in "${all[@]}"; do
   [[ -f "$dir/env-$env.json" ]] || fail "$dir/env-$env.json is not in this checkout"
 done
-# One replay at a time: a kernel on `Lean` can need most of the runner's memory. The corpora of all
-# environments then run side by side.
+# The corpora of the environments that are not replayed start at once and run beside the replays:
+# each run of a corpus holds a small export. One replay at a time: a kernel on `Lean` can need most
+# of the runner's memory. The corpora of the replayed environments start after the replays. All
+# corpora run side by side.
+pids=()
+for env in "${corpus_only[@]}"; do
+  corpora "$env" &
+  pids+=("$!")
+done
 for env in "${envs[@]}"; do
   replay "$env" || failed+=("$env")
 done
-pids=()
 for env in "${envs[@]}"; do
   corpora "$env" &
   pids+=("$!")
 done
-for i in "${!envs[@]}"; do
-  wait "${pids[$i]}" || failed+=("${envs[$i]}")
+for i in "${!all[@]}"; do
+  wait "${pids[$i]}" || failed+=("${all[$i]}")
 done
 
-for env in "${envs[@]}"; do
-  for root in "${roots[@]}"; do
-    echo "::group::$env: $root replay log"
-    cat "$work/logs/$env.$root.replay.log" 2>/dev/null || true
-    echo "::endgroup::"
-  done
+for env in "${all[@]}"; do
+  replayed=0
+  [[ " ${envs[*]-} " == *" $env "* ]] && replayed=1
+  if ((replayed)); then
+    for root in "${roots[@]}"; do
+      echo "::group::$env: $root replay log"
+      cat "$work/logs/$env.$root.replay.log" 2>/dev/null || true
+      echo "::endgroup::"
+    done
+  fi
   echo "::group::$env: attack and statement corpora"
   cat "$work/logs/$env.tests.log" 2>/dev/null || true
   echo "::endgroup::"
   # Each step of each replay: verdict, wall and CPU time, peak memory, and what it recorded.
-  for root in "${roots[@]}"; do
-    jq -r --arg env "$env" --arg root "$root" '.steps[] | "\($env) \($root) \(.name): \(.verdict), counts \(.counts), "
-      + "\(.wall_ms / 1000 | floor) s wall, \(.cpu_ms / 1000 | floor) s CPU, "
-      + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs | tojson)"' \
-      "$work/logs/$env.$root.replay.json" 2>/dev/null || echo "$env: no $root replay record"
-  done
+  if ((replayed)); then
+    for root in "${roots[@]}"; do
+      jq -r --arg env "$env" --arg root "$root" '.steps[] | "\($env) \($root) \(.name): \(.verdict), counts \(.counts), "
+        + "\(.wall_ms / 1000 | floor) s wall, \(.cpu_ms / 1000 | floor) s CPU, "
+        + "\(.peak_memory_bytes / 1048576 | floor) MiB, \(.outputs | tojson)"' \
+        "$work/logs/$env.$root.replay.json" 2>/dev/null || echo "$env: no $root replay record"
+    done
+  else
+    echo "$env: corpora alone, no replay"
+  fi
   grep -E '^test result:' "$work/logs/$env.tests.log" 2>/dev/null | sed "s/^/$env /" || true
 done
 ((${#failed[@]} == 0)) || fail "qualification failed in $(printf '%s\n' "${failed[@]}" | sort -u | xargs)"
-echo "ok: ${envs[*]} accept their own ${roots[*]} with every counted kernel and pass the attack and statement corpora"
+((${#envs[@]} == 0)) ||
+  echo "ok: ${envs[*]} accept their own ${roots[*]} with every counted kernel and pass the attack and statement corpora"
+((${#corpus_only[@]} == 0)) || echo "ok: ${corpus_only[*]} pass the attack and statement corpora"

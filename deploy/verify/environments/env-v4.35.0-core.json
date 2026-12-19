@@ -29,7 +29,8 @@
    "note": "",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "lean",
-   "own": true
+   "own": true,
+   "reader": "lean4export"
   },
   {
    "name": "lean-paranoid",
@@ -46,7 +47,8 @@
    "note": "",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "lean",
-   "own": true
+   "own": true,
+   "reader": "lean4export"
   },
   {
    "name": "nanoda",
@@ -61,7 +63,8 @@
    "note": "advisory: nanoda 0.4.19 was killed at 14.4 GB on Lean's own library and lacks nanoda_lib's fixes 14a85b7, 2dbe93c and c1155e8",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "nanoda",
-   "own": false
+   "own": false,
+   "reader": "nanoda"
   },
   {
    "name": "lean4lean",
@@ -79,24 +82,26 @@
    "note": "lean4lean, built for v4.35.0 at its last commit on that toolchain",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "lean4lean",
-   "own": false
+   "own": false,
+   "reader": "lean4export"
   },
   {
    "name": "con-leche",
    "input": "export",
    "argv": [
-    "/opt/lean/v4.35.0/bin/con-leche",
+    "/opt/con-leche/v4.35.0/bin/con-leche",
     "--jobs=2",
     "{export}"
    ],
-   "from": "leanprover/lean4:v4.35.0",
-   "version": "4.35.0",
+   "from": "leanprover/con-leche@c11cd43, built with v4.35.0",
+   "version": "c11cd43",
    "counts": true,
-   "note": "",
+   "note": "con-leche, built for v4.35.0 at its last commit on that toolchain",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "standard_axioms_only": true,
    "family": "con",
-   "own": false
+   "own": false,
+   "reader": "con-leche"
   },
   {
    "name": "con-ron",
@@ -113,7 +118,8 @@
    "toolchain_dir": "/opt/lean/v4.35.0",
    "standard_axioms_only": true,
    "family": "con",
-   "own": false
+   "own": false,
+   "reader": "con-ron"
   },
   {
    "name": "lean4lean-bundle",
@@ -129,7 +135,26 @@
    "note": "advisory: the lean4lean that Lean v4.35.0 ships is not built for v4.35.0 and lacks lean4lean's fixes ba5cc53 and 8a3735a",
    "toolchain_dir": "/opt/lean/v4.35.0",
    "family": "lean4lean",
-   "own": false
+   "own": false,
+   "reader": "lean4export"
+  },
+  {
+   "name": "con-leche-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.35.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.35.0, whose con-leche is leanprover/con-leche 67f0463, written for v4.35.0-rc3",
+   "version": "67f0463",
+   "counts": false,
+   "note": "advisory: the con-leche that Lean v4.35.0 ships was written for v4.35.0-rc3, not v4.35.0; QED's own build of c11cd43 counts instead",
+   "toolchain_dir": "/opt/lean/v4.35.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-leche"
   }
  ],
  "comparator": {

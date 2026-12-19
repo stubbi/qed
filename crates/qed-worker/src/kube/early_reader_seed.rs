@@ -368,6 +368,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            reader: None,
         };
         let env = Environment {
             id: "seed-fixture".into(),

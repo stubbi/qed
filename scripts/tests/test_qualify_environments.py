@@ -19,6 +19,8 @@ import yaml
 from support import ROOT
 
 ENVS = "deploy/verify/environments"
+# The verify image's inputs, which CI gives the qualification.
+VERIFY_PATHS = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())["env"]["VERIFY_PATHS"]
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -115,6 +117,7 @@ class QualifyEnvironments(unittest.TestCase):
         self.repo = self.dir / "repo"
         (self.repo / "scripts").mkdir(parents=True)
         shutil.copy(ROOT / "scripts/qualify-environments.sh", self.repo / "scripts")
+        shutil.copy(ROOT / "scripts/paths.sh", self.repo / "scripts")
         (self.repo / "deploy/verify").mkdir(parents=True)
         shutil.copy(ROOT / "deploy/verify/Dockerfile", self.repo / "deploy/verify/Dockerfile")
         (self.dir / "bin").mkdir()
@@ -133,9 +136,13 @@ class QualifyEnvironments(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(self, envs, remove=(), dockerfile=None):
+    def commit(self, envs, remove=(), dockerfile=None, files=None):
         for version, text in envs.items():
             path = self.repo / ENVS / f"env-v{version}-core.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        for name, text in (files or {}).items():
+            path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         for version in remove:
@@ -153,19 +160,28 @@ class QualifyEnvironments(unittest.TestCase):
             ["bash", "scripts/qualify-environments.sh", "qed-verify:test", base, head],
             cwd=self.repo,
             env={**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "CALLS": str(self.calls),
-                 "ENVS": str(self.repo / ENVS), "WORK": str(self.dir), **env},
+                 "ENVS": str(self.repo / ENVS), "WORK": str(self.dir), "VERIFY_PATHS": VERIFY_PATHS, **env},
             capture_output=True, text=True, timeout=60,
         )
 
     def qualified(self):
+        """The environments the corpora ran in."""
         return sorted({line.split("QED_TEST_ENV=/opt/qed/environments/env-")[1].split(".json")[0]
                        for line in self.calls.read_text().splitlines() if "QED_TEST_ENV=" in line})
+
+    def replayed(self):
+        """The environments whose Init and Lean were replayed."""
+        # The shell's script spans lines; its arguments follow it.
+        return sorted({file.split("/env-")[1].split(".json")[0] for file, _ in
+                       re.findall(r'exit "\$status" qualify (\S+) (\S+)$', self.calls.read_text(), re.M)})
 
     def test_qualifies_each_added_or_changed_core_environment_and_shows_its_kernels(self):
         head = self.commit({"4.35.0": environment("4.35.0"), "4.37.1": environment("4.37.1")})
         result = self.qualify(self.base, head)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # An added environment file is no reason to run the corpora of the others.
         self.assertEqual(self.qualified(), ["v4.35.0-core", "v4.37.1-core"])
+        self.assertEqual(self.replayed(), ["v4.35.0-core", "v4.37.1-core"])
         for env in ("v4.35.0-core", "v4.37.1-core"):
             for root in ("Init", "Lean"):
                 self.assertIn(f"{env} {root} kernel:nanoda: ok, counts true, 61 s wall, 60 s CPU, 572 MiB, {{}}",
@@ -291,22 +307,83 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertIn("v4.35.0-core Lean kernel:nanoda: fault, counts true", result.stdout)
         self.assertIn("v4.35.0-core test result: ok. 60 passed; 0 failed", result.stdout)
 
+    def test_a_change_to_the_verifier_runs_the_corpora_alone_in_every_core_environment(self):
+        base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0")})
+        for name in ("crates/qed-verify/tests/attacks.rs", "crates/qed-verify/src/kernel.rs",
+                     "deploy/lean/replay/lean4lean.patch", "crates/qed-core/src/hash.rs"):
+            head = self.commit({}, files={name: f"changed {name}"})
+            result = self.qualify(base, head)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.replayed(), [], name)
+            self.assertEqual(self.qualified(), ["v4.33.1-core", "v4.35.0-core", "v4.36.0-core"], name)
+            self.assertIn("the corpora alone run in: ", result.stdout)
+            for env in ("v4.33.1-core", "v4.35.0-core", "v4.36.0-core"):
+                self.assertIn(f"{env}: corpora alone, no replay", result.stdout)
+                self.assertIn(f"{env} test result: ok. 60 passed; 0 failed", result.stdout)
+            self.assertIn("ok: v4.33.1-core v4.35.0-core v4.36.0-core pass the attack and statement corpora",
+                          result.stdout)
+            base = head
+
+    def test_an_added_environment_and_a_changed_verifier_replay_the_one_and_test_them_all(self):
+        head = self.commit({"4.37.1": environment("4.37.1")}, files={"crates/qed-verify/tests/attacks.rs": "n29"})
+        result = self.qualify(self.base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.replayed(), ["v4.37.1-core"])
+        self.assertEqual(self.qualified(), ["v4.36.0-core", "v4.37.1-core"])
+
+    def test_a_change_outside_the_verify_image_qualifies_nothing(self):
+        head = self.commit({}, files={"crates/qed-web/src/lib.rs": "page", "crates/qed-verify/README.md": "words",
+                                      "crates/qed-core/src/db/runs.rs": "query"})
+        result = self.qualify(self.base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nothing to qualify", result.stdout)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_a_failed_attack_in_an_environment_that_runs_the_corpora_alone_fails_the_qualification(self):
+        head = self.commit({}, files={"crates/qed-verify/tests/attacks.rs": "n29"})
+        result = self.qualify(self.base, head, FAIL_ATTACKS="v4.36.0-core")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification failed in v4.36.0-core", result.stderr)
+        self.assertIn("test n01 ... FAILED", result.stdout)
+
+    def test_needs_the_inputs_of_the_verify_image(self):
+        head = self.commit({"4.35.0": environment("4.35.0")})
+        result = self.qualify(self.base, head, VERIFY_PATHS="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set VERIFY_PATHS", result.stderr)
+
+    def test_a_file_renamed_to_an_environment_is_qualified(self):
+        draft = f"{ENVS}/draft.json"
+        base = self.commit({}, files={draft: environment("4.35.0")})
+        self.git("mv", draft, f"{ENVS}/env-v4.35.0-core.json")
+        self.git("commit", "-q", "-m", "rename")
+        head = self.git("rev-parse", "HEAD")
+        result = self.qualify(base, head)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.replayed(), ["v4.35.0-core"])
+        self.assertEqual(self.qualified(), ["v4.35.0-core"])
+
     def test_qualifies_the_environments_whose_kernels_a_changed_pin_builds(self):
         base = self.commit({v: environment(v) for v in ("4.33.1", "4.35.0", "4.37.1")})
+        every = ["v4.33.1-core", "v4.35.0-core", "v4.36.0-core", "v4.37.1-core"]
         lean4lean = self.commit({}, dockerfile=repin("LEAN4LEAN_V4_35_0_COMMIT", "0" * 40))
         result = self.qualify(base, lean4lean)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.qualified(), ["v4.35.0-core"])
+        self.assertEqual(self.replayed(), ["v4.35.0-core"])
         self.assertIn("LEAN4LEAN_V4_35_0_COMMIT changed; it builds kernels of v4.35.0-core", result.stdout)
+        # The Dockerfile is an input of the verify image, so every environment runs its corpora.
+        self.assertEqual(self.qualified(), every)
         toolchain = self.commit({}, dockerfile=repin("LEAN_4_36_0_SHA256", "0" * 64))
         result = self.qualify(lean4lean, toolchain)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.qualified(), ["v4.33.1-core", "v4.36.0-core"])
+        self.assertEqual(self.replayed(), ["v4.33.1-core", "v4.36.0-core"])
+        self.assertEqual(self.qualified(), every)
         both = self.commit({"4.33.1": environment("4.33.1", ("lean-default", "nanoda", "con-ron"))},
                            dockerfile=repin("LEAN4LEAN_COMMIT", "1" * 40))
         result = self.qualify(toolchain, both)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.qualified(), ["v4.33.1-core"])
+        self.assertEqual(self.replayed(), ["v4.33.1-core"])
+        self.assertEqual(self.qualified(), every)
 
     def test_a_pin_that_names_no_environment_fails_the_qualification(self):
         def add(text):
@@ -329,7 +406,7 @@ class QualifyEnvironments(unittest.TestCase):
         script = (ROOT / "scripts/qualify-environments.sh").read_text()
         table = script.split('pins="', 1)[1].split('"', 1)[0].splitlines()
         named = {line.split()[0]: line.split()[1:] for line in table}
-        self.assertEqual(sorted(named), sorted(re.findall(r"^ARG (LEAN[A-Z0-9_]*)=", dockerfile, re.M)))
+        self.assertEqual(sorted(named), sorted(re.findall(r"^ARG ((?:LEAN|CON_LECHE)[A-Z0-9_]*)=", dockerfile, re.M)))
         for envs in named.values():
             for env in envs:
                 self.assertTrue((ROOT / ENVS / f"env-{env}.json").is_file(), env)
@@ -344,6 +421,9 @@ class QualifyEnvironments(unittest.TestCase):
         self.assertEqual(qualify["if"], "steps.inputs.outputs.build == 'true' && matrix.image == 'verify'")
         self.assertGreaterEqual(qualify["timeout-minutes"], 90)
         self.assertEqual(qualify["env"]["TAG"], "${{ steps.build.outputs.tag }}")
+        # The workflow's own env gives the step the inputs of the verify image.
+        self.assertNotIn("VERIFY_PATHS", qualify["env"])
+        self.assertIn("crates/qed-verify/**", ci["env"]["VERIFY_PATHS"].splitlines())
         self.assertEqual(qualify["run"],
                          'scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"')
 

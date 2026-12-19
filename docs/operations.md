@@ -581,8 +581,13 @@ The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparat
 primitive fails there first.
 
 CI does this in the verify image for every core environment a pull request adds or changes, and
-for every one whose kernels a changed `ARG LEAN…` pin of `deploy/verify/Dockerfile` builds
-(`scripts/qualify-environments.sh`, in the job `image (verify)`). It also replays the release's own
+for every one whose kernels a changed `ARG LEAN…` or `ARG CON_LECHE…` pin of
+`deploy/verify/Dockerfile` builds (`scripts/qualify-environments.sh`, in the job `image (verify)`).
+When a pull request changes another input of the verify image (`VERIFY_PATHS` in
+`.github/workflows/ci.yaml`: the verifier and its corpora, the programs built against each
+toolchain, the Dockerfile), every other core environment runs both corpora too, without the
+replays: the corpus runs again on every serving profile when it grows or the verifier's trusted
+side changes (ADR 0052, decision 3). It also replays the release's own
 `Init` and `Lean` with every kernel of the environment that reads the export, one replay at a time,
 since a kernel on `Lean` can need most of the runner's memory. Each counted one must accept both;
 an advisory one may reject or fault. The log gives each kernel's verdict, time and memory.
@@ -594,8 +599,9 @@ bubblewrap gives through slirp4netns, and the image does not carry slirp4netns.
 ### Add a Lean release
 
 A release from v4.35.0 on ships the six kernels, `LeanExport` and `lake comparator`. The lean4lean
-it ships is built from one tag on that tag's own toolchain, so it runs as advisory, and QED counts
-its own build of lean4lean where a lean4lean commit targets the release (ADR 0052, decision 3).
+it ships is built from one tag on that tag's own toolchain, and its con-leche from a commit written
+for another release, so both run as advisory. QED counts its own build of each where a commit
+targets the release (ADR 0052, decision 3).
 Serving one takes one pull request:
 
 1. Download `lean-<version>-linux.tar.zst` from the release, measure its SHA-256, and compare it with
@@ -611,14 +617,19 @@ Serving one takes one pull request:
    `ba5cc53` and `8a3735a` are its ancestors. If one exists, find the export reader on upstream's
    branch `arena-v<version>`, and add a build of the commit with that reader, as for v4.35.0
    (`LEAN4LEAN_V4_35_0_COMMIT` in `deploy/verify/Dockerfile`). If none exists, the release's own
-   lean4lean runs as advisory and the profile counts five kernels.
+   lean4lean runs as advisory and does not count. Do the same for leanprover/con-leche: the last
+   commit whose `lean-toolchain` is the release, built as for v4.35.0 (`CON_LECHE_V4_35_0_COMMIT`),
+   or the release's own con-leche as advisory. Pin each build's SHA-256 in the Dockerfile and in
+   `deploy/verify/keyed-binaries.sha256`, and name each kernel's `reader` in the environment file
+   (`docs/verification.md`, "Readers").
 4. In `deploy/verify/Dockerfile`, add the `LEAN_<version>_SHA256` pin, the version to the download
    loop and the `build.sh` loop, and one `COPY` per toolchain directory and per `qed-export` binary.
-   Name each new `ARG LEAN…` pin's environments in the `pins` table of
+   Name each new `ARG LEAN…` and `ARG CON_LECHE…` pin's environments in the `pins` table of
    `scripts/qualify-environments.sh`, which fails on a pin it has no line for.
 5. Copy the newest `deploy/verify/environments/env-v<version>-core.json` to the new version, with
    its paths, versions, nanoda's version and the profile `v<major>.<minor>-<n>`, named for its n
-   counted kernels, and the release's lean4lean as `lean4lean-bundle` with `counts: false`.
+   counted kernels, and the release's lean4lean and con-leche as `lean4lean-bundle` and
+   `con-leche-bundle` with `counts: false` where QED builds its own or none counts.
 6. Add the version to the toolchain checks and the runs of `scripts/smoke-image.sh`, to its tests,
    to `SMOKE_ORDER` in `scripts/tests/mutate.py` and to the count in
    `the_verify_images_environments_name_its_paths` (`crates/qed-verify/src/env.rs`).

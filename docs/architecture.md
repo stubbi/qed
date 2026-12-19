@@ -35,10 +35,12 @@ earlier ones, and the environment each ran in.
 3. **Kernel replay.** From Lean v4.35 every kernel QED runs re-checks every declaration of the
    export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda,
    lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.35, per PISA's
-   acceptance docs). The lean4lean these releases ship is not built for them. v4.35.0 counts QED's
-   build of the last lean4lean commit for v4.35.0 instead, and runs its nanoda as advisory, so five
-   kernels count. v4.36.0 still counts the shipped lean4lean (a recorded defect). On v4.37.1, which
-   no lean4lean commit targets, lean4lean is advisory and five kernels count. On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
+   acceptance docs). The lean4lean and con-leche these releases ship are not built for them.
+   v4.35.0 counts QED's builds of the last lean4lean and con-leche commits for v4.35.0 instead, and
+   runs its nanoda as advisory, so five kernels count. v4.36.0 still counts the shipped lean4lean
+   (a recorded defect) and con-leche. On v4.37.1, which no lean4lean or con-leche commit targets,
+   both are advisory and four kernels count. From v4.35.0 a listing also needs two counted families
+   that read the export with different code. On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
    module the run wrote (in the core environment, its whole import closure); the v4.36 kernels run
    beside them and are shown as advisory. A declaration
    is verified when every counted kernel accepted it; a conditional one rests on axioms some

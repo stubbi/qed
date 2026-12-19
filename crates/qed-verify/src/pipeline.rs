@@ -1562,6 +1562,11 @@ async fn prepare_kernels(
         );
         outputs.insert("own".into(), json!(k.own));
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
+        // Only a kernel whose environment names its reader records one, so the steps of the
+        // other environments read as before.
+        if let Some(reader) = &k.reader {
+            outputs.insert("reader".into(), json!(reader));
+        }
         let mut fallback = None;
         let cmd = match k.input {
             KernelInput::Export => {
@@ -5314,6 +5319,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            reader: None,
         };
         let k = kernel(
             &[
@@ -5659,6 +5665,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            reader: None,
         };
         let mut evidence = BTreeMap::new();
         let argv = input

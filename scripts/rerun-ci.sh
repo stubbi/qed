@@ -12,7 +12,7 @@
 #
 #   GH_TOKEN=<token with actions: write> scripts/rerun-ci.sh <CI run id> <commit>
 #
-# RERUN_WAIT_SECONDS bounds the wait: 9900 by default, as the slowest CI job may take 150 minutes
+# RERUN_WAIT_SECONDS bounds the wait: 11100 by default, as the slowest CI job may take 180 minutes
 # and `tested` 5 more. RERUN_POLL_SECONDS (60) is the interval between reads, and
 # RERUN_GRACE_SECONDS (60) is how long a workflow_run of Images may take to appear.
 
@@ -30,7 +30,7 @@ SHA="$2"
 REPO="${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY}"
 BASE="${BASE_BRANCH:-main}"
 RELEASE_WORKFLOW="${RELEASE_WORKFLOW:-images.yaml}"
-wait="${RERUN_WAIT_SECONDS:-9900}"
+wait="${RERUN_WAIT_SECONDS:-11100}"
 poll="${RERUN_POLL_SECONDS:-60}"
 grace="${RERUN_GRACE_SECONDS:-60}"
 start_images="gh workflow run $RELEASE_WORKFLOW --ref $BASE -R $REPO"

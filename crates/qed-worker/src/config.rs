@@ -1438,7 +1438,7 @@ mod tests {
             ),
             (
                 include_str!("../../../deploy/verify/environments/env-v4.37.1-core.json"),
-                "v4.37-five",
+                "v4.37-four",
             ),
             (
                 include_str!("../../../deploy/verify/environments/env-v4.33.1-core.json"),

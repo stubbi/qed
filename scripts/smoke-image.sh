@@ -63,8 +63,11 @@ fi
 # user with HOME on the only writable path, and the binaries the environments name. The batch pod's
 # bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md).
 # qed-modcheck and the counted module kernels key the library replay
-# (docs/decisions/0048-library-environment-replay.md): the image must have exactly the SHA-256
+# (docs/decisions/0048-library-environment-replay.md), and the counted kernels QED builds from
+# source are pinned by their SHA-256 (ADR 0052, decision 3): the image must have exactly the SHA-256
 # that deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too.
+# The Lean each bundled lean4lean and con-leche was built with is printed: the commits and release
+# names its binary holds, next to each toolchain's own commit.
 bubblewrap="$(sed -n 's/^ARG BUBBLEWRAP_VERSION=//p' deploy/verify/Dockerfile)"
 [[ -n "$bubblewrap" ]] || fail "deploy/verify/Dockerfile pins no BUBBLEWRAP_VERSION"
 keyed_file=deploy/verify/keyed-binaries.sha256
@@ -96,6 +99,16 @@ done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/lean4lean/v4.35.0/bin/lean4lean
+test -x /opt/con-leche/v4.35.0/bin/con-leche
+for v in 4.33.1 4.35.0 4.36.0 4.37.1; do
+  echo "built-by: lean $v $(/opt/lean/v$v/bin/lean --githash)"
+done
+for b in /opt/lean/v4.35.0/bin/con-leche /opt/lean/v4.36.0/bin/con-leche /opt/lean/v4.37.1/bin/con-leche \
+    /opt/con-leche/v4.35.0/bin/con-leche /opt/lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean; do
+  commits="$(grep -aoE "[0-9a-f]{40,}" "$b" | grep -xE "[0-9a-f]{40}" | sort -u | head -n 8 | tr "\n" " ")"
+  names="$(grep -aoE "nightly-20[0-9]{2}-[0-9]{2}-[0-9]{2}|v4\.[0-9]{2}\.[0-9]+(-rc[0-9]+)?" "$b" | sort -u | head -n 8 | tr "\n" " ")"
+  echo "built-by: $b commits: $commits names: $names"
+done
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 # Qualify the exact pinned readers on ordinary, freshly built compiled bytes. No
@@ -124,9 +137,10 @@ for line in "${expected[@]}"; do
   binary="${line#*  }"
   actual="$(grep -E "^[0-9a-f]{64}  $binary\$" <<<"$out")" || fail "$ref gave no SHA-256 of $binary: $out"
   [[ "$actual" == "$line" ]] ||
-    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names; the library replay is keyed by it"
+    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names"
   echo "sha256: $actual"
 done
+grep "^built-by: " <<<"$out" || true
 echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and every Lean toolchain with its kernels, exporters and module checkers"
 
 # The verifications below are independent, and each kernel uses one core: they run side by side,

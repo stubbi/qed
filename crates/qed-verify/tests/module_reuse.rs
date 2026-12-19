@@ -184,6 +184,7 @@ fi"#
             standard_axioms_only: false,
             family: Some(name.into()),
             own,
+            reader: None,
         };
         let env = Environment {
             id: "v4.33.1-fake".into(),

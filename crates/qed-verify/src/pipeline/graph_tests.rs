@@ -289,6 +289,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
         standard_axioms_only: false,
         family: None,
         own: false,
+        reader: None,
     }
 }
 

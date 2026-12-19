@@ -159,7 +159,20 @@ class SmokeVerify(unittest.TestCase):
         self.assertEqual([line.split("  ")[1] for line in logged],
                          ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.35.0/bin/qed-modcheck",
                           "/opt/qed-export/v4.36.0/bin/qed-modcheck", "/opt/qed-export/v4.37.1/bin/qed-modcheck",
-                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+                          "/opt/lean4lean/v4.35.0/bin/lean4lean"])
+
+    def test_the_kernels_qed_builds_have_the_hash_their_build_checks(self):
+        # The build stops unless the binary has the pinned SHA-256, and the smoke test checks the
+        # image has it: the two must be one hash.
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        keyed = {path: sum for sum, path in (line.split("  ") for line in
+                 (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())}
+        for pin, path in [("LEAN4LEAN_V4_35_0_SHA256", "/opt/lean4lean/v4.35.0/bin/lean4lean")]:
+            value = re.search(rf"^ARG {pin}=([0-9a-f]{{64}})$", dockerfile, re.M)
+            self.assertIsNotNone(value, pin)
+            self.assertEqual(keyed[path], value.group(1), path)
+            self.assertIn(f'echo "${{{pin}}}  ', dockerfile)
 
     def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
         result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")

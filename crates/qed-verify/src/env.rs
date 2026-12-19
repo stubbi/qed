@@ -71,6 +71,12 @@ pub struct KernelSpec {
     /// The toolchain's own checker, which every listed declaration needs.
     #[serde(default)]
     pub own: bool,
+    /// The code that reads the kernel's input, such as the export parser it uses
+    /// (`qed_core::listing::CountedKernel::reader`). A verdict needs two families that read with
+    /// different code. Without one the kernel reads as its family's own; v4.33.1's and v4.36.0's
+    /// environments name none, and keep the rule they were qualified under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
 }
 
 /// Where a capable module kernel's command takes module names (ADR 0026): one per process by
@@ -527,6 +533,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: true,
+            reader: None,
         }];
         e.comparator = Some(ComparatorSpec {
             lake: tc.join("bin/lake"),
@@ -868,11 +875,12 @@ mod tests {
             assert!(e.lean_path.is_empty() && e.packages.is_empty() && e.packages_dir.is_none());
             assert_eq!(e.roots, CORE_ROOTS.map(String::from).to_vec());
             assert!(e.kernels.iter().any(|k| k.counts && k.own));
-            // The toolchains, lean4lean, and QED's own builds of a checker (ADR 0022).
+            // The toolchains, lean4lean, con-leche, and QED's own builds of a checker (ADR 0022).
             for k in &e.kernels {
                 assert!(
                     k.argv[0].starts_with("/opt/lean/v")
                         || k.argv[0].starts_with("/opt/lean4lean/")
+                        || k.argv[0].starts_with(&format!("/opt/con-leche/v{version}/bin/"))
                         || k.argv[0].starts_with(&format!("/opt/qed-export/v{version}/bin/")),
                     "{id}: {}",
                     k.argv[0]
@@ -884,6 +892,48 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 4, "the four core environments");
+    }
+
+    /// Two counted families must read a run with different code (`qed_core::listing`). The new
+    /// profiles name each kernel's reader: Lean's checker and QED's lean4lean read the export with
+    /// lean4export's parser, so on v4.35.0 a declaration that con-leche and con-ron decline (other
+    /// axioms) is not listed, and on v4.37.1 nanoda reads it on its own. v4.33.1's and v4.36.0's
+    /// files name none, so their new runs read as every recorded run does (owner decision of
+    /// 19 Dec 2026).
+    #[test]
+    fn the_new_profiles_name_their_readers_and_the_others_keep_their_rule() {
+        use qed_core::listing::{CountedKernel, judge};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/verify/environments");
+        let other = vec!["Demo.big".to_string()];
+        for (id, named, standard, conditional) in [
+            ("v4.33.1-core", false, "verified", "conditional"),
+            ("v4.35.0-core", true, "verified", "unchecked"),
+            ("v4.36.0-core", false, "verified", "conditional"),
+            ("v4.37.1-core", true, "verified", "conditional"),
+        ] {
+            let file = dir.join(format!("env-{id}.json"));
+            let e: Environment = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            for k in &e.kernels {
+                assert_eq!(k.reader.is_some(), named, "{id}: {}", k.name);
+            }
+            let counted: Vec<CountedKernel> = e
+                .kernels
+                .iter()
+                .filter(|k| k.counts)
+                .map(|k| {
+                    let family = k.family.clone().unwrap_or_else(|| k.name.clone());
+                    CountedKernel {
+                        name: format!("kernel:{}", k.name),
+                        reader: k.reader.clone().unwrap_or_else(|| family.clone()),
+                        family,
+                        own: k.own,
+                        standard_axioms_only: k.standard_axioms_only,
+                    }
+                })
+                .collect();
+            assert_eq!(judge(&[], &counted).status, standard, "{id}");
+            assert_eq!(judge(&other, &counted).status, conditional, "{id}");
+        }
     }
 
     /// ADR 0032: the library's one directory holds most of an import closure's modules, so it is

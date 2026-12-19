@@ -12,7 +12,7 @@
  ],
  "exporter": "/opt/qed-export/v4.37.1/bin/qed-export",
  "reference": "/opt/qed/environments/reference-v4.37.1.json",
- "kernel_profile": "v4.37-five",
+ "kernel_profile": "v4.37-four",
  "kernels": [
   {
    "name": "lean-default",
@@ -29,7 +29,8 @@
    "note": "",
    "toolchain_dir": "/opt/lean/v4.37.1",
    "family": "lean",
-   "own": true
+   "own": true,
+   "reader": "lean4export"
   },
   {
    "name": "lean-paranoid",
@@ -46,7 +47,8 @@
    "note": "",
    "toolchain_dir": "/opt/lean/v4.37.1",
    "family": "lean",
-   "own": true
+   "own": true,
+   "reader": "lean4export"
   },
   {
    "name": "nanoda",
@@ -61,24 +63,8 @@
    "note": "",
    "toolchain_dir": "/opt/lean/v4.37.1",
    "family": "nanoda",
-   "own": false
-  },
-  {
-   "name": "con-leche",
-   "input": "export",
-   "argv": [
-    "/opt/lean/v4.37.1/bin/con-leche",
-    "--jobs=2",
-    "{export}"
-   ],
-   "from": "leanprover/lean4:v4.37.1",
-   "version": "4.37.1",
-   "counts": true,
-   "note": "",
-   "toolchain_dir": "/opt/lean/v4.37.1",
-   "standard_axioms_only": true,
-   "family": "con",
-   "own": false
+   "own": false,
+   "reader": "nanoda"
   },
   {
    "name": "con-ron",
@@ -95,7 +81,8 @@
    "toolchain_dir": "/opt/lean/v4.37.1",
    "standard_axioms_only": true,
    "family": "con",
-   "own": false
+   "own": false,
+   "reader": "con-ron"
   },
   {
    "name": "lean4lean-bundle",
@@ -111,7 +98,26 @@
    "note": "advisory: the lean4lean that Lean v4.37.1 ships is not built for v4.37.1 and lacks lean4lean's fixes ba5cc53 and 8a3735a; no lean4lean commit targets v4.37",
    "toolchain_dir": "/opt/lean/v4.37.1",
    "family": "lean4lean",
-   "own": false
+   "own": false,
+   "reader": "lean4export"
+  },
+  {
+   "name": "con-leche-bundle",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.37.1/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.37.1, whose con-leche is leanprover/con-leche b399852, written for v4.36.0",
+   "version": "b399852",
+   "counts": false,
+   "note": "advisory: the con-leche that Lean v4.37.1 ships was written for v4.36.0, and no con-leche commit targets v4.37.1",
+   "toolchain_dir": "/opt/lean/v4.37.1",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false,
+   "reader": "con-leche"
   }
  ],
  "comparator": {
