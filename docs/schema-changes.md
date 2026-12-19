@@ -11,7 +11,8 @@ New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))
 New table `web_project_runs (verification_id, project_id, finished_at)` with the index
 `web_project_runs_recent (project_id, finished_at desc, verification_id desc)`: each QED run under
 the project of its build, else of its candidate, so that a page of a project's runs reads one page
-of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`.
+of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`,
+with its `search_path` pinned to the schema.
 The backfill is one insert from `verifications`, `builds` and `candidates`. No verdict or
 attestation changes.
 

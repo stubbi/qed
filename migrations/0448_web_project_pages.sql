@@ -43,6 +43,12 @@ begin
     end if;
     return null;
 end; $$;
+-- It runs as the role that records a run (the worker): it resolves names in this schema only.
+do $$
+declare s text := current_schema();
+begin
+    execute format('alter function %I.web_project_runs_add() set search_path to pg_catalog,%I,pg_temp', s, s);
+end $$;
 create trigger web_project_runs_add after insert on verifications
     for each row execute function web_project_runs_add();
 

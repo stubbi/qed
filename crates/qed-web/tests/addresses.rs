@@ -975,3 +975,36 @@ async fn the_api_finds_theorems_by_their_page_path() {
     }
     db.drop().await;
 }
+
+#[tokio::test]
+async fn address_functions_resolve_names_in_their_own_schema() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let _site = app(&db.pool).await;
+    // The worker inserts runs and projects under its own role; the triggers must not read its
+    // search_path.
+    for function in [
+        "project_address",
+        "projects_set_address",
+        "web_project_runs_add",
+    ] {
+        let config: Option<Vec<String>> = sqlx::query_scalar(
+            "select p.proconfig from pg_proc p
+             where p.proname = $1 and p.pronamespace = current_schema()::regnamespace",
+        )
+        .bind(function)
+        .fetch_one(&db.pool)
+        .await
+        .expect("function");
+        assert!(
+            config
+                .unwrap_or_default()
+                .iter()
+                .any(|c| c.starts_with("search_path=pg_catalog,")),
+            "{function} has no pinned search_path"
+        );
+    }
+    db.drop().await;
+}

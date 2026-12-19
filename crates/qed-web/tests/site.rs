@@ -1414,7 +1414,11 @@ async fn profiles_in_the_sitemap_and_within_budget() {
     // Project pages that list a theorem are in their own shards, each at its canonical address,
     // and a project page in a shard is indexable.
     let index = a.get("/sitemap.xml").await;
-    assert!(index.body.contains("/sitemaps/projects-1.xml"), "{}", index.body);
+    assert!(
+        index.body.contains("/sitemaps/projects-1.xml"),
+        "{}",
+        index.body
+    );
     let projects = a.get("/sitemaps/projects-1.xml").await;
     assert_eq!(projects.status, StatusCode::OK);
     assert!(
@@ -1435,7 +1439,9 @@ async fn profiles_in_the_sitemap_and_within_budget() {
             "{path} is not its own canonical address"
         );
         assert!(
-            !page.body.contains("<meta name=\"robots\" content=\"noindex"),
+            !page
+                .body
+                .contains("<meta name=\"robots\" content=\"noindex"),
             "{path} is listed but not indexable"
         );
     }
