@@ -1,0 +1,173 @@
+{
+ "class": "others",
+ "cases": [
+  {
+   "id": "others/unsafe",
+   "summary": "An unsafe definition.",
+   "export": {
+    "lean": "QedGate.OtUnsafe"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.OtUnsafe.f"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/partial",
+   "summary": "A partial def, with the unsafe definition Lean adds for it.",
+   "export": {
+    "lean": "QedGate.OtPartial"
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/library-typed-otherwise",
+   "summary": "Nat.add typed Nat → Nat in the client's extern line.",
+   "export": {
+    "lean": "QedGate.OtLibType",
+    "mutate": [
+     {
+      "retype_extern": {
+       "name": "Nat.add",
+       "type": "Nat -> Nat"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.add"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/entry-base",
+   "role": "setup",
+   "summary": "An entry g (n : Nat) : Nat.",
+   "export": {
+    "lean": "QedGate.OtEntryBase"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/entry-typed-otherwise",
+   "summary": "The entry g typed Nat in the client's extern line.",
+   "export": {
+    "lean": "QedGate.OtEntryUse",
+    "mutate": [
+     {
+      "retype_extern": {
+       "name": "QedGate.OtEntryBase.g",
+       "type": "Nat"
+      }
+     }
+    ]
+   },
+   "setup": [
+    "others/entry-base"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.OtEntryBase": "@others/entry-base"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.OtEntryBase.g"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/lean4lean-rec-missing-ih",
+   "summary": "An inductive type whose recursor proves False under lean4lean 61ff34d (the case lean4lean ba5cc53 fixed, bugs/rec-missing-ih of leanprover/lean-kernel-arena). Its source is not in this repository yet.",
+   "export": {
+    "pending": "a Lean source for the case that lean4lean ba5cc53 fixed, reviewed into corpus/lean"
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "others/kernel-binary-gone",
+   "summary": "An imported entry made in E whose kernel binary S's profile no longer names counts in S and is imported there (decision 13).",
+   "export": {
+    "world": "environments E and S where S's profile drops one of E's kernel binaries"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "others/imported-copy-entry",
+   "summary": "A submission that imports the copy entry trivial of shadowing/copy-outside-closure and uses it: not refused.",
+   "export": {
+    "lean": "QedGate.OtCopyUse",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupOutside.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "setup": [
+    "shadowing/copy-outside-closure"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.DupOutside": "@shadowing/copy-outside-closure"
+    }
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  }
+ ]
+}

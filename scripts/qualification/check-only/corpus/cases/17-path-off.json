@@ -1,0 +1,15 @@
+{
+ "class": "path-off",
+ "cases": [
+  {"id": "path-off/refused-when-off",
+   "summary": "An export submission in an environment QED_EXPORT_CHECKS does not name: refused with export_checks_off, and no run or entry is made.",
+   "export": {"same_as": "controls/free-theorem"},
+   "submit": {"environment": "@off"},
+   "expect": {"outcome": "refused", "code": "export_checks_off", "checks": {"no_run": true, "no_entry": true}}, "needs": ["intake"]},
+  {"id": "path-off/compile-makes-no-entries",
+   "summary": "A compile run of a module makes no registry entries in any environment.",
+   "export": {"none": "a source submission of corpus/lean/QedGate/Ctl.lean"},
+   "source": "QedGate/Ctl.lean",
+   "expect": {"outcome": "pass", "checks": {"no_entry": true}}, "needs": ["registry", "intake"]}
+ ]
+}

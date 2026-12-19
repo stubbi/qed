@@ -1,0 +1,25 @@
+{
+ "class": "cascade",
+ "cases": [
+  {
+   "id": "cascade/may-accept-takes-back",
+   "summary": "A public pair Y made in S that imported an entry X of E; a may_accept record that names only E's binary takes back Y's run and listing with X, and Y leaves search until X counts again.",
+   "export": {
+    "world": "environments E and S and a kernel defect record against E's binary"
+   },
+   "expect": {
+    "outcome": "taken-back"
+   },
+   "needs": [
+    "registry",
+    "successor",
+    "defects",
+    "listing",
+    "public"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}

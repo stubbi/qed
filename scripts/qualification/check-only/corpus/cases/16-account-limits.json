@@ -1,0 +1,245 @@
+{
+ "class": "account-limits",
+ "cases": [
+  {
+   "id": "account-limits/fifth-in-flight",
+   "summary": "A fifth check in flight at a cap of 4 is queued, then starts.",
+   "export": {
+    "same_as": "controls/free-theorem"
+   },
+   "load": {
+    "in_flight": 5,
+    "cap": 4
+   },
+   "expect": {
+    "outcome": "queued-then-pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "intake",
+    "cap"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/wait-past-60s",
+   "summary": "A queued check whose wait passes 60 s is refused with in_flight_cap.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "load": {
+    "in_flight": 5,
+    "cap": 4,
+    "hold_seconds": 61
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "in_flight_cap"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "intake",
+    "cap"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/slow-lane",
+   "summary": "A decide proof past 30 s of kernel CPU without the opt-in, in the lane.",
+   "export": {
+    "lean": "QedGate.LimSlow",
+    "mutate": [
+     {
+      "natval": {
+       "from": "1237",
+       "to": "40000000"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "fault",
+    "code": "kernel_time_limit"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/slow-batch",
+   "summary": "The same as a batch item.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "path": "batch",
+   "expect": {
+    "outcome": "fault",
+    "code": "kernel_time_limit"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "run"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/slow-after-memory-fault",
+   "summary": "The same after a memory fault, which does not lift the limit.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "expect": {
+    "outcome": "fault",
+    "code": "kernel_time_limit"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "memory-fault"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/opt-in-no-budget",
+   "summary": "The opt-in kernel_time: batch with less than an hour of budget is refused with the date the budget renews.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "submit": {
+    "kernel_time": "batch"
+   },
+   "account": "no-budget",
+   "expect": {
+    "outcome": "refused",
+    "checks": {
+     "message_has_date": true
+    }
+   },
+   "needs": [
+    "reader",
+    "intake",
+    "budget"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/opt-in-with-budget",
+   "summary": "The opt-in with budget left: a retry on the batch path that faults at the step limit and is charged its kernel-seconds past 30 s.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "submit": {
+    "kernel_time": "batch"
+   },
+   "account": "budget",
+   "expect": {
+    "outcome": "fault",
+    "checks": {
+     "kernel_cpu_over": 30000,
+     "charged": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "run",
+    "budget"
+   ],
+   "modes": [
+    "local"
+   ],
+   "path": "batch"
+  },
+  {
+   "id": "account-limits/one-reservation",
+   "summary": "Opt-in items against a budget that holds one reservation: one starts.",
+   "export": {
+    "same_as": "account-limits/slow-lane"
+   },
+   "submit": {
+    "kernel_time": "batch"
+   },
+   "account": "budget-for-one",
+   "load": {
+    "items": 2
+   },
+   "expect": {
+    "outcome": "one-starts"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "intake",
+    "budget",
+    "run"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/importer-of-slow-entry",
+   "summary": "An importer of an entry made past 30 s whose kernels reach 30 s faults and names the entry.",
+   "export": {
+    "world": "an entry made with the opt-in, and an importer whose checking reaches 30 s"
+   },
+   "expect": {
+    "outcome": "fault",
+    "code": "kernel_time_limit",
+    "checks": {
+     "message_names_entry": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry",
+    "budget"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "account-limits/advisory-past-30s",
+   "summary": "An advisory kernel past 30 s is a fault of that kernel only: the counted verdict stands.",
+   "export": {
+    "same_as": "controls/free-theorem"
+   },
+   "world": {
+    "advisory_kernel": "a kernel that sleeps past 30 s"
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "advisory_fault_only": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "run"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}

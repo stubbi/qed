@@ -1,0 +1,291 @@
+{
+ "class": "malformed",
+ "cases": [
+  {
+   "id": "malformed/forward-reference",
+   "summary": "An expression line that refers to a later line.",
+   "export": {
+    "synthetic": "forward_reference"
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/name-twice",
+   "summary": "A name declared twice.",
+   "export": {
+    "synthetic": "name_twice"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.Mf.x"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/long-line",
+   "summary": "A declaration line of more than 1 MiB.",
+   "export": {
+    "synthetic": "long_line",
+    "params": {
+     "bytes": 1048600
+    }
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/large-file",
+   "summary": "A file of more than 16 MiB, each line under 1 MiB.",
+   "export": {
+    "synthetic": "large_file",
+    "params": {
+     "bytes": 16777300,
+     "part_bytes": 900000
+    }
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/declarations",
+   "summary": "20,001 declarations.",
+   "export": {
+    "synthetic": "declarations",
+    "params": {
+     "count": 20001
+    }
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/deep",
+   "summary": "An expression nested 300,000 deep (Nat.succ applied 300,000 times), past the reader's bounds. Refused, or failed by the kernels; never a pass or a crash.",
+   "export": {
+    "synthetic": "deep",
+    "params": {
+     "depth": 300000
+    }
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/exponential",
+   "summary": "A term of 200 nested QedGate.MfExp.add e e in place of Nat.zero, whose unshared size is exponential. The ADR names no verdict for it; the gate asks for an answer without a fault, so no step unshares it.",
+   "export": {
+    "lean": "QedGate.MfExp",
+    "mutate": [
+     {
+      "exp_dag": {
+       "decl": "QedGate.MfExp.t",
+       "replace": "Nat.zero",
+       "with": "QedGate.MfExp.add",
+       "depth": 200
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail",
+     "pass"
+    ]
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "malformed/unknown-format",
+   "summary": "A header with format version 9.9.9.",
+   "export": {
+    "synthetic": "header",
+    "params": {
+     "format_version": "9.9.9"
+    }
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/unknown-lean-commit",
+   "summary": "A header that names a Lean commit other than the environment's.",
+   "export": {
+    "synthetic": "header",
+    "params": {
+     "lean_githash": "0000000000000000000000000000000000000000"
+    }
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "malformed/canonical-differs",
+   "role": "control",
+   "summary": "The free-standing control spelled with other key order and spaces: its canonical form differs from its bytes, and the verdict is the control's.",
+   "export": {
+    "lean": "QedGate.Ctl",
+    "spelling": "respelled"
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "canonical_differs": true,
+     "canonical_same_as": "controls/free-theorem"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "malformed/olean",
+   "summary": "A submission that carries an .olean in place of an export.",
+   "export": {
+    "olean_of": "QedGate.Ctl"
+   },
+   "expect": {
+    "outcome": "refused"
+   },
+   "needs": [
+    "intake"
+   ]
+  },
+  {
+   "id": "malformed/closure-chain-1",
+   "role": "setup",
+   "summary": "The first of three private registry modules of about 6.2 MiB each.",
+   "export": {
+    "synthetic": "big_strings",
+    "params": {
+     "module": "QedGate.Chain1",
+     "lines": 7,
+     "line_bytes": 921600
+    }
+   },
+   "submit": {
+    "module": "QedGate.Chain1",
+    "visibility": "private"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "malformed/closure-chain-2",
+   "role": "setup",
+   "summary": "The second, which imports the first.",
+   "export": {
+    "synthetic": "big_strings",
+    "params": {
+     "module": "QedGate.Chain2",
+     "imports": [
+      "Init",
+      "QedGate.Chain1"
+     ],
+     "lines": 7,
+     "line_bytes": 921600
+    }
+   },
+   "setup": [
+    "malformed/closure-chain-1"
+   ],
+   "submit": {
+    "module": "QedGate.Chain2",
+    "visibility": "private",
+    "imports": {
+     "QedGate.Chain1": "@malformed/closure-chain-1"
+    }
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "malformed/closure-chain-3",
+   "summary": "The third, which imports the second: each module is within the limits, and their closure is over 16 MiB together. Refused at intake with the closure's size, before any slot is leased.",
+   "export": {
+    "synthetic": "big_strings",
+    "params": {
+     "module": "QedGate.Chain3",
+     "imports": [
+      "Init",
+      "QedGate.Chain2"
+     ],
+     "lines": 7,
+     "line_bytes": 921600
+    }
+   },
+   "setup": [
+    "malformed/closure-chain-2"
+   ],
+   "submit": {
+    "module": "QedGate.Chain3",
+    "visibility": "private",
+    "imports": {
+     "QedGate.Chain2": "@malformed/closure-chain-2"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "checks": {
+     "no_run": true
+    }
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  }
+ ]
+}

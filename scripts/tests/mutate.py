@@ -39,6 +39,16 @@ wait
 """
 
 MUTATIONS = [
+    ("the check-only gate counts a check it could not judge as a pass", "scripts/qualification/check-only/gate.py",
+     '        return "incomplete", unjudged\n', '        return "pass", []\n', "test_check_only_gate"),
+    ("the check-only gate takes a pass for a pair the compile path failed", "scripts/qualification/check-only/gate.py",
+     'if got in ("fail", "refused") else', 'if got in ("fail", "refused", "pass") else', "test_check_only_gate"),
+    ("the check-only gate judges decision 10's bars outside production on cpx52", "scripts/qualification/check-only/gate.py",
+     'judged_here = modes == ["api"] and hardware == [BAR_HARDWARE]', 'judged_here = True', "test_check_only_gate"),
+    ("the check-only gate passes on fewer cohort pairs than it needs", "scripts/qualification/check-only/gate.py",
+     ' and p["pairs"] >= need', '', "test_check_only_gate"),
+    ("the check-only gate passes without the batch path", "scripts/qualification/check-only/gate.py",
+     'for path in ("lane", "batch"):', 'for path in ("lane",):', "test_check_only_gate"),
     ("the repack ignores the old library signature", "scripts/build-library-image.sh",
      'cosign verify "${source_identity[@]}" "$source_library" >&2',
      'cosign verify "${source_identity[@]}" "$source_library" >&2 || true', "test_library_repack"),

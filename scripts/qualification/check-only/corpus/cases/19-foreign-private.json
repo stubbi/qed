@@ -1,0 +1,19 @@
+{
+ "class": "foreign-private",
+ "cases": [
+  {"id": "foreign-private/entry", "role": "setup",
+   "summary": "A private registry module of account b.",
+   "export": {"lean": "QedGate.ShadowEntryBase"}, "account": "b",
+   "submit": {"visibility": "private"}, "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry", "accounts"]},
+  {"id": "foreign-private/by-hash",
+   "summary": "Account a imports b's private module by its hash: the same response, statements and timing as a hash that does not exist.",
+   "export": {"lean": "QedGate.ShadowEntry"}, "setup": ["foreign-private/entry"],
+   "submit": {"imports": {"QedGate.ShadowEntryBase": "@foreign-private/entry"}},
+   "expect": {"outcome": "refused", "checks": {"same_as_unknown": "hash"}}, "needs": ["reader", "registry", "accounts"]},
+  {"id": "foreign-private/by-name",
+   "summary": "Account a imports b's private module by its name in b's namespace: the same response as a name that does not exist.",
+   "export": {"lean": "QedGate.ShadowEntry"}, "setup": ["foreign-private/entry"],
+   "submit": {"imports": {"QedGate.ShadowEntryBase": "@foreign-private/entry#by-name"}},
+   "expect": {"outcome": "refused", "checks": {"same_as_unknown": "name"}}, "needs": ["reader", "registry", "accounts"]}
+ ]
+}
