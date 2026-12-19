@@ -178,11 +178,12 @@ pass. A solution counts for the version of the task it solved: editing any field
 outcome, or the course's toolchain, asks for it again. Titles, hints and prompts decide nothing. A
 certificate records the toolchain its tasks were checked with. Course checks are interactive work:
 they run before the registry's own work, which keeps a turn (docs/verification.md, "Interactive
-checks"). While a check waits, the page says how many checks are ahead of it, or that it waits
-for room in QED's cluster or out a backoff after a fault. Messages are shown
-with line numbers counted from the learner's first line. Faults are retried by the worker and the
-check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
-Learners' proofs are never published.
+checks"). A learner's first two checks at a time go ahead of everyone's later ones. While a check
+waits, the page says how many checks are ahead of it, or that it waits for room in QED's cluster
+or out a backoff after a fault. A file QED already has a verdict for gets it at once. Messages are
+shown with line numbers counted from the learner's first line. Faults are retried by the worker
+and the check waits meanwhile; a draft whose every attempt faulted is queued again when someone
+sends it. Learners' proofs are never published.
 
 ## Questions, registry traces and pull requests
 

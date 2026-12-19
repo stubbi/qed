@@ -19,7 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::blob::BlobStore;
-use crate::db::jobs::{INTERACTIVE_PRIORITY, room_reading};
+use crate::db::jobs::{interactive_active, room_reading, share_priority};
 use crate::db::native::{self, Account};
 use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
 
@@ -256,6 +256,22 @@ pub struct Submission<'a> {
     pub region_sha256: &'a str,
 }
 
+/// How many of a learner's checks may wait or run at `jobs::INTERACTIVE_PRIORITY` at once, guests
+/// included. Past it their checks are queued at `jobs::OVERFLOW_PRIORITY`, behind every other
+/// sender's share. The course's identity owns every course draft, so the share is the learner's,
+/// not the owner's (`native::OWNER_SHARE`).
+pub const LEARNER_SHARE: i64 = 2;
+
+/// How many interactive verify jobs are queued or running for the drafts of the learner `$1`'s
+/// open checks. Their open checks are read along `learner_checks_open`.
+pub const LEARNER_ACTIVE: &str = concat!(
+    "select count(*) from ",
+    interactive_active!(),
+    " j where exists (select 1 from learner_checks lc
+                     where lc.learner_id = $1 and lc.settled_at is null
+                       and lc.candidate_id::text = j.payload->>'candidate')"
+);
+
 /// Queue a learner's file. The same file sent again, by anyone, shares its verification.
 pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<Uuid, Error> {
     // Expected names are compared with the reference. Without them, a requirement must ask for
@@ -279,27 +295,24 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
         id: owner,
         name: COURSE_OWNER.into(),
     };
-    let mut drafts = vec![native::enqueue(pool, &account, s.course, s.revision).await?];
+    // A learner waits for the check at the screen, so its jobs go ahead of batch work, within the
+    // learner's share ([`LEARNER_SHARE`]). Every queued job of a draft asks the verifier for what
+    // the course's rules follow: the graph of the file's constants and their closure hashes
+    // (ADR 0014), a sweep's job too.
+    let active: i64 = sqlx::query_scalar(LEARNER_ACTIVE)
+        .bind(learner)
+        .fetch_one(pool)
+        .await?;
+    let priority = share_priority(active, LEARNER_SHARE);
+    let course = serde_json::json!({"course": true});
+    let mut drafts =
+        vec![native::enqueue_at(pool, &account, s.course, s.revision, priority, &course).await?];
     if let Some(r) = s.reference {
-        drafts.push(native::enqueue(pool, &account, s.course, r).await?);
-    }
-    // A learner waits for the check at the screen, so `native::enqueue` queues its jobs ahead of
-    // batch work (`jobs::INTERACTIVE_PRIORITY`). The job asks the verifier for what the course's
-    // rules follow: the graph of the file's constants and their closure hashes (ADR 0014).
-    for &(c, created) in &drafts {
-        if created {
-            sqlx::query(
-                "update jobs set payload = payload || '{\"course\": true}'
-                 where idempotency_key = $1 and state = 'queued'",
-            )
-            .bind(job_key(c))
-            .execute(pool)
-            .await?;
-        }
+        drafts.push(native::enqueue_at(pool, &account, s.course, r, priority, &course).await?);
     }
     for &(c, _) in &drafts {
-        retry_fault(pool, c).await?;
-        refresh_draft(pool, c).await?;
+        retry_fault(pool, c, priority).await?;
+        refresh_draft(pool, c, priority).await?;
     }
     let requirements =
         serde_json::to_value(s.requirements).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
@@ -333,7 +346,7 @@ fn job_key(candidate: Uuid) -> String {
 
 /// Queue a draft again whose every attempt ended in a fault. A fault is no verdict, and drafts
 /// are shared: without this, one outage would leave a common proof unchecked for everyone.
-async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
+async fn retry_fault(pool: &PgPool, candidate: Uuid, priority: i32) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let faulted: bool = sqlx::query_scalar(
         "select exists (select 1 from candidates where id = $1 and state = 'fault' for update)",
@@ -352,7 +365,7 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
          where idempotency_key = $1 and state in ('done', 'failed')",
     )
     .bind(job_key(candidate))
-    .bind(INTERACTIVE_PRIORITY)
+    .bind(priority)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -373,7 +386,7 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
 /// so a missing one marks an older run. The job asks for the graph this time, and is marked
 /// `refreshed` so that a draft is queued again once at most: should the new run lack the graph
 /// too, its checks fault instead of queueing the draft forever.
-async fn refresh_draft(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
+async fn refresh_draft(pool: &PgPool, candidate: Uuid, priority: i32) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let stale: bool = sqlx::query_scalar(
         "select exists (
@@ -400,7 +413,7 @@ async fn refresh_draft(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error
            and not (payload ? 'refreshed')",
     )
     .bind(job_key(candidate))
-    .bind(INTERACTIVE_PRIORITY)
+    .bind(priority)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -787,32 +800,38 @@ enum Reference {
     Broken,
 }
 
-/// Whether a draft is finished, and not waiting for the worker to try a fault again.
+/// Whether a draft is finished, and not waiting for the worker to try a fault again. A draft that
+/// has its verdict, pass or fail, and is queued or running only because a sweep verifies it again
+/// is finished too: its own job is not queued or running, so the check reads the verdict it has
+/// instead of waiting behind batch work. A draft whose own job runs again, after a fault or for
+/// what the course's rules follow (`refresh_draft`), is waited for.
 async fn finished(pool: &PgPool, candidate: Uuid) -> Result<Option<String>, sqlx::Error> {
-    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
-        .bind(candidate)
-        .fetch_one(pool)
-        .await?;
-    if !matches!(state.as_str(), "verified" | "failed" | "fault" | "skipped") {
-        return Ok(None);
-    }
-    // A fault is no verdict: the worker tries the job again after a backoff, and the check waits.
-    if state == "fault" {
-        let retrying: bool = sqlx::query_scalar(
-            "select exists (select 1 from jobs where idempotency_key = $1
-                            and state in ('queued', 'running'))",
-        )
-        .bind(job_key(candidate))
-        .fetch_one(pool)
-        .await?;
-        if retrying {
-            return Ok(None);
-        }
-    }
-    Ok(Some(state))
+    let (state, verdict, own): (String, bool, bool) = sqlx::query_as(
+        "select c.state,
+                exists (select 1 from verifications v
+                        where v.candidate_id = c.id
+                          and v.candidate_input_generation = c.input_generation
+                          and v.runner = 'qed' and v.result in ('pass', 'fail')),
+                exists (select 1 from jobs where idempotency_key = $2
+                                             and state in ('queued', 'running'))
+         from candidates c where c.id = $1",
+    )
+    .bind(candidate)
+    .bind(job_key(candidate))
+    .fetch_one(pool)
+    .await?;
+    Ok(match state.as_str() {
+        "verified" | "failed" | "skipped" => Some(state),
+        // A fault is no verdict: the worker tries the job again after a backoff, and the check waits.
+        "fault" if !own => Some(state),
+        "queued" | "running" if verdict && !own => Some(state),
+        _ => None,
+    })
 }
 
-/// The latest private verification QED made of a draft: its ID, result and attestation.
+/// The latest private verification QED made of a draft: its ID, result and attestation. The
+/// latest verdict, pass or fail, comes before a later fault, which is no verdict: a draft that a
+/// sweep verifies again keeps the verdict it has ([`finished`]).
 async fn latest(
     pool: &PgPool,
     candidate: Uuid,
@@ -820,7 +839,7 @@ async fn latest(
     sqlx::query_as(
         "select id, result, attestation from verifications
          where candidate_id = $1 and visibility = 'private' and runner = 'qed'
-         order by finished_at desc, id desc limit 1",
+         order by result in ('pass', 'fail') desc, finished_at desc, id desc limit 1",
     )
     .bind(candidate)
     .fetch_optional(pool)

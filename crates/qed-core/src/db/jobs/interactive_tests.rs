@@ -183,8 +183,8 @@ async fn a_stream_of_checks_cannot_hold_batch_work_at_no_run() {
 }
 
 /// The turn of batch work reads the running jobs and one end of `jobs_verify_ended`, and where a
-/// check stands reads only its draft's jobs and the interactive jobs, however many jobs ended
-/// before and however many batch jobs wait. A check that waits out a backoff or for room says so.
+/// check stands and a sender's share read only the interactive jobs and the draft's own, however
+/// many jobs ended before and however many batch jobs wait. A check that waits out a backoff or for room says so.
 #[tokio::test]
 async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
     let Some(pool) = crate::db::testdb::pool().await else {
@@ -258,6 +258,22 @@ async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
             query = query.bind(draft);
         }
         let plan = query.fetch_one(&pool).await?;
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        eprintln!("{buffers} shared blocks: {sql}");
+        assert!(buffers < 100, "{buffers} buffers: {plan}");
+    }
+    // A sender's share reads the interactive jobs only.
+    for sql in [
+        crate::db::native::OWNER_ACTIVE,
+        crate::db::learn::LEARNER_ACTIVE,
+    ] {
+        let plan: Value =
+            sqlx::query_scalar(&format!("explain (analyze, buffers, format json) {sql}"))
+                .bind(Uuid::nil())
+                .fetch_one(&pool)
+                .await?;
         let root = &plan[0]["Plan"];
         let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
             + root["Shared Read Blocks"].as_u64().unwrap();
@@ -412,4 +428,80 @@ async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
     }
     let again = sqlx::raw_sql(migration).execute(&pool).await.unwrap();
     assert_eq!(again.rows_affected(), 0, "the migration is idempotent");
+}
+
+/// Site pods of the release before interactive checks queue course checks at 300 and drafts at
+/// 100 until the new ones are ready, after migration 0438 ran. The worker moves those to the
+/// interactive band; a job past its sender's share, a sweep's job that a resend marked a course
+/// job, batch work, and running jobs keep their priority, and a second run changes nothing.
+#[tokio::test]
+async fn the_worker_raises_drafts_an_earlier_site_queued() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let add = |state: &'static str, class: &'static str, priority: i32, payload: Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "insert into jobs (kind, state, cost_class, priority, payload)
+                 values ('verify', $1, $2, $3, $4) returning id",
+            )
+            .bind(state)
+            .bind(class)
+            .bind(priority)
+            .bind(payload)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let course = json!({"candidate": "c1", "via": "native", "course": true});
+    let cases = [
+        (add("queued", "S", 300, course.clone()).await, -100),
+        (
+            add(
+                "queued",
+                "S",
+                100,
+                json!({"candidate": "c2", "via": "native"}),
+            )
+            .await,
+            -100,
+        ),
+        (
+            add(
+                "queued",
+                "S",
+                OVERFLOW_PRIORITY,
+                json!({"candidate": "c3", "via": "native"}),
+            )
+            .await,
+            OVERFLOW_PRIORITY,
+        ),
+        (
+            add(
+                "queued",
+                "S",
+                200,
+                json!({"candidate": "c1", "input_generation": 0, "course": true}),
+            )
+            .await,
+            200,
+        ),
+        (
+            add("queued", "M", 100, json!({"candidate": "c4"})).await,
+            100,
+        ),
+        (add("running", "S", 300, course.clone()).await, 300),
+    ];
+    assert_eq!(raise_earlier_drafts(&pool).await.unwrap(), 2);
+    for (id, want) in cases {
+        let priority: i32 = sqlx::query_scalar("select priority from jobs where id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(priority, want, "{id}");
+    }
+    assert_eq!(raise_earlier_drafts(&pool).await.unwrap(), 0);
 }
