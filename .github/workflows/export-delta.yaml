@@ -2,8 +2,13 @@
 # and checks what it writes against QED's reader (docs/export-format.md): the library name table of
 # the toolchain's own Init, and the delta export of a module of it, whose closure and statement
 # hashes must equal those of the module's whole export. It runs on a push to any branch that
-# changes the exporter or the reader. It gates nothing: it has no pull_request trigger and the merge
-# train does not read it.
+# changes the exporter or the reader, and only then. It gates nothing: it has no pull_request
+# trigger and the merge train does not read it.
+#
+# Caches, as in ci.yaml: every run restores what the last run on main kept, and only a push to main
+# saves. qed-export is kept under a key of the Lean and lean4export pins and of deploy/lean, so a
+# branch that changes deploy/lean builds it afresh. The release build of qed-verify is kept with
+# Cargo's own fingerprints, so a cache only saves compilation.
 name: Export delta
 
 on:
@@ -53,17 +58,47 @@ jobs:
           tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
           echo "$RUNNER_TEMP/lean/bin" >>"$GITHUB_PATH"
 
+      - name: Restore qed-export
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: qed-export
+        with:
+          path: ${{ runner.temp }}/qed-export
+          key: qed-export-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LEAN_VERSION }}-${{ env.LEAN4EXPORT_COMMIT }}-${{ hashFiles('deploy/lean/**') }}
+
       - name: Build qed-export
+        if: steps.qed-export.outputs.cache-hit != 'true'
         run: |
           git clone --quiet https://github.com/leanprover/lean4export "$RUNNER_TEMP/lean4export"
           git -C "$RUNNER_TEMP/lean4export" checkout --quiet "$LEAN4EXPORT_COMMIT"
           sh deploy/lean/build.sh "leanprover/lean4:v${LEAN_VERSION}" "$RUNNER_TEMP/qed-export" "$RUNNER_TEMP/lean4export"
-          echo "$RUNNER_TEMP/qed-export/bin" >>"$GITHUB_PATH"
+
+      - name: Save qed-export
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qed-export.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/qed-export
+          key: ${{ steps.qed-export.outputs.cache-primary-key }}
+
+      - name: Put qed-export on the path
+        run: echo "$RUNNER_TEMP/qed-export/bin" >>"$GITHUB_PATH"
 
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
+
+      # Cargo checks fingerprints against the current sources. Cache loss only costs compilation.
+      - name: Restore the release build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: export-delta-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: export-delta-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
       - name: Build qed-verify
         run: |
@@ -72,3 +107,14 @@ jobs:
 
       - name: Check the delta export against the whole export
         run: scripts/export-delta-check.sh "$RUNNER_TEMP/delta-check"
+
+      - name: Save the release build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}

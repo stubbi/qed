@@ -104,11 +104,11 @@ spelled alike.
 The file is NDJSON. Line 1 is the header:
 
 ```json
-{"constants":C,"display":D,"environment":"v4.33.1-fc-9097e2f9","exporter":"qed.delta-export/v1","format":"qed.library-name-table/v1","image":"ghcr.io/stubbi/qed-env@sha256:…","lean":{"githash":"…","version":"4.33.1"},"modules":M,"sections":{"constants":bytes,"display":bytes,"modules":bytes}}
+{"constants":C,"display":D,"environment":"v4.33.1-fc-9097e2f9","exporter":"qed.delta-export/v1","format":"qed.library-name-table/v1","image":"ghcr.io/stubbi/qed-env@sha256:…","lean":{"githash":"…","version":"4.33.1"},"modules":M,"sections":{"constants":bytes,"display":bytes,"index":bytes,"modules":bytes},"stride":32}
 ```
 
-Three sections follow, each the given number of bytes, so a reader can find a constant by binary
-search without reading the whole file.
+Four sections follow, each the given number of bytes: modules, constants, display names and the
+index. A reader holds the modules and the index, and reads only the few lines a lookup needs.
 
 **Modules**, M lines, in the order of the stream (every module after its imports):
 
@@ -151,6 +151,25 @@ constant has:
 
 A private name `_private.M.N.rest` displays as `rest` (`display_name` in `pretty.rs`). Together with
 the constants section this finds every library constant a page would print under a given name.
+
+**Index**, one line for each `stride`th line of the constants section, from its first line, then
+one for each `stride`th line of the display section:
+
+```json
+{"at":81920,"key":"Nat.Prime.two_le","section":"constants"}
+```
+
+`at` is where that line starts, in bytes from the start of its section, and `key` its `name` or
+`display`. A lookup finds the last index line whose key is at most the name it looks for, reads the
+lines from there to the next index line in one read, and searches them by key. A reader refuses a
+table whose index is not in order, does not start at the first line of each section, or does not
+have one line for each `stride` lines.
+
+On a made-up table of the FC image's size (12,000 modules, 1,000,000 constants, 166,667 display
+names, 505 MB), with the file in the page cache, opening the table took 6.5 ms and a lookup 6.9 µs
+on average and 54 µs at most over 20,000 names, one in ten absent (`cargo test --release -p
+qed-verify --lib fc_size -- --ignored --nocapture`, on an Apple M6 laptop). The same table
+without the index took 13.1 ms to open and 57.5 µs per lookup, by binary search over the file.
 
 ## The canonical form, `qed.canonical-export/v1`
 
