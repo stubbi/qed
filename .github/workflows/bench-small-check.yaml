@@ -39,14 +39,18 @@ jobs:
           c=$(docker create "$VERIFY" true)
           docker export "$c" | sudo tar -x -C /mnt/b/rootfs
           docker rm "$c"
-          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src "/mnt/b/rootfs/opt/env/$ENVID"
+          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src /mnt/b/rootfs/work "/mnt/b/rootfs/opt/env/$ENVID"
       - name: Course check phases, native and runsc
         timeout-minutes: 90
         run: python3 scripts/bench/small-check/bench.py core --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/core" --reps 3
-      - name: Checkpoint and restore a warm core process
+      - name: Checkpoint and restore a waiting core process
         if: ${{ !cancelled() }}
-        timeout-minutes: 30
-        run: python3 scripts/bench/small-check/bench.py cr --label core --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/core" --parallel 4
+        timeout-minutes: 20
+        run: python3 scripts/bench/small-check/bench.py cr --simple --label core-wait --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/core" --parallel 4
+      - name: Checkpoint and restore a core process that then elaborates
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: python3 scripts/bench/small-check/bench.py cr --label core-elab --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/core" --parallel 4
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -80,7 +84,7 @@ jobs:
           c=$(docker create "$VERIFY" true)
           docker export "$c" | sudo tar -x -C /mnt/b/rootfs
           docker rm "$c"
-          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src "/mnt/b/rootfs/opt/env/$ENVID"
+          sudo mkdir -p /mnt/b/rootfs/sig /mnt/b/rootfs/src /mnt/b/rootfs/work "/mnt/b/rootfs/opt/env/$ENVID"
           docker pull -q "$ENVIMG"
           e=$(docker create "$ENVIMG" true)
           docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
@@ -104,14 +108,19 @@ jobs:
           mkdir -p "/mnt/b/oma/$(dirname "$proof")"
           git -C /mnt/b/oma show "HEAD:$proof" > "/mnt/b/oma/$proof"
           echo "PROOF=$proof" >> "$GITHUB_ENV"
-          wc -c "/mnt/b/oma/$proof"; head -40 "/mnt/b/oma/$proof"
+          wc -c "/mnt/b/oma/$proof"; head -5 "/mnt/b/oma/$proof"
+          git -C /mnt/b/oma ls-tree -r --name-only HEAD | grep -i -E "288037|^[^/]*$" | head -40
       - name: Formal Conjectures phases, native and runsc
         timeout-minutes: 100
         run: python3 scripts/bench/small-check/bench.py fc --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --reps 2
-      - name: Checkpoint and restore a process with Mathlib and FC imported
+      - name: Checkpoint and restore a waiting process with Mathlib and FC imported
         if: ${{ !cancelled() }}
-        timeout-minutes: 40
-        run: python3 scripts/bench/small-check/bench.py cr --label fc --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
+        timeout-minutes: 30
+        run: python3 scripts/bench/small-check/bench.py cr --simple --label fc-wait --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
+      - name: Checkpoint and restore a process with Mathlib and FC imported that then elaborates
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: python3 scripts/bench/small-check/bench.py cr --label fc-elab --rootfs /mnt/b/rootfs --verify "$VERIFY" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --parallel 2
       - name: Summary
         if: ${{ !cancelled() }}
         run: |

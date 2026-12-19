@@ -240,6 +240,10 @@ def core(b, args):
                                   "--env", ENV36, "--out", "/res/att.json", "--blobs", "/tmp/blobs",
                                   "--work", "/tmp/work"], m, rep=rep, input=name)
                 st = steps_of(res / "att.json")
+                b.note(kind="attestation", runtime=rt, rep=rep, input=name, outer_s=rec["outer_s"],
+                       result=(st or {}).get("result"),
+                       steps=[(s_["name"], s_["wall_ms"], s_["cpu_ms"], s_["verdict"], s_["exit"])
+                              for s_ in (st or {}).get("steps", [])])
                 atts.append({"runtime": rt, "rep": rep, "input": name, "outer_s": rec["outer_s"],
                              "wall_s": rec.get("wall_s"), "attestation": st})
             # A warm process: import Init (+ Lean for the frontend), then elaborate the file body.
@@ -261,41 +265,62 @@ def core(b, args):
 # v4.33.1-fc-9097e2f9: a Formal Conjectures solution
 
 
-def fc(b, args):
-    env_dir = Path(args.env_dir)
-    lib = env_dir / "lib" / "lean"
+def fc_inputs(args, ind):
+    """The solution, the run's own modules it imports (the challenge chain), in build order,
+    and the library modules the chain imports."""
+    lib = Path(args.env_dir) / "lib" / "lean"
     repo = Path(args.repo)
     text = (repo / args.proof).read_text()
     imports, mods, body = header(text)
-    print("imports:", mods, flush=True)
-    ind = b.out / "fc-in"
-    ind.mkdir(exist_ok=True)
-    # Local modules the proof imports that the library does not have: build them first.
-    local = []
+    local, lib_imports, seen = [], [], set()
 
-    def resolve(mod, seen):
-        if mod in seen or (lib / (mod.replace(".", "/") + ".olean")).exists():
-            return
-        seen.add(mod)
+    def find(mod):
         rel = mod.replace(".", "/") + ".lean"
         hits = [p for p in args.tree if p.endswith("/" + rel) or p == rel]
-        if not hits:
+        if hits:
+            return hits[0]
+        last = mod.split(".")[-1]
+        stems = {last, last.removeprefix("S_"), last.removeprefix("S_").replace("_", "-")}
+        hits = [p for p in args.tree if p.endswith(".lean") and not p.startswith("proofs/")
+                and Path(p).stem.replace("_", "-") in {s.replace("_", "-") for s in stems}]
+        print(f"{mod}: candidates {hits[:10]}", flush=True)
+        return hits[0] if hits else None
+
+    def resolve(mod):
+        if mod in seen:
+            return
+        seen.add(mod)
+        if (lib / (mod.replace(".", "/") + ".olean")).exists() or mod.split(".")[0] in (
+                "Init", "Std", "Lean", "Lake"):
+            lib_imports.append(mod)
+            return
+        path = find(mod)
+        if not path:
             print(f"warning: cannot resolve import {mod}", flush=True)
             return
-        src = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{hits[0]}"],
+        src = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{path}"],
                              capture_output=True, text=True, check=True).stdout
         for m2 in header(src)[1]:
-            resolve(m2, seen)
+            resolve(m2)
+        rel = mod.replace(".", "/") + ".lean"
         (ind / rel).parent.mkdir(parents=True, exist_ok=True)
         (ind / rel).write_text(src)
-        local.append(mod)
+        local.append((mod, path))
 
-    seen = set()
     for m_ in mods:
-        resolve(m_, seen)
+        resolve(m_)
+    print("local modules:", local, "library imports:", lib_imports, flush=True)
+    return text, body, [m for m, _ in local], lib_imports, local
+
+
+def fc(b, args):
+    env_dir = Path(args.env_dir)
+    ind = b.out / "fc-in"
+    ind.mkdir(exist_ok=True)
+    text, body, local, lib_imports, local_paths = fc_inputs(args, ind)
     sub = "QedSubmission"
     (ind / f"{sub}.lean").write_text(text)
-    (ind / "QedImportOnly.lean").write_text("\n".join(imports) + "\n")
+    (ind / "QedImportOnly.lean").write_text("".join(f"import {m}\n" for m in lib_imports))
     sig = ind / "sig"
     sig.mkdir(exist_ok=True)
     (sig / "input.lean").write_text(body)
@@ -303,74 +328,79 @@ def fc(b, args):
     for d in [ind, *ind.rglob("*")]:
         os.chmod(d, 0o777 if d.is_dir() else 0o644)
     (b.out / "fc-inputs.json").write_text(json.dumps(
-        {"proof": args.proof, "imports": mods, "local_modules": local, "bytes": len(text),
-         "sha256": hashlib.sha256(text.encode()).hexdigest()}, indent=1))
+        {"proof": args.proof, "local_modules": local_paths, "library_imports": lib_imports,
+         "bytes": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}, indent=1))
     lp = f"{FC_ROOT}/lib/lean:{TC33}/lib/lean"
+    prims = " ".join(f"--also {p}" for p in PRIMITIVES)
     for rep in range(args.reps):
         for rt in RUNTIMES:
             work = Path(args.scratch) / f"fc-work-{rt}-{rep}"
             work.mkdir(parents=True)
             os.chmod(work, 0o777)
-            lpw = f"/work:{lp}"
             m = [(env_dir, FC_ROOT, "ro"), (ind, "/in", "ro"), (work, "/work", "rw")]
-            e = [("LEAN_PATH", lpw), ("LEAN_SYSROOT", TC33)]
+            e = [("LEAN_PATH", f"/work:{lp}"), ("LEAN_SYSROOT", TC33)]
             b.box(rt, "sandbox start+stop (/bin/true)", ["/bin/true"], rep=rep)
             drop_caches()
-            b.box(rt, "import Mathlib+FC, cold page cache", [LEAN33, "/in/QedImportOnly.lean"], m, e,
-                  rep=rep)
-            b.box(rt, "import Mathlib+FC, warm page cache", [LEAN33, "/in/QedImportOnly.lean"], m, e,
-                  rep=rep)
+            b.box(rt, "import library (Mathlib, FC), cold page cache", [LEAN33, "/in/QedImportOnly.lean"],
+                  m, e, rep=rep)
+            b.box(rt, "import library (Mathlib, FC), warm page cache", [LEAN33, "/in/QedImportOnly.lean"],
+                  m, e, rep=rep)
             for mod in local:
                 rel = mod.replace(".", "/")
-                b.box(rt, f"build local import {mod}", shell=(
+                b.box(rt, "build:challenge (one module)", None, m, e, rep=rep, module=mod, shell=(
                     f"mkdir -p /work/$(dirname {rel}) && exec {LEAN33} -R /in -o /work/{rel}.olean "
-                    f"/in/{rel}.lean"), mounts=m, env=e, argv=None, rep=rep)
-            b.box(rt, "build import-only module", [LEAN33, "-R", "/in", "-o", "/work/QedImportOnly.olean",
-                                                   "/in/QedImportOnly.lean"], m, e, rep=rep)
-            b.box(rt, "build solution (import + elaboration)",
+                    f"/in/{rel}.lean"))
+            b.box(rt, "build:solution (imports challenge, elaborates proof)",
                   [LEAN33, "-R", "/in", "-o", "/work/QedSubmission.olean", "/in/QedSubmission.lean"],
                   m, e, rep=rep)
-            prims = " ".join(f"--also {p}" for p in PRIMITIVES)
-            b.box(rt, "export solution (closure, with describe)", shell=(
+            b.box(rt, "build import-only control module", [LEAN33, "-R", "/in", "-o",
+                                                           "/work/QedImportOnly.olean",
+                                                           "/in/QedImportOnly.lean"], m, e, rep=rep)
+            b.box(rt, "export:solution (closure, with describe)", None, m, e, rep=rep, shell=(
                 f"exec {EXPORT33} --describe-out /work/describe.jsonl {prims} {sub} "
-                f"> /work/export.ndjson"), argv=None, mounts=m, env=e, rep=rep)
-            b.box(rt, "export import-only control", shell=(
+                f"> /work/export.ndjson"))
+            if local:
+                b.box(rt, "export:challenge (closure, with describe)", None, m, e, rep=rep, shell=(
+                    f"exec {EXPORT33} --describe-out /work/describe-c.jsonl {prims} {' '.join(local)} "
+                    f"> /work/export-c.ndjson"))
+            b.box(rt, "export import-only control", None, m, e, rep=rep, shell=(
                 f"exec {EXPORT33} --describe-out /work/describe0.jsonl {prims} QedImportOnly "
-                f"> /work/export0.ndjson"), argv=None, mounts=m, env=e, rep=rep)
+                f"> /work/export0.ndjson"))
             sizes = {}
-            for f in ("export.ndjson", "describe.jsonl", "export0.ndjson", "describe0.jsonl",
-                      "QedSubmission.olean"):
+            for f in ("export.ndjson", "describe.jsonl", "export-c.ndjson", "export0.ndjson",
+                      "describe0.jsonl", "QedSubmission.olean"):
                 p = work / f
                 if p.exists():
                     sizes[f] = {"bytes": p.stat().st_size, "lines": sum(1 for _ in p.open("rb"))}
             b.note(kind="sizes", runtime=rt, rep=rep, sizes=sizes)
             b.box(rt, "check:modules (qed-modcheck)", [MODCHECK33, *local, sub], m, e, rep=rep)
-            b.box(rt, "kernel lean-4.33.1 module replay", [LC33, *local, sub], m, e, rep=rep)
+            for mod in [*local, sub]:
+                b.box(rt, "kernel lean-4.33.1 module replay", [LC33, mod], m, e, rep=rep, module=mod)
+                b.box(rt, "kernel lean4lean-4.33.1 module replay", [L4L33, *L4L_ARGS, mod], m, e,
+                      rep=rep, module=mod)
             b.box(rt, "kernel lean-4.33.1 on import-only control", [LC33, "QedImportOnly"], m, e,
-                  rep=rep)
-            b.box(rt, "kernel lean4lean-4.33.1 module replay", [L4L33, *L4L_ARGS, *local, sub], m, e,
                   rep=rep)
             b.box(rt, "kernel lean4lean-4.33.1 on import-only control",
                   [L4L33, *L4L_ARGS, "QedImportOnly"], m, e, rep=rep)
-            b.box(rt, "trusted analysis proxy (qed-verify inspect)", shell=(
-                f"exec {QV} inspect /work/export.ndjson > /dev/null"), argv=None, mounts=m, env=e,
-                rep=rep)
-            b.box(rt, "advisory export kernel leanchecker 4.36 on closure",
+            b.box(rt, "analyze proxy: qed-verify inspect solution export", None, m, e, rep=rep,
+                  shell=f"exec {QV} inspect /work/export.ndjson > /dev/null")
+            b.box(rt, "advisory export kernel leanchecker 4.36 on solution closure",
                   ["/opt/lean/v4.36.0/bin/leanchecker", "--silent", "--from-export",
                    "/work/export.ndjson"], m, e, rep=rep)
-            sigr = b.out / f"fc-sig-{rt}-{rep}"
+            sigr = Path(args.scratch) / f"fc-sig-{rt}-{rep}"
             shutil.copytree(sig, sigr)
             os.chmod(sigr, 0o777)
-            b.box(rt, "warm-elab proof (import, then elaborate body)",
-                  [LEAN33, "--run", "/in/elab.lean", ",".join(["Lean", *mods]), "/sig", "nowait"],
-                  [(env_dir, FC_ROOT, "ro"), (ind, "/in", "ro"), (sigr, "/sig", "rw")],
-                  [("LEAN_PATH", lp), ("LEAN_SYSROOT", TC33)], rep=rep)
+            b.box(rt, "warm-elab: import library, re-import with challenge, elaborate proof",
+                  [LEAN33, "--run", "/in/elab.lean", ",".join(["Lean", *lib_imports]), "/sig", "nowait",
+                   ",".join(local)],
+                  [*m, (sigr, "/sig", "rw")], e, rep=rep)
             try:
                 b.note(kind="elab", name="warm-elab FC proof", runtime=rt, rep=rep,
                        elab=json.loads((sigr / "elab.json").read_text()))
             except (OSError, ValueError):
                 pass
-            (work / "export0.ndjson").unlink(missing_ok=True)
+            for f in ("export0.ndjson", "export-c.ndjson"):
+                (work / f).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -378,6 +408,15 @@ def fc(b, args):
 
 
 RS_ROOT = "/run/qed-bench-runsc"
+WAIT_LEAN = """def qedWait : IO Unit := do
+  IO.FS.writeFile "/sig/ready" ""
+  repeat
+    if (← System.FilePath.pathExists "/sig/go") then break
+    IO.sleep 1
+  IO.FS.writeFile "/sig/done" ""
+
+#eval qedWait
+"""
 
 
 def runsc(*args, timeout=900, **kw):
@@ -409,11 +448,24 @@ def bundle(path, rootfs, argv, envs, mounts):
     return path
 
 
-def wait_file(p, timeout):
-    t0 = time.monotonic()
+def running(cid):
+    p, _ = runsc("state", cid, timeout=30)
+    try:
+        return json.loads(p.stdout).get("status") in ("running", "created", "paused")
+    except ValueError:
+        return False
+
+
+def wait_file(p, timeout, cid=None):
+    """Seconds until `p` exists, or None after `timeout` or once the sandbox `cid` has ended."""
+    t0 = last = time.monotonic()
     while time.monotonic() - t0 < timeout:
         if p.exists():
             return time.monotonic() - t0
+        if cid and time.monotonic() - last > 1:
+            last = time.monotonic()
+            if not running(cid):
+                return None if not p.exists() else time.monotonic() - t0
         time.sleep(0.002)
     return None
 
@@ -463,15 +515,19 @@ def cr(b, args):
     (work / "runsc-help.txt").write_text("\n".join(
         runsc(c, "--help")[0].stderr + runsc(c, "--help")[0].stdout for c in ("checkpoint", "restore")))
     if args.env_dir:
-        text = (Path(args.repo) / args.proof).read_text()
-        imports, mods, body = header(text)
-        lean, envs = LEAN33, [f"LEAN_PATH={FC_ROOT}/lib/lean:{TC33}/lib/lean", f"LEAN_SYSROOT={TC33}"]
-        extra = [(Path(args.env_dir), FC_ROOT, "ro")]
-        modlist = ",".join(["Lean", *mods])
+        cind = work / "in"
+        cind.mkdir()
+        _, body, local, lib_imports, _ = fc_inputs(args, cind)
+        lean = LEAN33
+        envs = [f"LEAN_PATH=/work:{FC_ROOT}/lib/lean:{TC33}/lib/lean", f"LEAN_SYSROOT={TC33}"]
+        # The challenge's compiled module from the phases above: run data, mounted after restore.
+        extra = [(Path(args.env_dir), FC_ROOT, "ro"), (Path(args.scratch) / "fc-work-runc-0", "/work", "ro")]
+        modlist, extras = ",".join(["Lean", *lib_imports]), ",".join(local)
+        head = [f"import {m}" for m in lib_imports]
     else:
         course = json.loads(Path(args.course).read_text())
         body = header(course_file(course, "P.5", 1))[2]
-        lean, envs, extra, modlist = LEAN36, [], [], "Lean"
+        lean, envs, extra, modlist, head, extras = LEAN36, [], [], "Lean", [], ""
     (src / "input.lean").write_text(body)
     for d in (work, src):
         os.chmod(d, 0o755)
@@ -483,7 +539,14 @@ def cr(b, args):
         os.chmod(s, 0o777)
         return s
 
-    argv = [lean, "--run", "/src/elab.lean", modlist, "/sig", "wait"]
+    if args.simple:
+        # The file's own imports, then an #eval that waits: nothing beyond Init's IO.
+        (src / "wait.lean").write_text(("\n".join(head) + "\n\n" if head else "") + WAIT_LEAN)
+        argv = [lean, "/src/wait.lean"]
+        done_name = "done"
+    else:
+        argv = [lean, "--run", "/src/elab.lean", modlist, "/sig", "wait", extras]
+        done_name = "elab.json"
 
     def mk(n):
         return bundle(work / f"b{n}", rootfs, argv, envs,
@@ -497,6 +560,7 @@ def cr(b, args):
         starts.append({"seconds": round(dt, 4), "exit": p.returncode, "err": p.stderr[-300:]})
         runsc("delete", "--force", f"true-{label}-{i}")
     results["runsc_run_true"] = starts
+    print(json.dumps(starts), flush=True)
 
     # Cold: start the warm process and wait until it has imported.
     b0 = mk(0)
@@ -510,7 +574,7 @@ def cr(b, args):
                             stdin=subprocess.DEVNULL, stdout=log0, stderr=subprocess.STDOUT)
     proc.wait(timeout=600)
     t_detach = time.monotonic() - t0
-    ready = wait_file(work / "sig0" / "ready", 900)
+    ready = wait_file(work / "sig0" / "ready", 900, cid)
     results["cold"] = {"run_detach_s": round(t_detach, 4),
                        "to_ready_s": None if ready is None else round(time.monotonic() - t0, 4),
                        "import_ns_inside": (work / "sig0" / "ready").read_text()
@@ -526,13 +590,13 @@ def cr(b, args):
     # Also measure the same process, go immediately (no checkpoint): elaboration in a warm process.
     t1 = time.monotonic()
     (work / "sig0" / "go").write_text("")
-    done = wait_file(work / "sig0" / "elab.json", 600)
+    done = wait_file(work / "sig0" / done_name, 600, cid)
     results["cold"]["go_to_elab_done_s"] = None if done is None else round(time.monotonic() - t1, 4)
-    results["cold"]["elab"] = tail(work / "sig0" / "elab.json")
+    results["cold"]["elab"] = tail(work / "sig0" / done_name)
     runsc("delete", "--force", cid)
 
     # Start again, and checkpoint once ready.
-    for f in ("ready", "go", "elab.json"):
+    for f in ("ready", "go", "elab.json", "done"):
         (work / "sig0" / f).unlink(missing_ok=True)
     cid = f"warm-{label}-c"
     proc = subprocess.Popen(["sudo", "runsc", "--root", RS_ROOT, "--platform=systrap",
@@ -540,7 +604,7 @@ def cr(b, args):
                              "run", "--detach", "--bundle", str(b0), cid],
                             stdin=subprocess.DEVNULL, stdout=log0, stderr=subprocess.STDOUT)
     proc.wait(timeout=600)
-    if wait_file(work / "sig0" / "ready", 900) is None:
+    if wait_file(work / "sig0" / "ready", 900, cid) is None:
         results["error"] = "second start never became ready"
         (b.out / f"cr-{label}.json").write_text(json.dumps(results, indent=1))
         return
@@ -581,9 +645,9 @@ def cr(b, args):
         for cid_n, bn, sig_n, pr, t in started:
             (sig_n / "go").write_text("")
         for row, (cid_n, bn, sig_n, pr, t) in zip(rows, started):
-            d = wait_file(sig_n / "elab.json", 600 if row["exit"] == 0 else 1)
+            d = wait_file(sig_n / done_name, 600 if row["exit"] == 0 else 1, cid_n)
             row["go_to_elab_done_s"] = None if d is None else round(time.monotonic() - trig, 4)
-            row["elab"] = tail(sig_n / "elab.json")
+            row["elab"] = tail(sig_n / done_name)
             row["restore_to_elab_done_s"] = None if d is None else round(time.monotonic() - t, 4)
         for cid_n, *_ in started:
             runsc("delete", "--force", cid_n)
@@ -608,7 +672,7 @@ def cr(b, args):
     if r1["rows"][0]["exit"] != 0:
         # The restore may require the checkpointed bundle's own mount sources.
         same = True
-        for f in ("ready", "go", "elab.json"):
+        for f in ("ready", "go", "elab.json", "done"):
             (work / "sig0" / f).unlink(missing_ok=True)
         r1 = run_restores(1, [(f"rest-{label}-same", b0, work / "sig0")])
         results["restore_x1_same_bundle"] = r1
@@ -651,11 +715,12 @@ def summarize(out):
         if r.get("kind") == "sizes":
             lines += ["", f"Sizes ({r['runtime']}, rep {r['rep']}): `{json.dumps(r['sizes'])}`"]
     if elab:
-        lines += ["", "| Warm process | runtime | import (ms) | elaboration (ms) | errors |",
-                  "| --- | --- | ---: | ---: | --- |"]
+        lines += ["", "| Warm process | runtime | import (ms) | re-import with run modules (ms) | elaboration (ms) | errors |",
+                  "| --- | --- | ---: | ---: | ---: | --- |"]
         for r in elab:
-            lines.append(f"| {r['name']} | {r['runtime']} | {r['elab']['import_ns'] / 1e6:.1f} | "
-                         f"{r['elab']['elab_ns'] / 1e6:.1f} | {r['elab']['errors']} |")
+            x = r["elab"]
+            lines.append(f"| {r['name']} | {r['runtime']} | {x['import_ns'] / 1e6:.1f} | "
+                         f"{x.get('reimport_ns', 0) / 1e6:.1f} | {x['elab_ns'] / 1e6:.1f} | {x['errors']} |")
     att = out / "core-attestations.json"
     if att.exists():
         rows = json.loads(att.read_text())
@@ -690,6 +755,8 @@ def main():
     a.add_argument("--ckpt-dir", default="/mnt/b/ckpt")
     a.add_argument("--parallel", type=int, default=3)
     a.add_argument("--scratch", default="/mnt/b/scratch")
+    a.add_argument("--simple", action="store_true",
+                   help="checkpoint a process that only waits (no frontend API)")
     args = a.parse_args()
     if args.mode == "summary":
         md = summarize(args.out)
@@ -698,11 +765,13 @@ def main():
     b = Bench(args.verify, args.out, args.timer)
     if args.mode == "core":
         core(b, args)
-    elif args.mode == "fc":
+        return
+    if args.repo:
         args.tree = subprocess.run(["git", "-C", args.repo, "ls-tree", "-r", "--name-only", "HEAD"],
                                    capture_output=True, text=True, check=True).stdout.splitlines()
+    if args.mode == "fc":
         fc(b, args)
-    else:
+    elif args.mode == "cr":
         cr(b, args)
 
 
