@@ -464,7 +464,9 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `stuck`, with why, and no set can be sealed under this key. Its way back is a new key too; where
   it ran out of memory, raise the last amount of `QED_LIBRARY_REPLAY_MEMORY`, `QED_RUN_MEMORY` and
   the LimitRange of `qed-verify` before that. The plan is `stalled` when no root ended for six
-  hours: the held jobs run without a set until one does. Look at the roots' `room_waits` and
+  hours, across worker restarts and releases: the held jobs run without a set until one does. A
+  worker that starts after no worker wrote the plan for ten minutes gives the replay six hours
+  from its start. Look at the roots' `room_waits` and
   `qed_verify_run_slots`: a root whose steps ask for more memory than any node has free waits for
   room, each wait an interruption, and once its 40 are used the attempt is a fault with
   `refused_memory_bytes` and `refused_steps` in its `evidence`, and a root of several targets is

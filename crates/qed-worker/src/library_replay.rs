@@ -135,8 +135,11 @@ pub struct Runtime {
     mine: Arc<Mutex<BTreeSet<(String, String)>>>,
     /// When this worker's loop began, or last wrote a root's record. A replay has not stalled
     /// within [`STALL`] of it: a worker that starts after a long stop, or whose roots were claimed
-    /// again (which clears their end), gives the replay six hours from then.
+    /// again (which clears their end), gives the replay six hours from then. A worker that starts
+    /// while the plan is in use goes on with the plan's clock ([`clock_from`]).
     floor: Mutex<DateTime<Utc>>,
+    /// The loop read the plan's clock under the key, before it first wrote the plan.
+    clock_read: AtomicBool,
 }
 
 impl Runtime {
@@ -182,6 +185,7 @@ impl Runtime {
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
+            clock_read: AtomicBool::new(false),
         }))
     }
 
@@ -217,6 +221,7 @@ impl Runtime {
             sealed: AtomicBool::new(false),
             mine: Default::default(),
             floor: Mutex::new(Utc::now()),
+            clock_read: AtomicBool::new(false),
         })
     }
 
@@ -273,6 +278,8 @@ pub async fn named_set(app: &App, env: &Environment) -> Option<LibraryReplayRef>
 /// How long the loop waits when no root ended, and after an error.
 const IDLE: Duration = Duration::from_secs(60);
 const AFTER_ERROR: Duration = Duration::from_secs(30);
+/// A plan written within this long is in use: its worker restarted, or another runs it.
+const AWAY: Duration = Duration::from_secs(10 * 60);
 /// How long a root the cluster had no room for waits before it is claimed again, the first time
 /// since its last record. Each further wait doubles, up to `db::MAX_ROOM_WAIT_SECS`.
 const ROOM_BACKOFF_SECS: i64 = 60;
@@ -602,6 +609,21 @@ fn state_of(s: &Survey, sealed: bool, now: DateTime<Utc>) -> &'static str {
     }
 }
 
+/// Where the stall clock of a worker that starts at `now` begins. Under the plan a worker wrote
+/// within [`AWAY`] with the same settings, as before a restart or a release, it goes on from the
+/// last root that ended, or the plan's first row: a worker's start gives the replay no six more
+/// hours. After a longer stop, or under another plan, it begins at `now`.
+fn clock_from(plan: Option<&db::PlanClock>, rt: &Runtime, now: DateTime<Utc>) -> DateTime<Utc> {
+    let away = chrono::Duration::from_std(AWAY).unwrap_or(chrono::Duration::MAX);
+    plan.filter(|p| {
+        p.mode == rt.mode.as_str()
+            && usize::try_from(p.modules_per_root).ok() == Some(rt.modules_per_root)
+            && now - p.updated_at <= away
+    })
+    .and_then(|p| p.progress_at.or(p.started_at))
+    .map_or(now, |at| at.min(now))
+}
+
 /// Runs of room the replay keeps, of `runs` at most: one for each root that runs or could run
 /// now; none once sealed or failed. When no root ended for [`STALL`], stuck or not, as when a
 /// step's memory finds no node, only the roots that run keep room and the queue gets the rest.
@@ -635,6 +657,12 @@ pub(crate) async fn claim_due(
     let mut rows = db::roots(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut splits = db::splits(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
     let mut s = survey(rt, &rows, &splits);
+    if !rt.clock_read.load(Ordering::SeqCst) {
+        let plan = db::plan_clock(&app.pool, &id.image_sha256, &id.kernels_sha256).await?;
+        *rt.floor.lock().unwrap_or_else(|e| e.into_inner()) =
+            clock_from(plan.as_ref(), rt, Utc::now());
+        rt.clock_read.store(true, Ordering::SeqCst);
+    }
     let floor = *rt.floor.lock().unwrap_or_else(|e| e.into_inner());
     s.floor = Some(floor);
     if !s.failed && !sealed && !s.to_split.is_empty() {

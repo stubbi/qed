@@ -188,13 +188,14 @@ Three facts follow.
      the run's Jobs and volume and a return to those kernels runs the root on the same attempt;
    - the cluster has no room for a step's retry with more memory than it asked for, which the
      root would meet again on its next run. Since 19 Dec 2026 a root's step asks for its attempt's
-     memory from the start (decision 2). When no node has room for a step that asks for more than
-     the step memory, the wait is such an interruption, since no node may ever have that much
-     free; once the root's interruptions are used, the attempt ends as a fault for want of
-     memory, with `refused_memory_bytes` and the refused steps in its record, and a root of
-     several targets is split (decision 8). A quota's refusal stays a wait for room, whatever the
-     step asked for: a run that ends frees the quota. A crash beside a refusal is the step's own
-     fault, and the root is not split for it.
+     memory from the start (decision 2). When no node has the memory for a step that asks for
+     more than the step memory (the scheduler says `Insufficient memory`), the wait is such an
+     interruption, since no node may ever have that much free; once the root's interruptions are
+     used, the attempt ends as a fault for want of memory, with `refused_memory_bytes` and the
+     refused steps in its record, and a root of several targets is split (decision 8). A quota's
+     refusal, and a node's want of CPU, pods or volumes, stay waits for room, whatever the step
+     asked for. A crash beside a refusal is the step's own fault, and the root is not split for
+     it.
 
    Such a run says nothing about the root, so the first 40 interruptions of a root use no attempt
    (`db::library_replay::MAX_INTERRUPTIONS`). Once they are used, a takeover or a refused retry
@@ -267,7 +268,12 @@ Three facts follow.
    was written, and since the worker's loop began or last wrote a record), the worker makes those
    jobs due at once (`release_holds`). The clock reads the rows of the plan's roots and of the
    roots split into them, not another plan's under the same key; a `fail` of any plan under the
-   key stops the replay, since `seal` refuses a set while one exists. A stalled replay
+   key stops the replay, since `seal` refuses a set while one exists. A worker whose loop begins
+   while the plan is in use (a worker wrote it within ten minutes under the same mode and bound,
+   as before a restart or a release) goes on with the clock that plan shows: the last root that
+   ended, or its first row. Only after a longer stop, or under a new plan, does the clock begin at
+   the worker's start; otherwise each release would give a replay in which no root ends six more
+   hours of held jobs. A stalled replay
    goes on, and holds jobs again once a root ends. A held job is claimed again after six hours at
    most and held again while the replay is pending. A worker that runs no replay of its
    environment lets it go when it starts. Jobs of other environments run as before.

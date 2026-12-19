@@ -189,6 +189,18 @@ async fn app_tuned(
     (app, rt)
 }
 
+/// The runtime a worker that starts again with `rt`'s settings loads, as on a release.
+fn restarted(app: &App, rt: &Runtime) -> Arc<Runtime> {
+    let setting = LibraryReplaySetting::On {
+        environment: rt.identity.environment.clone(),
+        library_image: rt.identity.image.clone(),
+        mode: rt.mode,
+        modules_per_root: rt.modules_per_root,
+        tuning: rt.tuning.clone(),
+    };
+    Runtime::load(&setting, &app.library_identities).expect("a runtime")
+}
+
 /// Claim what is due and run it, as the loop does, until nothing more is claimed. Returns how
 /// many roots ran.
 async fn run_all(app: &App, rt: &Runtime) -> usize {
@@ -886,6 +898,24 @@ async fn a_root_the_cluster_has_no_room_for_is_split_after_its_interruptions() {
     );
     assert_eq!(plan_row(&pool, &rt).await.0, "stalled");
     assert_eq!(rt.reserved(), 0);
+    // A worker that starts again, as on a release, goes on with the clock of the plan written a
+    // moment ago: the replay is still stalled.
+    let again = restarted(&app, &rt);
+    assert!(claim_due(&app, &again, 0).await.unwrap().is_empty());
+    assert_eq!(plan_row(&pool, &rt).await.0, "stalled");
+    assert_eq!(again.reserved(), 0);
+    // One that starts after no worker wrote the plan for longer gives the replay six hours.
+    sqlx::query("update library_replay_plans set updated_at = now() - interval '11 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let late = restarted(&app, &rt);
+    assert!(claim_due(&app, &late, 0).await.unwrap().is_empty());
+    assert_eq!(plan_row(&pool, &rt).await.0, "pending");
+    assert_eq!(late.reserved(), 1);
+    // The worker that runs on keeps its clock.
+    assert!(claim_due(&app, &rt, 0).await.unwrap().is_empty());
+    assert_eq!(plan_row(&pool, &rt).await.0, "stalled");
 
     sqlx::query("update library_replays set interruptions = $1, run_after = now()")
         .bind(db::MAX_INTERRUPTIONS)
@@ -1698,6 +1728,40 @@ fn a_replay_in_which_no_root_ends_for_six_hours_has_stalled() {
     assert_eq!(state_of(&s, false, now), "failed");
     assert_eq!(state_of(&s, true, now), "sealed");
     assert_eq!(state_of(&Survey::default(), false, now), "pending");
+}
+
+/// A worker's stall clock goes on from the plan a worker wrote within ten minutes with the same
+/// settings, and begins at its start otherwise.
+#[test]
+fn a_worker_that_starts_while_the_plan_is_in_use_keeps_its_clock() {
+    let env = environment(tempfile::tempdir().unwrap().path()).0;
+    let rt = Runtime::pending_for(&env);
+    let now = chrono::Utc::now();
+    let ago = |m: i64| now - chrono::Duration::minutes(m);
+    let plan = db::PlanClock {
+        mode: rt.mode.as_str().into(),
+        modules_per_root: rt.modules_per_root as i32,
+        updated_at: ago(2),
+        started_at: Some(ago(600)),
+        progress_at: Some(ago(420)),
+    };
+    assert_eq!(clock_from(Some(&plan), &rt, now), ago(420));
+    let started = db::PlanClock {
+        progress_at: None,
+        ..plan.clone()
+    };
+    assert_eq!(clock_from(Some(&started), &rt, now), ago(600));
+    let away = db::PlanClock {
+        updated_at: ago(11),
+        ..plan.clone()
+    };
+    assert_eq!(clock_from(Some(&away), &rt, now), now, "a long stop");
+    let other = db::PlanClock {
+        modules_per_root: rt.modules_per_root as i32 + 1,
+        ..plan.clone()
+    };
+    assert_eq!(clock_from(Some(&other), &rt, now), now, "another plan");
+    assert_eq!(clock_from(None, &rt, now), now);
 }
 
 /// The room the replay keeps: a run for each root that runs or could run, up to the runs at once;

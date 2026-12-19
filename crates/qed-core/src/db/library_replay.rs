@@ -472,6 +472,39 @@ pub struct Plan<'a> {
     pub progress_at: Option<DateTime<Utc>>,
 }
 
+/// When the plan under a key was last written, under which settings, and the clock it showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanClock {
+    pub mode: String,
+    pub modules_per_root: i32,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub progress_at: Option<DateTime<Utc>>,
+}
+
+/// The plan's clock under the key, `None` when no worker wrote a plan.
+pub async fn plan_clock(
+    pool: &PgPool,
+    image_sha256: &str,
+    kernels_sha256: &str,
+) -> anyhow::Result<Option<PlanClock>> {
+    let row = sqlx::query(
+        "select mode, modules_per_root, updated_at, started_at, progress_at
+         from library_replay_plans where image_sha256 = $1 and kernels_sha256 = $2",
+    )
+    .bind(image_sha256)
+    .bind(kernels_sha256)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| PlanClock {
+        mode: r.get("mode"),
+        modules_per_root: r.get("modules_per_root"),
+        updated_at: r.get("updated_at"),
+        started_at: r.get("started_at"),
+        progress_at: r.get("progress_at"),
+    }))
+}
+
 /// Write the worker's plan for the image under its key, replacing the one before.
 pub async fn write_plan(pool: &PgPool, p: &Plan<'_>) -> anyhow::Result<()> {
     sqlx::query(
