@@ -18,6 +18,7 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   `/learn/{course}/checks/{id}/events` and `/api/v1/native/drafts/{id}/events`. A payload holds an
   id and nothing of the candidate. No row changes. Writer: worker and site; listeners: worker and
   site.
+
 ## 0440_input_refusals.sql (engine, 19 Dec 2026)
 
 A refusal is a fault that QED's own policy decided from a run's inputs alone (docs/verification.md,

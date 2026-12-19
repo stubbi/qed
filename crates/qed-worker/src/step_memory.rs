@@ -27,18 +27,18 @@ use tokio::sync::mpsc::Sender;
 
 /// Measured on the fake cluster under the pinned runsc with production's verifier image: the peak
 /// of each step's memory cgroup over three course checks, twice in each environment
-/// (`kube/tests/course.rs`; docs/verification.md, "Step memory by environment", has the peaks).
-/// In v4.36.0-core the build peaked at 103 MiB, the export at 349 MiB and a kernel at 27 MiB. A
-/// build's `lean` maps the oleans of `Init` too, about 610 MiB of resident memory under runsc that
-/// the cgroup charged to whichever process read them first. A request covers that with headroom:
-/// at least twice the peak, and never less than [`LEAST`].
+/// (`kube/tests/course.rs`; docs/verification.md, "Step memory by environment", has the peaks). The
+/// highest were 463 MiB for a build (with the oleans it read first), 350 MiB for an export and 123
+/// MiB for a kernel. Each role asks for at least twice its peak: 1 GiB, which is also the least a
+/// step asks for (`QED_STEP_MEMORY_MIN`). A kernel would do with 512 MiB, but the executor raises
+/// any request to that floor, which other measured steps share.
 pub const MEASURED: &[(&str, Role, &str)] = &[
     ("v4.36.0-core", Role::Build, "1Gi"),
     ("v4.36.0-core", Role::Export, "1Gi"),
-    ("v4.36.0-core", Role::Kernel, "512Mi"),
+    ("v4.36.0-core", Role::Kernel, "1Gi"),
     ("v4.33.1-core", Role::Build, "1Gi"),
     ("v4.33.1-core", Role::Export, "1Gi"),
-    ("v4.33.1-core", Role::Kernel, "512Mi"),
+    ("v4.33.1-core", Role::Kernel, "1Gi"),
 ];
 
 /// The least a table entry may ask for: what a `collect` Job of the run requests.

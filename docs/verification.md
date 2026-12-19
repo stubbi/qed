@@ -797,17 +797,25 @@ course check runs under the pinned runsc and production's verifier image, in a c
 `memory.max` is its pod's limit, and the test records the cgroup's peak, which counts the sandbox's
 sentry and gofer as the pod's cgroup does. Three course checks, twice in each environment:
 
-| Environment | Build | Export | Kernel (highest of six) | Course check |
-| --- | --- | --- | --- | --- |
-MEASURED_TABLE
+| Environment | Build | Export | Kernel, highest | Course check, steps at 10 GiB | at the table |
+| --- | --- | --- | --- | --- | --- |
+| `v4.36.0-core` | 154 MiB | 349 MiB | 28 MiB | 2.0 to 5.2 s | 1.8 to 2.3 s |
+| `v4.33.1-core` | 463 MiB | 350 MiB | 123 MiB | 93 to 120 s | 93 to 114 s |
 
-A build's `lean` also maps the oleans of `Init`, about 610 MiB of resident memory under runsc,
-which the cgroup charges to whichever process read them first. The table asks 1 GiB for a build and
-an export and 512 MiB for a kernel: at least twice each peak, and the resident size of a build with
-headroom. A course check then holds at most 3.5 GiB at once (six kernels of 512 MiB and the run's
-collect Job), where it held 20 GiB in three waves of two 10 GiB kernels, and its kernels run in one
-wave. The `qed-verify` quota's 79 GiB beside the image holders admit seven step pods of 10 GiB, and
-150 of 512 MiB, so memory no longer bounds a course check; pods (18) and CPU (23) do.
+A build's peak includes the oleans of `Init` when its cgroup read them first: up to 463 MiB in the
+first run of `v4.33.1-core`, 112 MiB once they were cached. Each role asks for at least twice its peak:
+1 GiB, which is also `QED_STEP_MEMORY_MIN`, the least the executor lets any step ask for. A kernel
+would do with 512 MiB; the floor is shared with other measured steps and is left as it is. No step
+was killed for memory. The fake cluster starts a step in well under a second, so the time of a
+course check barely changes there; in production each wave of steps waits for its pods and for the
+run's memory. `v4.33.1-core` checks each export with ten step Jobs, its own two kernels and the
+five of v4.36, and takes 93 to 120 s on a runner whatever the memory.
+
+A course check of `v4.36.0-core` then holds at most 6.5 GiB at once (six kernels of 1 GiB and the
+run's collect Job), where it held 20 GiB, two 10 GiB kernels at a time in three waves; its kernels
+run in one wave. The `qed-verify` quota's 79 GiB beside the image holders admit seven step pods of
+10 GiB and 79 of 1 GiB, so memory no longer bounds course checks: twelve would fit by memory, and
+pods (18, three runs of six) and CPU (23) bound them first.
 
 ### Waiting for room
 
@@ -1861,11 +1869,14 @@ s while it is queued and every 5 s otherwise. A stranger gets the JSON's 404, an
 `private, no-store`. The learn page follows a check this way and asks every few seconds where it
 cannot.
 
-**Measured.** In CI on Postgres 18 with 7,900 queued batch jobs, a claim followed the check's
-commit by a median of MEASURED_CORE (`crates/qed-core/src/db/jobs/lane_tests.rs`). The worker's own
-loops, with batch runs in part of the room, claimed each of six checks in MEASURED_WORKER; before,
-a check waited for the next look, 1.98 s at most and 1 s on average. A draft's stream announced
-its run 3 ms after the commit, and its verdict 3 ms after (`crates/qed-web/tests/live_check.rs`).
+**Measured.** In CI on Postgres 18 with 7,900 queued batch jobs, a check's notification came
+35 µs after its commit, and the claim it woke a median of 1.0 ms after (95th percentile 19 to 29 ms,
+20 checks, `crates/qed-core/src/db/jobs/lane_tests.rs`). The worker's own loops, with batch runs in
+part of the room, claimed six checks a median of 8.7 to 9.2 ms after their commit, in three runs
+(`app.rs`, `a_free_run_takes_a_check_within_milliseconds`); before, a check waited for the next
+look, up to 2 s (1.98 s measured). A draft's stream announced its run 2.4 ms after the commit and
+its verdict 2.6 ms after; a course check's stream its claim 21 ms after
+(`crates/qed-web/tests/live_check.rs`).
 
 ### Room held for checks
 
@@ -1875,15 +1886,18 @@ only while fewer than the room less the held runs batch verify runs run
 (`jobs::claim_within_reserving`, `jobs::claim_elastic_reserving`). Checks still take any free run,
 held or not, by the rules of "Interactive checks"; 0 is those rules unchanged. While the rest of
 the room is full, a claim takes a check alone, along the partial index `jobs_interactive_ready`
-(MEASURED_BLOCKS shared blocks beside 100,000 queued batch jobs and 100,000 ended checks).
+(15 shared blocks to choose it beside 100,000 queued batch jobs and 100,000 ended checks). With two
+of five runs held and batch work in the other three, two checks were claimed a median of 9 to 10 ms
+after their commit; with none held, batch work filled the five runs and a check was not claimed.
 
 A held run stays empty while no check waits, so it costs batch work a whole run, whatever the
 check needs: the room counts runs of `QED_RUN_MEMORY` (20 GiB), `QED_RUN_STEPS` pods and as many
 CPUs, since a run may be a draft that imports a library. In production on 19 Dec 2026 the quotas
 leave three runs, bound by pods (18 after the image holders, six a run), and the library replay
 keeps one. One held run therefore halves batch work, from two runs to one. A course check needs far
-less than a run ("Step memory by environment"), so the quota could carry a held run for a sixth of
-a batch run's memory; the worker does not count it that way yet.
+less than a run ("Step memory by environment"): 6.5 GiB, a third of a batch run's 20 GiB, which
+today's quota has spare memory for twice over (19 GiB beyond three runs). Its pods and CPUs are
+what the quota lacks. The worker does not count a held run by its check's need yet.
 
 ### Elastic small jobs
 
