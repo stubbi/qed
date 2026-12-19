@@ -5,8 +5,6 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use qed_core::db::batch_publications::{self as db, Begin};
 use qed_core::db::jobs;
@@ -14,7 +12,7 @@ use qed_verify::source_check::Checked;
 use uuid::Uuid;
 
 use crate::app::App;
-use crate::verify::WorkDir;
+use crate::verify::{Leases, WorkDir};
 
 /// Items decided in one transaction.
 const PAGE: i64 = 500;
@@ -54,6 +52,10 @@ where
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
+    // Renew the lease until the job is done: the check, its record, and the decisions of every
+    // item, which take a transaction per page. Every way out of this function stops the renewal,
+    // a panic included.
+    let lease = Leases::renew(app, &[job.id]);
     // Every job asks, whatever the source's state: `begin_check` is what queues again a source
     // refused for what GitHub showed, and what takes up again an item asked for again since its
     // refusal. A source that is not queued answers `Settled`.
@@ -70,12 +72,10 @@ where
         Begin::Settled => {}
         Begin::Check(check_id) => {
             let work = WorkDir::create(app.config.work_root.join(format!("qed-run-{check_id}")))?;
-            let (lost, heartbeat) = keep_lease(app, job.id);
             let checked = check(work.path().to_path_buf(), source.clone()).await;
-            heartbeat.abort();
             app.executor.finish(work.path()).await;
             anyhow::ensure!(
-                !lost.load(Ordering::SeqCst),
+                !lease.lost(0),
                 "the job's lease was lost during the source check; another worker has it"
             );
             if !record(app, job, id, check_id, checked).await? {
@@ -169,35 +169,14 @@ async fn record(
     Ok(true)
 }
 
-/// Renew the job's lease while the check runs; the flag says whether it was lost.
-fn keep_lease(app: &App, job: Uuid) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-    let lost = Arc::new(AtomicBool::new(false));
-    let pool = app.pool.clone();
-    let worker = app.config.worker_id.clone();
-    let lease = app.config.lease_secs;
-    let flag = lost.clone();
-    let handle = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64)).await;
-            match jobs::heartbeat(&pool, job, &worker, lease).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    flag.store(true, Ordering::SeqCst);
-                    break;
-                }
-                Err(error) => tracing::warn!(%error, "lease renewal failed; retrying"),
-            }
-        }
-    });
-    (lost, handle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use qed_verify::local::Sandbox;
     use qed_verify::pipeline::LocalExecutor;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
