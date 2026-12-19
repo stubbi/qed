@@ -57,6 +57,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/version"),
     ("post", "/api/v1/native/projects/{project}/drafts"),
     ("get", "/api/v1/native/drafts/{id}"),
+    ("get", "/api/v1/native/drafts/{id}/events"),
     ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
     ("post", "/api/v1/native/drafts/{id}/publish"),
     ("get", "/api/v1/native/search"),
@@ -483,6 +484,21 @@ pub fn document(origin: &str) -> Value {
             "security": [{"qedAccessToken": []}],
             "parameters": [path_param("id", "Draft id")],
             "responses": with(json!({"200": json_body("Private draft status", native_draft),
+                                      "401": err("A current QED access token is required"),
+                                      "404": err("Draft not found")}))
+        }},
+        "/api/v1/native/drafts/{id}/events": {"get": {
+            "tags": ["drafts"], "operationId": "followNativeDraft",
+            "summary": "Follow a QED draft you own as server-sent events",
+            "description": "A text/event-stream of `draft` events. Each event's data is what \
+                getNativeDraft answers: one at once, then one whenever that changes. The stream \
+                ends after the event of a verified, failed, fault or skipped draft, or after 30 \
+                minutes. Clients without streams poll getNativeDraft.",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("id", "Draft id")],
+            "responses": with(json!({"200": {"description": "Server-sent events, each a private \
+                                              draft status as JSON",
+                                             "content": {"text/event-stream": {"schema": {"type": "string"}}}},
                                       "401": err("A current QED access token is required"),
                                       "404": err("Draft not found")}))
         }},

@@ -89,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = st.refresh_log_keys().await {
         tracing::warn!(error = %e, "reading the published log keys failed");
     }
+    tokio::spawn(qed_web::live::listen(st.db.clone(), st.changes.clone()));
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
     if let Some(addr) = metrics_bind {
