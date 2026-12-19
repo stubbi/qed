@@ -280,6 +280,25 @@ a module-replay run in a library environment is listed only when its attestation
 replay of its library image by its own counted kernels (ADR 0021, ADR 0048). The toolchain's
 modules come from the checksum-pinned Lean release in the verifier image.
 
+A module kernel replays a module into the environment of the module's imports, so a constant whose
+name the imports have is a constant the replay cannot check on its own. Lean v4.33.1's replay does
+not send such a theorem to the kernel when the imported one has the same type, universe parameters
+and `all`, and Lean's import keeps the later module's copy, so a module could redeclare an imported
+theorem with any proof and every importer would load it unchecked (stubbi/qed#176). lean4lean's
+replay sends it, and its kernel refuses every name it has, including a theorem the module system
+realizes again: the library image `v4.33.1-fc-9097e2f9` has eight equation and congruence lemmas
+(`Quotient.lift.congr_simp` in six Mathlib modules among them) that a Mathlib module redeclares
+from its imports, each the same in its value too. Both counted module kernels of v4.33.1 now take
+the rule between the two (`QedModules.toReplay`): a theorem whose imported constant is a theorem
+with the same name, universe parameters, type, value and `all` (compared as expressions, binder
+names included) is left out of the replay, because its imported copy was checked where it was
+declared; any other constant whose name the imports have fails the module with the kernel's
+message `(kernel) constant has already been declared`. The fixtures `QedDupT` (another proof),
+`QedDupS` (a proof where the import's is `sorry`) and `QedDupI` (the same theorem) in
+`deploy/lean/replay/same-verdicts.sh` hold the image build to it. A fresh kernel imports the run
+with Lean's import and replays everything into an empty environment, so it checks the copy the
+import keeps and needs no such rule.
+
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
 when its image is built. A build that tries to write there ends in a fault, never in a rejection.
@@ -1180,18 +1199,24 @@ The kernels' built-in support (GMP acceleration of `Nat.div`, `Nat.mod`, `Nat.gc
 `Nat.decEq`; `autoParam`) is tied to the definitions of their own toolchain, and those changed between
 v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about it. So:
 
-- **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
-  last on that toolchain). lean4lean bounds its work with fuel (`Lean4Lean/FuelConfig.lean`): by
-  default one `whnf` call unfolds at most 100,000 definitions at its head, and one lazy delta
-  reduction takes at most 1,000 steps. Lean's kernel bounds neither when it replays a module. A
-  `decide +kernel` search in continuation-passing style needs more of the first. Checking by
-  definitional equality that entry 138 of a `![…]` vector is a given number needs more of the
-  second. QED runs lean4lean with `--config:whnf=1000000000` and `--config:lazyDelta=1000000000`.
-  At the measured 100,000 unfoldings per second, either bound outlasts the step's time limit
-  (ADR 0050). The other fuel fields keep their defaults. A counted kernel that gives up on its
-  own, as lean4lean does when a fuel counter runs out, exits 1. A run's kernel step records a
-  rejection, and a library replay root records a fault; that is a known gap (ADR 0050).
-  In the core environment both replay the run's whole import closure
+- **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `8a3735a`, the
+  last on that toolchain). It adds two fixes to `61ff34d`, which QED built before 19 Dec 2026:
+  `ba5cc53` reads each constructor field of an inductive type from one normalization, where a
+  field read as recursive in one check and not in another gave a recursor that proves `False`; and
+  `8a3735a` bounds `Nat` numerals at 128 MB as Lean v4.33.1's kernel does (`LEAN_NAT_MAX_SIZE`,
+  lean4#14849), with its messages `the kernel refused …` (stubbi/qed#298). A run checked by the
+  `61ff34d` build names its binary's SHA-256 (`6ef5e1c9…`) in its kernel step, so a defect record
+  can select it (ADR 0052). lean4lean bounds its work with fuel
+  (`Lean4Lean/FuelConfig.lean`): by default one `whnf` call unfolds at most 100,000 definitions at
+  its head, and one lazy delta reduction takes at most 1,000 steps. Lean's kernel bounds neither
+  when it replays a module. A `decide +kernel` search in continuation-passing style needs more of
+  the first. Checking by definitional equality that entry 138 of a `![…]` vector is a given number
+  needs more of the second. QED runs lean4lean with `--config:whnf=1000000000` and
+  `--config:lazyDelta=1000000000`. At the measured 100,000 unfoldings per second, either bound
+  outlasts the step's time limit (ADR 0050). The other fuel fields keep their defaults. A counted
+  kernel that gives up on its own, as lean4lean does when a fuel counter runs out, exits 1. A
+  run's kernel step records a rejection, and a library replay root records a fault; that is a
+  known gap (ADR 0050). In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
