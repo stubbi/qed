@@ -119,6 +119,11 @@ pub struct Header {
     /// For a kernel role, the kernel of the pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
+    /// The digest of the import closure the pool's slots load before their lease (ADR 0056,
+    /// decision 5); `None` for a self-contained export. A slot refuses a request whose closure is
+    /// not the one it loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<String>,
     /// The command, with `{input:<name>}` where an input's path goes.
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -281,28 +286,45 @@ pub fn request_frames(
         header.inputs.len(),
         inputs.len()
     );
+    let mut frames = vec![request_head(header, key)?];
+    for input in inputs {
+        for chunk in input.chunks(MAX_FRAME) {
+            let mut frame = input_head(chunk.len()).to_vec();
+            frame.extend_from_slice(chunk);
+            frames.push(frame);
+        }
+    }
+    frames.push(request_end().to_vec());
+    Ok(frames)
+}
+
+/// The start of a request: the magic, the header and the key. The inputs follow in frames of at
+/// most [`MAX_FRAME`] bytes, each after its [`input_head`], in the header's order, then
+/// [`request_end`]. A writer that streams its inputs holds one frame at a time.
+pub fn request_head(header: &Header, key: &LeaseKey) -> anyhow::Result<Vec<u8>> {
     let json = serde_json::to_vec(header)?;
     anyhow::ensure!(
         json.len() <= MAX_HEADER,
         "a request header of {} bytes",
         json.len()
     );
-    let mut frames = Vec::new();
-    let mut first = MAGIC.to_vec();
-    first.extend_from_slice(&frame_head(HEADER, json.len()));
-    first.extend_from_slice(&json);
-    first.extend_from_slice(&frame_head(KEY, KEY_BYTES));
-    first.extend_from_slice(&key.0);
-    frames.push(first);
-    for input in inputs {
-        for chunk in input.chunks(MAX_FRAME) {
-            let mut frame = frame_head(INPUT, chunk.len()).to_vec();
-            frame.extend_from_slice(chunk);
-            frames.push(frame);
-        }
-    }
-    frames.push(frame_head(END, 0).to_vec());
-    Ok(frames)
+    let mut head = MAGIC.to_vec();
+    head.extend_from_slice(&frame_head(HEADER, json.len()));
+    head.extend_from_slice(&json);
+    head.extend_from_slice(&frame_head(KEY, KEY_BYTES));
+    head.extend_from_slice(&key.0);
+    Ok(head)
+}
+
+/// The head of an input frame of `len` bytes, at most [`MAX_FRAME`].
+pub fn input_head(len: usize) -> [u8; 5] {
+    debug_assert!(len <= MAX_FRAME);
+    frame_head(INPUT, len)
+}
+
+/// The end frame of a request.
+pub fn request_end() -> [u8; 5] {
+    frame_head(END, 0)
 }
 
 /// Read exactly `buf.len()` bytes, or say what was being read when the stream ended.
@@ -891,6 +913,7 @@ mod tests {
             generation: 42,
             role: "test".into(),
             kernel: None,
+            closure: None,
             argv: vec!["qed-slot-test".into(), "echo".into()],
             env: vec![],
             timeout_secs: 10,

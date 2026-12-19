@@ -1041,7 +1041,15 @@ impl Config {
             classes,
             elastic_classes,
             interactive: crate::lane::Settings::from_vars(&var)?,
-            slots: crate::slots::Settings::from_vars(&var)?,
+            // Slots need `QED_MAX_RUNS`: the worker refuses to start with one and not the other.
+            slots: {
+                let slots = crate::slots::Settings::from_vars(&var)?;
+                crate::slots::kept_runs(
+                    &slots,
+                    crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
+                )?;
+                slots
+            },
             max_runs: crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
@@ -1461,6 +1469,28 @@ mod tests {
         let enabled = config(Some("on")).unwrap();
         assert_eq!(enabled.elastic_classes.unwrap().total_slots(), 8);
         assert!(config(Some("true")).is_err());
+    }
+
+    #[test]
+    fn slots_need_the_run_cap() {
+        let config = |max_runs: Option<&str>| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_SLOT_ENVIRONMENTS" => Some("lean-4.29".into()),
+                "QED_SLOT_SHARE" => Some("1".into()),
+                "QED_MAX_RUNS" => max_runs.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let refused = config(None).expect_err("slots without QED_MAX_RUNS start");
+        assert!(
+            format!("{refused:#}").contains("QED_MAX_RUNS"),
+            "{refused:#}"
+        );
+        assert!(config(Some("")).is_err(), "an empty cap is an unset one");
+        let on = config(Some("4")).unwrap();
+        assert!(on.slots.on());
+        assert_eq!(on.max_runs, Some(4));
     }
 
     #[test]

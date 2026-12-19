@@ -102,6 +102,9 @@ pub struct Args {
     pub kernel: Option<String>,
     pub binary: Option<PathBuf>,
     pub mode: KernelMode,
+    /// The digest of the import closure the slot loaded before its lease (`--closure`); `None`
+    /// for a self-contained export. A request must name the same, or none when this is `None`.
+    pub closure: Option<String>,
 }
 
 /// Run a slot: prepare the role, read one request, serve it and answer. Returns the exit code.
@@ -143,7 +146,13 @@ pub fn serve_streams(
     );
     let _ = log.flush();
     let mut input = Deadlined::of(input, Duration::from_secs(REQUEST_SECS));
-    serve(role.as_mut(), &mut input, output, log)
+    serve(
+        role.as_mut(),
+        args.closure.as_deref(),
+        &mut input,
+        output,
+        log,
+    )
 }
 
 /// A slot's standard input: read up to the request's end, then asked whether more came.
@@ -161,9 +170,11 @@ impl Stdin for &[u8] {
     }
 }
 
-/// Read one request from `input`, serve it with `role` and answer on `output`.
+/// Read one request from `input`, serve it with `role` and answer on `output`. `closure` is the
+/// import closure the slot loaded, which the request must name.
 pub(crate) fn serve(
     role: &mut dyn role::Role,
+    closure: Option<&str>,
     input: &mut impl Stdin,
     output: impl Write,
     log: &mut dyn Write,
@@ -199,6 +210,16 @@ pub(crate) fn serve(
         let _ = answer.result(&result);
         FAULT_EXIT
     };
+    if header.closure.as_deref() != closure {
+        return fault(
+            answer,
+            log,
+            format!(
+                "the request names closure {:?} and this slot loaded {:?}",
+                header.closure, closure
+            ),
+        );
+    }
     if let Err(why) = role.admit(&header) {
         return fault(
             answer,

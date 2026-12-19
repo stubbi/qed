@@ -135,7 +135,7 @@ jobs:
           print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-slot-gvisor"), ("sudo", "install")))
           ')"
           "$runtime" --version
-          cargo build --locked -p qed-verify --bin qed-verify
+          cargo build --locked -p qed-verify --bin qed-verify --features test-role
           sudo install -m 0755 target/debug/qed-verify /usr/local/bin/qed-verify
           bin=$(cargo test --locked -p qed-worker --lib --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "qed_worker") | .executable' | tail -1)

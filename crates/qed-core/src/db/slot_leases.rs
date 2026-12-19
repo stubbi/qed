@@ -27,11 +27,19 @@ pub struct Claim {
     pub run: Uuid,
 }
 
-/// A lease as a step's record names it.
+/// A lease: its id and generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Lease {
     pub id: Uuid,
     pub generation: i64,
+}
+
+/// A lease as a step names it: the lease, the step it served and the slot pod that served it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Named {
+    pub lease: Lease,
+    pub step: String,
+    pub pod: String,
 }
 
 /// A lease's state.
@@ -73,15 +81,25 @@ pub struct Row {
     pub claim: Option<DateTime<Utc>>,
     pub worker: String,
     pub run: Uuid,
+    pub step: String,
+    pub pod: String,
     pub state: State,
 }
 
-/// Whether `row` is `lease`, made under `claim`, in state `want`. The reason when it is not.
-pub fn holds(row: &Row, lease: &Lease, claim: &Claim, want: State) -> Result<(), String> {
+/// Whether `row` is the lease `named` names, made under `claim` for the same step and pod, in
+/// state `want`. The reason when it is not.
+pub fn holds(row: &Row, named: &Named, claim: &Claim, want: State) -> Result<(), String> {
+    let lease = &named.lease;
     if row.id != lease.id || row.generation != lease.generation {
         return Err(format!(
             "lease {} has generation {}, not {}",
             lease.id, row.generation, lease.generation
+        ));
+    }
+    if row.step != named.step || row.pod != named.pod {
+        return Err(format!(
+            "lease {} was made for step {} on pod {}, not step {} on pod {}",
+            lease.id, row.step, row.pod, named.step, named.pod
         ));
     }
     if row.job != claim.job || row.worker != claim.worker || row.run != claim.run {
@@ -141,29 +159,43 @@ pub async fn lease(
 }
 
 /// A row of `slot_leases` as the database returns it.
-type RawRow = (Uuid, i64, Uuid, Option<DateTime<Utc>>, String, Uuid, String);
+type RawRow = (
+    Uuid,
+    i64,
+    Uuid,
+    Option<DateTime<Utc>>,
+    String,
+    Uuid,
+    String,
+    String,
+    String,
+);
 
 async fn rows(tx: &mut Transaction<'_, Postgres>, ids: &[Uuid]) -> anyhow::Result<Vec<Row>> {
     let rows: Vec<RawRow> = sqlx::query_as(
-        "select id, generation, job_id, claim, worker, run_id, state
+        "select id, generation, job_id, claim, worker, run_id, step, pod, state
              from slot_leases where id = any($1) order by id for update",
     )
     .bind(ids)
     .fetch_all(&mut **tx)
     .await?;
     rows.into_iter()
-        .map(|(id, generation, job, claim, worker, run, state)| {
-            Ok(Row {
-                id,
-                generation,
-                job,
-                claim,
-                worker,
-                run,
-                state: State::parse(&state)
-                    .ok_or_else(|| anyhow::anyhow!("lease {id} has state {state:?}"))?,
-            })
-        })
+        .map(
+            |(id, generation, job, claim, worker, run, step, pod, state)| {
+                Ok(Row {
+                    id,
+                    generation,
+                    job,
+                    claim,
+                    worker,
+                    run,
+                    step,
+                    pod,
+                    state: State::parse(&state)
+                        .ok_or_else(|| anyhow::anyhow!("lease {id} has state {state:?}"))?,
+                })
+            },
+        )
         .collect()
 }
 
@@ -171,18 +203,18 @@ async fn rows(tx: &mut Transaction<'_, Postgres>, ids: &[Uuid]) -> anyhow::Resul
 async fn advance(
     tx: &mut Transaction<'_, Postgres>,
     claim: &Claim,
-    leases: &[Lease],
+    leases: &[Named],
     from: State,
     to: State,
 ) -> anyhow::Result<()> {
-    let ids: Vec<Uuid> = leases.iter().map(|l| l.id).collect();
+    let ids: Vec<Uuid> = leases.iter().map(|l| l.lease.id).collect();
     let rows = rows(tx, &ids).await?;
-    for lease in leases {
+    for named in leases {
         let row = rows
             .iter()
-            .find(|r| r.id == lease.id)
-            .ok_or_else(|| anyhow::anyhow!("no lease {}", lease.id))?;
-        holds(row, lease, claim, from).map_err(anyhow::Error::msg)?;
+            .find(|r| r.id == named.lease.id)
+            .ok_or_else(|| anyhow::anyhow!("no lease {}", named.lease.id))?;
+        holds(row, named, claim, from).map_err(anyhow::Error::msg)?;
     }
     sqlx::query(
         "update slot_leases set state = $2, ended_at = coalesce(ended_at, now())
@@ -198,13 +230,14 @@ async fn advance(
 /// The slot answered and the worker watched its exit: the lease's step may be recorded. False when
 /// the claim no longer holds the job or the lease is not this claim's leased one; then the answer
 /// counts for nothing.
-pub async fn end(pool: &PgPool, claim: &Claim, lease: &Lease) -> anyhow::Result<bool> {
+pub async fn end(pool: &PgPool, claim: &Claim, named: &Named) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     if !jobs::lock_running(&mut tx, claim.job, &claim.worker, claim.locked_at).await? {
         return Ok(false);
     }
-    if let Err(e) = advance(&mut tx, claim, &[*lease], State::Leased, State::Ended).await {
-        tracing::warn!(lease = %lease.id, error = %e, "a slot's answer counts for nothing");
+    let leases = std::slice::from_ref(named);
+    if let Err(e) = advance(&mut tx, claim, leases, State::Leased, State::Ended).await {
+        tracing::warn!(lease = %named.lease.id, error = %e, "a slot's answer counts for nothing");
         return Ok(false);
     }
     tx.commit().await?;
@@ -225,12 +258,12 @@ pub async fn void(pool: &PgPool, lease: &Lease) -> anyhow::Result<()> {
 }
 
 /// In the transaction that records `claim`'s run, after [`jobs::lock_running`]: every lease the
-/// run's record names must be this claim's and ended. They are recorded with the run. Fails, and
-/// the run is not recorded, when one is not.
+/// run's record names must be this claim's, made for the step and pod that name it, and ended.
+/// They are recorded with the run. Fails, and the run is not recorded, when one is not.
 pub async fn record(
     tx: &mut Transaction<'_, Postgres>,
     claim: &Claim,
-    leases: &[Lease],
+    leases: &[Named],
 ) -> anyhow::Result<()> {
     if leases.is_empty() {
         return Ok(());
@@ -269,37 +302,59 @@ mod tests {
             claim: c.locked_at,
             worker: c.worker,
             run: c.run,
+            step: "kernel:nanoda".into(),
+            pod: "qed-slot-0123456789abcdef".into(),
             state,
         }
     }
 
-    const LEASE: Lease = Lease {
+    const ID: Lease = Lease {
         id: Uuid::from_u128(3),
         generation: 7,
     };
 
+    fn named(lease: Lease) -> Named {
+        Named {
+            lease,
+            step: "kernel:nanoda".into(),
+            pod: "qed-slot-0123456789abcdef".into(),
+        }
+    }
+
     #[test]
     fn a_lease_holds_only_for_its_own_claim_generation_and_state() {
+        let lease = named(ID);
         assert_eq!(
-            holds(&row(State::Ended), &LEASE, &claim(), State::Ended),
+            holds(&row(State::Ended), &lease, &claim(), State::Ended),
             Ok(())
         );
         // Each condition alone refuses.
-        let stale = Lease {
+        let stale = named(Lease {
             generation: 6,
-            ..LEASE
-        };
+            ..ID
+        });
         assert!(holds(&row(State::Ended), &stale, &claim(), State::Ended).is_err());
-        let other = Lease {
+        let other = named(Lease {
             id: Uuid::from_u128(4),
-            ..LEASE
-        };
+            ..ID
+        });
         assert!(holds(&row(State::Ended), &other, &claim(), State::Ended).is_err());
+        // Named by another step, or as served on another pod.
+        let step = Named {
+            step: "kernel:lean4lean".into(),
+            ..named(ID)
+        };
+        assert!(holds(&row(State::Ended), &step, &claim(), State::Ended).is_err());
+        let pod = Named {
+            pod: "qed-slot-fedcba9876543210".into(),
+            ..named(ID)
+        };
+        assert!(holds(&row(State::Ended), &pod, &claim(), State::Ended).is_err());
         let earlier = Claim {
             locked_at: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
             ..claim()
         };
-        assert!(holds(&row(State::Ended), &LEASE, &earlier, State::Ended).is_err());
+        assert!(holds(&row(State::Ended), &lease, &earlier, State::Ended).is_err());
         for c in [
             Claim {
                 job: Uuid::from_u128(9),
@@ -319,12 +374,12 @@ mod tests {
             },
         ] {
             assert!(
-                holds(&row(State::Ended), &LEASE, &c, State::Ended).is_err(),
+                holds(&row(State::Ended), &lease, &c, State::Ended).is_err(),
                 "{c:?}"
             );
         }
         for state in [State::Leased, State::Recorded, State::Void] {
-            assert!(holds(&row(state), &LEASE, &claim(), State::Ended).is_err());
+            assert!(holds(&row(state), &lease, &claim(), State::Ended).is_err());
         }
     }
 
@@ -353,7 +408,7 @@ mod tests {
         }
     }
 
-    async fn recorded(pool: &PgPool, claim: &Claim, leases: &[Lease]) -> anyhow::Result<()> {
+    async fn recorded(pool: &PgPool, claim: &Claim, leases: &[Named]) -> anyhow::Result<()> {
         let mut tx = pool.begin().await?;
         anyhow::ensure!(
             jobs::lock_running(&mut tx, claim.job, &claim.worker, claim.locked_at).await?,
@@ -369,10 +424,15 @@ mod tests {
         let Some(pool) = pool().await else { return };
         let claim = claimed(&pool).await;
         let pod = format!("qed-slot-test-{}", Uuid::new_v4().simple());
-        let lease = lease(&pool, &claim, &pod, "p", "kernel:a")
+        let id = lease(&pool, &claim, &pod, "p", "kernel:a")
             .await
             .unwrap()
             .unwrap();
+        let lease = Named {
+            lease: id,
+            step: "kernel:a".into(),
+            pod: pod.clone(),
+        };
         // The same pod cannot be leased again, not even to the same step.
         assert!(
             super::lease(&pool, &claim, &pod, "p", "kernel:a")
@@ -380,14 +440,34 @@ mod tests {
                 .is_err()
         );
         // Not ended: its answer was never read.
-        assert!(recorded(&pool, &claim, &[lease]).await.is_err());
+        assert!(
+            recorded(&pool, &claim, std::slice::from_ref(&lease))
+                .await
+                .is_err()
+        );
+        // Ended as another step's, or as served by another pod.
+        let step = Named {
+            step: "kernel:b".into(),
+            ..lease.clone()
+        };
+        assert!(!end(&pool, &claim, &step).await.unwrap());
+        let elsewhere = Named {
+            pod: format!("qed-slot-test-{}", Uuid::new_v4().simple()),
+            ..lease.clone()
+        };
+        assert!(!end(&pool, &claim, &elsewhere).await.unwrap());
         assert!(end(&pool, &claim, &lease).await.unwrap());
+        // Recorded as another step's: the record does not name what the slot served.
+        assert!(recorded(&pool, &claim, &[step]).await.is_err());
         // Ended once only.
         assert!(!end(&pool, &claim, &lease).await.unwrap());
         // Another generation of the same lease.
-        let stale = Lease {
-            generation: lease.generation - 1,
-            ..lease
+        let stale = Named {
+            lease: Lease {
+                generation: id.generation - 1,
+                ..id
+            },
+            ..lease.clone()
         };
         assert!(recorded(&pool, &claim, &[stale]).await.is_err());
         // The job claimed again: the lease is the earlier claim's.
@@ -403,7 +483,11 @@ mod tests {
             locked_at: Some(again),
             ..claim.clone()
         };
-        assert!(recorded(&pool, &later, &[lease]).await.is_err());
+        assert!(
+            recorded(&pool, &later, std::slice::from_ref(&lease))
+                .await
+                .is_err()
+        );
         // Nor can the earlier claim record it: it no longer holds the job.
         assert!(recorded(&pool, &claim, &[lease]).await.is_err());
         // Nor lease again.
@@ -426,23 +510,68 @@ mod tests {
         let Some(pool) = pool().await else { return };
         let claim = claimed(&pool).await;
         let pod = |n: u8| format!("qed-slot-test-{n}-{}", Uuid::new_v4().simple());
-        let a = lease(&pool, &claim, &pod(1), "p", "kernel:a")
-            .await
-            .unwrap()
-            .unwrap();
-        let b = lease(&pool, &claim, &pod(2), "p", "kernel:b")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(b.generation > a.generation, "generations grow");
+        let leased = |pod: String, step: &'static str| {
+            let pool = pool.clone();
+            let claim = claim.clone();
+            async move {
+                let id = lease(&pool, &claim, &pod, "p", step)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Named {
+                    lease: id,
+                    step: step.into(),
+                    pod,
+                }
+            }
+        };
+        let a = leased(pod(1), "kernel:a").await;
+        let b = leased(pod(2), "kernel:b").await;
+        assert!(b.lease.generation > a.lease.generation, "generations grow");
         assert!(end(&pool, &claim, &a).await.unwrap());
-        void(&pool, &b).await.unwrap();
+        void(&pool, &b.lease).await.unwrap();
         // A void lease is not ended.
         assert!(!end(&pool, &claim, &b).await.unwrap());
-        assert!(recorded(&pool, &claim, &[a, b]).await.is_err());
-        recorded(&pool, &claim, &[a]).await.unwrap();
+        assert!(recorded(&pool, &claim, &[a.clone(), b]).await.is_err());
+        recorded(&pool, &claim, std::slice::from_ref(&a))
+            .await
+            .unwrap();
         // Recorded once.
         assert!(recorded(&pool, &claim, &[a]).await.is_err());
+        sqlx::query("delete from jobs where id = $1")
+            .bind(claim.job)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn leases_older_than_the_bound_are_pruned() {
+        let Some(pool) = pool().await else { return };
+        let claim = claimed(&pool).await;
+        let pod = format!("qed-slot-test-{}", Uuid::new_v4().simple());
+        let id = lease(&pool, &claim, &pod, "p", "kernel:a")
+            .await
+            .unwrap()
+            .unwrap();
+        let kept = || async {
+            sqlx::query_scalar::<_, i64>("select count(*) from slot_leases where id = $1")
+                .bind(id.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        // Other tests' leases share the schema: only this one is made old.
+        let bound = || Utc::now() - chrono::TimeDelta::days(7);
+        prune(&pool, bound()).await.unwrap();
+        assert_eq!(kept().await, 1, "a lease newer than the bound stays");
+        sqlx::query("update slot_leases set leased_at = now() - interval '8 days' where id = $1")
+            .bind(id.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        prune(&pool, bound()).await.unwrap();
+        assert_eq!(kept().await, 0);
         sqlx::query("delete from jobs where id = $1")
             .bind(claim.job)
             .execute(&pool)

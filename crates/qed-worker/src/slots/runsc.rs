@@ -290,12 +290,12 @@ async fn slots_serve_steps_under_runsc() {
     });
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
-    let slots = Arc::new(Slots::new(
+    let slots = super::tests::roomy(Slots::new(
         settings(),
         pod_settings(),
         cluster.clone(),
         leases,
-        BTreeMap::new(),
+        4,
     ));
     let test = Plan {
         role: RoleKind::Test,

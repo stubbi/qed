@@ -21,6 +21,7 @@ fn header(role: &str, argv: &[&str], inputs: &[(&str, &[u8], bool)]) -> Header {
         generation: GENERATION,
         role: role.into(),
         kernel: None,
+        closure: None,
         argv: argv.iter().map(|a| a.to_string()).collect(),
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         timeout_secs: 20,
@@ -42,9 +43,18 @@ fn serve_with(
     role: &mut dyn role::Role,
     request: &[u8],
 ) -> (i32, Result<frame::Answer, Fault>, String) {
+    serve_loaded(role, None, request)
+}
+
+/// Serve `request` with `role` in a slot that loaded `closure`.
+fn serve_loaded(
+    role: &mut dyn role::Role,
+    closure: Option<&str>,
+    request: &[u8],
+) -> (i32, Result<frame::Answer, Fault>, String) {
     let mut out = Vec::new();
     let mut log = Vec::new();
-    let code = super::serve(role, &mut &request[..], &mut out, &mut log);
+    let code = super::serve(role, closure, &mut &request[..], &mut out, &mut log);
     let mut reader = AnswerReader::new(&key(), LEASE, GENERATION, role.kind().caps());
     let answer = reader.push(&out).and_then(|()| reader.finish());
     (code, answer, String::from_utf8_lossy(&log).into_owned())
@@ -60,6 +70,7 @@ fn test_role() -> Box<dyn role::Role> {
         kernel: None,
         binary: None,
         mode: KernelMode::OneShot,
+        closure: None,
     })
     .unwrap()
 }
@@ -164,6 +175,7 @@ fn a_kernel_slot_admits_only_its_own_kernel() {
         kernel: Some("shell".into()),
         binary: Some("/bin/sh".into()),
         mode: KernelMode::OneShot,
+        closure: None,
     })
     .unwrap();
     let mut log = Vec::new();
@@ -195,6 +207,7 @@ fn a_kernel_slot_admits_only_its_own_kernel() {
         kernel: Some("shell".into()),
         binary: Some("/bin/sh".into()),
         mode: KernelMode::Resident,
+        closure: None,
     })
     .unwrap();
     assert!(resident.prepare(&mut Vec::new()).is_err());
@@ -241,4 +254,30 @@ fn standard_input_after_the_request_is_seen_without_waiting_for_its_end() {
     std::io::Write::write_all(&mut w, b"x").unwrap();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(d.trailing(), Err(Fault::Trailing(1)));
+}
+
+#[test]
+fn a_slot_refuses_a_request_for_another_closure() {
+    let mut role = test_role();
+    let mut h = header("test", &["/bin/sh", "-c", "true"], &[]);
+    h.closure = Some("b".repeat(64));
+    let (code, answer, log) = serve_loaded(role.as_mut(), Some(&"a".repeat(64)), &request(&h, &[]));
+    assert_eq!(code, FAULT_EXIT, "{log}");
+    assert!(answer.unwrap().result.fault.unwrap().contains("closure"));
+
+    // A request that names none, to a slot that loaded one, and the other way round.
+    let mut role = test_role();
+    h.closure = None;
+    let (code, _, log) = serve_loaded(role.as_mut(), Some(&"a".repeat(64)), &request(&h, &[]));
+    assert_eq!(code, FAULT_EXIT, "{log}");
+    let mut role = test_role();
+    h.closure = Some("a".repeat(64));
+    let (code, _, log) = serve_loaded(role.as_mut(), None, &request(&h, &[]));
+    assert_eq!(code, FAULT_EXIT, "{log}");
+
+    // The same closure is served.
+    let mut role = test_role();
+    let (code, answer, log) = serve_loaded(role.as_mut(), Some(&"a".repeat(64)), &request(&h, &[]));
+    assert_eq!(code, 0, "{log}");
+    assert!(answer.unwrap().result.fault.is_none());
 }

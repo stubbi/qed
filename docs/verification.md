@@ -907,8 +907,8 @@ more than a quota allows at all, the room is 0, no verify job is leased, and the
 leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
 lets the quota grow for slots while the runs stay within what the cluster's node budget allows
 (stubbi/cloud#435). Slots are no runs: what they hold of the quota is left behind, which lowers the
-quotas' room but never the cap. With the cap set, slots in turn leave room for that many runs (see
-"Slots").
+quotas' room but never the cap. Slots in turn leave room for that many runs, and need the cap
+(see "Slots").
 
 **Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
 none is refused. After each reading the room loop writes one row per cost class it takes to
@@ -1026,15 +1026,19 @@ commands for repeating them with the current verifier image.
 A slot is a ready sandbox for one step, used once (ADR 0055, decisions 2 and 3, Work 4). The kernel
 roles come first: a counted or advisory export kernel of a run with one export may run in a slot
 instead of a Job. Slots are off unless `QED_SLOT_ENVIRONMENTS` names the run's environment and the
-run falls in `QED_SLOT_SHARE` (operations.md). With them off every step runs as a Job, exactly as
+run falls in `QED_SLOT_SHARE` (operations.md), and slots need `QED_MAX_RUNS` set too: the worker
+refuses to start with one and not the other. With them off every step runs as a Job, exactly as
 before.
 
 **The slot.** A slot pod runs `qed-verify slot --role <role>`, the verifier's trusted entrypoint,
 under `gvisor-qed`, with no volume, no Secret, no service account token and no network. Before any
 lease it loads its role's trusted state: the kernel role reads and hashes its kernel's binary. It
 then waits on standard input for one request: a header (the lease, its generation, the command, its
-environment, its limits, and each input's name, size and SHA-256), a key for this lease alone, the
-inputs, and an end frame. A frame out of order, longer than its role allows (kernel: 256 MiB of
+environment, its limits, the digest of the import closure the pool loads, if any, and each input's
+name, size and SHA-256), a key for this lease alone, the inputs, and an end frame. A slot refuses a
+request whose closure is not the one it was started with (`--closure`); the one-shot kernels of
+today load none. Release images build without the `test` role, which tests and the CI round trip
+use (feature `test-role`). A frame out of order, longer than its role allows (kernel: 256 MiB of
 inputs, 1 MiB of outputs, 16 MiB of log), cut short, or followed by more bytes is a fault, and so is
 an input whose bytes do not match its hash. The slot runs the command once, in a cleared
 environment, with no standard input, under `RLIMIT_CPU` and a wall limit, its inputs as sealed
@@ -1049,27 +1053,39 @@ the key from it.
 (`jobs::lock_running`), as a row of `slot_leases` with a generation that only grows. A pod's name is
 unique there, so no pod serves two leases. Once the answer checks out and the exit agrees, the lease
 is ended, again under the job's claim. `record_run` records a run only if every lease its steps name
-is this claim's and ended, in the transaction that writes the record, and marks them recorded. A
-lease of an earlier claim, of another generation, or one that a fault voided records nothing. A
-stopped worker's leased slots are not taken up: the next worker deletes their pods once they end or
-reach their age.
+is this claim's, made for the step and pod the record names it with, and ended, in the transaction
+that writes the record, and marks them recorded. A lease of an earlier claim, of another
+generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
+deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
+once its steps ended, and the next worker process deletes every slot pod an earlier one left at
+its first refill (the worker runs one pod at a time, Recreate).
 
-**The worker's side.** It attaches through the API server (`pods/attach`), writes the request,
-bounds and hashes what it reads, and takes the exit code from a watch of the pod; the answer's
-result has to agree with it. Each slot serves one step, and the pod is deleted. The worker attaches to
+**The worker's side.** It takes a ready slot before it reads any input, then hashes each file
+input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
+The input bytes all its slot steps hold at once are bounded (64 MiB); a step that cannot have its
+share within 10 s, or whose inputs weigh more than `QED_SLOT_INPUT_MIB` (64 MiB), or that asks for
+more memory than `QED_SLOT_MEMORY` (an advisory kernel's export memory), runs as a Job. It attaches
+through the API server (`pods/attach`), writes the request, keeps standard input open until the
+answer is read (the slot needs no end of input, and without the API server's stream close,
+`v5.channel.k8s.io`, closing it would end the attach), bounds and hashes what it reads, and takes
+the exit code from a watch of the pod; the answer's result has to agree with it. Each slot serves one step, and the pod is deleted. The worker attaches to
 a slot at most once. `stdinOnce` closes standard input only when the first attach ends, so a
 second attach, concurrent or after one that timed out, would write into the same standard input. A
 slot whose attach failed or did not open within 20 s is deleted, never attached again. A pod's
 lease is unique, and the worker also refuses to attach to a pod it attached to before. On any fault (no
 attach, a frame that does not check out, an exit that disagrees, a lost claim) the lease is void,
 the pod deleted, and the step runs as a Job. A command that reaches the slot's CPU, wall or memory
-limit also runs again as a Job, with the step's own limits. Pools are keyed by role, environment,
+limit also runs again as a Job, with the step's own limits. Only an accept is taken from a slot: a
+command that ends there with any other exit or a signal may have needed what a slot does not give
+(a writable scratch, an environment beyond the plan's, a working directory but `/`), so its step
+runs as a Job, whose verdict counts. Pools are keyed by role, environment,
 kernel, binary, import closure, images, RuntimeClass and size; each keeps a few ready slots while it
-is used, within the room the quotas leave for runs. Without `QED_MAX_RUNS` a slot is made only where
-the quotas leave room for it and for one run more. With it, a slot is made only where the last
-reading of the room (`room::room`, slots counted as left behind) still holds that many runs with
-the slot and those made since. A ready slot goes each round while a reading holds fewer, and none
-is made before the first reading. A slot pod not running within `QED_SLOT_PENDING_SECS` (120 s) of
+is used, within the room the quotas leave for runs. A slot is made only where the last reading of
+the room (`room::room`, slots counted as left behind) still holds `QED_MAX_RUNS` runs, each at its
+full need, running ones included, with the slot and those made since. The quotas alone could not
+say what a running run will still ask for, so slots need the cap. A ready slot goes each round
+while a reading holds fewer, and none is made before the first reading. After slots in a row that
+did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes. A slot pod not running within `QED_SLOT_PENDING_SECS` (120 s) of
 its creation is deleted and made again: its `activeDeadlineSeconds` counts from its start, so it
 would never end a pod that is not scheduled. The slot container has no `restartPolicy` of its own:
 a restarted container would give a used slot a fresh standard input.
@@ -1081,7 +1097,9 @@ attestation.
 
 **Tests.** `crates/qed-verify/src/slot/` tests the frames and the slot. `crates/qed-worker/src/slots/`
 runs the allocator against slots in the test process and against a slot pod under the pinned runsc
-in CI. `crates/qed-core/src/db/slot_leases.rs` tests the fences against Postgres.
+in CI. `crates/qed-core/src/db/slot_leases.rs` tests the fences against Postgres, and
+`crates/qed-worker/tests/lease_and_cache.rs` that a run naming a lease it does not hold is not
+recorded. No CI job attaches through a real API server: the production canary is the first.
 
 ### Pair groups
 

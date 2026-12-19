@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::Pod;
-use qed_core::db::slot_leases::{self, Claim, Lease};
+use qed_core::db::slot_leases::{self, Claim, Lease, Named};
 use qed_verify::slot::frame::{self, AnswerReader, Header, InputMeta, LeaseKey};
 use qed_verify::slot::{Placement, Plan, PlanSource, RoleKind};
 use serde_json::json;
@@ -69,6 +69,18 @@ const DEADLINE_MARGIN_SECS: u64 = 120;
 /// How long an attach to a slot may take to open. One that does not is a fault, and the slot is
 /// deleted.
 const ATTACH_WITHIN: Duration = Duration::from_secs(20);
+
+/// The input bytes the worker holds for slot steps at once, across all of them. A step holds its
+/// in-memory inputs and one frame of its file inputs at a time ([`frame::MAX_FRAME`]); a step
+/// that cannot have its share within [`INPUT_WAIT`] runs as a Job. Answers are bounded apart: at
+/// most `QED_SLOT_MAX` slots serve at once, each within its role's caps.
+pub const INPUT_BUFFER_BYTES: u64 = 64 << 20;
+
+/// How long a step waits for its share of [`INPUT_BUFFER_BYTES`].
+const INPUT_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest the refill waits after slots that did not become ready.
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// How slots run, from the worker's environment (docs/operations.md, "Slots").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +113,10 @@ pub struct Settings {
     /// and the refill makes another. `activeDeadlineSeconds` counts from the pod's start only, so
     /// it never ends a pod that is not scheduled. 120 by default, 10 to 600.
     pub pending_secs: u64,
+    /// `QED_SLOT_INPUT_MIB`: the most a step's inputs may weigh in a slot, at most the role's cap.
+    /// Heavier steps run as Jobs, which stream their inputs from the run's volume. 64 MiB by
+    /// default, 1 to 256.
+    pub input_bytes: u64,
 }
 
 impl Default for Settings {
@@ -117,12 +133,15 @@ impl Default for Settings {
             max_age_secs: 600,
             idle_secs: 900,
             pending_secs: 120,
+            input_bytes: 64 << 20,
         }
     }
 }
 
 impl Settings {
     pub fn from_vars(var: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Settings> {
+        // An empty setting is an unset one.
+        let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         let d = Settings::default();
         let number = |name: &str, default: u64, most: u64| -> anyhow::Result<u64> {
             match var(name) {
@@ -156,6 +175,7 @@ impl Settings {
             max_age_secs: number("QED_SLOT_MAX_AGE_SECS", d.max_age_secs, 86_400)?.max(60),
             idle_secs: number("QED_SLOT_IDLE_SECS", d.idle_secs, 86_400)?,
             pending_secs: number("QED_SLOT_PENDING_SECS", d.pending_secs, 600)?.max(10),
+            input_bytes: number("QED_SLOT_INPUT_MIB", d.input_bytes >> 20, 256)?.max(1) << 20,
         };
         anyhow::ensure!(
             settings.deadline_secs() <= MAX_DEADLINE_SECS,
@@ -198,6 +218,15 @@ impl Settings {
     }
 
     /// What one slot holds against the quotas.
+    /// Whether a step that asks for `memory` bytes fits in a slot's memory. A step that names
+    /// none (a counted kernel, at the executor's default) is tried; one that runs out ends as a
+    /// budget fault and runs as a Job.
+    pub fn holds_memory(&self, memory: Option<u64>) -> bool {
+        memory.is_none_or(|m| {
+            crate::kube::spec::memory_bytes(&self.memory).is_ok_and(|slot| m <= slot)
+        })
+    }
+
     fn need(&self) -> BTreeMap<String, i64> {
         let memory = crate::kube::spec::memory_bytes(&self.memory).unwrap_or(1 << 30) as i64;
         let cpu = crate::kube::cluster::amount("cpu", &self.cpu).unwrap_or(500);
@@ -247,6 +276,19 @@ impl PoolSpec {
 
     fn role_kind(&self) -> Option<RoleKind> {
         RoleKind::parse(&self.role)
+    }
+
+    /// The digest of the pool's import closure, which its slots load (`--closure`) and its
+    /// requests name; `None` for a self-contained export.
+    pub fn closure_digest(&self) -> Option<String> {
+        (!self.closure.is_empty()).then(|| {
+            let mut h = Sha256::new();
+            for module in &self.closure {
+                h.update(module.as_bytes());
+                h.update(b"\n");
+            }
+            hex::encode(h.finalize())
+        })
     }
 }
 
@@ -299,6 +341,9 @@ pub fn pod(
     }
     if let Some(binary) = &spec.binary {
         command.extend(["--binary".into(), binary.clone()]);
+    }
+    if let Some(closure) = spec.closure_digest() {
+        command.extend(["--closure".into(), closure]);
     }
     let mut mounts = Vec::new();
     let mut volumes = Vec::new();
@@ -376,7 +421,7 @@ pub trait Leases: Send + Sync {
         pool: &str,
         step: &str,
     ) -> anyhow::Result<Option<Lease>>;
-    async fn end(&self, claim: &Claim, lease: &Lease) -> anyhow::Result<bool>;
+    async fn end(&self, claim: &Claim, named: &Named) -> anyhow::Result<bool>;
     async fn void(&self, lease: &Lease) -> anyhow::Result<()>;
 }
 
@@ -394,8 +439,8 @@ impl Leases for PgLeases {
     ) -> anyhow::Result<Option<Lease>> {
         slot_leases::lease(&self.0, claim, pod, pool, step).await
     }
-    async fn end(&self, claim: &Claim, lease: &Lease) -> anyhow::Result<bool> {
-        slot_leases::end(&self.0, claim, lease).await
+    async fn end(&self, claim: &Claim, named: &Named) -> anyhow::Result<bool> {
+        slot_leases::end(&self.0, claim, named).await
     }
     async fn void(&self, lease: &Lease) -> anyhow::Result<()> {
         slot_leases::void(&self.0, lease).await
@@ -497,11 +542,10 @@ pub struct Slots {
     leases: Arc<dyn Leases>,
     /// The worker process: slots it made carry it as [`OWNER_LABEL`].
     owner: String,
-    /// What one run holds against the quotas: the room the pools leave for runs.
-    run_need: BTreeMap<String, i64>,
-    /// With `QED_MAX_RUNS`, the runs whose room slots always leave ([`Slots::keep_runs`]).
-    kept_runs: Option<u32>,
-    /// The last reading of the room for runs, for [`Slots::kept_runs`].
+    /// `QED_MAX_RUNS`: the runs whose full room slots always leave. Slots need it set
+    /// (`crate::config`): the quotas alone cannot say what running runs will still ask for.
+    kept_runs: u32,
+    /// The last reading of the room for runs, for `kept_runs`.
     run_room: Mutex<RunRoom>,
     /// Every slot pod this process attached to, or tried to, until it deleted the pod. A slot is
     /// attached at most once: `stdinOnce` closes standard input only when the first attach ends,
@@ -510,6 +554,15 @@ pub struct Slots {
     attached: Mutex<std::collections::HashSet<String>>,
     /// How long an attach may take to open.
     attach_within: Duration,
+    /// [`INPUT_BUFFER_BYTES`], in KiB, and how long a step waits for its share.
+    buffers: Arc<tokio::sync::Semaphore>,
+    input_wait: Duration,
+    /// Slots in a row that did not become ready, and until when the refill makes none.
+    backoff: Mutex<(u32, Option<Instant>)>,
+    /// Whether a refill listed the slot pods since this process started. The first deletes every
+    /// slot of another worker process: one worker pod runs at a time (Recreate), so they are an
+    /// earlier process's, and serve nothing.
+    swept: std::sync::atomic::AtomicBool,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
 }
@@ -532,7 +585,7 @@ impl Slots {
         pods: PodSettings,
         cluster: Arc<dyn SlotCluster>,
         leases: Arc<dyn Leases>,
-        run_need: BTreeMap<String, i64>,
+        kept_runs: u32,
     ) -> Slots {
         metrics::describe();
         Slots {
@@ -541,26 +594,25 @@ impl Slots {
             cluster,
             leases,
             owner: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
-            run_need,
-            kept_runs: None,
+            kept_runs,
             run_room: Mutex::new(RunRoom::Unread),
             attached: Mutex::new(std::collections::HashSet::new()),
             attach_within: ATTACH_WITHIN,
+            buffers: Arc::new(tokio::sync::Semaphore::new(
+                (INPUT_BUFFER_BYTES >> 10) as usize,
+            )),
+            input_wait: INPUT_WAIT,
+            backoff: Mutex::new((0, None)),
+            swept: std::sync::atomic::AtomicBool::new(false),
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
     }
 
-    /// Leave room for `runs` runs at all times (`QED_MAX_RUNS`): a slot is made only where the
-    /// last reading of the room for runs, with this slot and those made since, still holds that
-    /// many, and ready slots go while it holds fewer. Without it, slots leave room for one run
-    /// besides what the quotas hold.
-    pub fn keep_runs(mut self, runs: u32) -> Slots {
-        self.kept_runs = Some(runs);
-        self
-    }
-
     /// A reading of the room for runs (`crate::room::room`); slots count in it as left behind.
+    /// Slots leave room for `kept_runs` runs at all times, each with its full need, running ones
+    /// included: a slot is made only where the last reading, with this slot and those made since,
+    /// still holds that many, and ready slots go while it holds fewer.
     pub fn note_room(&self, room: Option<crate::room::Room>) {
         let held = self.pools().values().map(PoolState::held).sum();
         *self.run_room.lock().unwrap_or_else(|e| e.into_inner()) = RunRoom::Read { room, held };
@@ -686,9 +738,11 @@ impl Slots {
             return Err(Unserved::NotTried("plan"));
         }
         let caps = role.caps();
-        let inputs = match read_inputs(plan, caps.input_bytes).await {
-            Ok(Some(inputs)) => inputs,
-            Ok(None) => {
+        // Sizes only: nothing is read before a slot waits for it.
+        let most = caps.input_bytes.min(self.settings.input_bytes);
+        match input_bytes(plan).await {
+            Ok(total) if total <= most => {}
+            Ok(_) => {
                 metrics::lease(role, "too_large");
                 return Err(Unserved::NotTried("size"));
             }
@@ -696,14 +750,51 @@ impl Slots {
                 tracing::warn!(error = %e, "a slot plan's inputs could not be read");
                 return Err(Unserved::NotTried("inputs"));
             }
-        };
+        }
         if !claim.holds() {
             return Err(Unserved::NotTried("fence"));
         }
+        // This step's share of the input bytes the worker holds for slots.
+        let in_memory: u64 = plan
+            .inputs
+            .iter()
+            .map(|i| match &i.source {
+                PlanSource::Bytes(b) => b.len() as u64,
+                PlanSource::File(_) => 0,
+            })
+            .sum();
+        let share = in_memory + frame::MAX_FRAME as u64;
+        let kib = share.div_ceil(1024).min(INPUT_BUFFER_BYTES >> 10) as u32;
+        let _held = match tokio::time::timeout(
+            self.input_wait,
+            self.buffers.clone().acquire_many_owned(kib),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                metrics::lease(role, "busy");
+                return Err(Unserved::NotTried("busy"));
+            }
+        };
         let spec = self.pool_of(plan);
         let Some(ready) = self.take(&spec) else {
             metrics::lease(role, "none_ready");
             return Err(Unserved::NotTried("none ready"));
+        };
+        // Hashed one frame at a time, now that a slot waits; read again the same way to send.
+        let inputs = match input_metas(plan).await {
+            Ok(m) if m.iter().map(|m| m.bytes).sum::<u64>() <= most => m,
+            Ok(_) => {
+                self.untake(&spec, ready);
+                metrics::lease(role, "too_large");
+                return Err(Unserved::NotTried("size"));
+            }
+            Err(e) => {
+                self.untake(&spec, ready);
+                tracing::warn!(error = %e, "a slot plan's inputs could not be read");
+                return Err(Unserved::NotTried("inputs"));
+            }
         };
         let pool_id = spec.id();
         let lease = match self
@@ -757,7 +848,7 @@ impl Slots {
         spec: &PoolSpec,
         ready: &Ready,
         lease: Lease,
-        inputs: Vec<(InputMeta, Vec<u8>)>,
+        inputs: Vec<InputMeta>,
     ) -> Result<Served, (&'static str, String)> {
         let role = plan.role;
         let caps = role.caps();
@@ -772,15 +863,15 @@ impl Slots {
             generation: lease.generation,
             role: role.as_str().into(),
             kernel: spec.kernel.clone(),
+            closure: spec.closure_digest(),
             argv: plan.argv.clone(),
             env: plan.env.clone(),
             timeout_secs: self.settings.wall_secs,
             cpu_secs: self.settings.cpu_secs,
-            inputs: inputs.iter().map(|(m, _)| m.clone()).collect(),
+            inputs: inputs.clone(),
         };
-        let bodies: Vec<&[u8]> = inputs.iter().map(|(_, b)| b.as_slice()).collect();
-        let frames = frame::request_frames(&header, &key, &bodies)
-            .map_err(|e| fault("request", format!("{e:#}")))?;
+        let head =
+            frame::request_head(&header, &key).map_err(|e| fault("request", format!("{e:#}")))?;
         let ready_ms = ready.ready_at.elapsed().as_millis() as u64;
         // At most one attach per slot, ever, whatever happened to an earlier one (see
         // `Slots::attached`). The caller deletes the slot on any fault.
@@ -813,14 +904,15 @@ impl Slots {
                 )
             })?
             .map_err(|e| fault("attach", format!("the attach failed: {e:#}")))?;
+        // Standard input stays open until the answer is read: the slot reads up to the end frame
+        // and needs no end of input, and closing it early would end the whole attach where the API
+        // server has no stream close (`v4.channel.k8s.io`), before the answer came.
         let write = async move {
-            for f in frames {
-                stdin.write_all(&f).await?;
-            }
+            stdin.write_all(&head).await?;
+            write_inputs(&mut stdin, plan, &inputs).await?;
+            stdin.write_all(&frame::request_end()).await?;
             stdin.flush().await?;
-            stdin.shutdown().await?;
-            drop(stdin);
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(stdin)
         };
         let reader = Mutex::new(AnswerReader::new(&key, lease.id, lease.generation, caps));
         let result_at: Mutex<Option<Instant>> = Mutex::new(None);
@@ -858,7 +950,10 @@ impl Slots {
                 format!("the slot did not answer in {} s", within.as_secs()),
             )
         })?;
-        written.map_err(|e| fault("stdin", format!("the request could not be written: {e}")))?;
+        drop(
+            written
+                .map_err(|e| fault("stdin", format!("the request could not be written: {e}")))?,
+        );
         answered.map_err(|e| fault("answer", format!("the answer was refused: {e:#}")))?;
         logged.map_err(|e| fault("log", format!("the log could not be read: {e:#}")))?;
         let answer = reader
@@ -901,10 +996,27 @@ impl Slots {
                 "the command reached the slot's CPU or wall limit".into(),
             ));
         }
+        // A slot gives no writable scratch, no environment beyond the plan's and no working
+        // directory but `/`: a command that needed one ends non-zero for that alone. Only an
+        // accept is taken from a slot; any other end runs the step as a Job, whose verdict counts.
+        if answer.result.exit_code != Some(0) || answer.result.signal.is_some() {
+            return Err((
+                "not_zero",
+                format!(
+                    "the command ended with {} in the slot; the step runs as a Job",
+                    answer.result.exit_status()
+                ),
+            ));
+        }
         if !claim.holds() {
             return Err(("claim_lost", "the run's fence no longer holds".into()));
         }
-        match self.leases.end(&claim.claim, &lease).await {
+        let named = Named {
+            lease,
+            step: plan.step.clone(),
+            pod: ready.pod.clone(),
+        };
+        match self.leases.end(&claim.claim, &named).await {
             Ok(true) => {}
             Ok(false) => return Err(("claim_lost", "the lease no longer holds".into())),
             Err(e) => {
@@ -962,12 +1074,34 @@ impl Slots {
         }
     }
 
+    /// Delete every slot pod this process made, for a worker that stops once its steps ended:
+    /// ready slots would otherwise hold quota until their deadline. Best effort and bounded; the
+    /// next worker process deletes what is left at its first refill.
+    pub async fn clear(&self) {
+        for pool in self.pools().values_mut() {
+            pool.ready.clear();
+        }
+        let listed = match self.cluster.list().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!(error = %e, "the slot pods could not be listed at the stop");
+                return;
+            }
+        };
+        for p in listed {
+            if p.owner.as_deref() == Some(self.owner.as_str()) {
+                self.delete(&p.name).await;
+            }
+        }
+    }
+
     /// One round of the refill.
     pub async fn refill_once(self: &Arc<Self>) -> anyhow::Result<()> {
         let now = Instant::now();
         let max_age = Duration::from_secs(self.settings.max_age_secs);
         // Pods that ended, and pods of another worker process past any use.
         let listed = self.cluster.list().await?;
+        let first = !self.swept.swap(true, std::sync::atomic::Ordering::SeqCst);
         let stale_secs = self.settings.max_age_secs + self.settings.wall_secs;
         let mut gone = Vec::new();
         let mut ended_here = std::collections::HashSet::new();
@@ -979,7 +1113,7 @@ impl Slots {
             // A pod not running by then may never be: its deadline counts from its start only.
             let unstarted = p.phase == "Pending" && p.age_secs > self.settings.pending_secs;
             if unstarted
-                || (foreign && (ended || p.age_secs > stale_secs))
+                || (foreign && (first || ended || p.age_secs > stale_secs))
                 || (!foreign && p.age_secs > stale_secs + DEADLINE_MARGIN_SECS)
             {
                 gone.push(p.name.clone());
@@ -1026,15 +1160,9 @@ impl Slots {
         let free = free_of(&quotas);
         let slot = self.settings.need();
         let held_now: usize = self.pools().values().map(PoolState::held).sum();
-        let pressed = match self.kept_runs {
-            // The kept runs' room, from the last reading.
-            Some(kept) => self.kept_room(kept, held_now, 0).1,
-            // One run's room besides what the quotas hold.
-            None => self
-                .run_need
-                .iter()
-                .any(|(k, need)| free.get(k).is_some_and(|f| f < need)),
-        };
+        // The kept runs' room, from the last reading.
+        let kept = self.kept_runs;
+        let pressed = self.kept_room(kept, held_now, 0).1;
         if pressed {
             // Runs need the room: one ready slot goes each round, from the pool with the most.
             let mut pools = self.pools();
@@ -1050,23 +1178,20 @@ impl Slots {
         if pressed {
             return Ok(());
         }
+        if self.backing_off(Instant::now()) {
+            return Ok(());
+        }
         let mut free = free;
         let mut held = held_now;
         for (id, short) in plans {
             for _ in 0..short {
-                // A new slot only where the quotas leave room for it and for the runs (ADR 0018,
-                // decision 4): one besides those running, or with `QED_MAX_RUNS` that many in
-                // all; and within the worker's own bound.
-                let besides = match self.kept_runs {
-                    Some(_) => 0,
-                    None => 1,
-                };
-                let room = slot.iter().all(|(k, need)| match free.get(k) {
-                    Some(f) => *f >= need + besides * self.run_need.get(k).copied().unwrap_or(0),
-                    None => true,
-                }) && self
-                    .kept_runs
-                    .is_none_or(|kept| self.kept_room(kept, held_now, held - held_now + 1).0);
+                // A new slot only where the quotas have room for it now, where the last reading
+                // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
+                // need (ADR 0018, decision 4), and within the worker's own bound.
+                let room = slot
+                    .iter()
+                    .all(|(k, need)| free.get(k).is_none_or(|f| f >= need))
+                    && self.kept_room(kept, held_now, held - held_now + 1).0;
                 if !room || held >= self.settings.max {
                     return Ok(());
                 }
@@ -1108,7 +1233,7 @@ impl Slots {
                     .await
             }
             .await;
-            let role = spec.role_kind().unwrap_or(RoleKind::Test);
+            let role = spec.role_kind().unwrap_or(RoleKind::Kernel);
             let failed = {
                 let mut pools = me.pools();
                 let pool = pools.get_mut(&id);
@@ -1136,12 +1261,41 @@ impl Slots {
                     }
                 }
             };
+            me.refilled(failed.is_none());
             if let Some(why) = failed {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
                 me.delete(&name).await;
             }
         });
+    }
+
+    /// Whether the refill waits after slots that did not become ready.
+    fn backing_off(&self, now: Instant) -> bool {
+        let backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        backoff.1.is_some_and(|until| now < until)
+    }
+
+    /// A slot became ready, or did not: after `n` in a row that did not, the refill waits
+    /// 2^(n-1) s, at most 5 minutes, before it makes another.
+    fn refilled(&self, ready: bool) {
+        let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if ready {
+            *backoff = (0, None);
+        } else {
+            let n = backoff.0.saturating_add(1);
+            let wait = Duration::from_secs(1u64 << (n - 1).min(9)).min(MAX_BACKOFF);
+            *backoff = (n, Some(Instant::now() + wait));
+        }
+    }
+
+    /// Put back a slot taken for a step that then did not lease it: it was neither leased nor
+    /// attached, so it is as ready as before.
+    fn untake(&self, spec: &PoolSpec, ready: Ready) {
+        if let Some(pool) = self.pools().get_mut(&spec.id()) {
+            pool.busy = pool.busy.saturating_sub(1);
+            pool.ready.push_back(ready);
+        }
     }
 
     /// Delete slot pod `pod`. Once it is gone it can be attached to by no one, and this process
@@ -1165,6 +1319,23 @@ impl Slots {
     fn attach_within(mut self, within: Duration) -> Slots {
         self.attach_within = within;
         self
+    }
+
+    /// How long a step waits for its share of the input bytes, for tests.
+    #[cfg(test)]
+    fn input_wait(mut self, wait: Duration) -> Slots {
+        self.input_wait = wait;
+        self
+    }
+
+    /// Hold `kib` KiB of the input bytes until the permit drops, for tests.
+    #[cfg(test)]
+    async fn hold_input(&self, kib: u32) -> tokio::sync::OwnedSemaphorePermit {
+        self.buffers
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .expect("the semaphore stays open")
     }
 
     /// Put `pod` back in `spec`'s ready queue as if it were new: what no path of the allocator
@@ -1205,41 +1376,128 @@ fn free_of(quotas: &[Quota]) -> BTreeMap<String, i64> {
     free
 }
 
-/// A plan's inputs, read and hashed: `None` when they hold more than `most` bytes.
-async fn read_inputs(plan: &Plan, most: u64) -> anyhow::Result<Option<Vec<(InputMeta, Vec<u8>)>>> {
-    let mut total = 0u64;
-    let mut out = Vec::with_capacity(plan.inputs.len());
-    for input in &plan.inputs {
-        let bytes = match &input.source {
-            PlanSource::Bytes(b) => b.clone(),
-            PlanSource::File(path) => {
-                let len = tokio::fs::metadata(path).await?.len();
-                if total + len > most {
-                    return Ok(None);
-                }
-                tokio::fs::read(path).await?
-            }
-        };
-        total += bytes.len() as u64;
-        if total > most {
-            return Ok(None);
-        }
-        out.push((
-            InputMeta {
-                name: input.name.clone(),
-                bytes: bytes.len() as u64,
-                sha256: hex::encode(Sha256::digest(&bytes)),
-                template: input.template,
-            },
-            bytes,
-        ));
+/// The runs slots leave room for: `QED_MAX_RUNS`, which slots need. Without it a slot could take
+/// room a running run still asks for, and that run would find none (`crate::room`).
+pub fn kept_runs(settings: &Settings, max_runs: Option<u32>) -> anyhow::Result<u32> {
+    match max_runs {
+        Some(runs) => Ok(runs),
+        None if settings.on() => anyhow::bail!(
+            "QED_SLOT_ENVIRONMENTS and QED_SLOT_SHARE turn slots on: set QED_MAX_RUNS too, so \
+             that slots leave room for that many runs (docs/operations.md, \"Slots\")"
+        ),
+        None => Ok(0),
     }
-    Ok(Some(out))
 }
 
-/// The slot leases a run's steps name (`outputs.slot`), which its record needs recorded. A step
-/// whose `outputs.slot` is not a placement stops the record.
-pub fn leases_of(steps: &[qed_core::run::StepRecord]) -> anyhow::Result<Vec<Lease>> {
+/// The bytes of a plan's inputs, from their sizes alone.
+async fn input_bytes(plan: &Plan) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for input in &plan.inputs {
+        total += match &input.source {
+            PlanSource::Bytes(b) => b.len() as u64,
+            PlanSource::File(path) => tokio::fs::metadata(path).await?.len(),
+        };
+    }
+    Ok(total)
+}
+
+/// Read from `r` until `buf` is full or the input ends; the bytes read.
+async fn fill(
+    r: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    let mut at = 0;
+    while at < buf.len() {
+        match r.read(&mut buf[at..]).await? {
+            0 => break,
+            n => at += n,
+        }
+    }
+    Ok(at)
+}
+
+/// A plan's inputs as the request header names them: each file read and hashed one frame at a
+/// time.
+async fn input_metas(plan: &Plan) -> std::io::Result<Vec<InputMeta>> {
+    let mut buf = Vec::new();
+    let mut out = Vec::with_capacity(plan.inputs.len());
+    for input in &plan.inputs {
+        let (bytes, sha256) = match &input.source {
+            PlanSource::Bytes(b) => (b.len() as u64, Sha256::digest(b)),
+            PlanSource::File(path) => {
+                buf.resize(frame::MAX_FRAME, 0);
+                let mut f = tokio::fs::File::open(path).await?;
+                let mut hash = Sha256::new();
+                let mut bytes = 0u64;
+                loop {
+                    let n = fill(&mut f, &mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                    bytes += n as u64;
+                }
+                (bytes, hash.finalize())
+            }
+        };
+        out.push(InputMeta {
+            name: input.name.clone(),
+            bytes,
+            sha256: hex::encode(sha256),
+            template: input.template,
+        });
+    }
+    Ok(out)
+}
+
+/// Write `plan`'s inputs to `w` as the request's input frames, each file read again one frame at
+/// a time and cut at the length its header named. A file that changed since it was hashed makes
+/// the slot refuse the request. Returns the most bytes of a file it held at once: one frame.
+async fn write_inputs(
+    w: &mut (impl tokio::io::AsyncWrite + Unpin),
+    plan: &Plan,
+    metas: &[InputMeta],
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    let mut held = 0;
+    for (input, meta) in plan.inputs.iter().zip(metas) {
+        match &input.source {
+            PlanSource::Bytes(b) => {
+                for chunk in b.chunks(frame::MAX_FRAME) {
+                    w.write_all(&frame::input_head(chunk.len())).await?;
+                    w.write_all(chunk).await?;
+                }
+            }
+            PlanSource::File(path) => {
+                buf.resize(frame::MAX_FRAME, 0);
+                let mut f = tokio::fs::File::open(path).await?.take(meta.bytes);
+                let mut left = meta.bytes;
+                while left > 0 {
+                    let want = (left as usize).min(frame::MAX_FRAME);
+                    let n = fill(&mut f, &mut buf[..want]).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("input {} ended early", meta.name),
+                        ));
+                    }
+                    held = held.max(n);
+                    w.write_all(&frame::input_head(n)).await?;
+                    w.write_all(&buf[..n]).await?;
+                    left -= n as u64;
+                }
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// The slot leases a run's steps name (`outputs.slot`), each with the step that names it and the
+/// pod it says served it, which its record needs recorded. A step whose `outputs.slot` is not a
+/// placement stops the record.
+pub fn leases_of(steps: &[qed_core::run::StepRecord]) -> anyhow::Result<Vec<Named>> {
     steps
         .iter()
         .filter_map(|s| s.outputs.get("slot").map(|v| (s, v)))
@@ -1247,9 +1505,13 @@ pub fn leases_of(steps: &[qed_core::run::StepRecord]) -> anyhow::Result<Vec<Leas
             let p: Placement = serde_json::from_value(v.clone()).map_err(|e| {
                 anyhow::anyhow!("step {} names a slot it does not place: {e}", s.name)
             })?;
-            Ok(Lease {
-                id: p.lease,
-                generation: p.generation,
+            Ok(Named {
+                lease: Lease {
+                    id: p.lease,
+                    generation: p.generation,
+                },
+                step: s.name.clone(),
+                pod: p.pod,
             })
         })
         .collect()

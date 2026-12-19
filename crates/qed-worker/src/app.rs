@@ -140,12 +140,8 @@ impl App {
                             &k.settings.namespace,
                         )),
                         Arc::new(crate::slots::PgLeases(pool.clone())),
-                        crate::kube::spec::run_need(&k.settings)?,
+                        crate::slots::kept_runs(&config.slots, config.max_runs)?,
                     );
-                    let slots = match config.max_runs {
-                        Some(runs) => slots.keep_runs(runs),
-                        None => slots,
-                    };
                     k = k.with_slots(Arc::new(slots));
                 }
                 let k = Arc::new(k);
@@ -909,6 +905,19 @@ pub(crate) async fn keep_house(
                 None => tracing::warn!("deleting the journals of ended runs took too long"),
             }
             keeper.progress();
+            // Slot leases of runs recorded or abandoned long since (ADR 0055).
+            match keeper
+                .bounded(qed_core::db::slot_leases::prune(
+                    &app.pool,
+                    chrono::Utc::now() - SLOT_LEASES_KEPT,
+                ))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => tracing::warn!(error = %e, "deleting old slot leases failed"),
+                None => tracing::warn!("deleting old slot leases took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
@@ -956,6 +965,10 @@ pub(crate) async fn keep_house(
     }
 }
 
+/// How long a slot lease is kept: far longer than any run, which records or abandons its leases
+/// with it.
+const SLOT_LEASES_KEPT: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
 /// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
 /// their runs left in the cluster, and then their work directories. With the default grace of
 /// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
@@ -997,6 +1010,13 @@ pub async fn shut_down(
         .await;
     }
     release(app).await;
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots())
+        && tokio::time::timeout(CLEAN_WAIT, slots.clear())
+            .await
+            .is_err()
+    {
+        tracing::warn!("the slot pods were not all deleted at the stop");
+    }
     if serve {
         clean(app).await;
     }

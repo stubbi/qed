@@ -215,6 +215,10 @@ enum Cmd {
         /// For a kernel slot: `one-shot` (the kernel's own binary on a self-contained export).
         #[arg(long, default_value = "one-shot")]
         mode: String,
+        /// The digest of the import closure the slot loaded before its lease, if any. A request
+        /// naming another closure, or none, is refused.
+        #[arg(long)]
+        closure: Option<String>,
     },
     /// Prepare the exact comparator export in the Job scratch, then exec lake (internal).
     #[command(hide = true)]
@@ -385,6 +389,7 @@ fn main() -> anyhow::Result<()> {
         kernel,
         binary,
         mode,
+        closure,
     } = &cli.cmd
     {
         // Single-threaded but for its readers, without the runtime: one request, then exit.
@@ -401,6 +406,7 @@ fn main() -> anyhow::Result<()> {
             kernel: kernel.clone(),
             binary: binary.clone(),
             mode,
+            closure: closure.clone(),
         }));
     }
     if let Cmd::ComparatorDerive(args) = &cli.cmd {

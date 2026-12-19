@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::Pod;
-use qed_core::db::slot_leases::{Claim, Lease, Row, State, holds};
+use qed_core::db::slot_leases::{Claim, Lease, Named, Row, State, holds};
 use qed_verify::slot::{KernelMode, Plan, PlanInput, PlanSource, RoleKind};
 use uuid::Uuid;
 
@@ -74,6 +74,7 @@ fn args_of(pod: &Pod) -> qed_verify::slot::Args {
         kernel: after("--kernel"),
         binary: after("--binary").map(Into::into),
         mode: KernelMode::OneShot,
+        closure: after("--closure"),
     }
 }
 
@@ -247,20 +248,20 @@ impl MemoryLeases {
     }
 
     /// What `slot_leases::record` does in the transaction that holds the job.
-    pub(crate) fn record(&self, claim: &Claim, leases: &[Lease]) -> Result<(), String> {
+    pub(crate) fn record(&self, claim: &Claim, leases: &[Named]) -> Result<(), String> {
         if !self.held(claim) {
             return Err("the claim lost the job".into());
         }
         let mut rows = self.rows.lock().unwrap();
-        for lease in leases {
+        for named in leases {
             let row = rows
                 .iter()
-                .find(|(r, _)| r.id == lease.id)
+                .find(|(r, _)| r.id == named.lease.id)
                 .ok_or("no such lease")?;
-            holds(&row.0, lease, claim, State::Ended)?;
+            holds(&row.0, named, claim, State::Ended)?;
         }
         for (row, _) in rows.iter_mut() {
-            if leases.iter().any(|l| l.id == row.id) {
+            if leases.iter().any(|l| l.lease.id == row.id) {
                 row.state = State::Recorded;
             }
         }
@@ -275,7 +276,7 @@ impl Leases for MemoryLeases {
         claim: &Claim,
         pod: &str,
         _: &str,
-        _: &str,
+        step: &str,
     ) -> anyhow::Result<Option<Lease>> {
         if !self.held(claim) {
             return Ok(None);
@@ -297,6 +298,8 @@ impl Leases for MemoryLeases {
                 claim: claim.locked_at,
                 worker: claim.worker.clone(),
                 run: claim.run,
+                step: step.to_string(),
+                pod: pod.to_string(),
                 state: State::Leased,
             },
             pod.to_string(),
@@ -304,15 +307,15 @@ impl Leases for MemoryLeases {
         Ok(Some(lease))
     }
 
-    async fn end(&self, claim: &Claim, lease: &Lease) -> anyhow::Result<bool> {
+    async fn end(&self, claim: &Claim, named: &Named) -> anyhow::Result<bool> {
         if !self.held(claim) {
             return Ok(false);
         }
         let mut rows = self.rows.lock().unwrap();
-        let Some((row, _)) = rows.iter_mut().find(|(r, _)| r.id == lease.id) else {
+        let Some((row, _)) = rows.iter_mut().find(|(r, _)| r.id == named.lease.id) else {
             return Ok(false);
         };
-        if holds(row, lease, claim, State::Leased).is_err() {
+        if holds(row, named, claim, State::Leased).is_err() {
             return Ok(false);
         }
         row.state = State::Ended;
@@ -378,13 +381,13 @@ pub(crate) fn plan(script: &str) -> Plan {
 }
 
 pub(crate) fn slots(cluster: Arc<FakeSlots>, leases: Arc<MemoryLeases>) -> Arc<Slots> {
-    Arc::new(Slots::new(
-        settings(),
-        pod_settings(),
-        cluster,
-        leases,
-        BTreeMap::new(),
-    ))
+    roomy(Slots::new(settings(), pod_settings(), cluster, leases, 4))
+}
+
+/// `slots` after a reading of the room in which no quota limits a run.
+pub(crate) fn roomy(slots: Slots) -> Arc<Slots> {
+    slots.note_room(None);
+    Arc::new(slots)
 }
 
 /// Wait until `plan`'s pool has a ready slot: when it has none, ask for one once, so that the pool
@@ -434,7 +437,14 @@ async fn a_slot_serves_one_step_and_is_never_used_again() {
         generation: served.placement.generation,
     };
     assert_eq!(leases.state(&lease), Some(State::Ended));
-    leases.record(&claim(), &[lease]).unwrap();
+    let named = |step: &str| Named {
+        lease,
+        step: step.into(),
+        pod: first.clone(),
+    };
+    // Named by another step than the one it served: not recorded.
+    assert!(leases.record(&claim(), &[named("test:other")]).is_err());
+    leases.record(&claim(), &[named(&p.step)]).unwrap();
     // The slot goes once used, and the next step gets another.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(cluster.deleted().contains(&first));
@@ -566,22 +576,34 @@ async fn a_stale_lease_cannot_be_recorded() {
     let p = plan("true");
     warm(&slots, &p).await;
     let served = slots.run(&slot_claim(), &p).await.unwrap();
-    let lease = Lease {
-        id: served.placement.lease,
-        generation: served.placement.generation,
+    let lease = Named {
+        lease: Lease {
+            id: served.placement.lease,
+            generation: served.placement.generation,
+        },
+        step: p.step.clone(),
+        pod: served.placement.pod.clone(),
     };
-    // Another generation, or the job claimed again: the run is not recorded.
-    let stale = Lease {
-        generation: lease.generation + 1,
-        ..lease
+    // Another generation, another pod, or the job claimed again: the run is not recorded.
+    let stale = Named {
+        lease: Lease {
+            generation: lease.lease.generation + 1,
+            ..lease.lease
+        },
+        ..lease.clone()
     };
     assert!(leases.record(&claim(), &[stale]).is_err());
+    let elsewhere = Named {
+        pod: "qed-slot-elsewhere".into(),
+        ..lease.clone()
+    };
+    assert!(leases.record(&claim(), &[elsewhere]).is_err());
     let later = Claim {
         locked_at: Some(DateTime::from_timestamp(1_900_000_000, 0).unwrap()),
         ..claim()
     };
     leases.hold(&later);
-    assert!(leases.record(&later, &[lease]).is_err());
+    assert!(leases.record(&later, std::slice::from_ref(&lease)).is_err());
     assert!(leases.record(&claim(), &[lease]).is_err());
 }
 
@@ -650,6 +672,18 @@ fn settings_are_off_by_default_and_checked() {
     assert!(Settings::from_vars(&old).is_err());
     let oldest = |k: &str| (k == "QED_SLOT_MAX_AGE_SECS").then(|| "3420".to_string());
     assert_eq!(Settings::from_vars(&oldest).unwrap().deadline_secs(), 3600);
+    // An empty setting is an unset one.
+    let empty = |k: &str| k.starts_with("QED_SLOT_").then(|| " ".to_string());
+    assert_eq!(Settings::from_vars(&empty).unwrap(), Settings::default());
+    // The input cap: 64 MiB by default, 1 to 256 MiB.
+    assert_eq!(s.input_bytes, 64 << 20);
+    let input =
+        |mib: &'static str| move |k: &str| (k == "QED_SLOT_INPUT_MIB").then(|| mib.to_string());
+    assert_eq!(
+        Settings::from_vars(&input("8")).unwrap().input_bytes,
+        8 << 20
+    );
+    assert!(Settings::from_vars(&input("257")).is_err());
 }
 
 #[test]
@@ -723,6 +757,19 @@ fn a_slot_pod_is_what_the_admission_policy_admits() {
     other.closure = vec!["Mathlib".into()];
     assert_ne!(other.id(), spec.id());
     assert_eq!(spec.clone().id(), spec.id());
+    // A pool with a closure starts its slots with its digest, which its requests name.
+    assert_eq!(spec.closure_digest(), None);
+    let digest = other.closure_digest().unwrap();
+    let with_closure =
+        super::pod(&settings(), &pod_settings(), &other, "qed-slot-1", "o1").unwrap();
+    let command = with_closure.spec.unwrap().containers[0]
+        .command
+        .clone()
+        .unwrap();
+    assert_eq!(
+        command[command.len() - 2..],
+        ["--closure".to_string(), digest]
+    );
     assert!(pod_name_refused());
 }
 
@@ -782,9 +829,13 @@ fn a_record_names_the_leases_its_steps_were_served_under() {
     let job = step(BTreeMap::new());
     assert_eq!(
         leases_of(&[served, job.clone()]).unwrap(),
-        vec![Lease {
-            id: Uuid::from_u128(5),
-            generation: 9
+        vec![Named {
+            lease: Lease {
+                id: Uuid::from_u128(5),
+                generation: 9
+            },
+            step: "kernel:nanoda".into(),
+            pod: "qed-slot-1".into(),
         }]
     );
     let bad = step(BTreeMap::from([(
@@ -804,16 +855,13 @@ async fn slots_leave_room_for_the_capped_runs() {
     let cluster = Arc::new(FakeSlots::default());
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
-    let slots = Arc::new(
-        Slots::new(
-            settings(),
-            pod_settings(),
-            cluster.clone(),
-            leases,
-            BTreeMap::new(),
-        )
-        .keep_runs(4),
-    );
+    let slots = Arc::new(Slots::new(
+        settings(),
+        pod_settings(),
+        cluster.clone(),
+        leases,
+        4,
+    ));
     let p = plan("true");
     let spec = slots.pool_of(&p);
     assert!(slots.take(&spec).is_none(), "the pool is in use");
@@ -866,7 +914,7 @@ async fn a_slot_that_stays_pending_is_deleted_and_made_again() {
     cluster.unscheduled.store(true, Ordering::SeqCst);
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
-    let slots = Arc::new(Slots::new(
+    let slots = roomy(Slots::new(
         Settings {
             pending_secs: 1,
             ..settings()
@@ -874,7 +922,7 @@ async fn a_slot_that_stays_pending_is_deleted_and_made_again() {
         pod_settings(),
         cluster.clone(),
         leases,
-        BTreeMap::new(),
+        4,
     ));
     let p = plan("true");
     let spec = slots.pool_of(&p);
@@ -893,8 +941,12 @@ async fn a_slot_that_stays_pending_is_deleted_and_made_again() {
         "deleted once Pending too long"
     );
     assert_eq!(slots.ready_in(&spec), 0);
-    // Scheduled again: the refill makes another, which becomes ready.
+    // Scheduled again, but within the backoff (1 s after one slot that did not become ready) the
+    // refill makes none; after it, another, which becomes ready.
     cluster.unscheduled.store(false, Ordering::SeqCst);
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.made().len(), 1, "the refill backs off");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     warm(&slots, &p).await;
     assert_eq!(cluster.made().len(), 2);
     assert_ne!(
@@ -919,10 +971,40 @@ async fn the_refill_deletes_pods_pending_past_the_bound() {
         left("qed-slot-pending-new", "Pending", 30),
         left("qed-slot-running", "Running", 200),
     ];
+    let pods = std::mem::take(&mut *cluster.left.lock().unwrap());
     let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
     assert_eq!(slots.settings.pending_secs, 120);
+    // The first refill deletes every earlier process's slot; this one is not the first.
+    slots.refill_once().await.unwrap();
+    *cluster.left.lock().unwrap() = pods;
     slots.refill_once().await.unwrap();
     assert_eq!(cluster.deleted(), vec!["qed-slot-pending-long".to_string()]);
+}
+
+/// A worker that starts deletes every slot an earlier worker process left, whatever its age,
+/// rather than waiting for it to go stale; one that stops deletes its own.
+#[tokio::test]
+async fn a_restart_deletes_the_earlier_slots_and_a_stop_its_own() {
+    let cluster = Arc::new(FakeSlots::default());
+    *cluster.left.lock().unwrap() = vec![SlotPod {
+        name: "qed-slot-earlier".into(),
+        owner: Some("earlier".into()),
+        phase: "Running".into(),
+        age_secs: 5,
+    }];
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = slots(cluster.clone(), leases);
+    let p = plan("true");
+    warm(&slots, &p).await;
+    assert_eq!(cluster.deleted(), vec!["qed-slot-earlier".to_string()]);
+    let mine = cluster.made()[0].metadata.name.clone().unwrap();
+    slots.clear().await;
+    assert_eq!(
+        cluster.deleted(),
+        vec!["qed-slot-earlier".to_string(), mine]
+    );
+    assert_eq!(slots.ready_in(&slots.pool_of(&p)), 0);
 }
 
 /// A slot is attached at most once (`stdinOnce` closes standard input only when the first attach
@@ -935,13 +1017,13 @@ async fn a_slot_is_attached_at_most_once() {
     cluster.attach_hangs.store(true, Ordering::SeqCst);
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
-    let slots = Arc::new(
+    let slots = roomy(
         Slots::new(
             settings(),
             pod_settings(),
             cluster.clone(),
             leases.clone(),
-            BTreeMap::new(),
+            4,
         )
         .attach_within(Duration::from_millis(200)),
     );
@@ -993,4 +1075,167 @@ async fn a_slot_is_attached_at_most_once() {
     assert_eq!(cluster.attaches(&third), 0);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(cluster.deleted().contains(&third));
+}
+
+/// Only an accept is taken from a slot: a command that ends otherwise there may have needed what a
+/// slot does not give (a writable scratch, its own environment), so its step runs as a Job.
+#[tokio::test]
+async fn a_slot_that_ends_non_zero_runs_the_step_as_a_job() {
+    let cluster = Arc::new(FakeSlots::default());
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = slots(cluster.clone(), leases.clone());
+    let p = plan("exit 3");
+    warm(&slots, &p).await;
+    let pod = cluster.made()[0].metadata.name.clone().unwrap();
+    match slots.run(&slot_claim(), &p).await {
+        Err(Unserved::Fault(why)) => assert!(why.contains("runs as a Job"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(leases.rows.lock().unwrap()[0].0.state, State::Void);
+    for _ in 0..200 {
+        if cluster.deleted().contains(&pod) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cluster.deleted().contains(&pod));
+}
+
+/// A step whose inputs weigh more than `QED_SLOT_INPUT_MIB` runs as a Job, and one that cannot
+/// have its share of the worker's input bytes in time too; neither takes a slot or reads a byte.
+#[tokio::test]
+async fn heavy_inputs_and_a_full_input_buffer_run_the_step_as_a_job() {
+    let cluster = Arc::new(FakeSlots::default());
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = roomy(
+        Slots::new(
+            Settings {
+                input_bytes: 8,
+                ..settings()
+            },
+            pod_settings(),
+            cluster.clone(),
+            leases.clone(),
+            4,
+        )
+        .input_wait(Duration::from_millis(50)),
+    );
+    let p = plan("cat {input:a}");
+    warm(&slots, &p).await;
+    let spec = slots.pool_of(&p);
+    assert!(matches!(
+        slots.run(&slot_claim(), &p).await,
+        Err(Unserved::NotTried("size"))
+    ));
+    assert_eq!(slots.ready_in(&spec), 1, "no slot was taken");
+
+    let slots = roomy(
+        Slots::new(settings(), pod_settings(), cluster.clone(), leases, 4)
+            .input_wait(Duration::from_millis(50)),
+    );
+    warm(&slots, &p).await;
+    let spec = slots.pool_of(&p);
+    let all = slots.hold_input((INPUT_BUFFER_BYTES >> 10) as u32).await;
+    assert!(matches!(
+        slots.run(&slot_claim(), &p).await,
+        Err(Unserved::NotTried("busy"))
+    ));
+    assert_eq!(slots.ready_in(&spec), 1, "no slot was taken");
+    drop(all);
+    assert!(slots.run(&slot_claim(), &p).await.is_ok());
+}
+
+/// A file input goes to the slot one frame at a time: the worker never holds more of it than one
+/// frame, and the slot reads back the bytes and digest the header names.
+#[tokio::test]
+async fn a_large_input_is_sent_one_frame_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export");
+    let body: Vec<u8> = (0..(5 * frame::MAX_FRAME + 3))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(&path, &body).unwrap();
+    let plan = Plan {
+        inputs: vec![
+            PlanInput {
+                name: "export".into(),
+                source: PlanSource::File(path.clone()),
+                template: false,
+            },
+            PlanInput {
+                name: "config".into(),
+                source: PlanSource::Bytes(b"{}".to_vec()),
+                template: true,
+            },
+        ],
+        ..plan("true")
+    };
+    let metas = input_metas(&plan).await.unwrap();
+    assert_eq!(metas[0].bytes, body.len() as u64);
+    assert_eq!(metas[0].sha256, hex::encode(Sha256::digest(&body)));
+    let mut sent = Vec::new();
+    let held = write_inputs(&mut sent, &plan, &metas).await.unwrap();
+    assert_eq!(held, frame::MAX_FRAME, "one frame of the file at a time");
+    // The request the slot reads: the head, these frames, the end.
+    let header = Header {
+        schema: frame::SCHEMA.into(),
+        lease: uuid::Uuid::from_u128(1),
+        generation: 1,
+        role: "test".into(),
+        kernel: None,
+        closure: None,
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        timeout_secs: 1,
+        cpu_secs: 1,
+        inputs: metas,
+    };
+    let key = LeaseKey::generate().unwrap();
+    let mut request = frame::request_head(&header, &key).unwrap();
+    request.extend_from_slice(&sent);
+    request.extend_from_slice(&frame::request_end());
+    let caps = RoleKind::Kernel.caps();
+    let read = frame::read_request(&mut &request[..], &caps).unwrap();
+    assert_eq!(read.inputs, vec![body, b"{}".to_vec()]);
+}
+
+/// A step that asks for more memory than `QED_SLOT_MEMORY` (an advisory kernel's export memory)
+/// does not go to a slot; one that names none does.
+#[test]
+fn a_step_that_needs_more_memory_than_a_slot_is_not_tried() {
+    let s = Settings {
+        memory: "1Gi".into(),
+        ..settings()
+    };
+    assert!(s.holds_memory(None));
+    assert!(s.holds_memory(Some(1 << 30)));
+    assert!(!s.holds_memory(Some((1 << 30) + 1)));
+    assert!(!s.holds_memory(Some(3 << 30)));
+}
+
+/// After slots in a row that did not become ready the refill waits 1, 2, 4 s and so on, at most
+/// 5 minutes, before it makes another; one that becomes ready ends the wait.
+#[test]
+fn the_refill_backs_off_after_slots_that_did_not_become_ready() {
+    let slots = slots(
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+    );
+    let now = std::time::Instant::now();
+    assert!(!slots.backing_off(now));
+    slots.refilled(false);
+    assert!(slots.backing_off(now));
+    assert!(!slots.backing_off(now + Duration::from_millis(1100)));
+    slots.refilled(false);
+    slots.refilled(false);
+    assert!(slots.backing_off(now + Duration::from_secs(3)));
+    for _ in 0..20 {
+        slots.refilled(false);
+    }
+    assert!(slots.backing_off(now + Duration::from_secs(290)));
+    assert!(!slots.backing_off(now + Duration::from_secs(301)));
+    slots.refilled(true);
+    assert!(!slots.backing_off(std::time::Instant::now()));
 }

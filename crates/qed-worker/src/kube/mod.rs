@@ -364,8 +364,13 @@ impl KubeExecutor {
     ) -> Option<Result<Outcome, String>> {
         let slots = self.slots.as_ref()?;
         let plan = cmd.slot.as_ref()?;
-        // Only a step that writes nothing: a slot has no volume.
-        if !cmd.rw.is_empty() || cmd.stdout_to.is_some() || cmd.network {
+        // Only a step that writes nothing: a slot has no volume. Nor one that asks for more
+        // memory than a slot has (an advisory kernel's export memory, ADR 0024).
+        if !cmd.rw.is_empty()
+            || cmd.stdout_to.is_some()
+            || cmd.network
+            || !slots.settings.holds_memory(cmd.memory)
+        {
             return None;
         }
         let dir = spec::run_dir(&self.settings.work_root, cmd)?;

@@ -29,6 +29,8 @@ use super::{Args, Served};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RoleKind {
     /// A trivial role for tests: no trusted state; the command's standard output is its one output.
+    /// Built only for tests and with the feature `test-role`.
+    #[cfg(any(test, feature = "test-role"))]
     Test,
     /// An export kernel of the environment's profile (ADR 0056: the counted kernels first).
     Kernel,
@@ -37,6 +39,7 @@ pub enum RoleKind {
 impl RoleKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            #[cfg(any(test, feature = "test-role"))]
             RoleKind::Test => "test",
             RoleKind::Kernel => "kernel",
         }
@@ -44,6 +47,7 @@ impl RoleKind {
 
     pub fn parse(s: &str) -> Option<RoleKind> {
         match s {
+            #[cfg(any(test, feature = "test-role"))]
             "test" => Some(RoleKind::Test),
             "kernel" => Some(RoleKind::Kernel),
             _ => None,
@@ -54,6 +58,7 @@ impl RoleKind {
     /// export of at most 256 MiB; it writes no output but its log).
     pub fn caps(self) -> Caps {
         match self {
+            #[cfg(any(test, feature = "test-role"))]
             RoleKind::Test => Caps {
                 input_bytes: 1 << 20,
                 output_bytes: 1 << 20,
@@ -93,6 +98,7 @@ pub(crate) fn from_args(args: &Args) -> anyhow::Result<Box<dyn Role>> {
     let kind = RoleKind::parse(&args.role)
         .ok_or_else(|| anyhow::anyhow!("no slot role {:?}; use test or kernel", args.role))?;
     match kind {
+        #[cfg(any(test, feature = "test-role"))]
         RoleKind::Test => Ok(Box::new(Test)),
         RoleKind::Kernel => {
             let kernel = args
@@ -114,8 +120,10 @@ pub(crate) fn from_args(args: &Args) -> anyhow::Result<Box<dyn Role>> {
     }
 }
 
+#[cfg(any(test, feature = "test-role"))]
 struct Test;
 
+#[cfg(any(test, feature = "test-role"))]
 impl Role for Test {
     fn kind(&self) -> RoleKind {
         RoleKind::Test
