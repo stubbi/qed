@@ -330,6 +330,7 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [Connect your agent]({o}/connect.md): the MCP server at {o}/mcp, the REST API with OpenAPI at {o}/api/openapi.json, the CLI, the data files and witnesses\n\
          - [About]({o}/about.md): what a verification checks and what it does not\n\n\
          ## Optional\n\n\
+         - [Lean 4 from Scratch]({o}/learn/lean-4-from-scratch): a free Lean 4 course in episodes, with tasks QED checks\n\
          - [Press]({o}/press): official logos and media kit\n\
          - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\
          - [Sitemap]({o}/sitemap.xml)\n",
