@@ -1,13 +1,14 @@
-//! The memory a step of a small source run requests, by environment (ADR 0055, "Capacity").
+//! The memory a step of a small source run requests, by environment and role (ADR 0055,
+//! "Capacity").
 //!
 //! Every step requests `QED_STEP_MEMORY` (10 GiB in production) unless QED measured less for it
 //! (`Command::memory`). A run's steps share `QED_RUN_MEMORY` (20 GiB) on one node, so the six
-//! counted kernels of a course check ran two at a time, and two step pods filled a node. A
-//! standalone source whose header imports no module (only the prelude, `Init`) needs far less in
-//! an environment without packages: its build, its export of the closure of `Init` and each kernel
-//! of that export. The table holds that need, measured in CI under gVisor as the step pod's cgroup
-//! counts it, with headroom ([`MEASURED`]). Such a run's steps request it; any other run, and any
-//! environment the table does not name, keeps `QED_STEP_MEMORY`.
+//! counted kernels of a course check ran two at a time, and the `qed-verify` quota's 81 GiB held
+//! about seven step pods. A standalone source whose header imports no module (only the prelude,
+//! `Init`) needs far less in an environment without packages: its build, its export of the closure
+//! of `Init` and each kernel of that export. The table holds that need by role, measured in CI under
+//! gVisor as the step pod's cgroup counts it, with headroom ([`MEASURED`]). Such a run's steps
+//! request it; any other run, role or environment keeps `QED_STEP_MEMORY`.
 //!
 //! The request is the pod's limit too, so a node is never promised more memory than it has. A step
 //! that needs more than it asked for is ended by the limit, and the Kubernetes executor runs it
@@ -19,23 +20,72 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use async_trait::async_trait;
-use qed_verify::local::{Command, Outcome};
+use qed_verify::local::{Command, Outcome, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::spec::Spec;
 use tokio::sync::mpsc::Sender;
 
-/// Measured on the fake cluster under the pinned runsc with production's verifier image, as the
-/// peak of the step pod's memory cgroup over every step of a course check and of a trivial
-/// theorem, then doubled and rounded up to a whole 256 MiB (docs/verification.md, "Step memory";
-/// the pull request of ADR 0055's lane gives the runs).
-pub const MEASURED: &[(&str, &str)] = &[("v4.36.0-core", "2Gi"), ("v4.33.1-core", "2Gi")];
+/// Measured on the fake cluster under the pinned runsc with production's verifier image: the peak
+/// of each step's memory cgroup over three course checks, twice in each environment
+/// (`kube/tests/course.rs`), doubled and rounded up to a whole 256 MiB. Docs/verification.md, "Step
+/// memory by environment", has the peaks.
+pub const MEASURED: &[(&str, Role, &str)] = &[
+    ("v4.36.0-core", Role::Build, "2Gi"),
+    ("v4.36.0-core", Role::Export, "2Gi"),
+    ("v4.36.0-core", Role::Kernel, "2Gi"),
+    ("v4.33.1-core", Role::Build, "2Gi"),
+    ("v4.33.1-core", Role::Export, "2Gi"),
+    ("v4.33.1-core", Role::Kernel, "2Gi"),
+];
 
 /// The least a table entry may ask for: what a `collect` Job of the run requests.
 const LEAST: u64 = 512 << 20;
 
-/// Environment to the bytes one step of a small source run requests.
+/// What a step of a source run does, as its command shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// `lake build` or `lean -o`: the only build-stage step.
+    Build,
+    /// A replay-stage step that writes: the export.
+    Export,
+    /// A replay-stage step that only reads: a kernel.
+    Kernel,
+}
+
+impl Role {
+    /// The role of `cmd`; `None` for a step with network, which keeps its own memory.
+    pub fn of(cmd: &Command) -> Option<Role> {
+        if cmd.network {
+            return None;
+        }
+        match cmd.stage {
+            Stage::Fetch => None,
+            Stage::Build => Some(Role::Build),
+            Stage::Replay
+                if cmd.rw.is_empty() && cmd.stdout_to.is_none() && cmd.prestage.is_none() =>
+            {
+                Some(Role::Kernel)
+            }
+            Stage::Replay => Some(Role::Export),
+        }
+    }
+
+    fn parse(name: &str) -> Option<Role> {
+        match name {
+            "build" => Some(Role::Build),
+            "export" => Some(Role::Export),
+            "kernel" => Some(Role::Kernel),
+            _ => None,
+        }
+    }
+}
+
+/// What each role of one run's steps requests.
+pub type Sizes = BTreeMap<Role, u64>;
+
+/// Environment and role to the bytes one step of a small source run requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Table(BTreeMap<String, u64>);
+pub struct Table(BTreeMap<(String, Role), u64>);
 
 impl Default for Table {
     fn default() -> Table {
@@ -45,35 +95,15 @@ impl Default for Table {
 
 impl Table {
     /// `QED_STEP_MEMORY_BY_ENVIRONMENT`: unset for [`MEASURED`], `off` for none, or
-    /// `<environment>=<memory>,…`, which replaces the measured table.
+    /// `<environment>:<build|export|kernel>=<memory>,…`, which replaces the measured table.
     pub fn parse(setting: Option<&str>) -> anyhow::Result<Table> {
-        let entries: Vec<(String, String)> = match setting.map(str::trim) {
-            None => MEASURED
-                .iter()
-                .map(|(e, m)| (e.to_string(), m.to_string()))
-                .collect(),
-            Some("off") => vec![],
-            Some(list) => list
-                .split(',')
-                .map(|entry| {
-                    entry
-                        .split_once('=')
-                        .map(|(e, m)| (e.trim().to_string(), m.trim().to_string()))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "QED_STEP_MEMORY_BY_ENVIRONMENT entry {entry:?} is not <environment>=<memory>"
-                            )
-                        })
-                })
-                .collect::<anyhow::Result<_>>()?,
-        };
         let mut table = BTreeMap::new();
-        for (environment, memory) in entries {
+        let mut add = |environment: &str, role: Role, memory: &str| -> anyhow::Result<()> {
             anyhow::ensure!(
                 !environment.is_empty(),
-                "QED_STEP_MEMORY_BY_ENVIRONMENT names no environment in {environment}={memory}"
+                "QED_STEP_MEMORY_BY_ENVIRONMENT names no environment for {memory}"
             );
-            let bytes = crate::kube::spec::bytes(&memory).map_err(|e| {
+            let bytes = crate::kube::spec::bytes(memory).map_err(|e| {
                 anyhow::anyhow!("QED_STEP_MEMORY_BY_ENVIRONMENT: {environment}={memory}: {e}")
             })?;
             anyhow::ensure!(
@@ -81,23 +111,56 @@ impl Table {
                 "QED_STEP_MEMORY_BY_ENVIRONMENT: {environment}={memory} is outside 512Mi to 64Gi"
             );
             anyhow::ensure!(
-                table.insert(environment.clone(), bytes).is_none(),
-                "QED_STEP_MEMORY_BY_ENVIRONMENT names {environment} twice"
+                table
+                    .insert((environment.to_string(), role), bytes)
+                    .is_none(),
+                "QED_STEP_MEMORY_BY_ENVIRONMENT names {environment} {role:?} twice"
             );
+            Ok(())
+        };
+        match setting.map(str::trim) {
+            None => {
+                for (environment, role, memory) in MEASURED {
+                    add(environment, *role, memory)?;
+                }
+            }
+            Some("off") => {}
+            Some(list) => {
+                for entry in list.split(',') {
+                    let parsed = entry.split_once('=').and_then(|(key, memory)| {
+                        let (environment, role) = key.trim().rsplit_once(':')?;
+                        Some((environment.trim(), Role::parse(role.trim())?, memory.trim()))
+                    });
+                    let Some((environment, role, memory)) = parsed else {
+                        anyhow::bail!(
+                            "QED_STEP_MEMORY_BY_ENVIRONMENT entry {entry:?} is not \
+                             <environment>:<build|export|kernel>=<memory>"
+                        );
+                    };
+                    add(environment, role, memory)?;
+                }
+            }
         }
         Ok(Table(table))
     }
 
-    /// What each step of a run of `spec` in `environment` requests, when the table sizes it: a
-    /// standalone source that imports no module, in an environment the table names. `None` keeps
-    /// the executor's own request.
-    pub fn for_run(&self, environment: &str, spec: &Spec) -> Option<u64> {
-        match spec {
-            Spec::Source(s) if imports_nothing(s.revision.lean()) => {
-                self.0.get(environment).copied()
-            }
-            _ => None,
+    /// What the steps of a run of `spec` in `environment` request by role, when the table sizes
+    /// them: a standalone source that imports no module, in an environment the table names. `None`
+    /// keeps the executor's own request for every step.
+    pub fn for_run(&self, environment: &str, spec: &Spec) -> Option<Sizes> {
+        let Spec::Source(s) = spec else {
+            return None;
+        };
+        if !imports_nothing(s.revision.lean()) {
+            return None;
         }
+        let sizes: Sizes = self
+            .0
+            .iter()
+            .filter(|((e, _), _)| e == environment)
+            .map(|((_, role), bytes)| (*role, *bytes))
+            .collect();
+        (!sizes.is_empty()).then_some(sizes)
     }
 }
 
@@ -115,20 +178,26 @@ pub fn imports_nothing(lean: &str) -> bool {
     })
 }
 
-/// An executor whose steps of one run request `memory` where nothing else set what they request.
-/// A library replay root's attempt, the counted replay canary and its retry keep their own.
+/// An executor whose steps of one run request their role's memory of `sizes` where nothing else
+/// set what they request. A library replay root's attempt, the counted replay canary and its retry
+/// keep their own.
 pub struct Sized<'a> {
     inner: &'a dyn Executor,
-    memory: Option<u64>,
+    sizes: Option<Sizes>,
 }
 
 impl<'a> Sized<'a> {
-    pub fn new(inner: &'a dyn Executor, memory: Option<u64>) -> Sized<'a> {
-        Sized { inner, memory }
+    pub fn new(inner: &'a dyn Executor, sizes: Option<Sizes>) -> Sized<'a> {
+        Sized { inner, sizes }
     }
 
     fn size(&self, mut cmd: Command) -> Command {
-        if let Some(memory) = self.memory
+        let memory = self
+            .sizes
+            .as_ref()
+            .zip(Role::of(&cmd))
+            .and_then(|(sizes, role)| sizes.get(&role).copied());
+        if let Some(memory) = memory
             && cmd.memory.is_none()
             && cmd.retry_memory.is_none()
             && !cmd.replay_memory_canary
@@ -202,24 +271,43 @@ mod tests {
         })
     }
 
+    fn sizes(entries: &[(Role, u64)]) -> Option<Sizes> {
+        Some(entries.iter().copied().collect())
+    }
+
     #[test]
     fn the_measured_table_parses_and_a_setting_replaces_it() {
         let measured = Table::default();
+        let sized = measured
+            .for_run("v4.36.0-core", &source("theorem t : True := trivial"))
+            .unwrap();
         assert_eq!(
-            measured.for_run("v4.36.0-core", &source("theorem t : True := trivial")),
-            Some(2 << 30)
+            sized.keys().copied().collect::<Vec<_>>(),
+            [Role::Build, Role::Export, Role::Kernel]
+        );
+        assert!(
+            sized.values().all(|b| (1 << 30..=4 << 30).contains(b)),
+            "{sized:?}"
         );
         assert_eq!(Table::parse(Some("off")).unwrap(), Table(BTreeMap::new()));
-        let set = Table::parse(Some("v4.36.0-core=3Gi, e=1536Mi")).unwrap();
-        assert_eq!(set.0["v4.36.0-core"], 3 << 30);
-        assert_eq!(set.0["e"], 1536 << 20);
+        let set = Table::parse(Some("v4.36.0-core:build=3Gi, e:kernel=1536Mi")).unwrap();
+        assert_eq!(
+            set.for_run("v4.36.0-core", &source("def x := 1")),
+            sizes(&[(Role::Build, 3 << 30)])
+        );
+        assert_eq!(
+            set.for_run("e", &source("def x := 1")),
+            sizes(&[(Role::Kernel, 1536 << 20)])
+        );
         for bad in [
-            "v4.36.0-core",
-            "=2Gi",
-            "e=256Mi",
-            "e=65Gi",
-            "e=2Gi,e=3Gi",
-            "e=two",
+            "v4.36.0-core=2Gi",
+            "v4.36.0-core:build",
+            ":build=2Gi",
+            "e:fetch=2Gi",
+            "e:kernel=256Mi",
+            "e:kernel=65Gi",
+            "e:kernel=2Gi,e:kernel=3Gi",
+            "e:kernel=two",
         ] {
             assert!(Table::parse(Some(bad)).is_err(), "{bad}");
         }
@@ -230,7 +318,8 @@ mod tests {
     fn only_small_sources_in_measured_environments_are_sized() {
         let t = Table::default();
         let course = "-- Lean 4 from scratch, episode 0.1, task 1\n\ntheorem qed_example_1 : 2 + 2 = 4 := rfl\n";
-        assert_eq!(t.for_run("v4.36.0-core", &source(course)), Some(2 << 30));
+        assert!(t.for_run("v4.36.0-core", &source(course)).is_some());
+        assert!(t.for_run("v4.33.1-core", &source(course)).is_some());
         assert_eq!(t.for_run("v4.33.1-fc-9097e2f9", &source(course)), None);
         for importing in [
             "import Lean\ntheorem t : True := trivial",
@@ -270,16 +359,36 @@ mod tests {
         }
     }
 
-    /// A step asks for the table's memory unless the pipeline set its own, or it is a library
-    /// replay root's attempt or the counted replay canary and its full retry.
+    /// A step asks for its role's memory unless the pipeline set its own, or it is a library
+    /// replay root's attempt or the counted replay canary and its full retry, or it has network.
     #[tokio::test]
     async fn the_table_sizes_only_steps_without_a_request_of_their_own() {
         let inner = Asked(Mutex::new(vec![]));
-        let sized = Sized::new(&inner, Some(2 << 30));
+        let sized = Sized::new(
+            &inner,
+            sizes(&[
+                (Role::Build, 3 << 30),
+                (Role::Export, 2 << 30),
+                (Role::Kernel, 1 << 30),
+            ]),
+        );
         let (log, _) = tokio::sync::mpsc::channel(1);
         let base = Command::default();
         let commands = [
+            Command {
+                stage: Stage::Build,
+                ..base.clone()
+            },
+            Command {
+                stdout_to: Some("/work/export".into()),
+                ..base.clone()
+            },
             base.clone(),
+            Command {
+                network: true,
+                stage: Stage::Fetch,
+                ..base.clone()
+            },
             Command {
                 memory: Some(512 << 20),
                 ..base.clone()
@@ -302,7 +411,16 @@ mod tests {
         }
         assert_eq!(
             *inner.0.lock().unwrap(),
-            [Some(2 << 30), Some(512 << 20), None, None, None]
+            [
+                Some(3 << 30),
+                Some(2 << 30),
+                Some(1 << 30),
+                None,
+                Some(512 << 20),
+                None,
+                None,
+                None
+            ]
         );
         let plain = Sized::new(&inner, None);
         plain.run(base, log).await.unwrap();

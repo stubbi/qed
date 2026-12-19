@@ -77,11 +77,11 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
         let measured = table
             .for_run(&env.id, &Spec::Source(spec.clone()))
             .unwrap_or_else(|| panic!("{} is not in the measured table", env.id));
-        for memory in [None, Some(measured)] {
+        for memory in [None, Some(measured.clone())] {
             let Some(s) = setup_with(1 << 30, ro.clone(), production) else {
                 return;
             };
-            let sized = Sized::new(&s.exec, memory);
+            let sized = Sized::new(&s.exec, memory.clone());
             let blobs_dir = tempfile::tempdir().unwrap();
             let blobs = LocalBlobStore::new(blobs_dir.path());
             let ctx = Context {
@@ -121,7 +121,11 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
                 "{name}: {}",
                 a.claim.reason
             );
-            let asked = memory.unwrap_or(10 << 30);
+            // Unsized, every step asks for QED_STEP_MEMORY; sized, each for its role's.
+            let allowed: Vec<u64> = match &memory {
+                Some(sizes) => sizes.values().copied().collect(),
+                None => vec![10 << 30],
+            };
             let jobs = s.cluster.jobs.lock().unwrap().clone();
             let steps: Vec<Value> = jobs
                 .iter()
@@ -131,11 +135,8 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
             for j in &steps {
                 let limit = &j["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
                     ["memory"];
-                assert_eq!(
-                    spec::bytes(limit.as_str().unwrap()).unwrap(),
-                    asked,
-                    "{name}: {limit}"
-                );
+                let limit = spec::bytes(limit.as_str().unwrap()).unwrap();
+                assert!(allowed.contains(&limit), "{name}: {limit} of {allowed:?}");
             }
             let peaks = s
                 .cluster
@@ -145,10 +146,13 @@ async fn a_course_check_passes_within_the_memory_its_environment_measured() {
                 .unwrap_or_default();
             let peak = peaks.iter().map(|p| p.peak).max().unwrap_or(0);
             eprintln!(
-                "course check {name} in {} with steps at {} MiB: {:.2} s, {} step Jobs, highest \
+                "course check {name} in {} with steps at {}: {:.2} s, {} step Jobs, highest \
                  step peak {} MiB",
                 env.id,
-                asked >> 20,
+                match &memory {
+                    Some(sizes) => format!("{sizes:?}"),
+                    None => "QED_STEP_MEMORY".into(),
+                },
                 took.as_secs_f64(),
                 steps.len(),
                 peak >> 20
