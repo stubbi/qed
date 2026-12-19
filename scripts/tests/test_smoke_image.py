@@ -4,6 +4,7 @@ Docker is a stand-in that answers like the image and records when each verificat
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from pathlib import Path
 from support import ROOT
 
 COMMIT = "a" * 40
+BUBBLEWRAP = re.search(r"^ARG BUBBLEWRAP_VERSION=(\S+)$", (ROOT / "deploy/verify/Dockerfile").read_text(), re.M)[1]
 TAG = "main-20261207000000-aaaaaaa"
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
@@ -33,7 +35,16 @@ done
 if [[ "$*" == *'--entrypoint /usr/local/bin/qed-verify'* ]]; then
   echo "qed-verify 0.1.0 $COMMIT $TAG"; exit 0
 fi
-if [[ "${rest[0]}" == -c && "${rest[1]}" == *'echo toolchains'* ]]; then echo toolchains; exit 0; fi
+if [[ "${rest[0]}" == -c && "${rest[1]}" == *'echo toolchains'* ]]; then
+  [[ " $* " == *" --env BUBBLEWRAP_VERSION=$BUBBLEWRAP "* ]] || { echo "bubblewrap is not $BUBBLEWRAP" >&2; exit 1; }
+  while read -r sum b; do
+    [[ "${rest[1]}" == *" $b"* ]] || continue
+    [[ "$b" == "${NO_HASH:-}" ]] && continue
+    [[ "$b" == "${WRONG_HASH:-}" ]] && sum="$(printf '%064d' 7)"
+    echo "$sum  $b"
+  done <deploy/verify/keyed-binaries.sha256
+  echo toolchains; exit 0
+fi
 if [[ "${rest[0]}" == run ]]; then
   env="${rest[2]##*/env-}"; env="${env%.json}"; case="pair-$env"
 else
@@ -75,7 +86,7 @@ class SmokeVerify(unittest.TestCase):
             ["bash", "scripts/smoke-image.sh", "verify", "qed-verify:smoke", COMMIT, TAG],
             cwd=ROOT,
             env={**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "REF": "qed-verify:smoke",
-                 "RUNS": str(self.runs), "COMMIT": COMMIT, "TAG": TAG, **env},
+                 "RUNS": str(self.runs), "COMMIT": COMMIT, "TAG": TAG, "BUBBLEWRAP": BUBBLEWRAP, **env},
             capture_output=True, text=True, timeout=120,
         )
 
@@ -96,8 +107,10 @@ class SmokeVerify(unittest.TestCase):
         overlap = max(sum(a <= t < b for a, b in runs.values()) for t in times)
         self.assertGreaterEqual(overlap, 2, "the verifications ran one after another")
         self.assertLessEqual(overlap, 3, "more verifications ran at once than SMOKE_JOBS allows")
-        first = min(runs.values())[0]
-        self.assertEqual(runs["project-v4.33.1-core-accepted"][0], first, "the slowest run starts first")
+        # Runs started side by side record their start a few milliseconds apart in any order, so the
+        # slowest run is checked to start in the first wave, before any run has ended.
+        first_end = min(end for _, end in runs.values())
+        self.assertLess(runs["project-v4.33.1-core-accepted"][0], first_end, "the slowest run starts in the first wave")
         for line in ("ok: the good pair passes in v4.36.0-core", "ok: the good pair passes in v4.33.1-core",
                      *(f"ok: {env} project {case}" for env in ("v4.36.0-core", "v4.33.1-core")
                        for case in ("accepted", "weaker", "linked"))):
@@ -107,8 +120,12 @@ class SmokeVerify(unittest.TestCase):
     def test_one_verification_at_a_time_with_a_single_job(self):
         result = self.smoke(SMOKE_JOBS="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        runs = sorted(self.intervals().values())
+        intervals = self.intervals()
+        runs = sorted(intervals.values())
         self.assertTrue(all(a[1] <= b[0] for a, b in zip(runs, runs[1:])), runs)
+        # One at a time, the recorded order is the start order: the slowest run is exactly first.
+        self.assertEqual(min(intervals, key=lambda case: intervals[case][0]), "project-v4.33.1-core-accepted",
+                         "the slowest run starts first")
 
     def test_a_failed_verification_fails_the_smoke_test_with_its_log(self):
         for case, message in [("pair-v4.33.1-core", "the good pair did not pass in v4.33.1-core"),
@@ -128,6 +145,28 @@ class SmokeVerify(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 env, name = case.removeprefix("project-").rsplit("-", 1)
                 self.assertNotIn(f"ok: {env} project {name}", result.stdout)
+
+    def test_checks_the_pinned_bubblewrap_and_logs_the_hashes_that_key_the_library_replay(self):
+        result = self.smoke(SMOKE_JOBS="4")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"bubblewrap {BUBBLEWRAP} and both Lean toolchains", result.stdout)
+        logged = re.findall(r"^sha256: ([0-9a-f]{64}  \S+)$", result.stdout, re.M)
+        self.assertEqual(logged, (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())
+        self.assertEqual([line.split("  ")[1] for line in logged],
+                         ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
+
+    def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
+        result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gave no SHA-256 of /opt/lean4lean/v4.33.1/bin/qed-lean4lean", result.stderr)
+        result = self.smoke(SMOKE_JOBS="4", WRONG_HASH="/opt/qed-export/v4.36.0/bin/qed-modcheck")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"/opt/qed-export/v4.36.0/bin/qed-modcheck in qed-verify:smoke has SHA-256 {7:064d}",
+                      result.stderr)
+        result = self.smoke(SMOKE_JOBS="4", BUBBLEWRAP="0.9.0-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bubblewrap is not 0.9.0-1", result.stderr)
 
     def test_rejects_a_job_limit_that_is_not_a_number(self):
         result = self.smoke(SMOKE_JOBS="0")

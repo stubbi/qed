@@ -5,7 +5,7 @@
 //! file and in [`crate::analysis`]: the exit codes of the untrusted steps and QED's own reading of
 //! the exports. Nothing a sandboxed process prints is believed; its output is only its log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use qed_core::attestation::{
     Subject, Tool,
 };
 use qed_core::blob::{BlobStore, LogCapture};
+use qed_core::module;
 use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
 use qed_core::witness::{DeclarationHashes, declarations_sha256};
 use qed_source::{Revision, SOURCE_FILE};
@@ -25,13 +26,35 @@ use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
 use crate::comparator::{self, ComparatorConfig};
+use futures::FutureExt;
+
 use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
-use crate::local::{self, Command, Outcome, Sandbox, Stage};
+use crate::local::{self, Command, Outcome, Prestage, Sandbox, Stage};
+use crate::reuse;
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
+
+mod dependency_capture;
+pub use dependency_capture::{
+    BASE_CAPTURE_STEP, BaseBundle, BasePart, BaseReport, MAX_REPORT_BYTES, MeasuredView,
+};
+mod dependency_trial;
+pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
+mod registry_capture;
+mod registry_dependencies;
+mod registry_project;
+pub use registry_capture::{RegistryEvidenceFile, RegistryPackageCapture};
+pub use registry_dependencies::{
+    RegistryDependencyBudget, RegistryDependencyEvidence, RegistryDependencyResolver,
+    RegistryDependencySelection,
+};
+pub use registry_project::RegistryProducerProfile;
+mod library_replay;
+mod replay_fallback;
+pub use library_replay::{LibraryReplayRecord, run_library_root};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -47,6 +70,40 @@ pub trait Executor: Send + Sync {
     /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
     /// once the run ended, whatever its result.
     async fn finish(&self, _work: &Path) {}
+    /// Run one batch of a pair group (ADR 0046): at most one command of each member, each in a
+    /// sandbox of its own, one after another. The outcomes follow the commands' order. By default
+    /// each command runs as [`Executor::run`] runs it, so a group isolates each command as a run
+    /// of its own does.
+    async fn run_batch(
+        &self,
+        batch: Vec<crate::group::BatchCommand>,
+    ) -> Vec<anyhow::Result<Outcome>> {
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for c in batch {
+            outcomes.push(self.run(c.cmd, c.log).await);
+        }
+        outcomes
+    }
+    /// Whether [`Executor::run_batch`] runs a batch's commands in one sandbox they share (a batch
+    /// pod). A fault such a batch caused is then no outcome of the member's own, and the member's
+    /// pair runs again alone (ADR 0046). The default `run_batch` shares nothing.
+    fn batches_share_a_sandbox(&self) -> bool {
+        false
+    }
+    /// How the commands of a batch are isolated, for the record of each step a batch ran.
+    fn batch_sandbox(&self) -> String {
+        self.sandbox()
+    }
+    /// How many steps of one run may run at once. A step starts when the steps it reads from
+    /// have finished and one of these places is free (ADR 0024); with one place the steps run one
+    /// after another, in the order of the record.
+    fn steps_at_once(&self) -> usize {
+        1
+    }
+    /// The smallest deadline this executor can enforce without extending it.
+    fn minimum_step_timeout(&self) -> Duration {
+        Duration::ZERO
+    }
     /// How steps are isolated, for the record.
     fn sandbox(&self) -> String;
     /// The image the steps run in, by digest, or `local:<sha256 of qed-verify>`.
@@ -58,6 +115,9 @@ pub trait Executor: Send + Sync {
 pub struct LocalExecutor {
     pub sandbox: Sandbox,
     pub image: String,
+    /// Steps of one run at once. One by default: a local sandbox has no memory limit, and two
+    /// Mathlib steps at once can exhaust a small machine.
+    pub steps_at_once: usize,
 }
 
 impl LocalExecutor {
@@ -67,7 +127,11 @@ impl LocalExecutor {
             .and_then(|p| file_sha256(&p).ok())
             .map(|h| format!("local:{h}"))
             .unwrap_or_else(|| "local:unknown".into());
-        LocalExecutor { sandbox, image }
+        LocalExecutor {
+            sandbox,
+            image,
+            steps_at_once: 1,
+        }
     }
 }
 
@@ -85,6 +149,10 @@ impl Executor for LocalExecutor {
             })
         })
         .await?
+    }
+
+    fn steps_at_once(&self) -> usize {
+        self.steps_at_once
     }
 
     fn sandbox(&self) -> String {
@@ -148,6 +216,7 @@ impl Observer for PrintObserver {
 }
 
 /// Everything a run needs besides its subject.
+#[derive(Clone)]
 pub struct Context<'a> {
     pub env: &'a Environment,
     pub reference: &'a Reference,
@@ -164,17 +233,43 @@ pub struct Context<'a> {
     /// Exports up to this size are kept in the blob store.
     pub keep_exports_up_to: u64,
     pub limits: Limits,
+    /// The trusted caller's opt-in to shared module replay, in addition to binary capability.
+    pub allow_shared_module_replay: bool,
+    /// Exact operator-selected Kubernetes pair canary, never a candidate setting.
+    pub replay_memory_canary: bool,
+    /// Trusted exact-pair gzip staging trial; never set by a submitted spec.
+    pub stage_codec_canary: bool,
+    /// Trusted, exact advisory Statement pair trial with a compatible pinned verifier.
+    pub comparator_derive_canary: bool,
+    /// Trusted exact-pair soft first-placement hint; never a candidate setting.
+    pub warm_placement_canary: bool,
+    /// Exact advisory pair trial: prepare both reader configurations before dispatch.
+    pub pair_readers_prestage_canary: bool,
+    /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
+    /// every module.
+    pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
+    /// The passing replay of the library image's own modules, which the trusted worker found for
+    /// this environment and the attestation names (ADR 0048). `None` names none.
+    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
 }
 
 /// What a run produced.
 pub struct RunOutput {
     pub attestation: Attestation,
+    /// Trusted pipeline result, separate from the attestation marker. The worker must still
+    /// match the independently selected dependency recording intent.
+    pub dependency_record: Option<qed_core::attestation::ResearchDependencyEvidence>,
+    /// Exact captured registry artifacts, separately admitted by the worker.
+    pub registry_package: Option<RegistryPackageCapture>,
     pub declarations: Vec<Listed>,
     pub pair: Option<PairVerdict>,
     /// For a project: the commit and up to [`MAX_ANCESTRY`] of its ancestors, newest first, as git
     /// listed them in the fetch step. Recording moves a theorem from one commit's run to another's
     /// only when the first commit is among the second's ancestors (COR3-03). Empty when unknown.
     pub ancestry: Vec<String>,
+    /// For a course draft: what the constants of its own module refer to
+    /// ([`analysis::module_graph`]).
+    pub module_graph: Option<qed_core::learn_rules::ModuleGraph>,
 }
 
 /// Ancestors of a project's commit the fetch step lists: far more than a library's history.
@@ -209,7 +304,7 @@ pub fn file_sha256(path: &Path) -> anyhow::Result<String> {
 static TOOL_HASHES: std::sync::LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn tool_sha256(path: &Path) -> String {
+pub(crate) fn tool_sha256(path: &Path) -> String {
     if let Some(h) = TOOL_HASHES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -233,6 +328,8 @@ struct Recorder<'a> {
     sent: Vec<(StepVerdict, String, BTreeMap<String, Value>)>,
     /// The first bytes of the last step's log, for the reason line.
     last_head: Vec<u8>,
+    /// The run's places for steps that run at once ([`Executor::steps_at_once`]).
+    places: tokio::sync::Semaphore,
 }
 
 /// The first compiler error, in Lean's `file:line:col: error` form. A submission can print while it
@@ -259,13 +356,31 @@ fn first_error(log: &[u8], work: &Path) -> String {
         .unwrap_or_else(|| "no output".into())
 }
 
+/// A command step that has run: how it ended, its record, and the first bytes of its log.
+struct Ran {
+    outcome: Outcome,
+    record: StepRecord,
+    head: Vec<u8>,
+}
+
+/// Whether a finished step decides the run: a step that counts and rejected or faulted. A step
+/// whose inputs come from such a step is skipped.
+fn decides(s: &StepRecord) -> bool {
+    s.counts && matches!(s.verdict, StepVerdict::Rejected | StepVerdict::Fault)
+}
+
 impl<'a> Recorder<'a> {
     fn new(ctx: &'a Context<'a>) -> Recorder<'a> {
+        let places = ctx
+            .executor
+            .steps_at_once()
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
         Recorder {
             ctx,
             steps: Vec::new(),
             sent: Vec::new(),
             last_head: Vec::new(),
+            places: tokio::sync::Semaphore::new(places),
         }
     }
 
@@ -273,11 +388,34 @@ impl<'a> Recorder<'a> {
         self.steps.len() as u32
     }
 
-    async fn finish(&mut self, rec: StepRecord) {
-        self.ctx.observer.step_finished(&rec).await;
+    /// Append a step that was announced to the observer. Its verdict, reason and outputs are what
+    /// the observer saw.
+    fn record(&mut self, rec: StepRecord) {
         self.sent
             .push((rec.verdict, rec.reason.clone(), rec.outputs.clone()));
         self.steps.push(rec);
+    }
+
+    /// Append steps that ran at once, each at its place: the places continue the record without
+    /// a gap.
+    fn record_all(&mut self, mut recs: Vec<StepRecord>) -> anyhow::Result<()> {
+        recs.sort_by_key(|r| r.idx);
+        for r in recs {
+            anyhow::ensure!(
+                r.idx == self.next_idx(),
+                "step {} has place {}, but the record has {} steps",
+                r.name,
+                r.idx,
+                self.steps.len()
+            );
+            self.record(r);
+        }
+        Ok(())
+    }
+
+    /// Tell the observer that a step finished, with the verdict the trusted side gave it.
+    async fn announce(&self, rec: &StepRecord) {
+        self.ctx.observer.step_finished(rec).await;
     }
 
     /// Send again every step the trusted side changed after it finished, so that the live record
@@ -292,23 +430,64 @@ impl<'a> Recorder<'a> {
         }
     }
 
-    /// Run a sandboxed command as one step.
+    /// Run a sandboxed command as one step, at the end of the record.
     #[allow(clippy::too_many_arguments)]
     async fn exec(
         &mut self,
+        name: &str,
+        kind: StepKind,
+        cmd: Command,
+        counts: bool,
+        classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+        outputs: BTreeMap<String, Value>,
+    ) -> (Outcome, u32) {
+        let idx = self.next_idx();
+        let ran = self
+            .run(idx, name, kind, cmd, counts, classify, outputs)
+            .await;
+        self.announce(&ran.record).await;
+        self.last_head = ran.head;
+        self.record(ran.record);
+        (ran.outcome, idx)
+    }
+
+    /// Run a sandboxed command as the step at place `idx`, once one of the run's places is free.
+    /// The caller announces the record when the trusted side is done with it, and records it.
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        cmd: Command,
+        counts: bool,
+        classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+        outputs: BTreeMap<String, Value>,
+    ) -> Ran {
+        self.run_with_fallback(idx, name, kind, cmd, counts, classify, outputs, None)
+            .await
+    }
+
+    /// Run a step with an optional bounded retry of the same kernel's entire module list.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_fallback(
+        &self,
+        idx: u32,
         name: &str,
         kind: StepKind,
         mut cmd: Command,
         counts: bool,
         classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
         mut outputs: BTreeMap<String, Value>,
-    ) -> (Outcome, u32) {
+        fallback_argv: Option<Vec<String>>,
+    ) -> Ran {
         cmd.stage = match kind {
             StepKind::Fetch => Stage::Fetch,
             StepKind::Build => Stage::Build,
             _ => Stage::Replay,
         };
-        let idx = self.next_idx();
+        // The semaphore is never closed, so a place always comes.
+        let _place = self.places.acquire().await.ok();
         let mut command = cmd.argv.clone();
         if let Some(p) = &cmd.stdout_to {
             command.push(format!("> {}", p.display()));
@@ -327,8 +506,16 @@ impl<'a> Recorder<'a> {
         let live_truncated = AtomicBool::new(false);
         let truncated = &live_truncated;
         let header = format!("$ {}\n", command.join(" ")).into_bytes();
+        let header_len = header.len();
         let observer = self.ctx.observer;
-        let run = self.ctx.executor.run(cmd, tx);
+        let fallback = fallback_argv.map(|argv| replay_fallback::Fallback {
+            recorded_argv: argv
+                .iter()
+                .map(|a| a.replace(&self.ctx.work.display().to_string(), "/work"))
+                .collect(),
+            argv,
+        });
+        let run = replay_fallback::run(self.ctx.executor, cmd, fallback, tx);
         let drain = async move {
             let mut capture = LogCapture::default();
             capture.push(&header);
@@ -365,12 +552,21 @@ impl<'a> Recorder<'a> {
             result = &mut capture_run => result,
             () = persist => capture_run.await,
         };
-        let (outcome, verdict, reason) = match outcome {
+        let retried = outcome.retried;
+        let prior_usage = outcome.prior_usage;
+        if let Some(evidence) = outcome.evidence {
+            outputs.insert("shared_module_fallback".into(), evidence);
+        }
+        let (outcome, verdict, reason) = match outcome.outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
                     (
                         StepVerdict::Fault,
-                        format!("the sandbox could not be set up: {e}"),
+                        if o.copy_back_failed {
+                            format!("the step ran, but its outputs could not be copied back: {e}")
+                        } else {
+                            format!("the sandbox could not be set up: {e}")
+                        },
                     )
                 } else if o.timed_out {
                     (
@@ -380,8 +576,11 @@ impl<'a> Recorder<'a> {
                             self.ctx.env.step_timeout_secs
                         ),
                     )
+                } else if let Some(limit) = o.out_of_memory {
+                    (StepVerdict::Fault, out_of_memory(limit))
                 } else {
                     let recent;
+                    let joined;
                     let diagnostic = if kind == StepKind::Compare {
                         recent = capture.recent(256 * 1024);
                         if capture.total() > recent.len() as u64 {
@@ -393,19 +592,41 @@ impl<'a> Recorder<'a> {
                         } else {
                             recent.as_slice()
                         }
+                    } else if let Some(head) = &o.retry_log_head {
+                        head.as_slice()
+                    } else if retried {
+                        // The captured prefix may be from the unsuccessful first attempt. The
+                        // verdict is the second attempt's; its diagnostics remain in the log.
+                        &[]
+                    } else if kind == StepKind::Build {
+                        // Lake prints a failed job's log last, after a line for every module it
+                        // built, so a build is classified from both ends of its log.
+                        joined = head_and_tail(
+                            &head,
+                            &capture.recent(256 * 1024),
+                            capture.total(),
+                            header_len,
+                        );
+                        joined.as_slice()
                     } else {
                         head.as_slice()
                     };
                     classify(&o, diagnostic, &self.ctx.work)
                 };
+                // A step that ran again after an end it may have had for its memory, and that
+                // ended with `RUNTIME_ERROR_EXIT`, says what that code is. Its verdict stays.
+                let ran_again = retried
+                    || o.ran_out_of_memory_at.is_some()
+                    || o.ran_again_after_runtime_error_at.is_some();
+                let r = if v == StepVerdict::Fault && o.runtime_error_exit && ran_again {
+                    format!("{r}; {}", local::RUNTIME_ERROR_WHY)
+                } else {
+                    r
+                };
                 (o, v, r)
             }
             Err(e) => (
-                Outcome {
-                    log_incomplete: true,
-                    log_transport_interrupted: true,
-                    ..Outcome::default()
-                },
+                replay_fallback::fault_outcome(prior_usage, retried, &e),
                 StepVerdict::Fault,
                 format!("the step could not be run: {e}"),
             ),
@@ -424,14 +645,35 @@ impl<'a> Recorder<'a> {
         if let Some(sig) = outcome.signal {
             outputs.insert("signal_name".into(), json!(signal_name(sig)));
         }
-        self.last_head = head;
-        let rec = StepRecord {
+        if let Some(limit) = outcome.out_of_memory {
+            outputs.insert("out_of_memory_limit_bytes".into(), json!(limit));
+        }
+        if let Some(limit) = outcome.ran_out_of_memory_at {
+            outputs.insert("earlier_attempt_out_of_memory_bytes".into(), json!(limit));
+        }
+        if let Some(limit) = outcome.ran_again_after_runtime_error_at {
+            outputs.insert(
+                "earlier_attempt_runtime_error_exit_bytes".into(),
+                json!(limit),
+            );
+        }
+        if let Some(timing) = &outcome.kubernetes_timing {
+            outputs.insert("kubernetes_timing".into(), json!(timing));
+        }
+        if let Some(batch) = &outcome.batch {
+            outputs.insert("batch".into(), json!(batch));
+        }
+        let record = StepRecord {
             idx,
             name: name.into(),
             kind,
             command,
             image: self.ctx.executor.image(),
-            sandbox: self.ctx.executor.sandbox(),
+            sandbox: outcome
+                .batch
+                .as_ref()
+                .map(|b| b.sandbox.clone())
+                .unwrap_or_else(|| self.ctx.executor.sandbox()),
             started_at: started,
             finished_at: now(),
             wall_ms: outcome.wall_ms,
@@ -445,8 +687,11 @@ impl<'a> Recorder<'a> {
             log,
             outputs,
         };
-        self.finish(rec).await;
-        (outcome, idx)
+        Ran {
+            outcome,
+            record,
+            head,
+        }
     }
 
     /// A step QED's own code does in this process (staging inputs, analysis, sealing).
@@ -457,7 +702,36 @@ impl<'a> Recorder<'a> {
         command: Vec<String>,
         f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
     ) -> StepVerdict {
-        let idx = self.next_idx();
+        let rec = self
+            .trusted_at(self.next_idx(), name, kind, command, f)
+            .await;
+        let verdict = rec.verdict;
+        self.record(rec);
+        verdict
+    }
+
+    /// A trusted step at place `idx`, announced.
+    async fn trusted_at(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        command: Vec<String>,
+        f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
+    ) -> StepRecord {
+        self.trusted_at_counted(idx, name, kind, command, true, f)
+            .await
+    }
+
+    async fn trusted_at_counted(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        command: Vec<String>,
+        counts: bool,
+        f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
+    ) -> StepRecord {
         self.ctx
             .observer
             .step_started(idx, name, kind, &command)
@@ -489,33 +763,49 @@ impl<'a> Recorder<'a> {
             exit_code: Some(if verdict == StepVerdict::Ok { 0 } else { 1 }),
             signal: None,
             verdict,
-            counts: true,
+            counts,
             reason,
             log: logref,
             outputs,
         };
-        self.finish(rec).await;
-        verdict
+        self.announce(&rec).await;
+        rec
     }
 
     async fn skip(&mut self, name: &str, kind: StepKind, counts: bool, why: &str) {
+        let rec = self
+            .skipped_at(self.next_idx(), name, kind, counts, why)
+            .await;
+        self.record(rec);
+    }
+
+    /// A step at place `idx` that does not run, announced: not applicable, or skipped.
+    async fn skipped_at(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        counts: bool,
+        why: &str,
+    ) -> StepRecord {
         let verdict = if why.starts_with("not applicable") {
             StepVerdict::NotApplicable
         } else {
             StepVerdict::Skipped
         };
-        self.unrun(name, kind, counts, verdict, why).await;
+        self.unrun_at(idx, name, kind, counts, verdict, why).await
     }
 
-    async fn unrun(
-        &mut self,
+    /// A step at place `idx` that ran no command, with the verdict `verdict`, announced.
+    async fn unrun_at(
+        &self,
+        idx: u32,
         name: &str,
         kind: StepKind,
         counts: bool,
         verdict: StepVerdict,
         why: &str,
-    ) {
-        let idx = self.next_idx();
+    ) -> StepRecord {
         let rec = StepRecord {
             idx,
             name: name.into(),
@@ -537,13 +827,23 @@ impl<'a> Recorder<'a> {
             outputs: BTreeMap::new(),
         };
         self.ctx.observer.step_started(idx, name, kind, &[]).await;
-        self.finish(rec).await;
+        self.announce(&rec).await;
+        rec
     }
 
     fn decided(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|s| s.counts && matches!(s.verdict, StepVerdict::Rejected | StepVerdict::Fault))
+        self.steps.iter().any(decides)
+    }
+}
+
+/// Why a step that used all of its memory has no verdict.
+fn out_of_memory(limit: u64) -> String {
+    match limit {
+        0 => "out of memory: the step used all the memory it may use".into(),
+        l => format!(
+            "out of memory: the step used all of the {} MiB it may use",
+            l.div_ceil(1 << 20)
+        ),
     }
 }
 
@@ -577,21 +877,28 @@ fn mkdir(p: &Path) -> anyhow::Result<()> {
 }
 
 fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
+    // A captured retry head starts with the final process's own bytes, not a command header.
+    // Keep the ordinary path's existing treatment of the head.
     let first = String::from_utf8_lossy(head)
         .lines()
-        .skip(1)
+        .skip(usize::from(o.retry_log_head.is_none()))
         .find(|l| !l.trim().is_empty())
         .map(|l| l.chars().take(200).collect::<String>())
         .unwrap_or_default();
+    let detail = if first.is_empty() {
+        String::new()
+    } else {
+        format!(": {first}")
+    };
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
         (Some(1), _) => (
             StepVerdict::Rejected,
-            format!("the kernel rejected it (exit 1): {first}"),
+            format!("the kernel rejected it (exit 1){detail}"),
         ),
         (Some(c), _) => (
             StepVerdict::Fault,
-            format!("the kernel exited with {c}, which is no verdict: {first}"),
+            format!("the kernel exited with {c}, which is no verdict{detail}"),
         ),
         (None, Some(s)) => (
             StepVerdict::Fault,
@@ -705,6 +1012,16 @@ impl<'a> Context<'a> {
             timeout: Duration::from_secs(self.env.step_timeout_secs),
             max_file_bytes: 8 << 30,
             stage: Stage::Replay,
+            scratch: vec![],
+            prestage: None,
+            memory: None,
+            retry_memory: None,
+            replay_memory_canary: false,
+            replay_retry_deadline: None,
+            stage_codec_canary: self.stage_codec_canary,
+            warm_placement_canary: self.warm_placement_canary,
+            strict_dependency_readback: false,
+            hide: vec![],
         }
     }
 
@@ -783,7 +1100,7 @@ impl<'a> Context<'a> {
 }
 
 /// Parse an export a step wrote, as a regular file only.
-fn open_export(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_export(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -896,9 +1213,12 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         .chain(["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"].iter())
         .map(|a| a.to_string())
         .collect();
-    kernels(
-        &mut rec,
+    let replayed = kernels(
+        &rec,
         ctx,
+        rec.next_idx(),
+        Kernels::All,
+        rec.decided(),
         needs_export.then_some(export.as_path()),
         roots,
         None,
@@ -908,6 +1228,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         &axioms,
     )
     .await;
+    rec.record_all(replayed)?;
     let steps = rec.steps;
     Ok(EnvReplay {
         schema: ENV_REPLAY_SCHEMA.into(),
@@ -1074,14 +1395,54 @@ impl KernelExport<'_> {
     }
 }
 
-/// Kernel steps for the exports and modules of a run. `axioms` are the axioms the kernels take as
-/// given: for a pair the three standard ones, for a project every axiom it declares, because which
-/// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
-/// cannot check what uses it.
+/// Which of the profile's kernels a call to [`kernels`] runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kernels {
+    All,
+    /// Those that read the run's compiled modules: module and fresh replay.
+    Modules,
+    /// Those that read the export.
+    Exports,
+}
+
+impl Kernels {
+    fn takes(self, k: &KernelSpec) -> bool {
+        match self {
+            Kernels::All => true,
+            Kernels::Modules => k.input != KernelInput::Export,
+            Kernels::Exports => k.input == KernelInput::Export,
+        }
+    }
+}
+
+struct PreparedKernel {
+    idx: u32,
+    name: String,
+    counts: bool,
+    cmd: Command,
+    outputs: BTreeMap<String, Value>,
+    fallback: Option<Vec<String>>,
+}
+
+struct PreparedKernels {
+    records: Vec<StepRecord>,
+    commands: Vec<PreparedKernel>,
+}
+
+/// Kernel steps for the exports and modules of a run, the profile's kernels from place `first`
+/// on, in the profile's order. The selected kernels run at once, as far as the executor has
+/// places: each is an independent check, so none waits for or skips because of another's verdict.
+/// `blocked`: a step they depend on decided the run, and each is skipped. `axioms` are the axioms
+/// the kernels take as given: for a pair the three standard ones, for a project every axiom it
+/// declares, because which axioms a declaration rests on is the analysis's finding, and a kernel
+/// that refuses an axiom cannot check what uses it.
 #[allow(clippy::too_many_arguments)]
 async fn kernels(
-    rec: &mut Recorder<'_>,
+    rec: &Recorder<'_>,
     ctx: &Context<'_>,
+    first: u32,
+    which: Kernels,
+    blocked: bool,
     export: Option<&Path>,
     modules: &[String],
     root: Option<&Path>,
@@ -1089,7 +1450,31 @@ async fn kernels(
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
-) {
+) -> Vec<StepRecord> {
+    let prepared = prepare_kernels(
+        rec, ctx, first, which, blocked, export, modules, root, compared, lean_path, scratch,
+        axioms,
+    )
+    .await;
+    dispatch_kernels(rec, prepared).await
+}
+
+/// Finish all trusted input preparation before any of these commands can be dispatched.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_kernels(
+    rec: &Recorder<'_>,
+    ctx: &Context<'_>,
+    first: u32,
+    which: Kernels,
+    blocked: bool,
+    export: Option<&Path>,
+    modules: &[String],
+    root: Option<&Path>,
+    compared: &ComparisonExports,
+    lean_path: &str,
+    scratch: &Path,
+    axioms: &[String],
+) -> PreparedKernels {
     let mut inputs: Vec<_> = export
         .into_iter()
         .map(|path| (None, path))
@@ -1117,16 +1502,40 @@ async fn kernels(
             checked: [None, None],
         })
         .collect();
-    for k in &ctx.env.kernels {
+    let selected = || {
+        ctx.env
+            .kernels
+            .iter()
+            .enumerate()
+            .filter(move |(_, k)| which.takes(k))
+    };
+    // The trusted side prepares every export kernel's input in one turn, before any starts.
+    let reads_export =
+        !blocked && !inputs.is_empty() && selected().any(|(_, k)| k.input == KernelInput::Export);
+    let turn = match reads_export {
+        true => Some(export_reads().await),
+        false => None,
+    };
+    let export_memory = {
+        let paths: Vec<&Path> = inputs.iter().map(|i| i.path).collect();
+        export_reader_memory(&paths)
+    };
+    let mut records = Vec::new();
+    let mut commands = Vec::new();
+    for (i, k) in selected() {
+        let idx = first + i as u32;
         let name = format!("kernel:{}", k.name);
-        if rec.decided() {
-            rec.skip(
-                &name,
-                StepKind::Kernel,
-                k.counts,
-                "an earlier step decided the run",
-            )
-            .await;
+        if blocked {
+            records.push(
+                rec.skipped_at(
+                    idx,
+                    &name,
+                    StepKind::Kernel,
+                    k.counts,
+                    "an earlier step decided the run",
+                )
+                .await,
+            );
             continue;
         }
         let mut outputs = BTreeMap::new();
@@ -1152,26 +1561,30 @@ async fn kernels(
         );
         outputs.insert("own".into(), json!(k.own));
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
+        let mut fallback = None;
         let cmd = match k.input {
             KernelInput::Export => {
-                if inputs.is_empty() {
-                    rec.skip(
-                        &name,
-                        StepKind::Kernel,
-                        k.counts,
-                        "not applicable: this run has no export",
-                    )
-                    .await;
+                // There is a turn exactly when the run has an export.
+                let Some(exports) = &turn else {
+                    records.push(
+                        rec.skipped_at(
+                            idx,
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            "not applicable: this run has no export",
+                        )
+                        .await,
+                    );
                     continue;
-                }
+                };
                 let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-                let exports = export_reads().await;
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
                         let mut evidence = BTreeMap::new();
                         let argv =
-                            input.arguments(k, ctx.limits, axioms, &mut evidence, &exports)?;
+                            input.arguments(k, ctx.limits, axioms, &mut evidence, exports)?;
                         if let Some((role, module)) = input.module {
                             evidence.insert("module".into(), json!(module));
                             compared_evidence.entry(role).or_default().push(evidence);
@@ -1181,18 +1594,20 @@ async fn kernels(
                         Ok(argv)
                     })
                     .collect();
-                drop(exports);
                 let commands = match commands {
                     Ok(commands) => commands,
                     Err(reason) => {
-                        rec.unrun(
-                            &name,
-                            StepKind::Kernel,
-                            k.counts,
-                            StepVerdict::Fault,
-                            &format!("could not prepare the kernel input: {reason}"),
-                        )
-                        .await;
+                        records.push(
+                            rec.unrun_at(
+                                idx,
+                                &name,
+                                StepKind::Kernel,
+                                k.counts,
+                                StepVerdict::Fault,
+                                &format!("could not prepare the kernel input: {reason}"),
+                            )
+                            .await,
+                        );
                         continue;
                     }
                 };
@@ -1214,36 +1629,76 @@ async fn kernels(
                     .collect();
                 c.ro.extend(mounts);
                 c.ro.push(scratch.to_path_buf());
+                // Measured for the v4.36 kernels on a 96 MB export (ADR 0024). A kernel that
+                // counts asks for the executor's default until it is measured where it counts.
+                if !k.counts {
+                    c.memory = Some(export_memory);
+                }
                 c
             }
             KernelInput::Module => {
                 if modules.is_empty() {
-                    rec.skip(
-                        &name,
-                        StepKind::Kernel,
-                        k.counts,
-                        "not applicable: no module to replay",
-                    )
-                    .await;
+                    records.push(
+                        rec.skipped_at(
+                            idx,
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            "not applicable: no module to replay",
+                        )
+                        .await,
+                    );
                     continue;
                 }
-                let mut c = ctx.base_cmd(module_commands(&k.argv, modules), Path::new("/tmp"));
+                let shared = k.shared_module_imports && ctx.allow_shared_module_replay;
+                let argv = match module_commands(k, modules, shared) {
+                    Ok(argv) => argv,
+                    Err(e) => {
+                        records.push(
+                            rec.unrun_at(
+                                idx,
+                                &name,
+                                StepKind::Kernel,
+                                k.counts,
+                                StepVerdict::Fault,
+                                &format!("{e:#}"),
+                            )
+                            .await,
+                        );
+                        continue;
+                    }
+                };
+                outputs.insert(
+                    "module_replay_mode".into(),
+                    json!(if shared { "shared" } else { "per-module" }),
+                );
+                if shared && modules.len() > 1 {
+                    fallback = Some(per_module_commands(&k.argv, modules, crate::env::MODULES));
+                }
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 for p in lean_path.split(':') {
                     c.ro.push(PathBuf::from(p));
+                }
+                if shared && k.counts && ctx.replay_memory_canary {
+                    c.memory = Some(local::REPLAY_MEMORY_CANARY_BYTES);
+                    c.replay_memory_canary = true;
                 }
                 c
             }
             KernelInput::Fresh => {
                 let Some(root) = root else {
-                    rec.skip(
-                        &name,
-                        StepKind::Kernel,
-                        k.counts,
-                        "not applicable: a fresh kernel replays a run's whole import closure, the \
-                         environment's modules included, in the run itself",
-                    )
-                    .await;
+                    records.push(
+                        rec.skipped_at(
+                            idx,
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            "not applicable: a fresh kernel replays a run's whole import closure, \
+                             the environment's modules included, in the run itself",
+                        )
+                        .await,
+                    );
                     continue;
                 };
                 let roots: Vec<&str> = std::iter::once(crate::env::ROOT_MODULE)
@@ -1272,31 +1727,99 @@ async fn kernels(
                 c
             }
         };
-        let counts = k.counts;
-        rec.exec(
-            &name,
-            StepKind::Kernel,
+        commands.push(PreparedKernel {
+            idx,
+            name,
+            counts: k.counts,
             cmd,
-            counts,
-            classify_kernel,
             outputs,
-        )
-        .await;
+            fallback,
+        });
     }
+    drop(turn);
+    PreparedKernels { records, commands }
 }
 
-/// A module kernel's command: one process per module, one after another. Given several modules,
-/// v4.33.1's `leanchecker` and lean4lean replay them in one process at the same time, and every
-/// import after the first is read into memory instead of mapped. Two modules that import Formal
-/// Conjectures took more than 5.8 GiB that way; one took 5.3 GiB (ADR 0021).
-fn module_commands(argv: &[String], modules: &[String]) -> Vec<String> {
+async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<StepRecord> {
+    dispatch_kernels_judged(rec, prepared, classify_kernel).await
+}
+
+/// The kernel steps of `prepared`, each judged by `classify` from its exit and its log.
+async fn dispatch_kernels_judged(
+    rec: &Recorder<'_>,
+    prepared: PreparedKernels,
+    classify: fn(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+) -> Vec<StepRecord> {
+    let PreparedKernels {
+        mut records,
+        commands,
+    } = prepared;
+    let runs = commands.into_iter().map(
+        |PreparedKernel {
+             idx,
+             name,
+             counts,
+             cmd,
+             outputs,
+             fallback,
+         }| async move {
+            let ran = rec
+                .run_with_fallback(
+                    idx,
+                    &name,
+                    StepKind::Kernel,
+                    cmd,
+                    counts,
+                    classify,
+                    outputs,
+                    fallback,
+                )
+                .await;
+            rec.announce(&ran.record).await;
+            ran.record
+        },
+    );
+    records.extend(futures::future::join_all(runs).await);
+    records
+}
+
+/// The module kernel's command. Shared mode needs both capability (ADR 0026) and trusted
+/// rollout opt-in. Without either, replay one module per process, including with capable binaries.
+fn module_commands(
+    k: &KernelSpec,
+    modules: &[String],
+    allow_shared: bool,
+) -> anyhow::Result<Vec<String>> {
+    k.check_placeholders()?;
+    if !k.shared_module_imports || !allow_shared {
+        let placeholder = if k.shared_module_imports {
+            crate::env::MODULES
+        } else {
+            crate::env::MODULE
+        };
+        return Ok(per_module_commands(&k.argv, modules, placeholder));
+    }
+    Ok(k.argv
+        .iter()
+        .flat_map(|a| {
+            if a == crate::env::MODULES {
+                modules.to_vec()
+            } else {
+                vec![a.clone()]
+            }
+        })
+        .collect())
+}
+
+/// Run the same trusted command once per module. The capable binary also accepts one name.
+fn per_module_commands(argv: &[String], modules: &[String], placeholder: &str) -> Vec<String> {
     kernel_commands(
         modules
             .iter()
             .map(|m| {
                 argv.iter()
                     .map(|a| {
-                        if a == "{module}" {
+                        if a == placeholder {
                             m.clone()
                         } else {
                             a.clone()
@@ -1334,6 +1857,28 @@ fn kernel_commands(mut commands: Vec<Vec<String>>) -> Vec<String> {
     argv
 }
 
+/// Whether kernel step `s` is the counted fresh kernel `k` replaying the whole closure of
+/// [`crate::env::ROOT_MODULE`] (the registry capture, the dependency capture and its trial): its
+/// command is `k`'s own argv with `{root}` replaced by the root, argument for argument. A kernel
+/// whose argv does not name `--fresh` and `{root}` once each is refused.
+pub(super) fn replayed_fresh_root(k: &KernelSpec, s: &StepRecord) -> anyhow::Result<bool> {
+    let count = |arg: &str| k.argv.iter().filter(|a| *a == arg).count();
+    anyhow::ensure!(
+        k.input == KernelInput::Fresh && k.counts && count("--fresh") == 1 && count("{root}") == 1,
+        "kernel {} is not a counted fresh kernel that names `--fresh` and `{{root}}` once each",
+        k.name
+    );
+    let expected: Vec<&str> = k
+        .argv
+        .iter()
+        .map(|a| match a.as_str() {
+            "{root}" => crate::env::ROOT_MODULE,
+            a => a,
+        })
+        .collect();
+    Ok(s.command == expected && s.outputs.get("input").and_then(Value::as_str) == Some("fresh"))
+}
+
 /// Whether counted kernels read the run's compiled modules (module or fresh replay).
 fn reads_modules(env: &Environment) -> bool {
     env.kernels
@@ -1345,6 +1890,12 @@ fn reads_modules(env: &Environment) -> bool {
 enum ModuleCheck {
     Replay,
     Challenges,
+}
+
+/// Whether a run with these modules has a `check:modules` step: its counted kernels read compiled
+/// modules.
+fn checks_modules(env: &Environment, modules: &[String]) -> bool {
+    reads_modules(env) && !modules.is_empty()
 }
 
 /// `check:modules`, where counted kernels read the run's compiled modules: `qed-modcheck` refuses a
@@ -1359,35 +1910,68 @@ async fn check_modules(
     lean_path: &str,
     mode: ModuleCheck,
 ) -> anyhow::Result<Option<PathBuf>> {
+    let (step, root) = check_modules_at(
+        rec,
+        ctx,
+        rec.next_idx(),
+        rec.decided(),
+        modules,
+        lean_path,
+        mode,
+        false,
+    )
+    .await?;
+    if let Some(step) = step {
+        rec.record(step);
+    }
+    Ok(root)
+}
+
+/// [`check_modules`] at place `idx`, announced and not recorded; no step where the run has none
+/// ([`checks_modules`]). `blocked`: a step it depends on decided the run.
+#[allow(clippy::too_many_arguments)]
+async fn check_modules_at(
+    rec: &Recorder<'_>,
+    ctx: &Context<'_>,
+    idx: u32,
+    blocked: bool,
+    modules: &[String],
+    lean_path: &str,
+    mode: ModuleCheck,
+    bind_root: bool,
+) -> anyhow::Result<(Option<StepRecord>, Option<PathBuf>)> {
     let name = match mode {
         ModuleCheck::Replay => "check:modules",
         ModuleCheck::Challenges => "check:challenge-modules",
     };
-    if !reads_modules(ctx.env) || modules.is_empty() {
-        return Ok(None);
+    if !checks_modules(ctx.env, modules) {
+        return Ok((None, None));
     }
-    if rec.decided() {
-        rec.skip(
-            name,
-            StepKind::Analyze,
-            true,
-            "an earlier step decided the run",
-        )
-        .await;
-        return Ok(None);
+    if blocked {
+        let step = rec
+            .skipped_at(
+                idx,
+                name,
+                StepKind::Analyze,
+                true,
+                "an earlier step decided the run",
+            )
+            .await;
+        return Ok((Some(step), None));
     }
     let Some(tool) = &ctx.env.module_check else {
-        rec.trusted(name, StepKind::Analyze, vec![], |_| {
-            (
-                StepVerdict::Fault,
-                "the environment names no module check (`module_check`); its counted kernels read \
-                 compiled modules, which QED does not let them do unchecked"
-                    .into(),
-                BTreeMap::new(),
-            )
-        })
-        .await;
-        return Ok(None);
+        let step = rec
+            .trusted_at(idx, name, StepKind::Analyze, vec![], |_| {
+                (
+                    StepVerdict::Fault,
+                    "the environment names no module check (`module_check`); its counted kernels \
+                     read compiled modules, which QED does not let them do unchecked"
+                        .into(),
+                    BTreeMap::new(),
+                )
+            })
+            .await;
+        return Ok((Some(step), None));
     };
     let fresh = matches!(mode, ModuleCheck::Replay)
         && ctx
@@ -1412,38 +1996,73 @@ async fn check_modules(
     for p in lean_path.split(':') {
         c.ro.push(PathBuf::from(p));
     }
-    c.rw.push(dir.clone());
-    let (o, _) = rec
-        .exec(
+    // Only a fresh kernel's root is written; otherwise nothing comes back from this step.
+    if fresh {
+        c.rw.push(dir.clone());
+    }
+    let mut ran = rec
+        .run(
+            idx,
             name,
             StepKind::Analyze,
             c,
             true,
-            |o, head, work| match o.exit_code {
-                Some(0) => (StepVerdict::Ok, String::new()),
-                Some(1) => (
-                    StepVerdict::Rejected,
-                    String::from_utf8_lossy(head)
-                        .lines()
-                        .find(|l| l.starts_with("a module's names"))
-                        .unwrap_or("a module's names and constants disagree")
-                        .replace(&work.display().to_string(), "/work")
-                        .chars()
-                        .take(300)
-                        .collect(),
-                ),
-                _ => (
-                    StepVerdict::Fault,
-                    format!(
-                        "the module check did not complete: {}",
-                        first_error(head, work)
-                    ),
-                ),
-            },
+            classify_module_check,
             BTreeMap::new(),
         )
         .await;
-    Ok((o.ok() && fresh).then_some(dir))
+    if bind_root && fresh && ran.outcome.ok() {
+        let path = dir.join(format!("{}.olean", crate::env::ROOT_MODULE));
+        match crate::lake_capture::read_frozen_report(&path, &dir, 32 << 20)
+            .map(|bytes| (qed_core::sha256_hex(&bytes), bytes.len() as u64))
+        {
+            Ok((sha, bytes)) => {
+                ran.record
+                    .outputs
+                    .insert("root_olean_sha256".into(), json!(sha));
+                ran.record
+                    .outputs
+                    .insert("root_olean_bytes".into(), json!(bytes));
+                ran.record
+                    .outputs
+                    .insert("root_imports".into(), json!(modules));
+            }
+            Err(error) => {
+                ran.record.verdict = StepVerdict::Fault;
+                ran.record.reason =
+                    format!("the synthetic replay root could not be bound: {error}");
+            }
+        }
+    }
+    rec.announce(&ran.record).await;
+    let root = (ran.outcome.ok() && fresh && ran.record.verdict == StepVerdict::Ok).then_some(dir);
+    Ok((Some(ran.record), root))
+}
+
+/// `qed-modcheck`'s verdict: exit 1 refuses a module, with a line that says why (its names and
+/// constants, or its parts, disagree); any other failure is a fault.
+fn classify_module_check(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match o.exit_code {
+        Some(0) => (StepVerdict::Ok, String::new()),
+        Some(1) => (
+            StepVerdict::Rejected,
+            String::from_utf8_lossy(head)
+                .lines()
+                .find(|l| l.starts_with("a module's "))
+                .unwrap_or("a module's names and constants disagree")
+                .replace(&work.display().to_string(), "/work")
+                .chars()
+                .take(300)
+                .collect(),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            format!(
+                "the module check did not complete: {}",
+                first_error(head, work)
+            ),
+        ),
+    }
 }
 
 fn kernel_verdicts(steps: &[StepRecord]) -> BTreeMap<String, StepVerdict> {
@@ -1489,81 +2108,515 @@ pub fn rename_for_comparator(
     out: &Path,
     from: &str,
     to: &str,
+    universes: &[String],
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(solution)?;
-    let mut names: BTreeMap<String, u64> = BTreeMap::new();
-    let mut full: Vec<String> = vec![String::new()];
+    std::fs::write(out, rename_for_comparator_text(&text, from, to, universes)?)?;
+    Ok(())
+}
+
+/// The solution export with the theorem `from` moved to the end and named `to`, and, when
+/// `universes` is not empty, its universe parameters named `universes` in order
+/// ([`crate::comparator_derivation::rename_universes`]).
+pub(crate) fn rename_for_comparator_text(
+    text: &str,
+    from: &str,
+    to: &str,
+    universes: &[String],
+) -> anyhow::Result<String> {
+    use crate::comparator_derivation::{Entries, Names, declared_names, rename_universes};
+    let mut names = Names::default();
+    let mut declared: BTreeSet<u64> = BTreeSet::new();
     let mut keep = Vec::new();
     let mut decl_line: Option<Value> = None;
+    let mut entries = Entries::default();
     for line in text.lines() {
         let v: Value = serde_json::from_str(line)?;
-        if let Some(i) = v.get("in").and_then(|x| x.as_u64()) {
-            let n = if let Some(s) = v.get("str") {
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                let part = s["str"].as_str().unwrap_or_default();
-                if pre.is_empty() {
-                    part.to_string()
-                } else {
-                    format!("{pre}.{part}")
-                }
-            } else {
-                let s = &v["num"];
-                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
-                format!("{pre}.{}", s["i"])
-            };
-            anyhow::ensure!(i as usize == full.len(), "name indices out of order");
-            full.push(n.clone());
-            names.insert(n, i);
+        names.note(&v)?;
+        if !universes.is_empty() {
+            entries.note(&v, line)?;
+        }
+        for n in declared_names(&v)? {
+            declared.insert(names.name_of(n)?);
         }
         let is_from = v
             .get("thm")
-            .map(|t| {
-                t["name"]
-                    .as_u64()
-                    .map(|i| full.get(i as usize).map(|s| s == from))
-                    == Some(Some(true))
-            })
-            .unwrap_or(false);
+            .and_then(|t| t["name"].as_u64())
+            .is_some_and(|i| names.spelled(i) == Some(from));
         if is_from {
             decl_line = Some(v);
         } else {
             keep.push(line.to_string());
         }
     }
-    anyhow::ensure!(
-        !names.contains_key(to),
-        "the solution export already has {to}"
-    );
     let mut decl = decl_line
         .ok_or_else(|| anyhow::anyhow!("{from} is not a theorem of the solution export"))?;
-    let mut next = full.len() as u64;
-    let mut pre = 0u64;
-    let mut acc = String::new();
+    // Lean names auxiliary declarations under the target (`main.match_1`), so the export can hold
+    // the name `to` itself. The theorem takes that name; only a declaration of it is in the way.
+    let mut name = 0u64;
     for part in to.split('.') {
-        acc = if acc.is_empty() {
-            part.to_string()
-        } else {
-            format!("{acc}.{part}")
-        };
-        pre = match names.get(&acc) {
-            Some(i) => *i,
-            None => {
-                keep.push(json!({"in": next, "str": {"pre": pre, "str": part}}).to_string());
-                names.insert(acc.clone(), next);
-                next += 1;
-                next - 1
-            }
+        name = names.child(name, part, &mut keep)?;
+    }
+    anyhow::ensure!(
+        !declared.contains(&names.name_of(name)?),
+        "the solution export already declares {to}"
+    );
+    if !universes.is_empty() {
+        rename_universes(&mut decl, universes, &mut names, &entries, &mut keep)?;
+    }
+    decl["thm"]["name"] = json!(name);
+    decl["thm"]["all"] = json!([name]);
+    keep.push(decl.to_string());
+    Ok(keep.join("\n") + "\n")
+}
+
+/// Where each step after a pair's challenge build goes in the record: its place in a run that
+/// takes the steps one after another.
+#[derive(Clone, Copy)]
+struct PairPlaces {
+    export_challenge: u32,
+    build_solution: u32,
+    check_modules: Option<u32>,
+    trial_views: Option<u32>,
+    export_solution: u32,
+    analyze: u32,
+    /// The first kernel's; the profile's kernels follow in its order.
+    kernels: u32,
+    comparator: Option<u32>,
+}
+
+impl PairPlaces {
+    fn new(first: u32, env: &Environment, modules: &[String], trial: bool) -> PairPlaces {
+        let check = checks_modules(env, modules);
+        let after_check = first + 2 + u32::from(check);
+        let trial_views = trial.then_some(after_check);
+        let export_solution = after_check
+            + if trial {
+                dependency_trial::OBSERVATION_STEPS
+            } else {
+                0
+            };
+        let analyze = export_solution + 1;
+        let kernels = analyze + 1;
+        PairPlaces {
+            export_challenge: first,
+            build_solution: first + 1,
+            check_modules: check.then_some(first + 2),
+            trial_views,
+            export_solution,
+            analyze,
+            kernels,
+            comparator: env
+                .comparator
+                .as_ref()
+                .map(|_| kernels + env.kernels.len() as u32),
+        }
+    }
+}
+
+/// What QED's own analysis of a pair's two exports found.
+struct PairAnalysis {
+    record: StepRecord,
+    pair: Option<PairVerdict>,
+    statement: Option<PairStatement>,
+    exports: Vec<ExportRef>,
+    reference_constants: u64,
+}
+
+/// `analyze` at place `idx`: QED's own reading of the challenge's and the solution's exports.
+async fn analyze_pair(
+    rec: &Recorder<'_>,
+    ctx: &Context<'_>,
+    idx: u32,
+    blocked: bool,
+    spec: &PairSpec,
+    [ch_export, sol_export]: [&Path; 2],
+    [ch_described, sol_described]: [&Path; 2],
+) -> PairAnalysis {
+    if blocked {
+        return PairAnalysis {
+            record: rec
+                .skipped_at(
+                    idx,
+                    "analyze",
+                    StepKind::Analyze,
+                    true,
+                    "an earlier step decided the run",
+                )
+                .await,
+            pair: None,
+            statement: None,
+            exports: Vec::new(),
+            reference_constants: 0,
         };
     }
-    decl["thm"]["name"] = json!(pre);
-    decl["thm"]["all"] = json!([pre]);
-    keep.push(decl.to_string());
-    std::fs::write(out, keep.join("\n") + "\n")?;
-    Ok(())
+    let turn = export_reads().await;
+    let limits = ctx.limits;
+    let ce = read_export(ch_export, limits, &turn);
+    let se = read_export(sol_export, limits, &turn);
+    let mut keep_c = false;
+    let mut keep_s = false;
+    if let Ok(e) = &ce {
+        keep_c = keep_export(ctx, ch_export, e.bytes, &turn).await;
+    }
+    if let Ok(e) = &se {
+        keep_s = keep_export(ctx, sol_export, e.bytes, &turn).await;
+    }
+    let target = spec.target.clone();
+    let candidates = if spec.candidates.is_empty() {
+        vec![target.clone()]
+    } else {
+        spec.candidates.clone()
+    };
+    let style = spec.style;
+    let names = spec.theorem_names.clone();
+    let reference = ctx.reference;
+    // Display data only: a describe file that cannot be read leaves the statement without the
+    // declaration's own binder names.
+    let ch_desc = analysis::read_described(ch_described).unwrap_or_default();
+    let sol_desc = analysis::read_described(sol_described).unwrap_or_default();
+    let mut shown = None;
+    let mut pv = None;
+    let mut rc = 0;
+    let mut ex = Vec::new();
+    let record = rec.trusted_at(idx, "analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "challenge.ndjson".into(), "solution.ndjson".into()], |log| {
+        let mut out = BTreeMap::new();
+        let (ce, se) = match (ce, se) {
+            (Ok(c), Ok(s)) => (c, s),
+            (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
+            (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
+        };
+        ex.push(export_ref("challenge", &ce, keep_c));
+        ex.push(export_ref("solution", &se, keep_s));
+        out.insert("challenge_export_sha256".into(), json!(ce.sha256));
+        out.insert("solution_export_sha256".into(), json!(se.sha256));
+        log.extend_from_slice(
+            format!(
+                "challenge export {} ({} bytes, {} declarations, format {}, exporter {} {}, Lean {})\nsolution export {} ({} bytes, {} declarations)\n",
+                ce.sha256, ce.bytes, ce.consts.len(), ce.meta.format_version, ce.meta.exporter, ce.meta.exporter_version, ce.meta.lean_version,
+                se.sha256, se.bytes, se.consts.len()
+            )
+            .as_bytes(),
+        );
+        for e in [&ce, &se] {
+            match analysis::check_core(e, reference) {
+                Ok(n) => rc += n,
+                Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
+            }
+        }
+        log.extend_from_slice(format!("{rc} constants compared with the toolchain's own: identical\n").as_bytes());
+        let result = match style {
+            PairStyle::Statement => analysis::check_pair(&ce, &se, &target, &candidates, reference).map(|v| vec![v]),
+            PairStyle::SameName => analysis::check_same_name(&ce, &se, &names, reference),
+        };
+        match result {
+            Ok(vs) if vs.is_empty() => (StepVerdict::Fault, "the check named no theorem".into(), out),
+            Ok(vs) => {
+                let Some(v) = vs.into_iter().next() else {
+                    return (StepVerdict::Fault, "the check named no theorem".into(), out);
+                };
+                record_pair_verdict(&v, &target, &mut out, log);
+                shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
+                pv = Some(v);
+                (StepVerdict::Ok, String::new(), out)
+            }
+            Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, out),
+            Err(Finding::Fault(m)) => (StepVerdict::Fault, m, out),
+        }
+    })
+    .await;
+    PairAnalysis {
+        record,
+        pair: pv,
+        statement: shown,
+        exports: ex,
+        reference_constants: rc,
+    }
+}
+
+/// What the analyze step records of a pair's verdict: its hashes and axioms, and, only when the
+/// theorem's universe parameters were read as the target's, which as which (ADR 0049). A run
+/// without a renaming records what it recorded before.
+fn record_pair_verdict(
+    v: &PairVerdict,
+    target: &str,
+    out: &mut BTreeMap<String, Value>,
+    log: &mut Vec<u8>,
+) {
+    log.extend_from_slice(format!("{} is a {} of {target}\n", v.theorem, v.polarity).as_bytes());
+    if let Some(r) = &v.universe_renaming {
+        log.extend_from_slice(
+            format!(
+                "universe parameters {:?} read as the target's {:?}\n",
+                r.own, r.read_as
+            )
+            .as_bytes(),
+        );
+        out.insert("universe_parameters".into(), universe_parameters(r));
+    }
+    log.extend_from_slice(
+        format!(
+            "type_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
+            v.type_sha256, v.statement_sha256, v.axioms
+        )
+        .as_bytes(),
+    );
+    out.insert("type_sha256".into(), json!(v.type_sha256));
+    out.insert("statement_sha256".into(), json!(v.statement_sha256));
+}
+
+fn universe_parameters(r: &analysis::UniverseRenaming) -> Value {
+    json!({"own": r.own, "read_as": r.read_as})
+}
+
+/// `compare:comparator` as it will be recorded: a command to run, or the reason it does not run.
+enum CompareStep {
+    Run(Box<Command>, BTreeMap<String, Value>),
+    Unrun(String),
+    Fault(String),
+}
+
+/// The comparator's command, with its inputs written: the solution's export with the candidate
+/// renamed to the target, and the comparator's configuration. `lake comparator` runs for a proof
+/// whose statement is the target's own.
+fn comparator_command(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+    blocked: bool,
+    pair: Option<&PairVerdict>,
+    ch_export: &Path,
+    sol_export: &Path,
+    exports: &[ExportRef],
+) -> anyhow::Result<CompareStep> {
+    let Some(cmp) = &ctx.env.comparator else {
+        return Ok(CompareStep::Unrun("not applicable: no comparator".into()));
+    };
+    let w = &ctx.work;
+    let applicable = pair.map(|p| p.comparator_applicable).unwrap_or(true);
+    if blocked {
+        return Ok(CompareStep::Unrun("an earlier step decided the run".into()));
+    }
+    if !applicable {
+        return Ok(CompareStep::Unrun("not applicable: comparator compares theorems with the same statement; a disproof or an unfolded hypothesis is checked by QED's analysis and the kernels".into()));
+    }
+    // `applicable` came from the pair verdict, so it is there.
+    let Some(p) = pair else {
+        anyhow::bail!("the comparator step has no pair verdict to compare");
+    };
+    let dir = w.join("comparator");
+    mkdir(&dir)?;
+    use crate::comparator_derivation::{self, Identity};
+    let universes: &[String] = p
+        .universe_renaming
+        .as_ref()
+        .map(|r| r.read_as.as_slice())
+        .unwrap_or_default();
+    let tmp = dir.join("tmp");
+    let local = ctx.comparator_derive_canary && !cmp.counts && spec.style == PairStyle::Statement;
+    let mut derivation = None;
+    if local {
+        let Some(sealed) = exports.iter().find(|e| e.role == "solution") else {
+            return Ok(CompareStep::Fault(
+                "the solution export identity is absent".into(),
+            ));
+        };
+        let original = Identity {
+            sha256: sealed.sha256.clone(),
+            bytes: sealed.bytes,
+        };
+        match comparator_derivation::trial(
+            sol_export,
+            &original,
+            &p.theorem,
+            &spec.target,
+            universes,
+        ) {
+            Ok(Some(expected)) => derivation = Some((original, expected)),
+            Ok(None) => {}
+            Err(e) => return Ok(CompareStep::Fault(format!("comparator preparation: {e}"))),
+        }
+    }
+    let prep = match (spec.style, &derivation) {
+        (PairStyle::Statement, Some(_)) => Ok(tmp.join("solution-as-target.ndjson")),
+        (PairStyle::Statement, None) => {
+            let renamed = w.join("exports/solution-as-target.ndjson");
+            rename_for_comparator(sol_export, &renamed, &p.theorem, &spec.target, universes)
+                .map(|_| renamed)
+        }
+        (PairStyle::SameName, _) => Ok(sol_export.to_path_buf()),
+    };
+    let theorem_names = match spec.style {
+        PairStyle::Statement => vec![spec.target.clone()],
+        PairStyle::SameName => spec.theorem_names.clone(),
+    };
+    // A comparator that counts must run: a copy it cannot be given is a fault, never "not
+    // applicable", or a submission could switch it off (ADR 0035, ADR 0049).
+    let sol = match prep {
+        Err(e) if cmp.counts => {
+            return Ok(CompareStep::Fault(format!("comparator preparation: {e}")));
+        }
+        Err(e) => return Ok(CompareStep::Unrun(format!("not applicable: {e}"))),
+        Ok(sol) => sol,
+    };
+    let config = dir.join("comparator.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec_pretty(&json!({
+        "challenge_module": spec.target_module, "solution_module": SUBMISSION,
+        "theorem_names": theorem_names, "definition_names": [],
+        "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]}))?,
+    )?;
+    let argv = vec![
+        cmp.lake.display().to_string(),
+        "comparator".into(),
+        "--challenge-from-export".into(),
+        ch_export.display().to_string(),
+        "--solution-from-export".into(),
+        sol.display().to_string(),
+        "--config".into(),
+        config.display().to_string(),
+        "--inadvisably-no-sandbox".into(),
+    ];
+    // The comparator writes each kernel's configuration to a temporary file before it runs the
+    // kernel. The sandbox's /tmp belongs to root, and nothing reads these files afterwards.
+    mkdir(&tmp)?;
+    let argv = match &derivation {
+        None => argv,
+        Some((original, expected)) => {
+            let mut wrapper = vec![
+                "/usr/local/bin/qed-verify".into(),
+                "comparator-derive".into(),
+                "--source".into(),
+                sol_export.display().to_string(),
+                "--source-sha256".into(),
+                original.sha256.clone(),
+                "--source-bytes".into(),
+                original.bytes.to_string(),
+                "--renamed".into(),
+                sol.display().to_string(),
+                "--renamed-sha256".into(),
+                expected.sha256.clone(),
+                "--renamed-bytes".into(),
+                expected.bytes.to_string(),
+                "--from".into(),
+                p.theorem.clone(),
+                "--to".into(),
+                spec.target.clone(),
+            ];
+            for u in universes {
+                wrapper.extend(["--universe".into(), u.clone()]);
+            }
+            wrapper.push("--".into());
+            wrapper.extend(argv);
+            wrapper
+        }
+    };
+    let mut c = ctx.base_cmd(argv, &dir);
+    c.env = vec![
+        (
+            "PATH".into(),
+            format!("{}/bin:/usr/bin:/bin", cmp.toolchain_dir.display()),
+        ),
+        ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("TMPDIR".into(), tmp.display().to_string()),
+    ];
+    c.ro.extend([w.join("exports"), dir.clone()]);
+    c.scratch.push(tmp);
+    // The advisory comparator reads these exact exports, including a renamed
+    // solution when needed. Counted comparisons keep the executor's full limit.
+    // The local derivation uses the same reader estimate; prepare and compare run in turn.
+    c.memory = match &derivation {
+        Some((_, expected)) => Some(export_reader_memory_bytes(
+            std::fs::metadata(ch_export)?
+                .len()
+                .saturating_add(expected.bytes),
+        )),
+        None => comparator_memory_hint(cmp.counts, ch_export, &sol),
+    };
+    let mut outputs = BTreeMap::new();
+    outputs.insert("from".into(), json!(cmp.from));
+    outputs.insert("note".into(), json!(cmp.note));
+    if let Some(r) = &p.universe_renaming {
+        outputs.insert("universe_parameters".into(), universe_parameters(r));
+    }
+    if let Some((original, expected)) = derivation {
+        outputs.insert(
+            "original_solution_export_sha256".into(),
+            json!(original.sha256),
+        );
+        outputs.insert(
+            "original_solution_export_bytes".into(),
+            json!(original.bytes),
+        );
+        outputs.insert("solution_export_sha256".into(), json!(expected.sha256));
+        outputs.insert("solution_export_bytes".into(), json!(expected.bytes));
+        outputs.insert("solution_derivation".into(), json!("comparator-job/v1"));
+    } else {
+        outputs.insert(
+            "solution_export_sha256".into(),
+            json!(file_sha256(&sol).unwrap_or_default()),
+        );
+    }
+    Ok(CompareStep::Run(Box::new(c), outputs))
+}
+
+/// Use the measured export-reader estimate only for an advisory comparator.
+fn comparator_memory_hint(counts: bool, challenge: &Path, solution: &Path) -> Option<u64> {
+    (!counts).then(|| export_reader_memory(&[challenge, solution]))
+}
+
+/// The memory a step that reads exports is expected to need: 512 MiB and eight times the
+/// exports' size. Measured natively on a 96 MB Formal Conjectures export, the v4.36 kernels peaked
+/// at 156 to 369 MiB (ADR 0024); this asks for 1.3 GiB there.
+fn export_reader_memory(exports: &[&Path]) -> u64 {
+    let bytes = exports
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+    export_reader_memory_bytes(bytes)
+}
+
+fn export_reader_memory_bytes(bytes: u64) -> u64 {
+    (512u64 << 20).saturating_add(bytes.saturating_mul(8))
+}
+
+/// Where challenge module `k`'s source is staged: a directory of its own, so that its build can
+/// read no other challenge source (ADR 0023).
+fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
+    w.join(format!("in/challenge/c{k}"))
 }
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
+    Box::pin(run_pair_inner(ctx, spec, false, None)).await
+}
+
+/// The worker's exact private base-capture selection. Never selected by a submitted spec.
+pub async fn run_pair_capture_dependency_base(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+) -> anyhow::Result<RunOutput> {
+    Box::pin(run_pair_inner(ctx, spec, true, None)).await
+}
+
+/// Run a selected, already authorized immutable-dependency trial. All existing proof checks
+/// remain, with per-module replay restricted by actual measured import coverage.
+pub async fn run_pair_verified_dependencies(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+    trial: &DependencyTrial<'_>,
+) -> anyhow::Result<RunOutput> {
+    trial.check_context(ctx, spec)?;
+    Box::pin(run_pair_inner(ctx, spec, false, Some(trial))).await
+}
+
+async fn run_pair_inner(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+    capture_dependency_base: bool,
+    trial: Option<&DependencyTrial<'_>>,
+) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
     let w = &ctx.work;
@@ -1602,11 +2655,12 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             spec.target_module
         ));
     }
-    for (role, f) in spec
+    for (k, (role, f)) in spec
         .challenge
         .iter()
         .map(|f| ("challenge", f))
         .chain(std::iter::once(("solution", &spec.solution)))
+        .enumerate()
     {
         let sha = qed_core::sha256_hex(f.text.as_bytes());
         inputs.push(InputFile {
@@ -1618,11 +2672,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         });
         if let Ok(rel) = module_path(&f.module) {
             let dir = if role == "challenge" {
-                "in/challenge"
+                challenge_source_root(w, k)
             } else {
-                "in/solution"
+                w.join("in/solution")
             };
-            let p = w.join(dir).join(rel);
+            let p = dir.join(rel);
             if let Some(parent) = p.parent() {
                 mkdir(parent)?;
             }
@@ -1655,9 +2709,13 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     .await;
 
     // 2. Build the challenge, one module at a time, each into a directory of its own, then seal it.
+    // A module that an earlier run compiled from the same inputs, and whose kernels accepted it, is
+    // reused instead of built (ADR 0023). Each module's key names every module sealed before it.
     let sealed_c = w.join("sealed/challenge");
+    let lean_sha256 = tool_sha256(&ctx.env.lean());
+    let mut sealed_before: Vec<String> = Vec::new();
     for (k, f) in spec.challenge.iter().enumerate() {
-        let name = format!("build:challenge:{}", f.module);
+        let name = format!("{}{}", module::BUILD_STEP_PREFIX, f.module);
         if rec.decided() {
             rec.skip(
                 &name,
@@ -1672,13 +2730,67 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         let out_dir = w.join(format!("build/c{k}"));
         mkdir(&out_dir)?;
         let olean = out_dir.join("out.olean");
-        let src = w.join("in/challenge").join(&rel);
+        let dst = sealed_c.join(rel.replace(".lean", ".olean"));
+        let key_inputs = module::KeyInputs {
+            environment: ctx.env.id.clone(),
+            environment_image: ctx
+                .env
+                .images
+                .get(module::ENVIRONMENT_IMAGE)
+                .cloned()
+                .unwrap_or_default(),
+            lean_sha256: lean_sha256.clone(),
+            module: f.module.clone(),
+            source_sha256: qed_core::sha256_hex(f.text.as_bytes()),
+            imports: sealed_before.clone(),
+        };
+        let mut outputs = BTreeMap::new();
+        if key_inputs.problem().is_none() {
+            let key = key_inputs.key();
+            outputs.insert(module::MODULE_KEY.to_string(), json!(key));
+            match reuse::place(ctx.modules, ctx.blobs, &key, &olean, &dst).await {
+                reuse::Reuse::Placed(found) => {
+                    let compiled = found.compiled_sha256.clone();
+                    let from = found.attestation.attestation_sha256.clone();
+                    let command = vec!["qed-verify".into(), "reuse".into(), key];
+                    rec.trusted(&name, StepKind::Build, command, |log| {
+                        log.extend_from_slice(
+                            format!(
+                                "{} compiled to {compiled} ({} bytes) in verification {} \
+                                 (attestation {from}), whose counted kernels accepted it.\n\
+                                 Later checks use the reused module if they run. See their separate results.\n",
+                                f.module, found.compiled_bytes, found.verification_id
+                            )
+                            .as_bytes(),
+                        );
+                        outputs.insert("olean_sha256".into(), json!(compiled));
+                        outputs.insert(module::REUSED_FROM.into(), json!(from));
+                        outputs.insert(
+                            module::REUSED_VERIFICATION.into(),
+                            json!(found.verification_id),
+                        );
+                        (StepVerdict::Ok, String::new(), outputs)
+                    })
+                    .await;
+                    sealed_before.push(found.compiled_sha256);
+                    continue;
+                }
+                reuse::Reuse::Refused(why) => {
+                    outputs.insert(module::REUSE_REFUSED.into(), json!(why));
+                }
+                reuse::Reuse::None => {}
+            }
+        }
+        // The build sees its own source and the modules sealed before it, and nothing else of the
+        // run: everything it can read is in its key.
+        let root = challenge_source_root(w, k);
+        let src = root.join(&rel);
         let lp = ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c));
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.lean().display().to_string(),
                 "-R".into(),
-                w.join("in/challenge").display().to_string(),
+                root.display().to_string(),
                 "-o".into(),
                 olean.display().to_string(),
                 src.display().to_string(),
@@ -1686,21 +2798,31 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             &out_dir,
         );
         c.env = ctx.lean_env(&lp);
-        c.ro.extend([w.join("in/challenge"), sealed_c.clone()]);
+        c.ro.extend([root, sealed_c.clone()]);
         c.rw.push(out_dir.clone());
         let (o, idx) = rec
             .exec(&name, StepKind::Build, c, true, |o, head, work| match o.exit_code {
                 Some(0) => (StepVerdict::Ok, String::new()),
                 _ => (StepVerdict::Fault, format!("the registered statement module does not compile in this environment: {}", first_error(head, work))),
-            }, BTreeMap::new())
+            }, outputs)
             .await;
         if o.ok() {
-            let dst = sealed_c.join(rel.replace(".lean", ".olean"));
+            // Only `out.olean` is sealed. A record covers every file Lean wrote, so a module that
+            // wrote more is never recorded for reuse.
+            let mut unsealed: Vec<String> = std::fs::read_dir(&out_dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "out.olean")
+                .collect();
+            unsealed.sort();
             match local::seal_file(&olean, &dst, 2 << 30) {
                 Ok(sha) => {
-                    rec.steps[idx as usize]
-                        .outputs
-                        .insert("olean_sha256".into(), json!(sha));
+                    let outputs = &mut rec.steps[idx as usize].outputs;
+                    outputs.insert("olean_sha256".into(), json!(sha));
+                    if !unsealed.is_empty() {
+                        outputs.insert(module::UNSEALED_PARTS.into(), json!(unsealed));
+                    }
+                    sealed_before.push(sha);
                 }
                 Err(e) => {
                     let s = &mut rec.steps[idx as usize];
@@ -1710,383 +2832,430 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             }
         }
     }
-    // 3. Export the challenge. The export step also writes each own declaration's position,
-    // docstring and binders, for the statement QED shows.
+    // 3-8. From here a step starts once the steps it reads from have finished, beside other steps
+    // where the executor has places (ADR 0024). Each keeps the place it has in a run that takes
+    // the steps one after another, and is skipped only when a step it depends on decided the run:
+    //
+    //   challenge ─┬─ export:challenge ──────────────────────┐
+    //              └─ build:solution ─┬─ export:solution ────┴─ analyze ─┬─ export kernels
+    //                                 │                                  └─ compare:comparator
+    //                                 └─ check:modules ─ module and fresh kernels
     let ch_export = w.join("exports/challenge.ndjson");
-    let described_dir = w.join("exports/describe");
-    mkdir(&described_dir)?;
-    let ch_described = described_dir.join("challenge.jsonl");
-    let sol_described = described_dir.join("solution.jsonl");
+    let sol_export = w.join("exports/solution.ndjson");
+    // Each export also writes its own declarations' positions, docstrings and binders, for the
+    // statement QED shows, to a directory of its own: the two exports can run at once.
+    let ch_described_dir = w.join("exports/describe-challenge");
+    let sol_described_dir = w.join("exports/describe-solution");
+    mkdir(&ch_described_dir)?;
+    mkdir(&sol_described_dir)?;
+    let ch_described = ch_described_dir.join("challenge.jsonl");
+    let sol_described = sol_described_dir.join("solution.jsonl");
     let mods: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
     let mut prims: Vec<String> = Vec::new();
     for p in COMPARATOR_PRIMITIVES {
         prims.extend(["--also".to_string(), p.to_string()]);
     }
-    if rec.decided() {
-        rec.skip(
-            "export:challenge",
-            StepKind::Export,
-            true,
-            "an earlier step decided the run",
-        )
-        .await;
-    } else {
-        let mut argv = vec![
-            ctx.env.exporter.display().to_string(),
-            "--describe-out".into(),
-            ch_described.display().to_string(),
-        ];
-        argv.extend(prims.iter().cloned());
-        argv.extend(mods.iter().cloned());
-        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
-        c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
-        c.ro.push(sealed_c.clone());
-        c.rw.push(described_dir.clone());
-        c.stdout_to = Some(ch_export.clone());
-        rec.exec(
-            "export:challenge",
-            StepKind::Export,
-            c,
-            true,
-            classify_export,
-            BTreeMap::new(),
-        )
-        .await;
-    }
-    // 4. Build the solution against the sealed challenge.
     let out_dir = w.join("build/solution");
     mkdir(&out_dir)?;
     let sol_olean = out_dir.join("out.olean");
     let sealed_s = w.join("sealed/solution");
-    if rec.decided() {
-        rec.skip(
-            "build:solution",
-            StepKind::Build,
-            true,
-            "an earlier step decided the run",
-        )
-        .await;
-    } else {
-        let src = w.join("in/solution").join(format!("{SUBMISSION}.lean"));
-        let mut c = ctx.base_cmd(
-            vec![
-                ctx.env.lean().display().to_string(),
-                "-R".into(),
-                w.join("in/solution").display().to_string(),
-                "-o".into(),
-                sol_olean.display().to_string(),
-                src.display().to_string(),
-            ],
-            &out_dir,
-        );
-        c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
-        c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
-        c.rw.push(out_dir.clone());
-        let (o, idx) = rec
-            .exec(
-                "build:solution",
-                StepKind::Build,
-                c,
-                true,
-                |o, head, work| match (o.exit_code, o.signal) {
-                    (Some(0), _) => (StepVerdict::Ok, String::new()),
-                    (Some(_), None) => (
-                        StepVerdict::Rejected,
-                        format!("the proof does not compile: {}", first_error(head, work)),
-                    ),
-                    _ => (
-                        StepVerdict::Fault,
-                        "the compiler was killed (signal or memory limit) before it finished"
-                            .into(),
-                    ),
-                },
-                BTreeMap::new(),
-            )
-            .await;
-        if o.ok() {
-            let parts = [".server", ".private"].iter().any(|ext| {
-                out_dir
-                    .join(format!("out.olean{ext}"))
-                    .symlink_metadata()
-                    .is_ok()
-            });
-            let s = &mut rec.steps[idx as usize];
-            if parts {
-                s.verdict = StepVerdict::Rejected;
-                s.reason = "the file uses Lean's module system (a `module` header); this verifier checks plain files only".into();
-            } else {
-                match local::seal_file(
-                    &sol_olean,
-                    &sealed_s.join(format!("{SUBMISSION}.olean")),
-                    2 << 30,
-                ) {
-                    Ok(sha) => {
-                        s.outputs.insert("olean_sha256".into(), json!(sha));
-                    }
-                    Err(e) => {
-                        s.verdict = StepVerdict::Rejected;
-                        s.reason = format!("the compiled module cannot be used: {e}");
-                    }
-                }
-            }
-        }
-    }
-    // 5. The module check, then export the solution.
-    let sol_export = w.join("exports/solution.ndjson");
     let sol_lp = ctx
         .env
         .lean_path(&[], &[sealed_s.clone(), sealed_c.clone()]);
     let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
     modules.push(SUBMISSION.into());
-    let root = check_modules(&mut rec, ctx, &modules, &sol_lp, ModuleCheck::Replay).await?;
-    if rec.decided() {
-        rec.skip(
-            "export:solution",
-            StepKind::Export,
-            true,
-            "an earlier step decided the run",
-        )
-        .await;
-    } else {
-        let mut argv = vec![
-            ctx.env.exporter.display().to_string(),
-            "--describe-out".into(),
-            sol_described.display().to_string(),
-        ];
-        argv.extend(prims.iter().cloned());
-        argv.push(SUBMISSION.into());
-        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
-        c.env = ctx.lean_env(&sol_lp);
-        c.ro.extend([sealed_c.clone(), sealed_s.clone()]);
-        c.rw.push(described_dir.clone());
-        c.stdout_to = Some(sol_export.clone());
-        rec.exec(
-            "export:solution",
-            StepKind::Export,
-            c,
-            true,
-            classify_export,
-            BTreeMap::new(),
-        )
-        .await;
-    }
-    // 6. QED's own analysis of the two exports.
-    let mut pair: Option<PairVerdict> = None;
-    let mut statement: Option<PairStatement> = None;
-    let mut exports: Vec<ExportRef> = Vec::new();
-    let mut reference_constants = 0u64;
-    if rec.decided() {
-        rec.skip(
-            "analyze",
-            StepKind::Analyze,
-            true,
-            "an earlier step decided the run",
-        )
-        .await;
-    } else {
-        let turn = export_reads().await;
-        let limits = ctx.limits;
-        let ce = read_export(&ch_export, limits, &turn);
-        let se = read_export(&sol_export, limits, &turn);
-        let mut keep_c = false;
-        let mut keep_s = false;
-        if let Ok(e) = &ce {
-            keep_c = keep_export(ctx, &ch_export, e.bytes, &turn).await;
-        }
-        if let Ok(e) = &se {
-            keep_s = keep_export(ctx, &sol_export, e.bytes, &turn).await;
-        }
-        let target = spec.target.clone();
-        let candidates = if spec.candidates.is_empty() {
-            vec![target.clone()]
-        } else {
-            spec.candidates.clone()
-        };
-        let style = spec.style;
-        let names = spec.theorem_names.clone();
-        let reference = ctx.reference;
-        // Display data only: a describe file that cannot be read leaves the statement without the
-        // declaration's own binder names.
-        let ch_desc = analysis::read_described(&ch_described).unwrap_or_default();
-        let sol_desc = analysis::read_described(&sol_described).unwrap_or_default();
-        let mut shown = None;
-        let mut pv = None;
-        let mut rc = 0;
-        let mut ex = Vec::new();
-        rec.trusted("analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "challenge.ndjson".into(), "solution.ndjson".into()], |log| {
-            let mut out = BTreeMap::new();
-            let (ce, se) = match (ce, se) {
-                (Ok(c), Ok(s)) => (c, s),
-                (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
-                (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
-            };
-            ex.push(export_ref("challenge", &ce, keep_c));
-            ex.push(export_ref("solution", &se, keep_s));
-            out.insert("challenge_export_sha256".into(), json!(ce.sha256));
-            out.insert("solution_export_sha256".into(), json!(se.sha256));
-            log.extend_from_slice(
-                format!(
-                    "challenge export {} ({} bytes, {} declarations, format {}, exporter {} {}, Lean {})\nsolution export {} ({} bytes, {} declarations)\n",
-                    ce.sha256, ce.bytes, ce.consts.len(), ce.meta.format_version, ce.meta.exporter, ce.meta.exporter_version, ce.meta.lean_version,
-                    se.sha256, se.bytes, se.consts.len()
-                )
-                .as_bytes(),
-            );
-            for e in [&ce, &se] {
-                match analysis::check_core(e, reference) {
-                    Ok(n) => rc += n,
-                    Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
-                }
-            }
-            log.extend_from_slice(format!("{rc} constants compared with the toolchain's own: identical\n").as_bytes());
-            let result = match style {
-                PairStyle::Statement => analysis::check_pair(&ce, &se, &target, &candidates, reference).map(|v| vec![v]),
-                PairStyle::SameName => analysis::check_same_name(&ce, &se, &names, reference),
-            };
-            match result {
-                Ok(vs) if vs.is_empty() => (StepVerdict::Fault, "the check named no theorem".into(), out),
-                Ok(vs) => {
-                    let Some(v) = vs.into_iter().next() else {
-                        return (StepVerdict::Fault, "the check named no theorem".into(), out);
-                    };
-                    log.extend_from_slice(
-                        format!(
-                            "{} is a {} of {target}\ntype_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
-                            v.theorem, v.polarity, v.type_sha256, v.statement_sha256, v.axioms
-                        )
-                        .as_bytes(),
-                    );
-                    out.insert("type_sha256".into(), json!(v.type_sha256));
-                    out.insert("statement_sha256".into(), json!(v.statement_sha256));
-                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
-                    pv = Some(v);
-                    (StepVerdict::Ok, String::new(), out)
-                }
-                Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, out),
-                Err(Finding::Fault(m)) => (StepVerdict::Fault, m, out),
-            }
-        })
-        .await;
-        pair = pv;
-        statement = shown;
-        reference_constants = rc;
-        exports = ex;
-    }
-    // 7. The kernels.
+    let scratch = w.join("scratch");
     let standard: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
-    kernels(
-        &mut rec,
-        ctx,
-        Some(&sol_export),
-        &modules,
-        root.as_deref(),
-        &ComparisonExports::default(),
-        &sol_lp,
-        &w.join("scratch"),
-        &standard,
-    )
-    .await;
-    // 8. lake comparator, for a proof whose statement is the target's own.
-    if let Some(cmp) = &ctx.env.comparator {
-        let applicable = pair
-            .as_ref()
-            .map(|p| p.comparator_applicable)
-            .unwrap_or(true);
-        if rec.decided() {
-            rec.skip(
-                "compare:comparator",
-                StepKind::Compare,
-                cmp.counts,
-                "an earlier step decided the run",
-            )
-            .await;
-        } else if !applicable {
-            rec.skip("compare:comparator", StepKind::Compare, cmp.counts, "not applicable: comparator compares theorems with the same statement; a disproof or an unfolded hypothesis is checked by QED's analysis and the kernels").await;
-        } else {
-            // `applicable` came from the pair verdict, so it is there.
-            let Some(p) = pair.as_ref() else {
-                anyhow::bail!("the comparator step has no pair verdict to compare");
-            };
-            let dir = w.join("comparator");
-            mkdir(&dir)?;
-            let renamed = w.join("exports/solution-as-target.ndjson");
-            let prep = match spec.style {
-                PairStyle::Statement => {
-                    rename_for_comparator(&sol_export, &renamed, &p.theorem, &spec.target)
-                        .map(|_| renamed.clone())
-                }
-                PairStyle::SameName => Ok(sol_export.clone()),
-            };
-            let theorem_names = match spec.style {
-                PairStyle::Statement => vec![spec.target.clone()],
-                PairStyle::SameName => spec.theorem_names.clone(),
-            };
-            match prep {
-                Err(e) => {
-                    rec.skip(
-                        "compare:comparator",
-                        StepKind::Compare,
-                        cmp.counts,
-                        &format!("not applicable: {e}"),
-                    )
-                    .await
-                }
-                Ok(sol) => {
-                    let config = dir.join("comparator.json");
-                    std::fs::write(
-                        &config,
-                        serde_json::to_vec_pretty(&json!({
-                        "challenge_module": spec.target_module, "solution_module": SUBMISSION,
-                        "theorem_names": theorem_names, "definition_names": [],
-                        "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]}))?,
-                    )?;
-                    let argv = vec![
-                        cmp.lake.display().to_string(),
-                        "comparator".into(),
-                        "--challenge-from-export".into(),
-                        ch_export.display().to_string(),
-                        "--solution-from-export".into(),
-                        sol.display().to_string(),
-                        "--config".into(),
-                        config.display().to_string(),
-                        "--inadvisably-no-sandbox".into(),
-                    ];
-                    // The comparator writes each kernel's configuration to a temporary file
-                    // before it runs the kernel. The sandbox's /tmp belongs to root.
-                    let tmp = dir.join("tmp");
-                    mkdir(&tmp)?;
-                    let mut c = ctx.base_cmd(argv, &dir);
-                    c.env = vec![
-                        (
-                            "PATH".into(),
-                            format!("{}/bin:/usr/bin:/bin", cmp.toolchain_dir.display()),
-                        ),
-                        ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
-                        ("LANG".into(), "C.UTF-8".into()),
-                        ("TMPDIR".into(), tmp.display().to_string()),
-                    ];
-                    c.ro.extend([w.join("exports"), dir.clone()]);
-                    c.rw.push(tmp);
-                    let mut outputs = BTreeMap::new();
-                    outputs.insert("from".into(), json!(cmp.from));
-                    outputs.insert("note".into(), json!(cmp.note));
-                    outputs.insert(
-                        "solution_export_sha256".into(),
-                        json!(file_sha256(&sol).unwrap_or_default()),
-                    );
-                    rec.exec(
-                        "compare:comparator",
-                        StepKind::Compare,
-                        c,
-                        cmp.counts,
-                        classify_comparator,
-                        outputs,
+    let no_comparisons = ComparisonExports::default();
+    let places = PairPlaces::new(rec.next_idx(), ctx.env, &modules, trial.is_some());
+    let earlier = rec.decided();
+    let (xc, after_build) = {
+        let r = &rec;
+        let export_challenge = async {
+            let idx = places.export_challenge;
+            if earlier {
+                return r
+                    .skipped_at(
+                        idx,
+                        "export:challenge",
+                        StepKind::Export,
+                        true,
+                        "an earlier step decided the run",
                     )
                     .await;
-                }
             }
+            let mut argv = vec![
+                ctx.env.exporter.display().to_string(),
+                "--describe-out".into(),
+                ch_described.display().to_string(),
+            ];
+            argv.extend(prims.iter().cloned());
+            argv.extend(mods.iter().cloned());
+            let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+            c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
+            c.ro.push(sealed_c.clone());
+            c.rw.push(ch_described_dir.clone());
+            c.prestage = Some(Prestage::PairStart);
+            c.stdout_to = Some(ch_export.clone());
+            let ran = r
+                .run(
+                    idx,
+                    "export:challenge",
+                    StepKind::Export,
+                    c,
+                    true,
+                    classify_export,
+                    BTreeMap::new(),
+                )
+                .await;
+            r.announce(&ran.record).await;
+            ran.record
         }
+        .shared();
+        let after_build = async {
+            // 4. Build the solution against the sealed challenge.
+            let bs = async {
+                let idx = places.build_solution;
+                if earlier {
+                    return r
+                        .skipped_at(
+                            idx,
+                            "build:solution",
+                            StepKind::Build,
+                            true,
+                            "an earlier step decided the run",
+                        )
+                        .await;
+                }
+                let src = w.join("in/solution").join(format!("{SUBMISSION}.lean"));
+                let mut c = ctx.base_cmd(
+                    vec![
+                        ctx.env.lean().display().to_string(),
+                        "-R".into(),
+                        w.join("in/solution").display().to_string(),
+                        "-o".into(),
+                        sol_olean.display().to_string(),
+                        src.display().to_string(),
+                    ],
+                    &out_dir,
+                );
+                c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
+                c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
+                c.rw.push(out_dir.clone());
+                c.prestage = Some(Prestage::PairStart);
+                let mut ran = r
+                    .run(
+                        idx,
+                        "build:solution",
+                        StepKind::Build,
+                        c,
+                        true,
+                        classify_solution_build,
+                        BTreeMap::new(),
+                    )
+                    .await;
+                // Only a step that ended well has outputs to read. A step the executor faulted keeps
+                // its fault and its reason, even after exit 0.
+                if ran.outcome.ok() && ran.record.verdict == StepVerdict::Ok {
+                    let parts = [".server", ".private"].iter().any(|ext| {
+                        out_dir
+                            .join(format!("out.olean{ext}"))
+                            .symlink_metadata()
+                            .is_ok()
+                    });
+                    let s = &mut ran.record;
+                    if parts {
+                        s.verdict = StepVerdict::Rejected;
+                        s.reason = "the file uses Lean's module system (a `module` header); this verifier checks plain files only".into();
+                    } else {
+                        match seal_module(
+                            &ran.outcome,
+                            &sol_olean,
+                            &sealed_s.join(format!("{SUBMISSION}.olean")),
+                        ) {
+                            Ok(sha) => {
+                                s.outputs.insert("olean_sha256".into(), json!(sha));
+                            }
+                            Err((verdict, reason)) => {
+                                s.verdict = verdict;
+                                s.reason = reason;
+                            }
+                        }
+                    }
+                }
+                r.announce(&ran.record).await;
+                ran.record
+            }
+            .await;
+            let blocked = earlier || decides(&bs);
+            // 5. The module check, then the kernels that read the run's compiled modules.
+            let module_side = async {
+                let (check, root) = match places.check_modules {
+                    Some(idx) => {
+                        check_modules_at(
+                            r,
+                            ctx,
+                            idx,
+                            blocked,
+                            &modules,
+                            &sol_lp,
+                            ModuleCheck::Replay,
+                            capture_dependency_base || trial.is_some(),
+                        )
+                        .await?
+                    }
+                    None => (None, None),
+                };
+                let blocked = blocked || check.as_ref().is_some_and(decides);
+                let trial_views = if let (Some(trial), Some(first)) = (trial, places.trial_views) {
+                    dependency_trial::observe(
+                        r,
+                        ctx,
+                        trial,
+                        spec,
+                        first,
+                        blocked || check.is_none(),
+                        &sol_lp,
+                        &bs,
+                    )
+                    .await
+                } else {
+                    dependency_trial::TrialViews::default()
+                };
+                let blocked = blocked || (trial.is_some() && !trial_views.covered);
+                let kernels = kernels(
+                    r,
+                    ctx,
+                    places.kernels,
+                    Kernels::Modules,
+                    blocked,
+                    None,
+                    &modules,
+                    root.as_deref(),
+                    &no_comparisons,
+                    &sol_lp,
+                    &scratch,
+                    &standard,
+                )
+                .await;
+                anyhow::Ok((check, kernels, trial_views))
+            };
+            // 6-8. Export the solution, QED's own analysis of the two exports, then the kernels
+            // that read the export and the comparator.
+            let export_side = async {
+                let xs = async {
+                    let idx = places.export_solution;
+                    if blocked {
+                        return r
+                            .skipped_at(
+                                idx,
+                                "export:solution",
+                                StepKind::Export,
+                                true,
+                                "an earlier step decided the run",
+                            )
+                            .await;
+                    }
+                    let mut argv = vec![
+                        ctx.env.exporter.display().to_string(),
+                        "--describe-out".into(),
+                        sol_described.display().to_string(),
+                    ];
+                    argv.extend(prims.iter().cloned());
+                    argv.push(SUBMISSION.into());
+                    let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                    c.env = ctx.lean_env(&sol_lp);
+                    c.ro.extend([sealed_c.clone(), sealed_s.clone()]);
+                    c.rw.push(sol_described_dir.clone());
+                    c.stdout_to = Some(sol_export.clone());
+                    let ran = r
+                        .run(
+                            idx,
+                            "export:solution",
+                            StepKind::Export,
+                            c,
+                            true,
+                            classify_export,
+                            BTreeMap::new(),
+                        )
+                        .await;
+                    r.announce(&ran.record).await;
+                    ran.record
+                }
+                .await;
+                let xc = export_challenge.clone().await;
+                let blocked = blocked || decides(&xs) || decides(&xc);
+                let analysis = analyze_pair(
+                    r,
+                    ctx,
+                    places.analyze,
+                    blocked,
+                    spec,
+                    [&ch_export, &sol_export],
+                    [&ch_described, &sol_described],
+                )
+                .await;
+                let blocked = blocked || decides(&analysis.record);
+                // The comparator's inputs are written before it or a kernel starts: both read
+                // the exports' directory.
+                let mut compare = match (&ctx.env.comparator, places.comparator) {
+                    (Some(cmp), Some(idx)) => Some((
+                        cmp,
+                        idx,
+                        comparator_command(
+                            ctx,
+                            spec,
+                            blocked,
+                            analysis.pair.as_ref(),
+                            &ch_export,
+                            &sol_export,
+                            &analysis.exports,
+                        )?,
+                    )),
+                    _ => None,
+                };
+                // The exact trial is limited to advisory readers. Its shared collector must
+                // not start until the comparator and every export reader's inputs are ready.
+                // Every other run retains the established concurrent preparation/dispatch.
+                let prepared = if ctx.pair_readers_prestage_canary
+                    && spec.style == PairStyle::Statement
+                    && compare.as_ref().is_some_and(|(cmp, _, step)| {
+                        !cmp.counts && matches!(step, CompareStep::Run(..))
+                    })
+                    && ctx
+                        .env
+                        .kernels
+                        .iter()
+                        .all(|k| k.input != KernelInput::Export || !k.counts)
+                {
+                    let mut prepared = prepare_kernels(
+                        r,
+                        ctx,
+                        places.kernels,
+                        Kernels::Exports,
+                        blocked,
+                        Some(&sol_export),
+                        &modules,
+                        None,
+                        &no_comparisons,
+                        &sol_lp,
+                        &scratch,
+                        &standard,
+                    )
+                    .await;
+                    if prepared.records.is_empty()
+                        && !prepared.commands.is_empty()
+                        && let Some((_, _, CompareStep::Run(c, _))) = &mut compare
+                    {
+                        c.prestage = Some(Prestage::PairExportReaders);
+                        for kernel in &mut prepared.commands {
+                            kernel.cmd.prestage = c.prestage;
+                        }
+                    }
+                    Some(prepared)
+                } else {
+                    None
+                };
+                let (kernels, comparator) = tokio::join!(
+                    async {
+                        if let Some(prepared) = prepared {
+                            dispatch_kernels(r, prepared).await
+                        } else {
+                            kernels(
+                                r,
+                                ctx,
+                                places.kernels,
+                                Kernels::Exports,
+                                blocked,
+                                Some(&sol_export),
+                                &modules,
+                                None,
+                                &no_comparisons,
+                                &sol_lp,
+                                &scratch,
+                                &standard,
+                            )
+                            .await
+                        }
+                    },
+                    async {
+                        let (cmp, idx, step) = compare?;
+                        let name = "compare:comparator";
+                        Some(match step {
+                            CompareStep::Unrun(why) => {
+                                r.skipped_at(idx, name, StepKind::Compare, cmp.counts, &why)
+                                    .await
+                            }
+                            CompareStep::Fault(why) => {
+                                r.unrun_at(
+                                    idx,
+                                    name,
+                                    StepKind::Compare,
+                                    cmp.counts,
+                                    StepVerdict::Fault,
+                                    &why,
+                                )
+                                .await
+                            }
+                            CompareStep::Run(c, outputs) => {
+                                let ran = r
+                                    .run(
+                                        idx,
+                                        name,
+                                        StepKind::Compare,
+                                        *c,
+                                        cmp.counts,
+                                        classify_comparator,
+                                        outputs,
+                                    )
+                                    .await;
+                                r.announce(&ran.record).await;
+                                ran.record
+                            }
+                        })
+                    }
+                );
+                anyhow::Ok((xs, analysis, kernels, comparator))
+            };
+            let (module_side, export_side) = tokio::join!(module_side, export_side);
+            anyhow::Ok((bs, module_side?, export_side?))
+        };
+        tokio::join!(export_challenge.clone(), after_build)
+    };
+    let (bs, (check, module_kernels, mut trial_views), (xs, analysis, export_kernels, comparator)) =
+        after_build?;
+    let mut ran = vec![xc, bs, xs, analysis.record];
+    ran.extend(check);
+    ran.append(&mut trial_views.records);
+    ran.extend(module_kernels);
+    ran.extend(export_kernels);
+    ran.extend(comparator);
+    rec.record_all(ran)?;
+    let PairAnalysis {
+        pair,
+        statement,
+        exports,
+        reference_constants,
+        ..
+    } = analysis;
+    if capture_dependency_base {
+        dependency_capture::capture_base(&mut rec, ctx, spec, &sol_lp, &ch_export).await;
     }
+    let dependency_record = if let Some(trial) = trial {
+        Some(
+            dependency_trial::finish(
+                &mut rec,
+                ctx,
+                trial,
+                spec,
+                trial_views,
+                [&ch_export, &sol_export],
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     // 9. Seal.
     // The theorem a pair lists is the solution's, as Lean checked it, and its statement is the
     // challenge's: the target's own for a proof, its negation for a disproof (docs/verification.md,
@@ -2115,6 +3284,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 // A pair is a proof of a statement it was given: never an open statement.
                 sorry_in_statement: false,
                 sorry_in_proof: false,
+                closure_sha256: None,
             }]
         }
         None => vec![],
@@ -2144,6 +3314,8 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
+        research_dependency: dependency_record.clone(),
+        library_replay: ctx.library_replay.clone(),
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -2181,9 +3353,12 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     .seal()?;
     Ok(RunOutput {
         attestation,
+        dependency_record,
+        registry_package: None,
         declarations,
         pair,
         ancestry: vec![],
+        module_graph: None,
     })
 }
 
@@ -2319,17 +3494,73 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
 
 enum ProjectInput<'a> {
     Repository(&'a ProjectSpec),
-    Standalone(&'a Revision),
+    /// A native source revision; `true` for a course draft, which also records what the
+    /// module's constants refer to and their closure hashes.
+    Standalone(&'a Revision, bool),
 }
 
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Repository(spec)).await
+    Box::pin(run_project_input(ctx, ProjectInput::Repository(spec), None)).await
 }
 
 /// Verify a standalone file from an immutable QED revision.
-pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
-    run_project_input(ctx, ProjectInput::Standalone(&spec.revision)).await
+pub async fn run_source(
+    ctx: &Context<'_>,
+    spec: &SourceSpec,
+    course: bool,
+) -> anyhow::Result<RunOutput> {
+    Box::pin(run_project_input(
+        ctx,
+        ProjectInput::Standalone(&spec.revision, course),
+        None,
+    ))
+    .await
+}
+
+/// Verify an exact registry producer through the same export, reference, axiom
+/// and kernel steps as an ordinary repository. The successful source and build
+/// steps alone are not package admission. The worker must separately bind and
+/// sign the actual frozen package outputs and checked import coverage.
+pub async fn run_registry_project(
+    ctx: &Context<'_>,
+    spec: &ProjectSpec,
+    profile: RegistryProducerProfile<'_>,
+    resolver: &dyn RegistryDependencyResolver,
+) -> anyhow::Result<RunOutput> {
+    if registry_project::validate_entry(ctx, spec, profile).is_err() {
+        return run_project(ctx, spec).await;
+    }
+    let active = AtomicBool::new(false);
+    let image = ctx.executor.image();
+    let executor = registry_project::RegistryExecutor {
+        inner: ctx.executor,
+        image: &image,
+        active: &active,
+    };
+    // Keep ordinary verification policy; no distribution/cache canary or module reuse is
+    // selected inside this fresh producer. The same kernel profile decides the run.
+    let strict_ctx = Context {
+        executor: &executor,
+        modules: None,
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        warm_placement_canary: false,
+        comparator_derive_canary: false,
+        pair_readers_prestage_canary: false,
+        ..ctx.clone()
+    };
+    Box::pin(run_project_input(
+        &strict_ctx,
+        ProjectInput::Repository(spec),
+        Some(registry_project::RegistryProducerRequest {
+            profile,
+            active: &active,
+            resolver,
+        }),
+    ))
+    .await
 }
 
 struct PreparedProject {
@@ -2583,8 +3814,10 @@ async fn prepare_source(
 async fn run_project_input(
     ctx: &Context<'_>,
     input: ProjectInput<'_>,
+    registry: Option<registry_project::RegistryProducerRequest<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
+    let course = matches!(input, ProjectInput::Standalone(_, true));
     let mut rec = Recorder::new(ctx);
     let w = &ctx.work;
     for d in ["exports", "scratch"] {
@@ -2596,19 +3829,145 @@ async fn run_project_input(
     let PreparedProject {
         subject,
         ancestry,
-        project_dir,
+        mut project_dir,
         configs,
     } = match input {
         ProjectInput::Repository(spec) => {
             fetch_repository(ctx, &mut rec, &wtmp, &fetched, spec).await?
         }
-        ProjectInput::Standalone(revision) => PreparedProject {
+        ProjectInput::Standalone(revision, _) => PreparedProject {
             subject: prepare_source(ctx, &mut rec, revision, &fetched).await,
             ancestry: Vec::new(),
-            project_dir: fetched,
+            project_dir: fetched.clone(),
             configs: Vec::new(),
         },
     };
+    let ordinary_project_dir = project_dir.clone();
+    let mut registry_plan = if let Some(request) = registry.filter(|_| !rec.decided()) {
+        let result = if let Subject::Project(subject) = &subject {
+            if configs.is_empty() {
+                registry_project::prepare(
+                    ctx,
+                    subject,
+                    &fetched,
+                    &project_dir,
+                    request.profile,
+                    request.resolver,
+                )
+                .await
+            } else {
+                Err(anyhow::anyhow!(
+                    "comparator projects use ordinary verification"
+                ))
+            }
+        } else {
+            Err(anyhow::anyhow!(
+                "standalone sources use ordinary verification"
+            ))
+        };
+        match result {
+            Ok(prepared) => {
+                // The original checkout remains unchanged. Only this separately prepared source
+                // copy and its generated output mounts are visible to the registry build.
+                project_dir = w.join("source");
+                request.active.store(true, Ordering::Release);
+                Some(prepared)
+            }
+            Err(error) => {
+                let reason = format!("ordinary verification selected: {error:#}")
+                    .replace(&w.display().to_string(), "/work");
+                let status = rec
+                    .trusted_at_counted(
+                        rec.next_idx(),
+                        "prepare:registry-package",
+                        StepKind::Analyze,
+                        vec!["qed-verify".into(), "prepare-registry-package".into()],
+                        false,
+                        |_| (StepVerdict::NotApplicable, reason, BTreeMap::new()),
+                    )
+                    .await;
+                rec.record(status);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // 2. Build with Lake, without a network.
+    let mut build_idx = None;
+    if let Some(prepared) = &registry_plan {
+        let plan = &prepared.plan;
+        let mut ran = rec
+            .run(
+                rec.next_idx(),
+                "build:registry-project",
+                StepKind::Build,
+                plan.command().clone(),
+                true,
+                |o, head, work| {
+                    classify_build("the registry package does not build", false, o, head, work)
+                },
+                BTreeMap::from([
+                    ("registry_build_key".into(), json!(plan.build_key())),
+                    (
+                        "registry_source_tree_sha256".into(),
+                        json!(plan.source_tree_sha256()),
+                    ),
+                    (
+                        "registry_source_lock_sha256".into(),
+                        json!(plan.source_lock_sha256()),
+                    ),
+                    (
+                        "registry_closure_sha256".into(),
+                        json!(plan.closure_sha256()),
+                    ),
+                    // Keep the six-field singleton wire contract for existing readers.
+                    // The complete typed, lock-ordered lineage is a separate field below.
+                    (
+                        "registry_dependency".into(),
+                        if let [dependency] = prepared.dependencies.as_slice() {
+                            json!({
+                                "manifest_sha256": dependency.manifest_sha256,
+                                "transport_sha256": dependency.transport_sha256,
+                                "verification_id": dependency.verification_id,
+                                "attestation_sha256": dependency.attestation_sha256,
+                                "signed_head_seq": dependency.signed_head_seq,
+                                "signed_head_sha256": dependency.signed_head_sha256,
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        },
+                    ),
+                    ("registry_dependencies".into(), json!(prepared.dependencies)),
+                    (
+                        "registry_override_sha256".into(),
+                        json!(plan.override_sha256()),
+                    ),
+                ]),
+            )
+            .await;
+        if let Err(error) = plan.check_execution(&ctx.executor.image(), &ran.outcome) {
+            ran.record.verdict = StepVerdict::Fault;
+            ran.record.reason = error.to_string();
+        }
+        if ran.record.verdict == StepVerdict::Ok && ran.outcome.ok() {
+            build_idx = Some(ran.record.idx);
+        } else {
+            // The optional registry recipe failed. Its private source copy and
+            // outputs are never mounted in the ordinary fallback. Only the
+            // independent ordinary build may decide the verdict.
+            ran.record.counts = false;
+            project_dir = ordinary_project_dir.clone();
+            registry_plan = None;
+            if let Some(request) = registry {
+                request.active.store(false, Ordering::Release);
+            }
+        }
+        rec.announce(&ran.record).await;
+        rec.last_head = ran.head;
+        rec.record(ran.record);
+    }
+    let registry_selected = registry_plan.is_some();
     let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
     // it has the same revision, otherwise fetched with network access (git hosts only, by
@@ -2618,10 +3977,22 @@ async fn run_project_input(
     // modules when they are missing, so an environment must be complete (`lake build --no-build`
     // succeeds in it); otherwise the build faults on the read-only file system. Mirroring the build
     // tree as links instead costs a 4 KiB block per link (500 MB for Mathlib, measured).
-    let deps = if rec.decided() {
+    let deps = if rec.decided() || registry_selected {
         Vec::new()
     } else {
-        manifest_packages(&project_dir)
+        match manifest_packages(&project_dir) {
+            Ok(deps) => deps,
+            Err(why) => {
+                rec.trusted(
+                    "fetch:dependencies",
+                    StepKind::Fetch,
+                    vec!["qed-verify".into(), "dependencies".into()],
+                    |_| (StepVerdict::Fault, why, BTreeMap::new()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
     };
     // A package of the environment at another revision would be built under the environment's
     // module roots, which a run may not use; say so before anything is fetched or built.
@@ -2643,7 +4014,7 @@ async fn run_project_input(
     let gitconfig = wtmp.join("gitconfig");
     let provided: Vec<(String, PathBuf)> = deps
         .iter()
-        .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
+        .filter(|d| d.subdirectory.is_none() && ctx.env.packages.get(&d.name) == Some(&d.rev))
         .filter_map(|d| {
             ctx.env
                 .packages_dir
@@ -2709,8 +4080,13 @@ async fn run_project_input(
             )
             .await;
         // The fetch step ran the packages' lakefiles with write access to the project's directory.
+        let subdirs: BTreeMap<_, _> = deps
+            .iter()
+            .filter_map(|d| d.subdirectory.as_ref().map(|p| (d.name.clone(), p.clone())))
+            .collect();
         if o.ok()
-            && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
+            && let Err(why) =
+                libraries::refuse_compiled_dependencies(&project_dir, &provided, &subdirs)
         {
             let s = &mut rec.steps[idx as usize];
             s.verdict = StepVerdict::Fault;
@@ -2722,14 +4098,15 @@ async fn run_project_input(
     // run's own, and is checked like the project (`libraries::run_modules`).
     let lib_of = |p: &Path| p.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = provided.iter().map(|(_, p)| lib_of(p)).collect();
-    let run_libs: Vec<PathBuf> = deps
-        .iter()
-        .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-        .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
-        .collect();
-    // 2. Build with Lake, without a network.
-    let mut build_idx = None;
-    if rec.decided() {
+    let run_libs: Vec<PathBuf> = match &registry_plan {
+        Some(prepared) => prepared.dependency_libs(&ctx.work),
+        None => deps
+            .iter()
+            .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
+            .map(|d| lib_of(&d.checkout_project(&project_dir)))
+            .collect(),
+    };
+    if build_idx.is_none() && rec.decided() {
         rec.skip(
             "build:project",
             StepKind::Build,
@@ -2737,7 +4114,7 @@ async fn run_project_input(
             "an earlier step decided the run",
         )
         .await;
-    } else {
+    } else if build_idx.is_none() {
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
@@ -2755,7 +4132,6 @@ async fn run_project_input(
             }
         }
         if native {
-            // The mounted input stays immutable while Lake writes build artifacts.
             c.ro.push(project_dir.clone());
             c.rw.push(project_dir.join(".lake"));
         } else {
@@ -2834,7 +4210,12 @@ async fn run_project_input(
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
+        let library_root = if registry_plan.is_some() {
+            &ctx.work
+        } else {
+            &project_dir
+        };
+        match libraries::run_modules(library_root, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 built = m.own.iter().cloned().collect();
                 // A challenge module declares the same names as its solution, so the two cannot
@@ -2871,7 +4252,25 @@ async fn run_project_input(
         .filter(|module| challenges.binary_search(module).is_err())
         .cloned()
         .collect();
-    let root = check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?;
+    let root = if registry_plan.is_some() {
+        let (step, root) = check_modules_at(
+            &rec,
+            ctx,
+            rec.next_idx(),
+            rec.decided(),
+            &solution_modules,
+            &lp,
+            ModuleCheck::Replay,
+            true,
+        )
+        .await?;
+        if let Some(step) = step {
+            rec.record(step);
+        }
+        root
+    } else {
+        check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?
+    };
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
@@ -2907,6 +4306,9 @@ async fn run_project_input(
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(project_dir.clone());
+        if registry_plan.is_some() {
+            c.ro.extend(run_libs.iter().cloned());
+        }
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(export.clone());
         rec.exec(
@@ -2921,6 +4323,7 @@ async fn run_project_input(
     }
     // 4. Analysis.
     let mut listed: Vec<Listed> = Vec::new();
+    let mut module_graph = None;
     let mut declared_axioms: Vec<String> = Vec::new();
     let mut exports = Vec::new();
     let mut reference_constants = 0;
@@ -2942,6 +4345,7 @@ async fn run_project_input(
         let described = analysis::read_described(&describe);
         let reference = ctx.reference;
         let mut l2 = Vec::new();
+        let mut g2 = None;
         let mut ex = Vec::new();
         let mut rc = 0;
         let mut ax = Vec::new();
@@ -2958,7 +4362,13 @@ async fn run_project_input(
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages));
+            let listed = described.and_then(|d| {
+                let l = analysis::list(&pe, &d, &modules, &packages, course)?;
+                if course {
+                    g2 = Some(analysis::module_graph(&pe, &d, &modules));
+                }
+                Ok(l)
+            });
             l2 = match listed {
                 Ok(l) => l,
                 Err(e) => return (StepVerdict::Fault, e, out),
@@ -2974,6 +4384,7 @@ async fn run_project_input(
         })
         .await;
         listed = l2;
+        module_graph = g2;
         exports = ex;
         reference_constants = rc;
         declared_axioms = ax;
@@ -2997,9 +4408,12 @@ async fn run_project_input(
     for x in &comparisons_to_run {
         export_comparison(&mut rec, ctx, x, &mut compared).await?;
     }
-    kernels(
-        &mut rec,
+    let replayed = kernels(
+        &rec,
         ctx,
+        rec.next_idx(),
+        Kernels::All,
+        rec.decided(),
         Some(&export),
         &replay,
         root.as_deref(),
@@ -3009,6 +4423,7 @@ async fn run_project_input(
         &declared_axioms,
     )
     .await;
+    rec.record_all(replayed)?;
     let requested: std::collections::BTreeSet<_> = configs
         .iter()
         .flat_map(|(_, cfg, _)| cfg.theorem_names.iter().map(String::as_str))
@@ -3029,6 +4444,80 @@ async fn run_project_input(
         exports.extend(refs);
         comparisons.push(cmp);
     }
+    // An independent package artifact eligibility finding does not change the
+    // ordinary proof verdict. Only a passing captured package can be admitted.
+    let registry_package = if let (Some(prepared), Some(root)) = (
+        registry_plan.as_ref().filter(|p| {
+            p.dependencies.len() <= crate::import_observation::MAX_PACKAGE_DEPENDENCIES
+        }),
+        root.as_deref(),
+    ) {
+        if rec.decided() {
+            None
+        } else {
+            let result = async {
+                if !prepared.dependencies.is_empty() {
+                    let request = registry.ok_or_else(|| {
+                        anyhow::anyhow!("registry dependency capture lost its resolver")
+                    })?;
+                    prepared
+                        .confirm_capture(request.resolver, request.profile)
+                        .await?;
+                }
+                let selected = prepared.selected_packages.iter().collect::<Vec<_>>();
+                registry_capture::capture(
+                    &mut rec,
+                    ctx,
+                    prepared.spec(ctx, &selected),
+                    &prepared.plan,
+                    &project_dir,
+                    &modules,
+                    &solution_modules,
+                    &prepared.dependencies,
+                    root,
+                    &export,
+                )
+                .await
+            }
+            .await;
+            let status = rec
+                .trusted_at_counted(
+                    rec.next_idx(),
+                    registry_capture::CAPTURE_STEP,
+                    StepKind::Analyze,
+                    vec!["qed-verify".into(), "capture-registry-package".into()],
+                    false,
+                    |_| match &result {
+                        Ok(capture) => (
+                            StepVerdict::Ok,
+                            String::new(),
+                            BTreeMap::from([
+                                (
+                                    "package_manifest_sha256".into(),
+                                    json!(capture.assembled.manifest_sha256),
+                                ),
+                                ("coverage_sha256".into(), json!(capture.coverage.sha256)),
+                                ("coverage_bytes".into(), json!(capture.coverage.bytes)),
+                                (
+                                    "lake_transport_sha256".into(),
+                                    json!(capture.transport_sha256),
+                                ),
+                            ]),
+                        ),
+                        Err(error) => (
+                            StepVerdict::Fault,
+                            format!("registry package is not eligible: {error:#}"),
+                            BTreeMap::new(),
+                        ),
+                    },
+                )
+                .await;
+            rec.record(status);
+            result.ok()
+        }
+    } else {
+        None
+    };
     // 7. Seal.
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
@@ -3064,6 +4553,8 @@ async fn run_project_input(
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
+        library_replay: ctx.library_replay.clone(),
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {
@@ -3093,14 +4584,137 @@ async fn run_project_input(
     .seal()?;
     Ok(RunOutput {
         attestation,
+        dependency_record: None,
+        registry_package,
         declarations: listed,
         pair: None,
         ancestry,
+        module_graph,
     })
 }
 
+/// Whether a step's process ended abnormally: by a signal, or with an exit status of 128 or more.
+/// Bubblewrap and container runtimes, gVisor's included, report a process killed by signal N as
+/// exit status 128 + N (137 for SIGKILL, 139 for SIGSEGV) with no signal; only an unsandboxed run
+/// reports the signal itself. Lean also ends with 134 when it aborts (a stack overflow, or a panic
+/// under `LEAN_ABORT_ON_PANIC`). Such a status cannot be told apart from a kill, so it is no verdict
+/// on the file. A file can end its own build that way too; that only turns its own failure into a
+/// fault.
+fn killed(o: &Outcome) -> bool {
+    o.signal.is_some() || o.exit_code.is_some_and(|c| !(0..128).contains(&c))
+}
+
+/// How an abnormal step ended, for its reason. An exit status is reported as it is, with the signal
+/// a runtime would encode in it: QED cannot tell a real signal from a file that chose the status.
+fn ended(o: &Outcome) -> String {
+    match (o.signal, o.exit_code) {
+        (Some(s), _) => format!("signal {s}"),
+        (None, Some(c)) if c > 128 && c < 160 => {
+            format!("exit status {c} (128 + signal {})", c - 128)
+        }
+        (None, Some(c)) => format!("exit status {c}"),
+        (None, None) => "no exit status".into(),
+    }
+}
+
+/// The first 256 KiB of a step's output and, when the output is longer, the last 256 KiB of its log
+/// from the first complete line, so a diagnostic printed at either end is read. The capture starts
+/// with the `$ command` header of `header` bytes, which `head` does not hold and which is never
+/// read as a diagnostic.
+fn head_and_tail(head: &[u8], recent: &[u8], total: u64, header: usize) -> Vec<u8> {
+    if total.saturating_sub(header as u64) <= head.len() as u64 {
+        return head.to_vec();
+    }
+    let tail = if total > recent.len() as u64 {
+        // The cut can fall in the middle of a line.
+        recent
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(&[][..], |newline| &recent[newline + 1..])
+    } else {
+        &recent[header.min(recent.len())..]
+    };
+    let mut out = Vec::with_capacity(head.len() + 1 + tail.len());
+    out.extend_from_slice(head);
+    out.push(b'\n');
+    out.extend_from_slice(tail);
+    out
+}
+
+/// The first status of 128 or more that Lake logged for a `lean` it ran ("Lean exited with code
+/// 139"). Lake reports a child killed by signal N as 128 + N.
+fn lean_child_ended_abnormally(log: &[u8]) -> Option<u32> {
+    const MARK: &str = "Lean exited with code ";
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let rest = &line[line.find(MARK)? + MARK.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|c| *c >= 128)
+    })
+}
+
+/// Seal the module that a solution build ended with exit 0 left at `src`, or say what its absence
+/// means for the step.
+///
+/// What is there but cannot be used (a link, a FIFO, a directory, a file with more than one name,
+/// one over the limit) is the file's rejection: its own code runs in the build and can make each of
+/// these. Nothing there is a fault. An executor that lost the step's outputs leaves nothing, and so
+/// does a file that ends its own compiler early with exit 0 (`#eval IO.Process.exit 0`,
+/// `n21_exits_0_early`). Neither is a verdict on the proof, and a fault is retried and never becomes
+/// a pass, so the file gains nothing from it. A copy QED itself cannot make is a fault too.
+fn seal_module(outcome: &Outcome, src: &Path, dst: &Path) -> Result<String, (StepVerdict, String)> {
+    let unusable = |why: String| {
+        (
+            StepVerdict::Rejected,
+            format!("the compiled module cannot be used: {why}"),
+        )
+    };
+    match local::seal_file(src, dst, 2 << 30) {
+        Ok(sha) => Ok(sha),
+        // The Kubernetes executor lists a FIFO, socket or device the step left and never makes it.
+        Err(local::SealError::Missing(path)) if outcome.special_files.iter().any(|p| p == src) => {
+            Err(unusable(format!("{path} is not a regular file")))
+        }
+        Err(local::SealError::Missing(_)) => Err((
+            StepVerdict::Fault,
+            "the compiler reported success, but its module was not found; this is no verdict on \
+             the proof"
+                .into(),
+        )),
+        Err(local::SealError::Unusable(why)) => Err(unusable(why)),
+        Err(e @ local::SealError::Copy(_)) => Err((
+            StepVerdict::Fault,
+            format!("the compiled module could not be sealed: {e}"),
+        )),
+    }
+}
+
+/// The solution build's verdict. Lean rejecting the file is the proof's failure. A compiler that
+/// ended by a signal or with a status of 128 or more gave no verdict on the proof: that is a fault
+/// of the run, retried like any fault.
+fn classify_solution_build(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!(
+                "the compiler ended with {}, which is no verdict on the proof",
+                ended(o)
+            ),
+        ),
+        (Some(_), None) => (
+            StepVerdict::Rejected,
+            format!("the proof does not compile: {}", first_error(head, work)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the compiler ended without an exit status".into(),
+        ),
+    }
+}
+
 /// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
-/// environment's read-only packages, or was killed, is a fault.
+/// environment's read-only packages, or that ended or saw a `lean` end with a signal or a status of
+/// 128 or more, is a fault.
 fn classify_build(
     what: &str,
     native: bool,
@@ -3108,8 +4722,22 @@ fn classify_build(
     head: &[u8],
     work: &Path,
 ) -> (StepVerdict, String) {
+    let child = lean_child_ended_abnormally(head);
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
+        _ if killed(o) => (
+            StepVerdict::Fault,
+            format!("the build ended with {}, which is no verdict on the project", ended(o)),
+        ),
+        // Lake ends with 1 when a `lean` it ran ended abnormally, and logs that `lean`'s status.
+        // A project can print this text too; that only turns its own failure into a fault.
+        (Some(_), None) if child.is_some() => (
+            StepVerdict::Fault,
+            format!(
+                "a Lean process of the build ended with exit status {}, which is no verdict on the project",
+                child.unwrap_or_default()
+            ),
+        ),
         // Writing into the environment's read-only packages is QED's fault, never the project's.
         // A project can print this text too; that only turns its failure into a fault, which is
         // no verdict.
@@ -3123,7 +4751,7 @@ fn classify_build(
         ),
         _ => (
             StepVerdict::Fault,
-            "the build was killed (signal or memory limit) before it finished".into(),
+            "the build ended without an exit status".into(),
         ),
     }
 }
@@ -3416,13 +5044,15 @@ async fn compare_config(
                     "theorem_names": x.cfg.theorem_names, "definition_names": x.cfg.definition_names,
                     "permitted_axioms": STANDARD_AXIOMS}))?,
             )?;
+            let ch_export = x.export(w, "challenge");
+            let sol_export = x.export(w, "solution");
             let argv = vec![
                 lc.lake.display().to_string(),
                 "comparator".into(),
                 "--challenge-from-export".into(),
-                x.export(w, "challenge").display().to_string(),
+                ch_export.display().to_string(),
                 "--solution-from-export".into(),
-                x.export(w, "solution").display().to_string(),
+                sol_export.display().to_string(),
                 "--config".into(),
                 config.display().to_string(),
                 "--inadvisably-no-sandbox".into(),
@@ -3440,7 +5070,9 @@ async fn compare_config(
                 ("TMPDIR".into(), tmp.display().to_string()),
             ];
             c.ro.extend([w.join("exports"), dir.clone()]);
-            c.rw.push(tmp);
+            // Nothing reads the comparator's temporary files afterwards.
+            c.scratch.push(tmp);
+            c.memory = comparator_memory_hint(lc.counts, &ch_export, &sol_export);
             let mut outputs = BTreeMap::new();
             outputs.insert("from".into(), json!(lc.from));
             outputs.insert("note".into(), json!(lc.note));
@@ -3497,6 +5129,16 @@ struct Package {
     name: String,
     rev: String,
     url: String,
+    subdirectory: Option<String>,
+}
+impl Package {
+    fn checkout_project(&self, project: &Path) -> PathBuf {
+        let root = project.join(".lake/packages").join(&self.name);
+        self.subdirectory
+            .as_ref()
+            .map(|path| root.join(path))
+            .unwrap_or(root)
+    }
 }
 
 /// The packages the manifest pins at another revision than the environment has.
@@ -3504,8 +5146,19 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
     deps.iter()
         .filter_map(|d| {
             let have = env.get(&d.name)?;
-            (*have != d.rev)
-                .then(|| format!("{} at {} (the environment has {have})", d.name, d.rev))
+            if *have != d.rev {
+                Some(format!(
+                    "{} at {} (the environment has {have})",
+                    d.name, d.rev
+                ))
+            } else {
+                d.subdirectory.as_ref().map(|path| {
+                    format!(
+                        "{} at {} in {path} (the environment provides its root)",
+                        d.name, d.rev
+                    )
+                })
+            }
         })
         .collect()
 }
@@ -3513,38 +5166,50 @@ fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<St
 /// The packages `lake-manifest.json` pins, read with a size cap. The manifest is untrusted: what is
 /// read here only decides which of the environment's packages to mount; Lake does the fetching in
 /// the sandbox. Names are restricted so that they stay single path segments.
-fn manifest_packages(project: &Path) -> Vec<Package> {
+fn manifest_packages(project: &Path) -> Result<Vec<Package>, String> {
     let Ok(bytes) = local::read_capped(&project.join("lake-manifest.json"), 1 << 20) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    v["packages"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let name = p["name"].as_str()?;
-                    let ok = !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                    ok.then(|| Package {
-                        name: name.to_string(),
-                        rev: p["rev"].as_str().unwrap_or_default().to_string(),
-                        url: p["url"].as_str().unwrap_or_default().to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(packages) = v["packages"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut output = Vec::new();
+    for p in packages {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let subdirectory = match p.get("subDir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(
+                crate::spec::project_path(path)
+                    .map_err(|e| format!("invalid dependency directory for {name}: {e}"))?,
+            ),
+            _ => return Err(format!("invalid dependency directory for {name}")),
+        };
+        output.push(Package {
+            name: name.to_string(),
+            rev: p["rev"].as_str().unwrap_or_default().to_string(),
+            url: p["url"].as_str().unwrap_or_default().to_string(),
+            subdirectory,
+        });
+    }
+    Ok(output)
 }
 
 /// For local runs behind an HTTP proxy: `QED_FETCH_PROXY` is passed to fetch steps, and the CA
 /// bundle at `QED_FETCH_CA` is copied next to them. In production fetch pods reach the allowed hosts
 /// directly, and neither is set.
-fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
     if let Ok(proxy) = std::env::var("QED_FETCH_PROXY") {
         for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
             c.env.push((k.into(), proxy.clone()));
@@ -3559,6 +5224,11 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod graph_tests;
+#[cfg(test)]
+mod group_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3608,33 +5278,120 @@ mod tests {
         assert!(export_reads().await._permit.is_some());
     }
 
-    /// Every module is replayed in a process of its own, and the step fails with the first module
-    /// that does not pass.
+    /// Every module goes to one process, in the run's order, and the step takes that process's exit
+    /// code: it fails when any module does not pass.
     #[test]
-    fn a_module_kernel_replays_each_module_in_its_own_process() {
-        let kernel = [
-            "/bin/sh".to_string(),
-            "-c".into(),
-            "test \"$#\" = 1 && test \"$1\" != Bad".into(),
-            "kernel".into(),
-            "{module}".into(),
-        ];
+    fn a_module_kernel_replays_every_module_in_one_process() {
+        let kernel = |argv: &[&str], shared_module_imports| KernelSpec {
+            name: "test-module-kernel".into(),
+            input: KernelInput::Module,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            shared_module_imports,
+            from: "test".into(),
+            version: "0".into(),
+            counts: true,
+            note: String::new(),
+            toolchain_dir: None,
+            standard_axioms_only: false,
+            family: None,
+            own: false,
+        };
+        let k = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
+             for m do test \"$m\" != Bad || exit 1; done",
+                "kernel",
+                "--flag",
+                "{modules}",
+            ],
+            true,
+        );
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            module_commands(&kernel, &modules(&["One"])),
-            [&kernel[..4], &["One".to_string()]].concat()
+            module_commands(&k, &modules(&["One", "QedSubmission"]), true).unwrap(),
+            [&k.argv[..5], &modules(&["One", "QedSubmission"])].concat()
         );
         for (run, expected) in [
             (vec!["One"], 0),
             (vec!["One", "Two", "QedSubmission"], 0),
             (vec!["One", "Bad", "QedSubmission"], 1),
         ] {
-            let argv = module_commands(&kernel, &modules(&run));
+            let argv = module_commands(&k, &modules(&run), true).unwrap();
             let status = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
+                .env("EXPECT", run.join(" "))
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(expected), "{run:?}");
+        }
+        // A legacy binary receives one argument per invocation and the shell loop stops on a
+        // failing module. Both descriptor forms work without depending on image rollout order.
+        let legacy = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
+                "kernel",
+                "{module}",
+            ],
+            false,
+        );
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
+        ] {
+            let argv = module_commands(&legacy, &modules(&run), true).unwrap();
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
+        }
+        // The capable binary accepts one module at a time while the rollout gate is off.
+        let capable = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
+                "kernel",
+                "{modules}",
+            ],
+            true,
+        );
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
+        ] {
+            let argv = module_commands(&capable, &modules(&run), false).unwrap();
+            let result = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
+        }
+        // A command cannot use a placeholder inconsistent with its declared capability.
+        for argv in [
+            &["/bin/kernel", "{module}"][..],
+            &["/bin/kernel", "{modules}", "{module}"],
+            &["/bin/kernel"],
+            &["/bin/kernel", "{modules}", "{modules}"],
+        ] {
+            let e = module_commands(&kernel(argv, true), &modules(&["One"]), true).unwrap_err();
+            assert!(e.to_string().contains("{modules}"), "{argv:?}: {e}");
         }
     }
 
@@ -3667,6 +5424,91 @@ mod tests {
     }
 
     #[test]
+    fn a_killed_compiler_is_a_fault_and_never_a_rejection() {
+        let w = Path::new("/w/run");
+        let outcome = |exit_code: Option<i32>, signal: Option<i32>| Outcome {
+            exit_code,
+            signal,
+            ..Outcome::default()
+        };
+        // Production, 13 Dec 2026: two pair builds under gVisor ended with exit status 139 and
+        // 128 and no log, and both were recorded as rejected proofs.
+        for status in [128, 134, 137, 139, 255, -1] {
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "exit {status}: {why}");
+            assert!(
+                why.contains("no verdict on the proof") && why.contains(&status.to_string()),
+                "{why}"
+            );
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"", w);
+            assert_eq!(v, StepVerdict::Fault, "lake exit {status}");
+        }
+        let (v, why) = classify_solution_build(&outcome(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        let (v, why) = classify_build("x", false, &outcome(None, Some(11)), b"", w);
+        assert_eq!((v, why.contains("signal 11")), (StepVerdict::Fault, true));
+        // Lake exits 1 when a `lean` it ran was killed, and logs that process's status.
+        let lake =
+            b"\xe2\x9c\x96 [12/40] Building P.A\nerror: P/A.lean: Lean exited with code 139\n";
+        let (v, why) = classify_build("x", false, &outcome(Some(1), None), lake, w);
+        assert_eq!(v, StepVerdict::Fault, "{why}");
+        assert!(why.contains("exit status 139"), "{why}");
+        for (code, verdict) in [
+            (1, StepVerdict::Rejected),
+            (127, StepVerdict::Rejected),
+            (128, StepVerdict::Fault),
+        ] {
+            let line = format!("error: P/A.lean: Lean exited with code {code}\n");
+            assert_eq!(
+                classify_build("x", false, &outcome(Some(1), None), line.as_bytes(), w).0,
+                verdict,
+                "Lean exited with code {code}"
+            );
+        }
+        // Lean's own failure stays the proof's rejection, up to status 127.
+        let log = b"/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\n";
+        for status in [1, 2, 127] {
+            let (v, why) = classify_solution_build(&outcome(Some(status), None), log, w);
+            assert_eq!(v, StepVerdict::Rejected, "exit {status}");
+            assert!(why.contains("unknown identifier"), "{why}");
+            let (v, _) = classify_build("x", false, &outcome(Some(status), None), b"error", w);
+            assert_eq!(v, StepVerdict::Rejected, "lake exit {status}");
+        }
+        assert_eq!(
+            classify_solution_build(&outcome(Some(0), None), b"", w).0,
+            StepVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn a_build_is_classified_from_both_ends_of_its_log() {
+        let header = b"$ lean -R /w/run/in/solution\n";
+        let head = b"one\ntwo\n";
+        let log = [&header[..], &head[..]].concat();
+        // Output that fits the head is the head alone, without the command header.
+        assert_eq!(
+            head_and_tail(head, &log, log.len() as u64, header.len()),
+            head.to_vec()
+        );
+        // No output at all stays "no output", never the command line.
+        let empty = head_and_tail(b"", header, header.len() as u64, header.len());
+        assert!(empty.is_empty());
+        assert_eq!(first_error(&empty, Path::new("/w/run")), "no output");
+        // A log longer than both windows: the tail starts at its first complete line.
+        let tail = b"tial\nerror: Lean exited with code 139\n";
+        let joined = head_and_tail(head, tail, 1 << 20, header.len());
+        assert_eq!(
+            joined,
+            b"one\ntwo\n\nerror: Lean exited with code 139\n".to_vec()
+        );
+        assert_eq!(lean_child_ended_abnormally(&joined), Some(139));
+        // Output longer than the head whose log fits the tail window: the tail without the header.
+        let log = [&header[..], b"one\ntwo\n"].concat();
+        let joined = head_and_tail(b"one\n", &log, log.len() as u64, header.len());
+        assert_eq!(joined, b"one\n\none\ntwo\n".to_vec());
+    }
+
+    #[test]
     fn first_error_takes_only_compiler_shaped_lines() {
         let w = Path::new("/w/run");
         let out = b"$ lean x\nthis proof is fine, error free\n/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\nmore\n";
@@ -3678,7 +5520,7 @@ mod tests {
         assert_eq!(first_error(b"", w), "no output");
     }
 
-    const EXPORT: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+    pub(super) const EXPORT: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
 {"in":1,"str":{"pre":0,"str":"P"}}
 {"in":2,"str":{"pre":0,"str":"p"}}
 {"in":3,"str":{"pre":0,"str":"cheat"}}
@@ -3789,6 +5631,7 @@ mod tests {
             name: "nanoda".into(),
             input: KernelInput::Export,
             argv: vec!["nanoda_bin".into(), "{config}".into()],
+            shared_module_imports: false,
             from: "leanprover/lean4:v4.36.0".into(),
             version: "0.4.17".into(),
             counts: true,
@@ -3825,6 +5668,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_git_package_uses_its_exact_project_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let lock = project.join("lake-manifest.json");
+        std::fs::write(&lock, br#"{"packages":[{"name":"base","rev":"abc","subDir":"lean/base"},{"name":"other","rev":"def","subDir":null}]}"#).unwrap();
+        let deps = manifest_packages(project).unwrap();
+        assert_eq!(
+            deps[0]
+                .checkout_project(project)
+                .join(".lake/build/lib/lean"),
+            project.join(".lake/packages/base/lean/base/.lake/build/lib/lean")
+        );
+        assert_eq!(
+            deps[1].checkout_project(project),
+            project.join(".lake/packages/other")
+        );
+        assert_eq!(
+            replaced_packages(&deps, &BTreeMap::from([("base".into(), "abc".into())])).len(),
+            1
+        );
+        std::fs::write(
+            &lock,
+            br#"{"packages":[{"name":"base","subDir":"../other"}]}"#,
+        )
+        .unwrap();
+        assert!(manifest_packages(project).is_err());
+    }
+
+    #[test]
     fn a_package_the_environment_has_at_another_revision_is_refused() {
         let env = BTreeMap::from([
             ("mathlib".to_string(), "aaa".to_string()),
@@ -3834,12 +5706,151 @@ mod tests {
             name: name.into(),
             rev: rev.into(),
             url: String::new(),
+            subdirectory: None,
         };
         assert!(replaced_packages(&[p("mathlib", "aaa"), p("dep", "x")], &env).is_empty());
         assert_eq!(
             replaced_packages(&[p("mathlib", "aaa"), p("batteries", "ccc")], &env),
             ["batteries at ccc (the environment has bbb)"]
         );
+    }
+
+    #[test]
+    fn the_final_memory_retry_diagnostic_can_be_its_first_line() {
+        let body = b"first final diagnostic\nsecond final diagnostic\n";
+        let outcome = Outcome {
+            exit_code: Some(1),
+            retry_log_head: Some(body.to_vec()),
+            ..Default::default()
+        };
+        let (verdict, why) = classify_kernel(&outcome, body, Path::new("/"));
+        assert_eq!(verdict, StepVerdict::Rejected);
+        assert!(why.ends_with("first final diagnostic"), "{why}");
+        let original = Outcome {
+            retry_log_head: None,
+            ..outcome
+        };
+        let (_, why) = classify_kernel(&original, body, Path::new("/"));
+        assert!(
+            why.ends_with("second final diagnostic"),
+            "keep ordinary diagnostic behavior: {why}"
+        );
+    }
+
+    /// The registry capture, the dependency capture and its trial accept a counted fresh kernel's
+    /// step only as the environment's own command for `QedRoot`, argument for argument.
+    #[test]
+    fn a_fresh_root_replay_is_the_kernels_own_command() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let step = |command: Vec<String>, input: &str| StepRecord {
+            idx: 1,
+            name: "kernel:k".into(),
+            kind: StepKind::Kernel,
+            command,
+            image: String::new(),
+            sandbox: String::new(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: Some(0),
+            signal: None,
+            verdict: StepVerdict::Ok,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: BTreeMap::from([("input".into(), json!(input))]),
+        };
+        let root = |k: &KernelSpec| -> Vec<String> {
+            k.argv
+                .iter()
+                .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                .collect()
+        };
+        let counted: Vec<&KernelSpec> = core.kernels.iter().filter(|k| k.counts).collect();
+        assert_eq!(counted.len(), 2);
+        for k in &counted {
+            assert!(
+                replayed_fresh_root(k, &step(root(k), "fresh")).unwrap(),
+                "{}",
+                k.name
+            );
+            assert!(!replayed_fresh_root(k, &step(root(k), "module")).unwrap());
+        }
+        let l4l = counted
+            .iter()
+            .find(|k| k.argv[0].ends_with("/qed-lean4lean"))
+            .unwrap();
+        let good = root(l4l);
+        assert_eq!(
+            good,
+            [
+                l4l.argv[0].as_str(),
+                "--config:whnf=1000000000",
+                "--config:lazyDelta=1000000000",
+                "--fresh",
+                crate::env::ROOT_MODULE
+            ]
+        );
+        let root_at = good.len() - 1;
+        let edit = |f: &dyn Fn(&mut Vec<String>)| {
+            let mut c = good.clone();
+            f(&mut c);
+            replayed_fresh_root(l4l, &step(c, "fresh")).unwrap()
+        };
+        assert!(
+            !edit(&|c| c.push("--config:whnf=1".into())),
+            "an extra argument"
+        );
+        assert!(!edit(&|c| c.insert(1, "-v".into())), "an extra flag");
+        assert!(
+            !edit(&|c| {
+                c.remove(1);
+            }),
+            "a missing argument"
+        );
+        assert!(!edit(&|c| c.swap(1, 2)), "a reordered argument");
+        assert!(
+            !edit(&|c| c[1] = "--config:whnf=100000".into()),
+            "a changed fuel"
+        );
+        assert!(
+            !edit(&|c| c[2] = "--config:lazyDelta=1000".into()),
+            "a changed lazy delta fuel"
+        );
+        assert!(!edit(&|c| c[root_at] = "Other".into()), "another root");
+        assert!(!edit(&|c| c[0] = "/bin/true".into()), "another binary");
+        // A kernel that names `--fresh` or `{root}` other than once is not a fresh root replay.
+        let spec = |f: &dyn Fn(&mut KernelSpec)| {
+            let mut k = (*l4l).clone();
+            f(&mut k);
+            replayed_fresh_root(&k, &step(good.clone(), "fresh"))
+        };
+        for (why, f) in [
+            (
+                "--fresh twice",
+                &(|k: &mut KernelSpec| k.argv.push("--fresh".into())) as &dyn Fn(&mut KernelSpec),
+            ),
+            ("--fresh missing", &|k: &mut KernelSpec| {
+                k.argv.retain(|a| a != "--fresh")
+            }),
+            ("{root} twice", &|k: &mut KernelSpec| {
+                k.argv.push("{root}".into())
+            }),
+            ("{root} missing", &|k: &mut KernelSpec| {
+                k.argv.retain(|a| a != "{root}")
+            }),
+            ("a module kernel", &|k: &mut KernelSpec| {
+                k.input = KernelInput::Module
+            }),
+            ("an advisory kernel", &|k: &mut KernelSpec| k.counts = false),
+        ] {
+            assert!(spec(f).is_err(), "{why}");
+        }
     }
 
     #[test]

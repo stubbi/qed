@@ -212,8 +212,8 @@ async fn private_records_appear_nowhere() {
 
     let mut pages = vec![
         "/".to_string(),
-        "/@leanprover-community".into(),
-        "/@leanprover-community.md".into(),
+        "/leanprover-community".into(),
+        "/leanprover-community.md".into(),
         "/explore".into(),
         "/explore?q=secret".into(),
         "/explore?sort=used".into(),

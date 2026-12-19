@@ -1,16 +1,20 @@
 //! What the executor asks of Kubernetes, behind a port, and the adapter that asks the API server.
 //! The worker's Role in `qed-verify` allows exactly this: Jobs and claims (create, get, list,
-//! watch, delete), reading pods and their logs, and reading events.
+//! watch, delete), reading pods and their logs, reading events, and reading the quota.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, ResourceQuota};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
-use qed_verify::local::Outcome;
+use qed_verify::local::{Outcome, RUNTIME_ERROR_EXIT};
 use tokio::sync::mpsc::Sender;
+
+use crate::room::NoRoom;
 
 /// A Job or a volume labelled `qed.so/run`, for reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +22,22 @@ pub struct Labelled {
     pub job: bool,
     pub name: String,
     pub run: String,
-    pub age: Duration,
+}
+
+/// What one ResourceQuota allows and counts, by resource, in whole units: objects by number,
+/// memory and storage in bytes, CPU in millicores (see [`amount`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quota {
+    pub hard: BTreeMap<String, i64>,
+    pub used: BTreeMap<String, i64>,
+}
+
+/// A pod labelled with a run that the quota counts (one that has not ended), with what it counts
+/// against each resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPod {
+    pub run: String,
+    pub counts: BTreeMap<String, i64>,
 }
 
 /// How a Job's container ended, and the node its pod ran on when it was placed.
@@ -36,32 +55,71 @@ pub trait Cluster: Send + Sync {
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()>;
     /// Create the Job, send its pod's log to `log` while it runs, wait at most `wait`, and return
     /// how its container ended, from the API server, with the pod's node. The Job and its pod are
-    /// deleted afterwards.
+    /// deleted afterwards. The trusted fast-terminal flag changes only post-log polling.
     async fn run_job(
         &self,
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
+    /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
+    /// the run's other pods can go there too; `None` where the cluster cannot say.
+    async fn node_of(&self, _job: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// Every Job and volume labelled with a run.
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>>;
+    /// The namespace's ResourceQuotas, as the API server counts them.
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>>;
+    /// The pods labelled with a run that the quotas count: those that have not ended.
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>>;
+    /// One optional bounded namespace snapshot for a scheduling hint. An incomplete list
+    /// is unavailable; never use a prefix as a complete observation.
+    async fn placement_pods(&self) -> anyhow::Result<Option<Vec<Pod>>> {
+        Ok(None)
+    }
 }
 
+/// How long the adapter waits on the cluster.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// How long a Job may be without a pod before its `FailedCreate` events are read.
+    create: Duration,
+    /// How long a step's pod may wait for room (a quota, a node) before the run goes back to the
+    /// queue: the Job's startup margin, after which the step would not get its full time.
+    placement: Duration,
+    /// Between two looks at a Job.
+    poll: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    create: Duration::from_secs(30),
+    placement: super::spec::JOB_STARTUP_MARGIN,
+    poll: Duration::from_secs(2),
+};
+
 pub struct KubeCluster {
+    client: kube::Client,
     jobs: Api<Job>,
     pods: Api<Pod>,
     claims: Api<PersistentVolumeClaim>,
     events: Api<Event>,
+    quotas: Api<ResourceQuota>,
+    patience: Patience,
 }
 
 impl KubeCluster {
     pub fn new(client: kube::Client, namespace: &str) -> KubeCluster {
         KubeCluster {
+            client: client.clone(),
             jobs: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
-            events: Api::namespaced(client, namespace),
+            events: Api::namespaced(client.clone(), namespace),
+            quotas: Api::namespaced(client, namespace),
+            patience: PATIENCE,
         }
     }
 
@@ -78,9 +136,8 @@ impl KubeCluster {
             .map(|m| m.chars().take(500).collect())
     }
 
-    async fn job_failed(&self, name: &str) -> Option<(bool, String)> {
-        let j = self.jobs.get(name).await.ok()?;
-        let c = j.status?.conditions?;
+    fn job_failed(j: &Job) -> Option<(bool, String)> {
+        let c = j.status.as_ref()?.conditions.as_ref()?;
         let f = c
             .iter()
             .find(|c| c.type_ == "Failed" && c.status == "True")?;
@@ -150,6 +207,77 @@ impl KubeCluster {
         name: &str,
         wait: Duration,
         log: &Sender<Vec<u8>>,
+        submission: Option<(&Job, &Job)>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Outcome> {
+        let mut observed = super::timing::Observed::default();
+        if let Some((_, created)) = submission {
+            observed.job(created);
+        }
+        let spread = submission
+            .and_then(|(sent, created)| super::first_spread::Readback::new(sent, created));
+        let mut outcome = self
+            .wait_observed(
+                name,
+                wait,
+                log,
+                &mut observed,
+                fast_terminal_poll,
+                spread.as_ref(),
+                None,
+            )
+            .await?;
+        outcome.kubernetes_pod_timing = Some(observed.finish());
+        Ok(outcome)
+    }
+
+    async fn wait_strict(
+        &self,
+        sent: &Job,
+        created: &Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
+    ) -> anyhow::Result<Ran> {
+        let mut strict = super::strict_dependency::Readback::new(sent, created)?;
+        let name = sent
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("strict Job name missing"))?;
+        let mut observed = super::timing::Observed::default();
+        observed.job(created);
+        let spread = super::first_spread::Readback::new(sent, created);
+        let mut outcome = self
+            .wait_observed(
+                name,
+                wait,
+                log,
+                &mut observed,
+                fast_terminal_poll,
+                spread.as_ref(),
+                Some(&mut strict),
+            )
+            .await?;
+        let mut timing = observed.finish();
+        timing.strict_dependency_readback = strict.terminal;
+        outcome.kubernetes_pod_timing = Some(timing);
+        Ok(Ran {
+            outcome,
+            node: strict.node,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_observed(
+        &self,
+        name: &str,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        observed: &mut super::timing::Observed,
+        fast_terminal_poll: bool,
+        spread: Option<&super::first_spread::Readback>,
+        mut strict: Option<&mut super::strict_dependency::Readback>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -172,22 +300,53 @@ impl KubeCluster {
             }
             // Read the Job first so a failure cannot take precedence over a stale Pod listing.
             // The newer Pod status can still supply the process exit and retained log.
-            let job_failure = self.job_failed(name).await;
-            match self.the_pod(name).await? {
+            let (job_failure, pod) = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
+                observed.job(&job);
+                (Self::job_failed(&job), pod)
+            } else {
+                let failed = self.jobs.get(name).await.ok().and_then(|job| {
+                    observed.job(&job);
+                    Self::job_failed(&job)
+                });
+                (failed, self.the_pod(name).await?)
+            };
+            match pod {
                 None => {
-                    if started.elapsed() > Duration::from_secs(30)
+                    if started.elapsed() > self.patience.create
                         && let Some(why) = self.create_failure(name).await
                     {
-                        return Ok(Outcome {
-                            sandbox_error: Some(format!(
-                                "the cluster refused the step's pod: {why}"
-                            )),
-                            wall_ms: started.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        });
+                        // The Job controller makes the pod once the quota has room again.
+                        if !exceeded_quota(&why) {
+                            return Ok(Outcome {
+                                sandbox_error: Some(format!(
+                                    "the cluster refused the step's pod: {why}"
+                                )),
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                ..Default::default()
+                            });
+                        }
+                        if started.elapsed() > self.patience.placement {
+                            return Err(NoRoom::new(
+                                format!(
+                                    "the cluster refused the step's pod for {}: {why}",
+                                    minutes(self.patience.placement)
+                                ),
+                                started.elapsed(),
+                            )
+                            .into());
+                        }
                     }
                 }
                 Some(p) => {
+                    observed.pod(&p);
                     if let Some(why) = start_failure(&p) {
                         return Ok(Outcome {
                             sandbox_error: Some(format!(
@@ -203,7 +362,29 @@ impl KubeCluster {
                         .and_then(|s| s.phase.clone())
                         .unwrap_or_default();
                     if phase != "Pending" {
+                        // Keep the existing wait behavior even without a phase, but absence
+                        // cannot establish when a non-Pending Pod was observed.
+                        if !phase.is_empty() {
+                            observed.api_wait_until_non_pending_ms =
+                                Some(started.elapsed().as_millis() as u64);
+                        }
                         break p.metadata.name.unwrap_or_default();
+                    }
+                    if started.elapsed() > self.patience.placement
+                        && let Some(why) = no_node(&p).or_else(|| {
+                            spread
+                                .and_then(|rule| rule.blocked(&p))
+                                .map(|message| clip(message, 240))
+                        })
+                    {
+                        return Err(NoRoom::new(
+                            format!(
+                                "no node had room for the step's pod for {}: {why}",
+                                minutes(self.patience.placement)
+                            ),
+                            started.elapsed(),
+                        )
+                        .into());
                     }
                     waiting = Some(p);
                 }
@@ -226,10 +407,13 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(self.patience.poll).await;
         };
+        let log_started = Instant::now();
         let lp = LogParams {
             follow: true,
+            // A selected main-step result can be read only from the exact named container.
+            container: strict.as_ref().map(|_| "step".into()),
             ..Default::default()
         };
         // The API starts at the latest retained log file. Even a clean EOF cannot certify stdout
@@ -243,21 +427,42 @@ impl KubeCluster {
             })
             .await
             .unwrap_or(false);
+        observed.log_follow_elapsed_ms = Some(log_started.elapsed().as_millis() as u64);
+        let status_poll_started = Instant::now();
+        let mut rapid_sleeps = 0;
         loop {
-            let p = self.pods.get(&pod_name).await?;
+            let p = if let Some(strict) = strict.as_deref_mut() {
+                let (job, pod) = strict
+                    .read(
+                        &self.client,
+                        self.jobs.resource_url(),
+                        self.pods.resource_url(),
+                        deadline,
+                    )
+                    .await?;
+                observed.job(&job);
+                pod.ok_or_else(|| anyhow::anyhow!("strict dependency terminal Pod absent"))?
+            } else {
+                self.pods.get(&pod_name).await?
+            };
+            observed.pod(&p);
             let phase = p
                 .status
                 .as_ref()
                 .and_then(|s| s.phase.clone())
                 .unwrap_or_default();
             if phase == "Succeeded" || phase == "Failed" {
-                return Ok(outcome_of(
-                    &p,
-                    started.elapsed().as_millis() as u64,
-                    log_eof,
-                ));
+                observed.terminal_status_poll_elapsed_ms =
+                    Some(status_poll_started.elapsed().as_millis() as u64);
+                let outcome = outcome_of(&p, started.elapsed().as_millis() as u64, log_eof);
+                if let Some(strict) = strict.as_deref_mut() {
+                    strict.finish(&p, &outcome)?;
+                }
+                return Ok(outcome);
             }
             if Instant::now() > deadline {
+                observed.terminal_status_poll_elapsed_ms =
+                    Some(status_poll_started.elapsed().as_millis() as u64);
                 return Ok(Outcome {
                     timed_out: true,
                     log_incomplete: true,
@@ -266,7 +471,12 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(super::terminal_poll::delay(
+                fast_terminal_poll && log_eof,
+                &mut rapid_sleeps,
+                status_poll_started.elapsed(),
+            ))
+            .await;
         }
     }
 }
@@ -405,6 +615,144 @@ fn held_by(p: &Pod, events: &[Event]) -> String {
     clip(&parts.join("; "), 600)
 }
 
+/// Whether the API server's message is a ResourceQuota's refusal for lack of room: room that
+/// another run may free. A request larger than the quota's whole limit never fits, and other quota
+/// refusals (a missing limit, a quota not counted yet) are the request's own fault.
+fn exceeded_quota(message: &str) -> bool {
+    message.contains("exceeded quota") && !never_fits(message)
+}
+
+/// Whether the quota's message asks for more of some resource than the quota allows at all:
+/// `requested: requests.memory=90Gi, used: …, limited: requests.memory=80Gi`.
+fn never_fits(message: &str) -> bool {
+    let list = |from: &str, to: &str| -> BTreeMap<String, i64> {
+        let Some(start) = message.find(from).map(|i| i + from.len()) else {
+            return BTreeMap::new();
+        };
+        let rest = &message[start..];
+        let rest = rest.find(to).map_or(rest, |end| &rest[..end]);
+        rest.split(',')
+            .filter_map(|item| {
+                let (k, v) = item.trim().split_once('=')?;
+                let v = v.split_whitespace().next()?.trim_end_matches(['"', '.']);
+                Some((k.to_string(), amount(k, v)?))
+            })
+            .collect()
+    };
+    let requested = list("requested: ", ", used: ");
+    let limited = list("limited: ", "\n");
+    requested
+        .iter()
+        .any(|(k, r)| limited.get(k).is_some_and(|l| r > l))
+}
+
+/// `value` of quota resource `resource` in whole units: CPU in millicores, everything else in
+/// units (bytes for memory and storage). `None` for a value that is not a Kubernetes quantity.
+pub(crate) fn amount(resource: &str, value: &str) -> Option<i64> {
+    let value = value.trim();
+    let digits = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(digits);
+    let number: f64 = number.parse().ok()?;
+    let scale = match suffix {
+        "" => 1.0,
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let unit = if resource.ends_with("cpu") { 1e3 } else { 1.0 };
+    let whole = (number * scale * unit).ceil();
+    (whole.is_finite() && whole < i64::MAX as f64).then_some(whole as i64)
+}
+
+/// `e` as [`NoRoom`] when a quota had no room for `what`, else as it is.
+fn refused(e: kube::Error, what: &str) -> anyhow::Error {
+    match e {
+        kube::Error::Api(s) if s.code == 403 && exceeded_quota(&s.message) => NoRoom::new(
+            format!("the cluster refused {what}: {}", clip(&s.message, 400)),
+            Duration::ZERO,
+        )
+        .into(),
+        e => e.into(),
+    }
+}
+
+/// The scheduler's message when no node has room for the pod: too little CPU, memory or disk
+/// left, or too many pods or volumes on every node that may take it. A pod that no node may take
+/// (a taint, a selector) does not wait for room, and is not named here.
+fn no_node(p: &Pod) -> Option<String> {
+    let c = p
+        .status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False")?;
+    let m = c.message.as_deref()?;
+    (c.reason.as_deref() == Some("Unschedulable")
+        && ["Insufficient ", "Too many pods", "exceed max volume count"]
+            .iter()
+            .any(|s| m.contains(s)))
+    .then(|| clip(m, 240))
+}
+
+/// What one ResourceQuota allows and counts, from its status: what the API server enforces.
+fn quota_of(q: &ResourceQuota) -> Option<Quota> {
+    let amounts = |m: &BTreeMap<String, Quantity>| {
+        m.iter()
+            .filter_map(|(k, v)| Some((k.clone(), amount(k, &v.0)?)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let status = q.status.as_ref()?;
+    Some(Quota {
+        hard: amounts(status.hard.as_ref()?),
+        used: status.used.as_ref().map(amounts).unwrap_or_default(),
+    })
+}
+
+/// What a pod that has not ended counts against a quota: itself, and its containers' requests and
+/// limits of memory and CPU. `None` for a pod that has ended, which the quota no longer counts.
+fn run_pod(p: &Pod) -> Option<RunPod> {
+    let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+    if matches!(phase, Some("Succeeded" | "Failed")) {
+        return None;
+    }
+    let run = p.metadata.labels.as_ref()?.get("qed.so/run")?.clone();
+    let mut counts = BTreeMap::from([("pods".to_string(), 1), ("count/pods".to_string(), 1)]);
+    for c in p
+        .spec
+        .as_ref()
+        .map(|s| s.containers.as_slice())
+        .unwrap_or_default()
+    {
+        let Some(r) = &c.resources else { continue };
+        for (kind, values) in [("requests", &r.requests), ("limits", &r.limits)] {
+            for (name, q) in values.iter().flatten() {
+                if name != "memory" && name != "cpu" {
+                    continue;
+                }
+                let key = format!("{kind}.{name}");
+                let Some(v) = amount(&key, &q.0) else {
+                    continue;
+                };
+                *counts.entry(key).or_default() += v;
+                if kind == "requests" {
+                    *counts.entry(name.clone()).or_default() += v;
+                }
+            }
+        }
+    }
+    Some(RunPod { run, counts })
+}
+
 /// A container that cannot start, as its waiting reason says. Image pulls are given time.
 fn start_failure(p: &Pod) -> Option<String> {
     let w = p
@@ -429,7 +777,9 @@ fn start_failure(p: &Pod) -> Option<String> {
 }
 
 /// How a finished pod's container ended, from its status: exit code, or signal (`OOMKilled` is
-/// signal 9), or the pod's deadline. API log completeness remains unverified.
+/// signal 9), or the pod's deadline. Exit code 128 with no reason but `Error` is also the cluster's
+/// runtime's report of a memory kill (`RUNTIME_ERROR_EXIT`). API log completeness remains
+/// unverified.
 pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
     let term = pod
         .status
@@ -444,6 +794,22 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
         Some(t) => {
             let oom = t.reason.as_deref() == Some("OOMKilled");
             let signal = t.signal.or(if oom { Some(9) } else { None });
+            // containerd's reason for an exit code other than 0 is `Error`, unless it knows more.
+            // A task that never started also ends with 128, as `StartError`: no process of the
+            // step ran, so none used memory.
+            let runtime_error_exit = signal.is_none()
+                && t.exit_code == RUNTIME_ERROR_EXIT
+                && matches!(t.reason.as_deref(), None | Some("Error"));
+            let container_wall_ms = (|| {
+                let start = t.started_at.as_ref()?.0;
+                let finish = t.finished_at.as_ref()?.0;
+                // A missing time may be represented as a sentinel rather than null. The two
+                // timestamps come from the same container/runtime, never from two hosts.
+                if start.as_second() <= 0 || finish < start {
+                    return None;
+                }
+                u64::try_from(finish.duration_since(start).as_millis()).ok()
+            })();
             Outcome {
                 exit_code: if signal.is_some() {
                     None
@@ -451,8 +817,11 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
                     Some(t.exit_code)
                 },
                 signal,
+                out_of_memory: oom.then_some(0),
+                runtime_error_exit,
                 timed_out: deadline,
                 wall_ms,
+                container_wall_ms,
                 log_incomplete: true,
                 log_transport_interrupted: !log_eof,
                 ..Default::default()
@@ -483,7 +852,7 @@ impl Cluster for KubeCluster {
         match self.claims.create(&PostParams::default(), pvc).await {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(s)) if s.code == 409 => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(refused(e, "the run's volume")),
         }
     }
 
@@ -500,14 +869,47 @@ impl Cluster for KubeCluster {
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         let name = job
             .metadata
             .name
             .clone()
             .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
-        self.jobs.create(&PostParams::default(), job).await?;
-        let out = self.wait(&name, wait, log).await;
+        let created = self
+            .jobs
+            .create(&PostParams::default(), job)
+            .await
+            .map_err(|e| refused(e, "the step's Job"))?;
+        if super::strict_dependency::selected(job) {
+            let result = self
+                .wait_strict(job, &created, wait, log, fast_terminal_poll)
+                .await;
+            // Do not delete a replacement Job by name after an ambiguous readback. An exact
+            // UID precondition is available from the server receipt; otherwise TTL/reaper own it.
+            if created.metadata.name.as_ref() == Some(&name)
+                && created.metadata.namespace == job.metadata.namespace
+                && let Some(uid) = created.metadata.uid.as_ref().filter(|uid| !uid.is_empty())
+            {
+                let dp = DeleteParams {
+                    propagation_policy: Some(PropagationPolicy::Background),
+                    preconditions: Some(kube::api::Preconditions {
+                        uid: Some(uid.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                if let Err(e) = self.jobs.delete(&name, &dp).await
+                    && !gone(&e)
+                {
+                    tracing::warn!("could not delete an exact strict dependency Job");
+                }
+            }
+            return result;
+        }
+        let out = self
+            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
+            .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
         let node = match self.the_pod(&name).await {
@@ -527,6 +929,14 @@ impl Cluster for KubeCluster {
         })
     }
 
+    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .the_pod(job)
+            .await?
+            .and_then(|p| p.spec)
+            .and_then(|s| s.node_name))
+    }
+
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
         let dp = DeleteParams {
             propagation_policy: Some(PropagationPolicy::Background),
@@ -539,15 +949,24 @@ impl Cluster for KubeCluster {
         }
     }
 
+    async fn placement_pods(&self) -> anyhow::Result<Option<Vec<Pod>>> {
+        let page = self.pods.list(&ListParams::default().limit(128)).await?;
+        Ok(
+            if page
+                .metadata
+                .continue_
+                .as_deref()
+                .is_some_and(|c| !c.is_empty())
+            {
+                None
+            } else {
+                Some(page.items)
+            },
+        )
+    }
+
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         let lp = ListParams::default().labels("qed.so/run");
-        let now = k8s_openapi::jiff::Timestamp::now();
-        let age = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
-            m.creation_timestamp
-                .as_ref()
-                .and_then(|t| Duration::try_from(now.duration_since(t.0)).ok())
-                .unwrap_or_default()
-        };
         let run = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
             m.labels
                 .as_ref()
@@ -560,7 +979,6 @@ impl Cluster for KubeCluster {
                 job: true,
                 name: j.metadata.name.clone().unwrap_or_default(),
                 run: run(&j.metadata),
-                age: age(&j.metadata),
             });
         }
         for c in self.claims.list(&lp).await?.items {
@@ -568,10 +986,26 @@ impl Cluster for KubeCluster {
                 job: false,
                 name: c.metadata.name.clone().unwrap_or_default(),
                 run: run(&c.metadata),
-                age: age(&c.metadata),
             });
         }
         Ok(out)
+    }
+
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+        let quotas = self.quotas.list(&ListParams::default()).await?;
+        Ok(quotas.items.iter().filter_map(quota_of).collect())
+    }
+
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+        let lp = ListParams::default().labels("qed.so/run");
+        Ok(self
+            .pods
+            .list(&lp)
+            .await?
+            .items
+            .iter()
+            .filter_map(run_pod)
+            .collect())
     }
 }
 
@@ -668,7 +1102,7 @@ mod tests {
         let job: Job = serde_json::from_value(job()).unwrap();
         let (log, _messages) = tokio::sync::mpsc::channel(8);
         let ran = cluster
-            .run_job(&job, Duration::from_secs(5), &log)
+            .run_job(&job, Duration::from_secs(5), &log, false)
             .await
             .unwrap();
         assert_eq!(ran.outcome.exit_code, Some(0));
@@ -689,6 +1123,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_selected_clean_log_eof_accelerates_terminal_status_reads() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn observed(fast: bool, clean_log: bool) -> (u64, usize) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let read_pods = reads.clone();
+            let api = Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({
+                            "apiVersion":"batch/v1", "kind":"Job",
+                            "metadata":{"name":"step"}, "status":{}
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(|| async {
+                        Json(json!({
+                            "apiVersion":"v1", "kind":"PodList", "metadata":{},
+                            "items":[{"metadata":{"name":"step-pod"},"status":{"phase":"Running"}}]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods/step-pod/log",
+                    get(move || async move {
+                        if clean_log {
+                            "ordinary diagnostic\n".into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "log unavailable").into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods/step-pod",
+                    get(move || {
+                        let terminal = read_pods.fetch_add(1, Ordering::SeqCst) != 0;
+                        async move {
+                            Json(if terminal {
+                                json!({
+                                    "metadata":{"name":"step-pod"},
+                                    "status":{"phase":"Failed", "containerStatuses":[{
+                                        "name":"step", "ready":false, "restartCount":0, "image":"i",
+                                        "imageID":"", "state":{"terminated":{"exitCode":7}}
+                                    }]}
+                                })
+                            } else {
+                                json!({"metadata":{"name":"step-pod"},"status":{"phase":"Running"}})
+                            })
+                        }
+                    }),
+                );
+            let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+            let (log, mut messages) = tokio::sync::mpsc::channel(8);
+            let outcome = cluster
+                .wait("step", Duration::from_secs(10), &log, None, fast)
+                .await
+                .unwrap();
+            assert_eq!(outcome.exit_code, Some(7));
+            assert!(!outcome.timed_out);
+            assert_eq!(outcome.log_transport_interrupted, !clean_log);
+            if clean_log {
+                let mut captured = Vec::new();
+                while let Ok(chunk) = messages.try_recv() {
+                    captured.extend(chunk);
+                }
+                assert_eq!(captured, b"ordinary diagnostic\n");
+            }
+            (
+                outcome
+                    .kubernetes_pod_timing
+                    .unwrap()
+                    .terminal_status_poll_elapsed_ms
+                    .unwrap(),
+                reads.load(Ordering::SeqCst),
+            )
+        }
+
+        let (fast, default, broken) = tokio::join!(
+            observed(true, true),
+            observed(false, true),
+            observed(true, false),
+        );
+        assert_eq!((fast.1, default.1, broken.1), (2, 2, 2));
+        assert!(
+            fast.0 >= 200 && fast.0 < default.0,
+            "{fast:?} vs {default:?}"
+        );
+        assert!(default.0 >= 1800, "{default:?}");
+        assert!(broken.0 >= 1800, "{broken:?}");
+    }
+
+    #[tokio::test]
     async fn a_finished_pod_supplies_its_exit_even_when_the_job_failed() {
         use axum::{Json, Router, routing::get};
         use std::sync::{
@@ -698,10 +1233,13 @@ mod tests {
 
         fn finished_pod() -> serde_json::Value {
             json!({
-                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step"},
-                "status": {"phase": "Failed", "containerStatuses": [{
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step", "creationTimestamp": "2026-01-02T03:04:01Z"},
+                "status": {
+                    "phase": "Failed", "startTime": "2026-01-02T03:04:04Z",
+                    "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-01-02T03:04:03Z"}],
+                    "containerStatuses": [{
                     "name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
-                    "state": {"terminated": {"exitCode": 1}}
+                    "state": {"terminated": {"exitCode": 1, "startedAt": "2026-01-02T03:04:09Z", "finishedAt": "2026-01-02T03:04:15Z"}}
                 }]}
             })
         }
@@ -716,7 +1254,7 @@ mod tests {
                     failed_job.store(true, Ordering::SeqCst);
                     async {
                         Json(json!({
-                            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step", "creationTimestamp": "2026-01-02T03:04:00Z"},
                             "status": {"conditions": [{
                                 "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"
                             }]}
@@ -750,7 +1288,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, mut messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(3), &log)
+            .wait("step", Duration::from_secs(3), &log, None, false)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, Some(1));
@@ -758,6 +1296,19 @@ mod tests {
         assert!(outcome.log_incomplete);
         assert!(!outcome.log_transport_interrupted);
         assert_eq!(messages.try_recv().unwrap(), diagnostic.as_bytes());
+        assert_eq!(outcome.container_wall_ms, Some(6000));
+        let timing = outcome.kubernetes_pod_timing.unwrap();
+        assert_eq!(timing.job_created_to_pod_created_ms, Some(1000));
+        assert_eq!(timing.pod_created_to_scheduled_ms, Some(2000));
+        assert_eq!(timing.pod_scheduled_to_start_ms, Some(1000));
+        assert_eq!(timing.pod_start_to_container_start_ms, Some(5000));
+        assert_eq!(timing.container_finish_to_job_completion_ms, None);
+        assert!(
+            timing.api_wait_until_non_pending_ms.unwrap()
+                + timing.log_follow_elapsed_ms.unwrap()
+                + timing.terminal_status_poll_elapsed_ms.unwrap()
+                <= outcome.wall_ms
+        );
     }
 
     #[test]
@@ -961,7 +1512,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, _messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(1), &log)
+            .wait("step", Duration::from_secs(1), &log, None, false)
             .await
             .unwrap();
         assert!(!outcome.timed_out);
@@ -1011,6 +1562,31 @@ mod tests {
     }
 
     #[test]
+    fn container_duration_comes_from_ordered_runtime_timestamps_only() {
+        let pod = |start, finish| {
+            serde_json::from_value::<Pod>(json!({"status": {"phase": "Succeeded", "containerStatuses": [
+                {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                 "state": {"terminated": {"exitCode": 0, "startedAt": start, "finishedAt": finish}}}]}}))
+            .unwrap()
+        };
+        let timed = pod(Some("2026-01-02T03:04:05Z"), Some("2026-01-02T03:04:07Z"));
+        let outcome = outcome_of(&timed, 9876, true);
+        assert_eq!(outcome.wall_ms, 9876);
+        assert_eq!(outcome.container_wall_ms, Some(2000));
+        for (start, finish) in [
+            (None, Some("2026-01-02T03:04:07Z")),
+            (Some("2026-01-02T03:04:05Z"), None),
+            (Some("2026-01-02T03:04:07Z"), Some("2026-01-02T03:04:05Z")),
+            (Some("0001-01-01T00:00:00Z"), Some("2026-01-02T03:04:07Z")),
+        ] {
+            assert_eq!(
+                outcome_of(&pod(start, finish), 9876, true).container_wall_ms,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn exit_codes_signals_and_deadlines_come_from_the_status() {
         let pod: Pod = serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": {"exitCode": 1}}}]}}))
@@ -1030,6 +1606,7 @@ mod tests {
         )
         .unwrap();
         assert!(outcome_of(&late, 5, false).timed_out);
+        assert!(!o.runtime_error_exit);
         let bad: Pod = serde_json::from_value(json!({"status": {"phase": "Pending", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "CreateContainerConfigError", "message": "no such path"}}}]}}))
         .unwrap();
@@ -1038,5 +1615,461 @@ mod tests {
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "ContainerCreating"}}}]}}))
         .unwrap();
         assert_eq!(start_failure(&pulling), None);
+    }
+
+    /// runsc 20261012.0 under the systemd cgroup driver reports a memory kill as exit code 128
+    /// with containerd's generic reason, `Error` (google/gvisor#14905). Only such an end may be
+    /// one, and it stays exit code 128.
+    #[test]
+    fn exit_128_with_no_reason_but_error_may_be_a_memory_kill() {
+        let ended = |terminated: serde_json::Value| {
+            let pod: Pod =
+                serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
+                {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                 "state": {"terminated": terminated}}]}}))
+                .unwrap();
+            outcome_of(&pod, 5, true)
+        };
+        for t in [
+            json!({"exitCode": 128}),
+            json!({"exitCode": 128, "reason": "Error"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(o.runtime_error_exit && o.may_be_out_of_memory(), "{t}");
+            assert_eq!(
+                (o.exit_code, o.signal, o.out_of_memory),
+                (Some(128), None, None),
+                "{t}"
+            );
+        }
+        for t in [
+            json!({"exitCode": 128, "reason": "StartError"}),
+            json!({"exitCode": 128, "signal": 9}),
+            json!({"exitCode": 128, "reason": "ContainerCannotRun"}),
+            json!({"exitCode": 137, "reason": "Error"}),
+            json!({"exitCode": 1, "reason": "Error"}),
+            json!({"exitCode": 0, "reason": "Completed"}),
+        ] {
+            let o = ended(t.clone());
+            assert!(!o.runtime_error_exit && !o.may_be_out_of_memory(), "{t}");
+        }
+        let oom = ended(json!({"exitCode": 137, "reason": "OOMKilled"}));
+        assert!(!oom.runtime_error_exit && oom.may_be_out_of_memory());
+    }
+
+    fn quick(api: axum::Router, placement: Duration) -> KubeCluster {
+        let mut cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        cluster.patience = Patience {
+            create: Duration::ZERO,
+            placement,
+            poll: Duration::from_millis(20),
+        };
+        cluster
+    }
+
+    fn forbidden(message: &str) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({"apiVersion": "v1", "kind": "Status", "metadata": {},
+                "status": "Failure", "message": message, "reason": "Forbidden", "code": 403})),
+        )
+    }
+
+    const CLAIM_QUOTA: &str = "persistentvolumeclaims \"qed-run-1\" is forbidden: exceeded quota: \
+        qed-verify, requested: persistentvolumeclaims=1, used: persistentvolumeclaims=8, \
+        limited: persistentvolumeclaims=8";
+
+    /// The API server's 403 `exceeded quota` on a run's volume or a step's Job is no room, as on
+    /// 7 Dec 2026; a 403 for any other reason (the admission policy) is not.
+    #[tokio::test]
+    async fn a_quota_refusal_is_no_room_and_other_refusals_are_not() {
+        use axum::{Router, routing::post};
+        let policy = "jobs.batch \"step\" is forbidden: ValidatingAdmissionPolicy \
+            'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
+            runtime class.";
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/persistentvolumeclaims",
+                post(|| async { forbidden(CLAIM_QUOTA) }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs",
+                post(move || async move { forbidden(policy) }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let pvc: PersistentVolumeClaim = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "qed-run-1"}
+        }))
+        .unwrap();
+        let e = cluster.create_volume(&pvc).await.unwrap_err();
+        assert_eq!(crate::room::no_room(&e).unwrap().waited, Duration::ZERO);
+        assert_eq!(
+            crate::room::no_room(&e).map(|n| n.why.clone()),
+            Some(format!(
+                "the cluster refused the run's volume: {CLAIM_QUOTA}"
+            ))
+        );
+        let job: Job = serde_json::from_value(json!({
+            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"}
+        }))
+        .unwrap();
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        let e = cluster
+            .run_job(&job, Duration::from_secs(5), &log, false)
+            .await
+            .unwrap_err();
+        assert!(crate::room::no_room(&e).is_none(), "{e:#}");
+        assert!(format!("{e:#}").contains("gvisor-qed"), "{e:#}");
+
+        let quota = "jobs.batch \"step\" is forbidden: exceeded quota: qed-verify, requested: \
+            count/jobs.batch=1, used: count/jobs.batch=32, limited: count/jobs.batch=32";
+        let api = Router::new().route(
+            "/apis/batch/v1/namespaces/test/jobs",
+            post(move || async move { forbidden(quota) }),
+        );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let e = cluster
+            .run_job(&job, Duration::from_secs(5), &log, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::room::no_room(&e).map(|n| n.why.clone()),
+            Some(format!("the cluster refused the step's Job: {quota}"))
+        );
+    }
+
+    /// A Job whose pod the quota refuses waits, since the Job controller makes the pod once the
+    /// quota has room, and the run goes back to the queue when the wait is longer than the
+    /// startup margin. A pod refused by the admission policy is the step's fault at once.
+    #[tokio::test]
+    async fn a_pod_the_quota_refuses_waits_for_room() {
+        use axum::{Json, Router, routing::get};
+        let api = |message: &'static str| {
+            Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({"apiVersion": "batch/v1", "kind": "Job",
+                            "metadata": {"name": "step"}, "status": {}}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(|| async {
+                        Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/events",
+                    get(move || async move {
+                        Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                            {"metadata": {"name": "e"}, "involvedObject": {}, "type": "Warning",
+                             "reason": "FailedCreate", "message": message}]}))
+                    }),
+                )
+        };
+        let quota = "Error creating: pods \"step-x\" is forbidden: exceeded quota: qed-verify, \
+            requested: requests.memory=10Gi, used: requests.memory=80Gi, limited: requests.memory=80Gi";
+        let placement = Duration::from_millis(300);
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        let started = Instant::now();
+        let e = quick(api(quota), placement)
+            .wait("step", Duration::from_secs(30), &log, None, false)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= placement, "it waited for room");
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
+        assert!(
+            why.starts_with("the cluster refused the step's pod for ") && why.ends_with(quota),
+            "{why}"
+        );
+
+        let policy = "Error creating: pods \"step-x\" is forbidden: ValidatingAdmissionPolicy \
+            'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
+            runtime class.";
+        let outcome = quick(api(policy), Duration::from_secs(600))
+            .wait("step", Duration::from_secs(30), &log, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.sandbox_error,
+            Some(format!("the cluster refused the step's pod: {policy}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_first_spread_refusal_waits_for_room_after_margin() {
+        use axum::{Json, Router, routing::get};
+        let settings = super::super::spec::test_settings(std::path::Path::new("/var/lib/qed"));
+        let mut sent = super::super::spec::collect_job(
+            &settings,
+            "step",
+            "a",
+            "qed-run-a",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        super::super::first_spread::apply(&mut sent, "a", true).unwrap();
+        let mut created = sent.clone();
+        created.metadata.uid = Some("exact-job-uid".into());
+        let template = serde_json::to_value(&created.spec.as_ref().unwrap().template).unwrap();
+        let message = "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules.";
+        let pod = |owner: &str, why: &str| {
+            let mut meta = template["metadata"].clone();
+            meta["name"] = json!("step-pod");
+            meta["ownerReferences"] = json!([{
+                "apiVersion":"batch/v1","kind":"Job","name":"step","uid":owner,"controller":true
+            }]);
+            json!({
+                "apiVersion":"v1","kind":"Pod","metadata":meta,
+                "spec":template["spec"],
+                "status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False",
+                    "reason":"Unschedulable","message":why}]}
+            })
+        };
+        let api = |pod: serde_json::Value| {
+            Router::new()
+                .route("/apis/batch/v1/namespaces/test/jobs/step", get(|| async {
+                    Json(json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"step"},"status":{}}))
+                }))
+                .route("/api/v1/namespaces/test/pods", get(move || {
+                    let pod = pod.clone();
+                    async move { Json(json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[pod]})) }
+                }))
+                .route("/api/v1/namespaces/test/events", get(|| async {
+                    Json(json!({"apiVersion":"v1","kind":"EventList","metadata":{},"items":[]}))
+                }))
+        };
+        let (log, _rx) = tokio::sync::mpsc::channel(1);
+        let margin = Duration::from_millis(100);
+        let started = Instant::now();
+        let error = quick(api(pod("exact-job-uid", message)), margin)
+            .wait(
+                "step",
+                Duration::from_secs(2),
+                &log,
+                Some((&sent, &created)),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(crate::room::no_room(&error).unwrap().waited >= margin);
+        assert!(started.elapsed() >= margin);
+        let wrong_owner = pod("other-job", message);
+        let wrong_reason = pod(
+            "exact-job-uid",
+            "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector.",
+        );
+        let existing_only = pod(
+            "exact-job-uid",
+            "0/2 nodes are available: 2 node(s) didn't satisfy existing pods anti-affinity rules.",
+        );
+        let mut wrong_term = pod("exact-job-uid", message);
+        wrong_term["spec"]["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["topologyKey"] = json!("topology.kubernetes.io/zone");
+        for pod in [wrong_owner, wrong_reason, existing_only, wrong_term] {
+            let outcome = quick(api(pod), margin)
+                .wait(
+                    "step",
+                    Duration::from_millis(250),
+                    &log,
+                    Some((&sent, &created)),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(outcome.sandbox_error.unwrap().contains("did not start"));
+        }
+        let unselected = super::super::spec::collect_job(
+            &settings,
+            "step",
+            "a",
+            "qed-run-a",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        let outcome = quick(api(pod("exact-job-uid", message)), margin)
+            .wait(
+                "step",
+                Duration::from_millis(250),
+                &log,
+                Some((&unselected, &created)),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.sandbox_error.unwrap().contains("did not start"));
+    }
+
+    /// A pod that no node has room for waits for the autoscaler, and its run goes back to the
+    /// queue past the startup margin. A pod no node may take (a taint) is not waiting for room.
+    #[tokio::test]
+    async fn a_pod_no_node_has_room_for_waits_for_room() {
+        use axum::{Json, Router, routing::get};
+        let api = |message: &'static str| {
+            Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({"apiVersion": "batch/v1", "kind": "Job",
+                            "metadata": {"name": "step"}, "status": {}}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(move || async move {
+                        Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [{
+                            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-x"},
+                            "status": {"phase": "Pending", "conditions": [{
+                                "type": "PodScheduled", "status": "False",
+                                "reason": "Unschedulable", "message": message
+                            }]}
+                        }]}))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/events",
+                    get(|| async {
+                        Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": []}))
+                    }),
+                )
+        };
+        let full = "0/6 nodes are available: 2 node(s) didn't match Pod's node affinity/selector, \
+            4 Insufficient memory.";
+        let (log, _) = tokio::sync::mpsc::channel(1);
+        // The autoscaler gets the whole margin to start a node.
+        let placement = Duration::from_millis(400);
+        let started = Instant::now();
+        let e = quick(api(full), placement)
+            .wait("step", Duration::from_secs(30), &log, None, false)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= placement, "it waited for a node");
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
+        assert!(
+            why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),
+            "{why}"
+        );
+
+        let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
+        let outcome = quick(api(tainted), Duration::from_millis(100))
+            .wait("step", Duration::from_millis(600), &log, None, false)
+            .await
+            .unwrap();
+        let fault = outcome.sandbox_error.expect("a fault");
+        assert!(fault.starts_with("its pod did not start within"), "{fault}");
+    }
+
+    /// The quotas come from their status, in whole units; the run pods are those labelled with a
+    /// run that have not ended, with what they request and limit.
+    #[tokio::test]
+    async fn quotas_and_run_pods_come_from_the_namespace() {
+        use axum::{Json, Router, routing::get};
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/resourcequotas",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "ResourceQuotaList", "metadata": {},
+                        "items": [
+                            {"metadata": {"name": "qed-verify"}, "status": {
+                                "hard": {"persistentvolumeclaims": "8", "requests.memory": "80Gi",
+                                         "requests.cpu": "24", "services": "0"},
+                                "used": {"persistentvolumeclaims": "5", "requests.memory": "30848Mi",
+                                         "requests.cpu": "6250m"}}},
+                            {"metadata": {"name": "not-counted-yet"},
+                             "spec": {"hard": {"persistentvolumeclaims": "1"}}}
+                        ]}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    let pod = |name: &str, phase: &str| json!({
+                        "metadata": {"name": name, "labels": {"qed.so/run": "r"}},
+                        "spec": {"containers": [{"name": "step", "resources": {
+                            "requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
+                            "limits": {"memory": "512Mi"}}}]},
+                        "status": {"phase": phase}});
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {},
+                        "items": [pod("a", "Running"), pod("b", "Succeeded"), pod("c", "Pending")]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let gi = 1 << 30;
+        assert_eq!(
+            cluster.quotas().await.unwrap(),
+            vec![Quota {
+                hard: BTreeMap::from([
+                    ("persistentvolumeclaims".into(), 8),
+                    ("requests.cpu".into(), 24_000),
+                    ("requests.memory".into(), 80 * gi),
+                    ("services".into(), 0),
+                ]),
+                used: BTreeMap::from([
+                    ("persistentvolumeclaims".into(), 5),
+                    ("requests.cpu".into(), 6250),
+                    ("requests.memory".into(), 30848 << 20),
+                ]),
+            }]
+        );
+        let pods = cluster.run_pods().await.unwrap();
+        assert_eq!(pods.len(), 2, "a pod that ended is not counted");
+        assert_eq!(
+            pods[0].counts,
+            BTreeMap::from([
+                ("count/pods".into(), 1),
+                ("cpu".into(), 250),
+                ("limits.memory".into(), 512 << 20),
+                ("memory".into(), 512 << 20),
+                ("pods".into(), 1),
+                ("requests.cpu".into(), 250),
+                ("requests.memory".into(), 512 << 20),
+            ])
+        );
+
+        let api = Router::new().route(
+            "/api/v1/namespaces/test/resourcequotas",
+            get(|| async { forbidden("resourcequotas is forbidden") }),
+        );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        assert!(cluster.quotas().await.is_err());
+    }
+
+    #[test]
+    fn quantities_are_whole_units() {
+        assert_eq!(amount("requests.memory", "10Gi"), Some(10 << 30));
+        assert_eq!(amount("requests.memory", "64Mi"), Some(64 << 20));
+        assert_eq!(amount("requests.memory", "1G"), Some(1_000_000_000));
+        assert_eq!(amount("requests.cpu", "250m"), Some(250));
+        assert_eq!(amount("requests.cpu", "1.5"), Some(1500));
+        assert_eq!(amount("pods", "16"), Some(16));
+        assert_eq!(amount("pods", "lots"), None);
+        assert_eq!(amount("requests.memory", "1Xi"), None);
+    }
+
+    /// A quota refusal is room another run may free, unless the request is larger than the quota
+    /// allows at all: then waiting cannot help, and the step is a fault.
+    #[test]
+    fn a_request_larger_than_the_whole_quota_is_no_wait() {
+        assert!(exceeded_quota(CLAIM_QUOTA));
+        let memory = "pods \"step-x\" is forbidden: exceeded quota: qed-verify, requested: \
+            limits.memory=10Gi,requests.memory=10Gi, used: limits.memory=80Gi,requests.memory=80Gi, \
+            limited: limits.memory=80Gi,requests.memory=80Gi";
+        assert!(exceeded_quota(memory));
+        let never = "pods \"step-x\" is forbidden: exceeded quota: qed-verify, requested: \
+            limits.memory=90Gi,requests.memory=90Gi, used: limits.memory=0,requests.memory=0, \
+            limited: limits.memory=80Gi,requests.memory=80Gi";
+        assert!(!exceeded_quota(never));
+        assert!(!exceeded_quota(
+            "failed quota: qed-verify: must specify limits.memory"
+        ));
     }
 }

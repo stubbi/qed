@@ -39,7 +39,9 @@ Runs carry no type of their own: they are evidence for a theorem page.
 ## Sitemaps
 
 `/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, Explore, About, Press, Connect and the
-owners with listed theorems) and `/sitemaps/theorems-{n}.xml`. Each shard is a range of listed
+course), `/sitemaps/profiles-{n}.xml` and `/sitemaps/theorems-{n}.xml`. A profile is listed when QED
+verified a result of its projects, the same rule as its `noindex`; each profile file is a range of
+handles that held 45,000 profiles when the files were cut. Each shard is a range of listed
 theorem ids that held 45,000 theorems when the shards were cut, so a theorem stays in the same file
 and a shard can take new theorems before it reaches the limit of 50,000. The cut is cached for ten
 minutes so that the index and its shards agree. Every theorem URL has a `lastmod` from its last run.

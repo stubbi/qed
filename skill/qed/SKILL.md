@@ -56,6 +56,52 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
+## Modules QED already compiled
+
+A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
+counted kernel of that run replayed it, QED keeps the compiled module as a module record, found
+by a key over its environment, its source and the modules compiled before it.
+
+- Call `find_module` with `environment` (an environment id such as `v4.33.1-core`), `module`, the
+  `source_sha256` of the file, and `imports`: the compiled SHA-256 (`compiled.sha256`) of each
+  module compiled before it in the same run, in build order, empty for the first. Add
+  `lean_sha256` and `environment_image` if you know them. `module` is null when QED has none. `get_module` reads one by `key`.
+- A record gives `status`, the verification and attestation whose build step compiled it with
+  `verification.finished_at` (the date of the run behind it), and `compiled.url` to download the
+  file. Report the status and that date with it.
+- A module is a building block for theorems. It may declare axioms or contain `sorry`, as a
+  statement module does. Never report a module record as a proof.
+- `status` says what the kernels did and nothing about axioms or `sorry`: `kernels_accepted`
+  means every counted kernel of that run accepted the module, as many kernels as QED's listing
+  rule needs; `unchecked` means they replayed it on top of a library whose replay by the same
+  kernels the run does not name, or were fewer than the rule needs.
+  `verification.result` is the run's own result: the kernels accepted the module whatever it was.
+- A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
+  own private modules.
+- A run that reused a module names the earlier attestation in its build step's `reused_from`.
+  Its own export and replay steps use the reused module if they run. Read each step's result
+  before saying it checked the module.
+
+## Checked Lean dependencies
+
+Call `resolve_package` with the exact canonical repository key, 40-digit Git commit, project
+subdirectory (empty for root) and toolchain manifest SHA-256. Pass the exact
+`build_profile_sha256` when you know it. An empty result means the registry does not have that
+eligible package. If more than one admission matches, resolve the ambiguity before fetching.
+
+Use each signed admission's exact manifest and transport identity. Read the attestation, signed
+log evidence, coverage, manifest and transport. Check their hashes. For a dependent package,
+coverage v3 names the exact earlier signed admissions and original source pins of its complete
+dependency graph. Preserve the flattened Lake lock, including inherited pins. A different
+admission of the same source is not a substitute for one named by that lineage.
+
+Stock Lake can use the returned service prefixes with the package name as scope. Lake's cache
+hash is only an index; check the exact archive SHA-256 and length. Build the pinned source if
+the exact qualified package is unavailable. Lean still imports compiled modules and checks the
+new proof in its local environment. A dependency record or API lookup is not a verdict for a
+new proof. QED independently replays the complete imported closure in its qualified registry
+worker profile.
+
 ## Verify and publish a draft
 
 Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token
@@ -75,7 +121,7 @@ code `rate_limited`.
 | `verified` | The latest run passed in every kernel that counts for its Lean version, and the theorem uses only `propext`, `Classical.choice` and `Quot.sound` | Yes |
 | `conditional` | The latest run passed, and the theorem uses another axiom, named in `nonstandard_axioms` (for example `Lean.ofReduceBool` from `native_decide`, or an axiom the project declares). A kernel that does not support it declines | Yes, labelled |
 | `incomplete` | The theorem uses `sorry` | No |
-| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given before QED replayed that library; `note` says so | No |
+| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given and names no replay of that library by the same kernels; `note` says so | No |
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
@@ -143,9 +189,13 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
+| `resolve_package` | Find an exact signed public Lean package and Lake endpoints |
+| `find_module`, `get_module` | Has QED compiled this module already, and its module record |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |
+| `get_profile` | An account or GitHub owner by handle: the owner's own words, result counts, last run, pinned results |
+| `get_feed` | What changed in QED, newest first. `tab` all needs no token; following and you need one |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
 | `get_step_log` | One step's output |
 | `get_run_file` | A run's `spec.json` and `environment.json`, to repeat it as a witness |

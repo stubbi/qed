@@ -1,0 +1,37 @@
+{% extends "layout.html" %}
+{% block root %}qed-auth{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
+    <div class="au-box st-box">
+      <h1>Pinned results</h1>
+      <p class="au-lead">Choose up to {{ max }} of your verified results to show at the top of your profile.</p>
+      {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      {%- if total == 0 %}
+      <p class="au-small">You have no verified results to pin yet. Results you can pin come from repositories of GitHub accounts you own and from projects of yours, once QED has verified them.</p>
+      <p class="au-small"><a href="/settings">Back to settings</a></p>
+      {%- else %}
+      <form method="post" action="/settings/pins" id="pins-form" data-max="{{ max }}">
+        {%- for k in kept %}<input type="hidden" name="pin" value="{{ k }}" data-kept>{% endfor %}
+        <fieldset class="pn-set">
+          <legend>Your verified results, most used first</legend>
+          <ul class="pn-list">
+            {%- for r in rows %}
+            <li><label class="pn-row"><input type="checkbox" name="pin" value="{{ r.id }}" data-pin{% if r.chosen %} checked{% endif %}><span><strong>{{ r.name }}</strong><br><span class="st-meta">{{ r.project }}, used by {{ r.used_by }}</span></span></label></li>
+            {%- endfor %}
+          </ul>
+        </fieldset>
+        <p class="au-note" id="pn-count" role="status">{{ chosen }} of {{ max }} chosen</p>
+        <button class="au-primary" type="submit">Save pinned results</button>
+      </form>
+      {%- if prev.is_some() || next.is_some() %}
+      <nav class="pn-pages" aria-label="Pages of results">
+        {%- if let Some(p) = prev %}<a href="/settings/pins?page={{ p }}">Previous page</a>{% endif %}
+        <span class="st-meta">Page {{ page }}</span>
+        {%- if let Some(n) = next %}<a href="/settings/pins?page={{ n }}">Next page</a>{% endif %}
+      </nav>
+      <p class="au-hint">Save before you change pages. Saving keeps the results you chose on other pages.</p>
+      {%- endif %}
+      <p class="au-small"><a href="/settings">Back to settings</a></p>
+      {%- endif %}
+    </div>
+{% endblock %}

@@ -4,7 +4,7 @@
     <article class="rc" aria-labelledby="h-name">
     <header class="rc-head qa-gutter">
       <p class="qa-label rc-where">Published proof</p>
-      <h1 id="h-name" class="rc-name"><a href="/@{{ account }}">@{{ account }}</a> / {{ project }}</h1>
+      <h1 id="h-name" class="rc-name"><a href="{{ account|page }}">@{{ account }}</a> / {{ project }}</h1>
       <p class="rc-ev"><span>Published <time datetime="{{ published_at }}">{{ published_date }}</time></span><span class="rc-muted">{{ theorems.len() }} theorem{% if theorems.len() != 1 %}s{% endif %}</span></p>
       {%- if withdrawn %}<p class="rc-note">A later verification rejected this revision. Its source and evidence stay available.</p>{% endif %}
     </header>

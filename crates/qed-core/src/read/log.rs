@@ -22,6 +22,8 @@ pub struct Entry {
     pub project_slug: Option<String>,
     pub label: Option<String>,
     pub fixture: bool,
+    /// Whether the entry seals a publication record instead of an attestation (ADR 0045).
+    pub publication: bool,
 }
 
 const ENTRY_SELECT: &str = "
@@ -30,7 +32,8 @@ const ENTRY_SELECT: &str = "
            case when v.visibility = 'public' then v.result else 'private' end as result,
            case when v.visibility = 'public' then p.slug end as project_slug,
            case when v.visibility = 'public' then coalesce(b.commit, c.external_id) end as label,
-           (v.visibility = 'public' and coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture
+           (v.visibility = 'public' and coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
+           exists (select 1 from publication_records pr where pr.verification_id = le.verification_id) as publication
     from log_entries le
     join verifications v on v.id = le.verification_id
     left join builds b on b.id = v.build_id

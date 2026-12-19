@@ -258,6 +258,18 @@ pub fn episode_svg(course: &str, code: &str, title: &str, outcome: &str) -> Stri
     ))
 }
 
+/// An episode's video poster on its page: the mark, the course and episode line, and the
+/// address. The page's h1 above the video names the episode, so the poster does not repeat the
+/// title, and nothing sits where the centred play button is. The social card is `episode_svg`.
+pub fn poster_svg(course: &str, code: &str) -> String {
+    frame(&format!(
+        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">{c} · EPISODE {code}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com/learn</text>"#,
+        wm = wordmark(80.0, 92.0, 48.0),
+        c = esc(&course.to_uppercase()),
+        code = esc(code),
+    ))
+}
+
 /// What a certificate's card shows.
 pub struct CertCard<'a> {
     pub holder: &'a str,
@@ -331,12 +343,20 @@ pub fn cached_png(st: &crate::state::AppState, key: &str, svg: &str, max_age: u3
     }
 }
 
-/// `/og/learn/{episode}.png`
+/// `/og/learn/{episode}.png`, and the video's poster at `/og/learn/{episode}-poster.png`
 pub async fn episode(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let code = file.strip_suffix(".png").unwrap_or(&file);
+    let (code, poster) = match code.strip_suffix("-poster") {
+        Some(c) => (c, true),
+        None => (code, false),
+    };
     let Some(e) = st.course.episode(code) else {
         return site(State(st)).await;
     };
+    if poster {
+        let svg = poster_svg(&st.course.title, &e.code);
+        return cached_png(&st, &format!("learn-poster-plain:{}", e.code), &svg, 86400);
+    }
     let svg = episode_svg(&st.course.title, &e.code, &e.title, &e.outcome);
     cached_png(&st, &format!("learn:{}:{}", e.code, e.title), &svg, 86400)
 }
@@ -500,6 +520,12 @@ mod tests {
         );
         assert!(e.contains("EPISODE 1.2"));
         assert!(render(&e, 1200, 630).is_some());
+        // The poster leaves the title to the page's h1; the social card keeps it.
+        assert!(e.contains("Your first proof"));
+        let p = poster_svg("Lean 4 from Scratch", "1.3");
+        assert!(p.contains("EPISODE 1.3") && p.contains("qedsquare.com/learn"));
+        assert!(!p.contains("Combine") && !p.contains("Prove"));
+        assert!(render(&p, 1200, 630).is_some());
         let c = certificate_svg(&CertCard {
             holder: "Noor Haddad",
             course: "Lean 4 from Scratch",

@@ -68,6 +68,7 @@ fn test_environment(root: &Path) -> Result<Environment> {
         kernels: Vec::new(),
         comparator: None,
         module_check: None,
+        module_check_parts: false,
         images: Default::default(),
         step_timeout_secs: 1,
     })
@@ -97,8 +98,16 @@ async fn run(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        allow_shared_module_replay: false,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
+        library_replay: None,
+        modules: None,
     };
-    pipeline::run_source(&context, spec).await
+    pipeline::run_source(&context, spec, false).await
 }
 
 #[tokio::test]

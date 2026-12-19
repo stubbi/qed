@@ -44,6 +44,9 @@ pub struct Suggestions {
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct NameMatch {
     pub project: String,
+    /// The project's stored name; the web crate names it from `repo_url` as cards do.
+    pub project_name: String,
+    pub repo_url: Option<String>,
     pub name: String,
     pub status: String,
     pub used_by: i64,
@@ -260,7 +263,7 @@ async fn names(pool: &PgPool, q: &str) -> Result<Vec<NameMatch>, sqlx::Error> {
         return Ok(vec![]);
     }
     b.push(
-        ") select t.name, p.slug as project, t.status, coalesce(u.used_by, 0)::int8 as used_by
+        ") select t.name, p.slug as project, p.name as project_name, p.repo_url, t.status, coalesce(u.used_by, 0)::int8 as used_by
          from c join theorems t on t.id = c.id
          join projects p on p.id = t.project_id and p.visibility = 'public'
          left join web_usage_stats u on u.name = t.name

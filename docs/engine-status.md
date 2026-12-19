@@ -18,7 +18,7 @@
 | Migration `0002_engine.sql`; queue, registry, runs, recording, log check, lookup by hash | `migrations/`, `crates/qed-core/src/db/` | built, tested against Postgres 16 |
 | Worker: job loops per cost class, leases, backoff, fault retries, head signing, sweeps, metrics | `crates/qed-worker/src/` | built, run locally |
 | Kubernetes executor (one Job per step on the run's volume, files moved by `collect` Jobs over pre-signed URLs) | `crates/qed-worker/src/kube/`, `crates/qed-verify/src/{transfer,collect}.rs` | built; specs unit tested; the good pair passes through a fake cluster in bubblewrap on both toolchains; pods pass stubbi/cloud's admission policy; never run on a cluster |
-| Ingest: statement catalogue, release tags, generic repository, Reservoir index, comparator configs | `crates/qed-worker/src/ingest/` | catalogue run on 30 pairs; others unit tested only |
+| Ingest: declared repositories (`QED_PROJECTS`), `submit-project`, comparator configs | `crates/qed-worker/src/ingest/`, `crates/qed-worker/src/declared.rs` | built, tested against Postgres. The source importers were removed on 13 Dec 2026; outside sources submit through the verification-batch API (ADR 0017, ADR 0043) |
 | PISA client behind a port, off by default, never a verdict source | `crates/qed-worker/src/pisa.rs` | built with a fake; not deployed |
 | Images | `deploy/worker`, `deploy/verify` | written with pinned digests; not built (no container runtime here) |
 
@@ -60,8 +60,9 @@ and a second submission of the same run was refused as a duplicate.
 check (22 entries at the time of writing). An attestation edited in the database is found (test).
 Heads were anchored in the in-memory Rekor fake, with inclusion proofs checked.
 
-**Catalogue end to end.** 30 pairs were ingested from the statement catalogue into `catalogue-a`;
-the worker drains them one at a time. At the time of writing: see the query below, as the drain is
+**Catalogue end to end.** 30 pairs were ingested from the statement catalogue into `catalogue-a`
+(by the catalogue importer, removed on 13 Dec 2026 by ADR 0043); the worker drains them one at a
+time. At the time of writing: see the query below, as the drain is
 still running.
 
 ```
@@ -75,7 +76,7 @@ psql -h 127.0.0.1 -p 5433 -U qed -d qed -c "select result, count(*) from verific
 | `qed-core` (canonical JSON, attestation, log, Rekor proofs, blobs, witness, queue, recording, log check) | 27 | `DATABASE_URL` for the database tests |
 | `qed-verify` unit (export, hashes, analysis, sandbox, shim) | 17 | bubblewrap for the sandbox test |
 | `qed-verify` attacks | 49 | `QED_TEST_ENV` (a toolchain) |
-| `qed-worker` (ingest adapters, layout, pod specs, config) | 18 | |
+| `qed-worker` (ingest, layout, pod specs, config) | 18 | |
 
 **Attacks.** All 49 pass on v4.33.1 (`env-test-v4.33.1-core.json`): every attack ends non-pass
 with the reason its test names; the good proof, the disproof and the hostile statement with a good
@@ -121,8 +122,8 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 1. **Mathlib, Physlib, CSLib and Reservoir end to end.** Not run here: Mathlib's build is 6.5 GB
    (8,322 modules at `0df444a3`) and this workspace has about 2 GB free. The plan for the qed-lean
    node is below.
-2. **Gating on the replay.** The replay is recorded on the environment, but runs in an environment
-   without a passing replay are not yet marked in their attestations.
+2. **Gating on the replay.** Done for library images by ADR 0048: a run names the sealed replay
+   set of its image, and the listing gate counts its kernels only then. Not yet run in production.
 3. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
    and every query rewritten as a macro. Queries are checked by the database tests instead.
 4. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated

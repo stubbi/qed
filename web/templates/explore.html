@@ -5,15 +5,10 @@
 {% block main_class %} class="qa-gutter"{% endblock %}
 {% block main %}
     <h1 class="sr-only">Explore verified Lean results</h1>
-    <form class="xp-search" role="search" action="/explore" method="get" data-explore>
-      <div class="xp-box">
-        <label class="sr-only" for="xq">Search verified Lean results</label>
-        <input id="xq" type="search" name="q" value="{{ q }}" placeholder="Theorem name or keywords" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
-        {%- for (k, v) in keep %}
-        <input type="hidden" name="{{ k }}" value="{{ v }}">
-        {%- endfor %}
-        <button type="submit">Search</button>
-      </div>
-    </form>
+    {%- let search_id = "xq" %}
+    {%- let search_size = "main" %}
+    {%- let search_value = q.as_str() %}
+    {%- let search_keep = keep.as_slice() %}
+    {%- include "parts/search.html" %}
     <div id="xp-live">{{ body|safe }}</div>
 {% endblock %}

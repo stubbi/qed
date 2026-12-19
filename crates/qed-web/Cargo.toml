@@ -20,7 +20,7 @@ anyhow.workspace = true
 askama.workspace = true
 async-trait.workspace = true
 # The workspace takes axum without default features; the site needs these of them.
-axum = { workspace = true, features = ["form", "macros", "matched-path", "original-uri", "query", "tower-log", "tracing"] }
+axum = { workspace = true, features = ["form", "macros", "multipart", "matched-path", "original-uri", "query", "tower-log", "tracing"] }
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
@@ -31,6 +31,7 @@ hex.workspace = true
 httpdate.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
+png.workspace = true
 qed-core.workspace = true
 qed-doi.workspace = true
 reqwest.workspace = true
@@ -43,6 +44,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tiny-skia.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower.workspace = true
@@ -51,6 +53,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

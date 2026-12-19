@@ -1,14 +1,16 @@
-//! Learners of the course on `/learn`: watched episodes, checked proofs, solved tasks and
+//! Learners of the course on `/learn`: watched episodes, checked Lean files, solved tasks and
 //! certificates (`migrations/0314_native_learn.sql`, docs/learn.md).
 //!
-//! A proof is checked by the verification pipeline like any native revision, as a private draft
-//! of the course's identity. A task is solved when that verification passed, its theorem has the
-//! exported type of the same theorem in the reference draft (the task's file with `sorry` as the
-//! proof), and it rests only on Lean's standard axioms, as `listing::judge` decides for the
-//! registry. The type is compared because a learner's text can end the proof and declare
-//! anything after it; the place of the statement in the file proves nothing.
+//! A learner's file is checked by the verification pipeline like any native revision, as a
+//! private draft of the course's identity. When the task fixes declarations (`expect`), QED also
+//! checks the task's reference file (the region as the task starts, `sorry` for a proof) and
+//! compares exported types with it: a learner's text can end a proof and declare anything after
+//! it, so the place of a statement in the file proves nothing. What a check needs beyond that is
+//! judged by [`crate::learn_rules::evaluate`] from the verification's recorded declarations, its
+//! kernels and its build log. The site writes no verdict; it reads them.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use chrono::{DateTime, Utc};
 use qed_source::Revision;
@@ -18,6 +20,7 @@ use uuid::Uuid;
 
 use crate::blob::BlobStore;
 use crate::db::native::{self, Account};
+use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
 
 /// The handle of the identity that owns the course's drafts.
 const COURSE_IDENTITY: &str = "agent:qed-learn";
@@ -32,6 +35,11 @@ pub enum Error {
     Database(#[from] sqlx::Error),
     #[error("the course's identity is missing; run the migrations")]
     NoIdentity,
+    /// A check QED could not judge: expected names without a reference file, or a file with
+    /// neither expected names nor a requirement that asks for something, which would count any
+    /// verified file.
+    #[error("the task names nothing to check: {0}")]
+    NothingToJudge(&'static str),
 }
 
 /// The learner for an account, made on first use.
@@ -72,6 +80,7 @@ pub async fn for_guest(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Merged {
     pub episodes: i64,
+    /// Tasks done: Lean tasks solved, questions answered and findings solved.
     pub solved: i64,
     pub checks: i64,
 }
@@ -109,6 +118,17 @@ pub async fn merge(
             .bind(guest)
             .fetch_one(&mut *tx)
             .await?;
+    let answered: i64 = sqlx::query_scalar(
+        "select (select count(*) from learner_answers g where g.learner_id = $1
+                 and not exists (select 1 from learner_answers a
+                                 where a.learner_id = $2 and a.course = g.course
+                                   and a.task = g.task and a.task_sha256 = g.task_sha256))
+              + (select count(*) from learner_findings where learner_id = $1 and state = 'solved')",
+    )
+    .bind(guest)
+    .bind(to)
+    .fetch_one(&mut *tx)
+    .await?;
     let checks = sqlx::query("update learner_checks set learner_id = $2 where learner_id = $1")
         .bind(guest)
         .bind(to)
@@ -126,12 +146,21 @@ pub async fn merge(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "insert into learner_solved (learner_id, course, task, statement_sha256, check_id, solved_at)
-         select $2, course, task, statement_sha256, check_id, solved_at from learner_solved
-         where learner_id = $1
+        "insert into learner_solved
+            (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256,
+             project_submitted_at)
+         select $2, course, task, statement_sha256, check_id, solved_at, project_sha256,
+                project_submitted_at
+         from learner_solved where learner_id = $1
          on conflict (learner_id, course, task, statement_sha256) do update
             set check_id = case when excluded.solved_at < learner_solved.solved_at
                                 then excluded.check_id else learner_solved.check_id end,
+                project_sha256 = case when excluded.solved_at < learner_solved.solved_at
+                                      then excluded.project_sha256
+                                      else learner_solved.project_sha256 end,
+                project_submitted_at = case when excluded.solved_at < learner_solved.solved_at
+                                            then excluded.project_submitted_at
+                                            else learner_solved.project_submitted_at end,
                 solved_at = least(learner_solved.solved_at, excluded.solved_at)",
     )
     .bind(guest)
@@ -148,6 +177,21 @@ pub async fn merge(
     .bind(to)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "insert into learner_answers (learner_id, course, task, task_sha256, answered_at)
+         select $2, course, task, task_sha256, answered_at from learner_answers where learner_id = $1
+         on conflict (learner_id, course, task, task_sha256)
+         do update set answered_at = least(learner_answers.answered_at, excluded.answered_at)",
+    )
+    .bind(guest)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("update learner_findings set learner_id = $2 where learner_id = $1")
+        .bind(guest)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("delete from learners where id = $1")
         .bind(guest)
         .execute(&mut *tx)
@@ -155,7 +199,7 @@ pub async fn merge(
     tx.commit().await?;
     Ok(Merged {
         episodes,
-        solved,
+        solved: solved + answered,
         checks,
     })
 }
@@ -190,21 +234,41 @@ pub async fn set_watched(
     Ok(())
 }
 
-/// A proof to check: the file QED builds, the reference file with `sorry` as the proof, and
-/// where in the file the learner's text starts.
+/// A learner's file to check, with what the task asks of it.
 pub struct Submission<'a> {
     pub course: &'a str,
     pub task: &'a str,
+    /// The declaration the check is about, for the page: the first expected name, or the
+    /// learner's theorem of an equivalence. Empty when the task names none.
     pub theorem: &'a str,
-    /// SHA-256 of the task's preamble and statement: a solution counts for this text only.
+    /// SHA-256 of every field of the task that decides the outcome: a solution counts for this
+    /// version only.
     pub statement_sha256: &'a str,
     pub revision: &'a Revision,
-    pub reference: &'a Revision,
-    pub proof_line: i32,
+    /// The task's reference file, when it has expected names.
+    pub reference: Option<&'a Revision>,
+    /// Names the fixed parts declare, whose exported types must equal the reference's.
+    pub expect: &'a [String],
+    pub requirements: &'a Requirements,
+    /// The lines of the file the learner wrote, counted from 1, end exclusive.
+    pub region: Range<i32>,
+    pub region_sha256: &'a str,
 }
 
-/// Queue a learner's proof. The same file sent again, by anyone, shares its verification.
+/// Queue a learner's file. The same file sent again, by anyone, shares its verification.
 pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<Uuid, Error> {
+    // Expected names are compared with the reference. Without them, a requirement must ask for
+    // something (`Requirements::judges_alone`), or any verified file would count.
+    match (s.reference.is_some(), s.expect.is_empty()) {
+        (true, true) => return Err(Error::NothingToJudge("a reference without expected names")),
+        (false, false) => return Err(Error::NothingToJudge("expected names without a reference")),
+        (false, true) if !s.requirements.judges_alone() => {
+            return Err(Error::NothingToJudge(
+                "neither expected names nor a requirement that asks for something",
+            ));
+        }
+        _ => {}
+    }
     let owner: Uuid = sqlx::query_scalar("select id from identities where handle = $1")
         .bind(COURSE_IDENTITY)
         .fetch_optional(pool)
@@ -214,35 +278,50 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
         id: owner,
         name: COURSE_OWNER.into(),
     };
-    let (candidate, new) = native::enqueue(pool, &account, s.course, s.revision).await?;
-    let (reference, new_reference) = native::enqueue(pool, &account, s.course, s.reference).await?;
-    // Course checks wait behind the registry's own work (lower priority values run first).
-    for (c, created) in [(candidate, new), (reference, new_reference)] {
+    let mut drafts = vec![native::enqueue(pool, &account, s.course, s.revision).await?];
+    if let Some(r) = s.reference {
+        drafts.push(native::enqueue(pool, &account, s.course, r).await?);
+    }
+    // Course checks wait behind the registry's own work (lower priority values run first). The
+    // job asks the verifier for what the course's rules follow: the graph of the file's
+    // constants and their closure hashes (ADR 0014).
+    for &(c, created) in &drafts {
         if created {
             sqlx::query(
-                "update jobs set priority = 300 where idempotency_key = $1 and state = 'queued'",
+                "update jobs set priority = 300, payload = payload || '{\"course\": true}'
+                 where idempotency_key = $1 and state = 'queued'",
             )
             .bind(job_key(c))
             .execute(pool)
             .await?;
         }
     }
-    for c in [candidate, reference] {
+    for &(c, _) in &drafts {
         retry_fault(pool, c).await?;
     }
+    if let Some(&(r, _)) = drafts.get(1) {
+        refresh_reference(pool, r).await?;
+    }
+    let requirements =
+        serde_json::to_value(s.requirements).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
     let id = sqlx::query_scalar(
         "insert into learner_checks
-            (learner_id, course, task, theorem, statement_sha256, candidate_id, reference_id, proof_line)
-         values ($1, $2, $3, $4, $5, $6, $7, $8) returning id",
+            (learner_id, course, task, theorem, statement_sha256, candidate_id, reference_id,
+             proof_line, region_end, expect, requirements, region_sha256)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id",
     )
     .bind(learner)
     .bind(s.course)
     .bind(s.task)
     .bind(s.theorem)
     .bind(s.statement_sha256)
-    .bind(candidate)
-    .bind(reference)
-    .bind(s.proof_line)
+    .bind(drafts[0].0)
+    .bind(drafts.get(1).map(|d| d.0))
+    .bind(s.region.start)
+    .bind(s.region.end)
+    .bind(s.expect)
+    .bind(requirements)
+    .bind(s.region_sha256)
     .fetch_one(pool)
     .await?;
     Ok(id)
@@ -287,6 +366,55 @@ async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> 
     tx.commit().await
 }
 
+/// Queue a task's reference draft again when its verification passed before QED recorded what
+/// the course's rules compare: closure hashes and the module graph (ADR 0014). Without them every
+/// check of the task would fault. A course draft's verification always has a module graph since,
+/// so a missing one marks an older run. The job asks for the graph this time, and is marked
+/// `refreshed` so that a draft is queued again once at most: should the new run lack the graph
+/// too, its checks fault instead of queueing the draft forever.
+async fn refresh_reference(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let stale: bool = sqlx::query_scalar(
+        "select exists (
+            select 1 from candidates c
+            join lateral (select id, result from verifications
+                          where candidate_id = c.id and visibility = 'private' and runner = 'qed'
+                          order by finished_at desc, id desc limit 1) v on true
+            where c.id = $1 and c.state = 'verified' and v.result = 'pass'
+              and not exists (select 1 from module_graphs g where g.verification_id = v.id))",
+    )
+    .bind(candidate)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !stale {
+        return Ok(());
+    }
+    // Both updates are conditional, so two checks sent at once queue the draft once.
+    let requeued = sqlx::query(
+        "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
+                         locked_by = null, lease_expires_at = null, updated_at = now(),
+                         priority = 300,
+                         payload = payload || '{\"course\": true, \"refreshed\": true}'
+         where idempotency_key = $1 and state in ('done', 'failed')
+           and not (payload ? 'refreshed')",
+    )
+    .bind(job_key(candidate))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if requeued == 1 {
+        sqlx::query(
+            "update candidates set state = 'queued', reason = null, updated_at = now()
+             where id = $1 and state = 'verified'",
+        )
+        .bind(candidate)
+        .execute(&mut *tx)
+        .await?;
+        tracing::info!(%candidate, "learn: a reference verified before closure hashes is queued again");
+    }
+    tx.commit().await
+}
+
 /// A check as the episode page shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
@@ -303,6 +431,28 @@ pub struct Check {
     pub log_seq: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub settled_at: Option<DateTime<Utc>>,
+    /// Each kernel's verdict on the run, as the strip of a theorem page shows them; empty until
+    /// the check is settled.
+    pub kernels: Vec<KernelVerdict>,
+    /// What `#eval` printed in the learner's lines, from the build log.
+    pub outputs: Vec<String>,
+    /// The theorems the check judged: the task's expected names, then the theorems of the
+    /// learner's lines, without the names QED gives (`qed_…`); empty until settled.
+    pub theorems: Vec<String>,
+    /// Every axiom a declaration of the file rests on, `sorryAx` included; empty until settled.
+    pub axioms: Vec<String>,
+    /// The learner's lines as the checked file holds them, so that a message's line can be
+    /// shown in them; empty until settled.
+    pub region: String,
+}
+
+/// One kernel's verdict on a check's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelVerdict {
+    pub name: String,
+    pub verdict: crate::read::kernels::Verdict,
+    /// False for an advisory kernel: its verdict is shown and did not decide the run.
+    pub counts: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,8 +470,11 @@ struct CheckRow {
     theorem: String,
     statement_sha256: String,
     candidate_id: Uuid,
-    reference_id: Uuid,
+    reference_id: Option<Uuid>,
     proof_line: i32,
+    region_end: Option<i32>,
+    expect: Option<Vec<String>>,
+    requirements: serde_json::Value,
     created_at: DateTime<Utc>,
     outcome: Option<String>,
     verification_id: Option<Uuid>,
@@ -330,8 +483,8 @@ struct CheckRow {
 }
 
 const CHECK_COLUMNS: &str = "id, learner_id, course, task, theorem, statement_sha256,
-     candidate_id, reference_id, proof_line, created_at, outcome, verification_id, detail,
-     settled_at";
+     candidate_id, reference_id, proof_line, region_end, expect, requirements, created_at, outcome,
+     verification_id, detail, settled_at";
 
 /// A learner's check, settled first if its verification has finished.
 pub async fn check(
@@ -353,7 +506,7 @@ pub async fn check(
     if row.settled_at.is_none() {
         settle_one(pool, blobs, &mut row).await?;
     }
-    describe(pool, &row).await.map(Some)
+    describe(pool, blobs, &row).await.map(Some)
 }
 
 /// Settle every open check of a learner whose verification has finished.
@@ -375,7 +528,11 @@ pub async fn settle(
     Ok(())
 }
 
-async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
+async fn describe(
+    pool: &PgPool,
+    blobs: Option<&dyn BlobStore>,
+    row: &CheckRow,
+) -> Result<Check, sqlx::Error> {
     let (state, run): (String, Option<Uuid>) = sqlx::query_as(
         "select c.state, (select id from runs where candidate_id = c.id and visibility = 'private'
                           order by started_at desc, id desc limit 1)
@@ -408,6 +565,10 @@ async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
         }
         None => None,
     };
+    let found = match (row.settled_at, row.verification_id) {
+        (Some(_), Some(v)) => evidence(pool, blobs, row, v).await?,
+        _ => Evidence::default(),
+    };
     let state = if row.settled_at.is_some() {
         "done"
     } else if state == "running" || run.is_some() {
@@ -426,16 +587,124 @@ async fn describe(pool: &PgPool, row: &CheckRow) -> Result<Check, sqlx::Error> {
         log_seq,
         created_at: row.created_at,
         settled_at: row.settled_at,
+        kernels: found.kernels,
+        outputs: found.outputs,
+        theorems: found.theorems,
+        axioms: found.axioms,
+        region: found.region,
     })
 }
 
-/// What the reference draft of a task says about its theorem.
+/// What a settled check's run shows beyond its outcome.
+#[derive(Default)]
+struct Evidence {
+    kernels: Vec<KernelVerdict>,
+    outputs: Vec<String>,
+    theorems: Vec<String>,
+    axioms: Vec<String>,
+    region: String,
+}
+
+/// The kernels' verdicts on a settled check's run, read as a theorem page reads them, the
+/// theorems it judged and their axioms, and what `#eval` printed in the learner's lines. The log
+/// is read only when those lines hold `#eval`.
+async fn evidence(
+    pool: &PgPool,
+    blobs: Option<&dyn BlobStore>,
+    row: &CheckRow,
+    verification: Uuid,
+) -> Result<Evidence, sqlx::Error> {
+    let (recorded, result, attestation): (serde_json::Value, String, serde_json::Value) =
+        sqlx::query_as("select kernels, result, attestation from verifications where id = $1")
+            .bind(verification)
+            .fetch_one(pool)
+            .await?;
+    let kernels = crate::read::kernels::from_json(&recorded)
+        .into_iter()
+        .map(|k| KernelVerdict {
+            name: k.name,
+            verdict: k.verdict,
+            counts: k.counts,
+        })
+        .collect();
+    let (lines, region) = learner_lines(pool, row).await?;
+    let declared = declarations(pool, verification).await?;
+    let expect = row.expect.clone().unwrap_or_default();
+    let mut theorems: Vec<String> = expect
+        .iter()
+        .filter(|n| declared.iter().any(|d| &d.name == *n))
+        .cloned()
+        .collect();
+    let mut mine: Vec<(u32, String)> = declared
+        .iter()
+        .filter(|d| d.kind == "theorem" && !d.name.starts_with("qed_"))
+        .filter(|d| !expect.contains(&d.name))
+        .filter_map(|d| {
+            d.line
+                .filter(|l| lines.contains(l))
+                .map(|l| (l, d.name.clone()))
+        })
+        .collect();
+    mine.sort();
+    theorems.extend(mine.into_iter().map(|(_, n)| n));
+    let axioms: Vec<String> = declared
+        .iter()
+        .flat_map(|d| d.axioms.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut found = Evidence {
+        kernels,
+        outputs: Vec::new(),
+        theorems,
+        axioms,
+        region: region.clone(),
+    };
+    let built = match result.as_str() {
+        "pass" => Built::Pass,
+        "fail" => Built::Fail,
+        _ => return Ok(found),
+    };
+    if !region.contains("#eval") {
+        return Ok(found);
+    }
+    let (messages, _) = build_log(pool, blobs, verification, &attestation, built).await?;
+    found.outputs = messages
+        .into_iter()
+        .filter(|m| m.severity == learn_rules::Severity::Info && lines.contains(&m.line))
+        .map(|m| m.text)
+        .collect();
+    Ok(found)
+}
+
+/// The lines of a check's file the learner wrote, and their text.
+async fn learner_lines(pool: &PgPool, row: &CheckRow) -> Result<(Range<u32>, String), sqlx::Error> {
+    let source: Option<String> = sqlx::query_scalar(
+        "select payload #>> '{spec,revision,source,lean}' from candidates where id = $1",
+    )
+    .bind(row.candidate_id)
+    .fetch_one(pool)
+    .await?;
+    let lines = region_lines(row.proof_line, row.region_end);
+    let region = source
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| lines.contains(&(*i as u32 + 1)))
+        .map(|(_, l)| format!("{l}\n"))
+        .collect();
+    Ok((lines, region))
+}
+
+/// What the reference draft of a task says about its expected names.
 enum Reference {
     /// Not verified yet: the check waits.
     Pending,
-    /// The exported type of the task's theorem.
-    Type(String),
-    /// The task's own file did not verify: a fault of the course, not of the learner.
+    /// The reference's recorded declarations; every expected name is among them.
+    Declarations(Vec<Decl>),
+    /// The task's own file did not verify, or lacks a name: a fault of the course, not of the
+    /// learner.
     Broken,
 }
 
@@ -482,7 +751,7 @@ async fn latest(
 async fn reference(
     pool: &PgPool,
     candidate: Uuid,
-    theorem: &str,
+    names: &[String],
 ) -> Result<Reference, sqlx::Error> {
     if finished(pool, candidate).await?.is_none() {
         return Ok(Reference::Pending);
@@ -493,17 +762,17 @@ async fn reference(
     if result != "pass" {
         return Ok(Reference::Broken);
     }
-    let ty: Option<String> = sqlx::query_scalar(
-        "select type_sha256 from declarations
-         where verification_id = $1 and name = $2 and kind = 'theorem'",
-    )
-    .bind(v)
-    .bind(theorem)
-    .fetch_optional(pool)
-    .await?;
-    Ok(ty
-        .filter(|t| !t.is_empty())
-        .map_or(Reference::Broken, Reference::Type))
+    let found = declarations(pool, v).await?;
+    let complete = names.iter().all(|n| {
+        found
+            .iter()
+            .any(|d| &d.name == n && !d.type_sha256.is_empty() && !d.statement_sha256.is_empty())
+    });
+    Ok(if complete {
+        Reference::Declarations(found)
+    } else {
+        Reference::Broken
+    })
 }
 
 const FAULT: &str = "QED could not finish the check. Send it again in a few minutes.";
@@ -518,34 +787,34 @@ async fn settle_one(
     if finished(pool, row.candidate_id).await?.is_none() {
         return Ok(());
     }
-    let (outcome, detail, verification) = match latest(pool, row.candidate_id).await? {
-        None => ("fault", Some(FAULT.to_string()), None),
-        Some((v, result, attestation)) if result == "pass" => {
-            match reference(pool, row.reference_id, &row.theorem).await? {
-                Reference::Pending => return Ok(()),
-                Reference::Broken => {
-                    tracing::error!(task = %row.task, reference = %row.reference_id,
-                        "learn: the task's own file did not verify");
-                    (
-                        "fault",
-                        Some("QED could not check the task's own statement. This is a fault in the course, not in your proof.".to_string()),
-                        Some(v),
-                    )
-                }
-                Reference::Type(expected) => {
-                    let (o, d) = judge(pool, v, &attestation, &row.theorem, &expected).await?;
-                    (o, d, Some(v))
+    let (mut outcome, mut detail, verification, project) =
+        match latest(pool, row.candidate_id).await? {
+            None => ("fault", Some(FAULT.to_string()), None, None),
+            Some((v, result, attestation)) if result == "pass" || result == "fail" => {
+                let built = if result == "pass" {
+                    Built::Pass
+                } else {
+                    Built::Fail
+                };
+                match judge(pool, blobs, row, v, built, &attestation).await? {
+                    None => return Ok(()),
+                    Some((o, d, p)) => (o, d, Some(v), p),
                 }
             }
-        }
-        Some((v, result, attestation)) if result == "fail" => (
-            "failed",
-            Some(lean_error(pool, blobs, v, &attestation, row.proof_line).await?),
-            Some(v),
-        ),
-        Some((v, ..)) => ("fault", Some(FAULT.to_string()), Some(v)),
-    };
+            Some((v, ..)) => ("fault", Some(FAULT.to_string()), Some(v), None),
+        };
     let mut tx = pool.begin().await?;
+    if outcome == "solved"
+        && let Some(fp) = &project
+        && let Some(at) = earlier_project(&mut tx, row, fp).await?
+    {
+        outcome = "same_project";
+        detail = Some(format!(
+            "This project's statements match a final project that another learner submitted on \
+             {}. Final projects must be your own. Change or extend the statements and check again.",
+            at.format("%-d %B %Y")
+        ));
+    }
     let settled: Option<DateTime<Utc>> = sqlx::query_scalar(
         "update learner_checks set outcome = $2, detail = $3, verification_id = $4, settled_at = now()
          where id = $1 and settled_at is null returning settled_at",
@@ -560,8 +829,11 @@ async fn settle_one(
         && outcome == "solved"
     {
         sqlx::query(
-            "insert into learner_solved (learner_id, course, task, statement_sha256, check_id, solved_at)
-             values ($1, $2, $3, $4, $5, $6) on conflict do nothing",
+            "insert into learner_solved
+                (learner_id, course, task, statement_sha256, check_id, solved_at, project_sha256,
+                 project_submitted_at)
+             values ($1, $2, $3, $4, $5, $6, $7, case when $7 is not null then $8 end)
+             on conflict do nothing",
         )
         .bind(row.learner_id)
         .bind(&row.course)
@@ -569,6 +841,8 @@ async fn settle_one(
         .bind(&row.statement_sha256)
         .bind(row.id)
         .bind(at)
+        .bind(&project)
+        .bind(row.created_at)
         .execute(&mut *tx)
         .await?;
     }
@@ -580,152 +854,254 @@ async fn settle_one(
     Ok(())
 }
 
-/// The outcome for the task's theorem in a passing verification, whose exported type must be
-/// `expected`, the reference's.
-async fn judge(
-    pool: &PgPool,
-    verification: Uuid,
-    attestation: &serde_json::Value,
-    theorem: &str,
-    expected: &str,
-) -> Result<(&'static str, Option<String>), sqlx::Error> {
-    let found: Option<(Vec<String>, String)> = sqlx::query_as(
-        "select axioms, type_sha256 from declarations
-         where verification_id = $1 and name = $2 and kind = 'theorem'",
+/// When another learner first submitted the project whose fingerprint is `project`, if they did
+/// so before this check was sent and their submission solved the final task. Submission time
+/// decides, not the moment a check settled (a check settles when its page asks), so a copy that
+/// happens to settle first does not lock out the learner who sent the project earlier. Should the
+/// later submission settle first, both stand. The learner's own submissions do not count: they
+/// may submit their project again. A lock on the fingerprint, held to the end of the transaction
+/// that records the solve, keeps two learners who settle the same project at once from both
+/// counting.
+async fn earlier_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &CheckRow,
+    project: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "learn-project:{}:{}:{project}",
+            row.course, row.task
+        ))
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query_scalar(
+        "select min(project_submitted_at) from learner_solved
+         where course = $1 and task = $2 and project_sha256 = $3 and learner_id <> $4
+           and project_submitted_at < $5",
     )
-    .bind(verification)
-    .bind(theorem)
-    .fetch_optional(pool)
-    .await?;
-    if let Some((_, ty)) = &found
-        && ty != expected
-    {
-        return Ok((
-            "changed",
-            Some(format!(
-                "The theorem {theorem} in the file does not have the task's statement. Put only the proof under the statement."
-            )),
-        ));
-    }
-    let Some((axioms, _)) = found else {
-        return Ok((
-            "missing",
-            Some(format!(
-                "The file built, but it has no theorem called {theorem}. Keep the statement as it is."
-            )),
-        ));
-    };
-    let Ok(att) = serde_json::from_value::<crate::attestation::Attestation>(attestation.clone())
-    else {
-        return Ok((
-            "fault",
-            Some("QED could not read the evidence of this check.".into()),
-        ));
-    };
-    let kernels = crate::listing::counted_kernels(&att);
-    let judgement = crate::listing::judge(&axioms, &kernels);
-    Ok(match judgement.status {
-        "verified" => ("solved", None),
-        "incomplete" | "open" => (
-            "sorry",
-            Some("The proof still contains sorry. Lean accepts it and marks it unfinished.".into()),
-        ),
-        "conditional" => {
-            let extra: Vec<&str> = axioms
-                .iter()
-                .map(String::as_str)
-                .filter(|a| !crate::listing::STANDARD_AXIOMS.contains(a))
-                .collect();
-            (
-                "axioms",
-                Some(format!(
-                    "Lean accepted the proof, but it rests on {}, beyond Lean's standard axioms.",
-                    extra.join(", ")
-                )),
-            )
-        }
-        _ => (
-            "fault",
-            Some("Too few of QED's kernels accepted this check. Send it again later.".into()),
-        ),
-    })
+    .bind(&row.course)
+    .bind(&row.task)
+    .bind(project)
+    .bind(row.learner_id)
+    .bind(row.created_at)
+    .fetch_one(&mut **tx)
+    .await
 }
 
-/// Lean's first error in the build of a failed verification, with lines counted from the start
-/// of the learner's proof.
-async fn lean_error(
+/// What [`judge`] makes of a check: the outcome, what the page says about it, and for a solved
+/// final submission the fingerprint of its project.
+type Judged = (&'static str, Option<String>, Option<String>);
+
+/// The outcome of a check whose verification passed or failed, or `None` while the task's
+/// reference is still being verified.
+async fn judge(
+    pool: &PgPool,
+    blobs: Option<&dyn BlobStore>,
+    row: &CheckRow,
+    verification: Uuid,
+    built: Built,
+    attestation: &serde_json::Value,
+) -> Result<Option<Judged>, sqlx::Error> {
+    let Ok(req) = serde_json::from_value::<Requirements>(row.requirements.clone()) else {
+        tracing::error!(check = %row.id, "learn: a check's requirements do not read");
+        return Ok(Some(("fault", Some(FAULT.to_string()), None)));
+    };
+    // Checks from before requirements expected the one theorem they name.
+    let names = match &row.expect {
+        Some(e) if !e.is_empty() => e.clone(),
+        _ if row.reference_id.is_some() && !row.theorem.is_empty() => vec![row.theorem.clone()],
+        _ => Vec::new(),
+    };
+    // A failed build has no declarations to compare, so it does not wait for the reference.
+    let mut fixed = Vec::new();
+    if built == Built::Pass
+        && let Some(r) = row.reference_id
+    {
+        match reference(pool, r, &names).await? {
+            Reference::Pending => return Ok(None),
+            Reference::Broken => {
+                tracing::error!(task = %row.task, reference = %r,
+                    "learn: the task's own file did not verify");
+                return Ok(Some((
+                    "fault",
+                    Some("QED could not check the task's own statement. This is a fault in the course, not in your code.".to_string()),
+                    None,
+                )));
+            }
+            Reference::Declarations(d) => fixed = d,
+        }
+    }
+    let kernels = if built == Built::Pass {
+        match serde_json::from_value::<crate::attestation::Attestation>(attestation.clone()) {
+            Ok(att) => crate::listing::counted_kernels(&att),
+            Err(_) => {
+                return Ok(Some((
+                    "fault",
+                    Some("QED could not read the evidence of this check.".into()),
+                    None,
+                )));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let declarations = declarations(pool, verification).await?;
+    let (lines, region) = learner_lines(pool, row).await?;
+    // The log is read when it can decide: a failed build, or a task that wants no warnings.
+    let (messages, log_complete) = if built == Built::Fail || req.clean {
+        build_log(pool, blobs, verification, attestation, built).await?
+    } else {
+        (Vec::new(), false)
+    };
+    // What the file's constants refer to, for the rules that follow them. A graph that does not
+    // read is treated as missing: those rules then fail closed.
+    let graph = if built == Built::Pass && (!req.forbid.is_empty() || req.equivalent.is_some()) {
+        let g: Option<serde_json::Value> =
+            sqlx::query_scalar("select graph from module_graphs where verification_id = $1")
+                .bind(verification)
+                .fetch_optional(pool)
+                .await?;
+        g.and_then(|g| serde_json::from_value::<ModuleGraph>(g).ok())
+    } else {
+        None
+    };
+    let rec = Recorded {
+        result: built,
+        declarations,
+        kernels,
+        messages,
+        log_complete,
+        region_lines: lines,
+        region,
+        graph,
+    };
+    let plan = match &req.plan_of {
+        Some(task) => plan(pool, row.learner_id, &row.course, task).await?,
+        None => None,
+    };
+    let o = learn_rules::evaluate(&req, &names, &fixed, &rec, plan.as_deref());
+    // The final submission's project, the theorems of this file, is compared with other
+    // learners' when it settles. Changing or adding a statement makes another project.
+    let project = if o.code == "solved" && req.own_project {
+        learn_rules::project_sha256(&rec)
+    } else {
+        None
+    };
+    Ok(Some((o.code, o.detail, project)))
+}
+
+/// The learner's lines from a check's columns. Checks from before `region_end` ran to the end
+/// of the file.
+fn region_lines(start: i32, end: Option<i32>) -> Range<u32> {
+    let start = u32::try_from(start).unwrap_or(1);
+    let end = end.and_then(|e| u32::try_from(e).ok()).unwrap_or(u32::MAX);
+    start..end.max(start)
+}
+
+#[derive(sqlx::FromRow)]
+struct DeclRow {
+    name: String,
+    kind: String,
+    type_sha256: String,
+    value_sha256: Option<String>,
+    statement_sha256: String,
+    axioms: Vec<String>,
+    uses: Vec<String>,
+    closure_sha256: Option<String>,
+    line: Option<i32>,
+}
+
+/// The declarations a verification recorded.
+async fn declarations(pool: &PgPool, verification: Uuid) -> Result<Vec<Decl>, sqlx::Error> {
+    let rows: Vec<DeclRow> = sqlx::query_as(
+        "select name, kind, type_sha256, value_sha256,
+                coalesce(statement_sha256, '') as statement_sha256, axioms, uses, closure_sha256, line
+         from declarations where verification_id = $1 order by name",
+    )
+    .bind(verification)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Decl {
+            name: r.name,
+            kind: r.kind,
+            type_sha256: r.type_sha256,
+            value_sha256: r.value_sha256,
+            statement_sha256: r.statement_sha256,
+            axioms: r.axioms,
+            uses: r.uses,
+            closure_sha256: r.closure_sha256,
+            line: r.line.and_then(|l| u32::try_from(l).ok()),
+        })
+        .collect())
+}
+
+/// Lean's messages from the build of a verification, and whether they come from the whole log.
+/// A failed run's log is that of its failed step; a passing run's, that of its build steps.
+async fn build_log(
     pool: &PgPool,
     blobs: Option<&dyn BlobStore>,
     verification: Uuid,
     attestation: &serde_json::Value,
-    proof_line: i32,
-) -> Result<String, sqlx::Error> {
-    let steps = crate::read::runs::steps(pool, verification, attestation).await?;
-    let failed = steps
-        .iter()
-        .find(|s| s.status == crate::read::runs::StepStatus::Failed);
-    if let Some(step) = failed
-        && let Some(log) = crate::read::runs::step_log(pool, blobs, step, attestation).await?
-        && let Some(msg) = first_error(&log.text, proof_line)
-    {
-        return Ok(msg);
-    }
-    Ok("Lean could not build the file. Open it in the Lean playground to see the message.".into())
-}
-
-/// The first `error:` message of a Lean build log, its line counted from `proof_line`.
-pub fn first_error(log: &str, proof_line: i32) -> Option<String> {
-    let lines: Vec<&str> = log.lines().collect();
-    for (i, l) in lines.iter().enumerate() {
-        let Some((line, col, rest)) = position(l) else {
-            continue;
-        };
-        let Some(msg) = rest.trim_start().strip_prefix("error:") else {
-            if !l.trim_start().starts_with("error:") {
-                continue;
-            }
-            // `error: Proof.lean:4:2: message`
-            let msg = rest.trim();
-            return Some(message(line, col, msg, &lines[i + 1..], proof_line));
-        };
-        return Some(message(line, col, msg.trim(), &lines[i + 1..], proof_line));
-    }
-    None
-}
-
-fn message(line: i32, col: i32, first: &str, after: &[&str], proof_line: i32) -> String {
-    let mut out = if line >= proof_line {
-        format!("Line {} of your proof", line - proof_line + 1)
-    } else {
-        format!("Line {line}, column {}, of the file", col + 1)
+    built: Built,
+) -> Result<(Vec<learn_rules::Message>, bool), sqlx::Error> {
+    use crate::read::runs::{StepStatus, step_log, steps};
+    let all = steps(pool, verification, attestation).await?;
+    let chosen: Vec<_> = match built {
+        Built::Fail => all
+            .iter()
+            .find(|s| s.status == StepStatus::Failed)
+            .into_iter()
+            .collect(),
+        Built::Pass => all.iter().filter(|s| s.key.starts_with("build")).collect(),
     };
-    out.push_str(": ");
-    out.push_str(first);
-    for l in after.iter().take(14) {
-        let t = l.trim_start();
-        if position(l).is_some()
-            || t.starts_with("error:")
-            || t.starts_with("warning:")
-            || t.starts_with('✖')
-            || t.starts_with('⚠')
-            || t.starts_with("Some required")
-            || t.starts_with("Build completed")
-        {
-            break;
+    let mut text = String::new();
+    let mut complete = !chosen.is_empty();
+    for step in chosen {
+        match step_log(pool, blobs, step, attestation).await? {
+            Some(log) => {
+                complete &= !log.truncated;
+                text.push_str(&log.text);
+                text.push('\n');
+            }
+            None => complete = false,
         }
-        out.push('\n');
-        out.push_str(l);
     }
-    out.trim_end().to_string()
+    Ok((learn_rules::messages(&text), complete))
 }
 
-/// `(line, column, rest)` of a line holding `<file>.lean:<line>:<col>:`.
-fn position(l: &str) -> Option<(i32, i32, &str)> {
-    let i = l.find(".lean:")?;
-    let rest = &l[i + ".lean:".len()..];
-    let (line, rest) = rest.split_once(':')?;
-    let (col, rest) = rest.split_once(':')?;
-    Some((line.trim().parse().ok()?, col.trim().parse().ok()?, rest))
+/// The theorems of the learner's solved plan for `task`: those in the lines the learner wrote,
+/// without the names QED gives (`qed_…`).
+async fn plan(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    task: &str,
+) -> Result<Option<Vec<Decl>>, sqlx::Error> {
+    let solved: Option<(Option<Uuid>, i32, Option<i32>)> = sqlx::query_as(
+        "select c.verification_id, c.proof_line, c.region_end
+         from learner_solved s join learner_checks c on c.id = s.check_id
+         where s.learner_id = $1 and s.course = $2 and s.task = $3
+         order by s.solved_at desc limit 1",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(task)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(v), start, end)) = solved else {
+        return Ok(None);
+    };
+    let lines = region_lines(start, end);
+    Ok(Some(
+        declarations(pool, v)
+            .await?
+            .into_iter()
+            .filter(|d| d.kind == "theorem" && !d.name.starts_with("qed_"))
+            .filter(|d| d.line.is_some_and(|l| lines.contains(&l)))
+            .collect(),
+    ))
 }
 
 /// Record that a learner passed a module's quiz.
@@ -747,17 +1123,179 @@ pub async fn pass_quiz(
     Ok(())
 }
 
+/// Record that a learner answered every question of a task right, in the version of the task
+/// whose hash is `task_sha256`. The answers themselves are not kept.
+pub async fn answer(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    task: &str,
+    task_sha256: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into learner_answers (learner_id, course, task, task_sha256) values ($1, $2, $3, $4)
+         on conflict do nothing",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(task)
+    .bind(task_sha256)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What a learner found about a registry entry or a pull request, and what QED made of it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Finding {
+    pub id: Uuid,
+    pub task: String,
+    #[serde(skip)]
+    pub task_sha256: String,
+    /// `registry` or `pull_request`.
+    pub kind: String,
+    /// The entry or the pull request's address, as the learner gave it.
+    pub subject: String,
+    #[serde(skip)]
+    pub answers: serde_json::Value,
+    /// `solved` or `wrong`, which are final, or `waiting` while QED cannot look yet.
+    pub state: String,
+    pub detail: Option<String>,
+    /// The verification the finding was compared with.
+    pub verification_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+const FINDING_COLUMNS: &str = "id, task, task_sha256, kind, subject, answers, state, detail,
+     verification_id, created_at, settled_at";
+
+/// A finding to record.
+pub struct NewFinding<'a> {
+    pub course: &'a str,
+    pub task: &'a str,
+    pub task_sha256: &'a str,
+    /// `registry` or `pull_request`.
+    pub kind: &'a str,
+    pub subject: &'a str,
+    pub answers: &'a serde_json::Value,
+    /// `solved`, `wrong` or `waiting`.
+    pub state: &'a str,
+    pub detail: Option<&'a str>,
+    pub verification_id: Option<Uuid>,
+}
+
+/// Record a finding. One that is `solved` or `wrong` is settled now.
+pub async fn add_finding(
+    pool: &PgPool,
+    learner: Uuid,
+    f: &NewFinding<'_>,
+) -> Result<Finding, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "insert into learner_findings
+            (learner_id, course, task, task_sha256, kind, subject, answers, state, detail,
+             verification_id, settled_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 case when $8 in ('solved', 'wrong') then now() end)
+         returning {FINDING_COLUMNS}"
+    ))
+    .bind(learner)
+    .bind(f.course)
+    .bind(f.task)
+    .bind(f.task_sha256)
+    .bind(f.kind)
+    .bind(f.subject)
+    .bind(f.answers)
+    .bind(f.state)
+    .bind(f.detail)
+    .bind(f.verification_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// A learner's findings of `kind` that wait for QED to look again, oldest first.
+pub async fn waiting_findings(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    kind: &str,
+    limit: i64,
+) -> Result<Vec<Finding>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select {FINDING_COLUMNS} from learner_findings
+         where learner_id = $1 and course = $2 and kind = $3 and state = 'waiting'
+         order by created_at limit $4"
+    ))
+    .bind(learner)
+    .bind(course)
+    .bind(kind)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Settle a waiting finding as `solved` or `wrong`. A finding already settled stays as it is.
+pub async fn settle_finding(
+    pool: &PgPool,
+    id: Uuid,
+    state: &str,
+    detail: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update learner_findings set state = $2, detail = $3, settled_at = now()
+         where id = $1 and state = 'waiting' and $2 in ('solved', 'wrong')",
+    )
+    .bind(id)
+    .bind(state)
+    .bind(detail)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What a learner has done in a course.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Progress {
     /// Modules whose quiz the learner passed.
     pub quizzes: Vec<String>,
     pub watched: Vec<String>,
-    /// Task ID to when it was solved.
+    /// Lean task ID to when it was solved.
     pub solved: BTreeMap<String, DateTime<Utc>>,
+    /// Questions task ID to when every answer was right.
+    pub answered: BTreeMap<String, DateTime<Utc>>,
+    /// The learner's findings about entries and pull requests, newest first, for the current
+    /// versions of their tasks (at most [`FINDINGS`]).
+    pub findings: Vec<Finding>,
+    /// Task ID to when a finding about it was first solved, read apart from `findings` so that
+    /// no solved task is missed however many findings there are.
+    pub found: BTreeMap<String, DateTime<Utc>>,
     /// Checks still running, with their task.
     pub open: Vec<(Uuid, String)>,
 }
+
+impl Progress {
+    /// Whether a task is done: a Lean task solved, a questions task answered, or a finding
+    /// solved.
+    pub fn done(&self, task: &str) -> bool {
+        self.solved.contains_key(task)
+            || self.answered.contains_key(task)
+            || self.found.contains_key(task)
+    }
+}
+
+/// The GitHub login of an account, as GitHub named it when the account last signed in with it.
+pub async fn github_login(pool: &PgPool, account: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select login from account_logins where identity_id = $1 and provider = 'github'
+         order by seen_at desc limit 1",
+    )
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Findings a progress read returns at most.
+const FINDINGS: i64 = 200;
 
 /// What a learner has done. `statements` maps each task to the SHA-256 of its current text; a
 /// solution of an earlier version of a task does not count.
@@ -800,12 +1338,55 @@ pub async fn progress(
     .bind(course)
     .fetch_all(pool)
     .await?;
+    let answered: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "select task, task_sha256, answered_at from learner_answers
+         where learner_id = $1 and course = $2",
+    )
+    .bind(learner)
+    .bind(course)
+    .fetch_all(pool)
+    .await?;
+    let findings: Vec<Finding> = sqlx::query_as(&format!(
+        "select {FINDING_COLUMNS} from learner_findings
+         where learner_id = $1 and course = $2 order by created_at desc, id limit $3"
+    ))
+    .bind(learner)
+    .bind(course)
+    .bind(FINDINGS)
+    .fetch_all(pool)
+    .await?;
+    // The first solved finding of each task and version.
+    let found: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "select distinct on (task, task_sha256) task, task_sha256, coalesce(settled_at, created_at)
+         from learner_findings
+         where learner_id = $1 and course = $2 and state = 'solved'
+         order by task, task_sha256, settled_at",
+    )
+    .bind(learner)
+    .bind(course)
+    .fetch_all(pool)
+    .await?;
+    let current = |task: &str, sha: &str| statements.get(task).is_some_and(|s| s == sha);
     Ok(Progress {
         quizzes,
         watched,
         solved: solved
             .into_iter()
-            .filter(|(task, sha, _)| statements.get(task) == Some(sha))
+            .filter(|(task, sha, _)| current(task, sha))
+            .map(|(task, _, at)| (task, at))
+            .collect(),
+        answered: answered
+            .into_iter()
+            .filter(|(task, sha, _)| current(task, sha))
+            .map(|(task, _, at)| (task, at))
+            .collect(),
+        findings: findings
+            .into_iter()
+            .filter(|f| current(&f.task, &f.task_sha256))
+            .collect(),
+        found: found
+            .into_iter()
+            .filter(|(task, sha, _)| current(task, sha))
             .map(|(task, _, at)| (task, at))
             .collect(),
         open,
@@ -817,8 +1398,17 @@ pub async fn progress(
 pub struct Solved {
     pub task: String,
     pub solved_at: DateTime<Utc>,
+    /// For a Lean task, the log entry of the learner's check. For a registry trace, the log
+    /// entry of the entry's own verification, which QED made of someone else's work.
     pub log_seq: Option<i64>,
+    /// What a finding named: the entry's slug for a registry trace, the address for a pull
+    /// request. Absent for Lean and question tasks and on certificates issued before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
+
+/// A solved task as the query reads it: task, version, when, log entry, subject.
+type SolvedRow = (String, String, DateTime<Utc>, Option<i64>, Option<String>);
 
 /// The solved tasks of a learner, in their current versions (`statements`, as for
 /// [`progress`]), with the log entries of their verifications.
@@ -828,23 +1418,41 @@ pub async fn solved(
     course: &str,
     statements: &BTreeMap<String, String>,
 ) -> Result<Vec<Solved>, sqlx::Error> {
-    let rows: Vec<(String, String, DateTime<Utc>, Option<i64>)> = sqlx::query_as(
-        "select s.task, s.statement_sha256, s.solved_at, l.seq
-         from learner_solved s join learner_checks c on c.id = s.check_id
-         left join log_entries l on l.verification_id = c.verification_id
-         where s.learner_id = $1 and s.course = $2 order by s.solved_at, s.task",
+    // Lean tasks with the log entry of their check, questions answered, and findings solved
+    // with the log entry of the verification they were compared with, if any.
+    // A finding's subject is the entry's slug as QED resolved it, or the pull request's address.
+    let rows: Vec<SolvedRow> = sqlx::query_as(
+        "select task, sha, at, seq, subject from (
+            select s.task, s.statement_sha256 as sha, s.solved_at as at, l.seq,
+                   null::text as subject
+            from learner_solved s join learner_checks c on c.id = s.check_id
+            left join log_entries l on l.verification_id = c.verification_id
+            where s.learner_id = $1 and s.course = $2
+          union all
+            select task, task_sha256, answered_at, null::bigint, null::text from learner_answers
+            where learner_id = $1 and course = $2
+          union all
+            select f.task, f.task_sha256, f.settled_at, l.seq,
+                   case when f.kind = 'registry' then coalesce(f.answers->>'entry', f.subject)
+                        else f.subject end
+            from learner_findings f left join log_entries l on l.verification_id = f.verification_id
+            where f.learner_id = $1 and f.course = $2 and f.state = 'solved'
+         ) done order by at, task",
     )
     .bind(learner)
     .bind(course)
     .fetch_all(pool)
     .await?;
+    let mut seen = std::collections::BTreeSet::new();
     Ok(rows
         .into_iter()
         .filter(|(task, sha, ..)| statements.get(task) == Some(sha))
-        .map(|(task, _, solved_at, log_seq)| Solved {
+        .filter(|(task, ..)| seen.insert(task.clone()))
+        .map(|(task, _, solved_at, log_seq, subject)| Solved {
             task,
             solved_at,
             log_seq,
+            subject,
         })
         .collect())
 }
@@ -865,11 +1473,227 @@ pub struct Certificate {
     pub toolchain: String,
     pub issued_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// How the work happened, as it stood at issue; absent on certificates issued before it.
+    pub record: Option<sqlx::types::Json<Record>>,
 }
 
 const CERT_SELECT: &str = "select c.id, c.account_id, substr(i.handle, 5) as handle, c.course,
      c.part, c.holder, c.solved, c.total, c.tasks, c.ai_use, c.shown, c.toolchain, c.issued_at,
-     c.revoked_at from certificates c join identities i on i.id = c.account_id";
+     c.revoked_at, c.record from certificates c join identities i on i.id = c.account_id";
+
+/// A certificate's record of how the work happened (`migrations/0433_certificate_record.sql`):
+/// facts from the learner's own rows at issue, stored so that the page never changes.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct Record {
+    /// When the first and the last task on the certificate were solved.
+    pub worked_from: DateTime<Utc>,
+    pub worked_to: DateTime<Utc>,
+    /// The checks the learner sent for tasks on the certificate's path that settled with an
+    /// outcome other than `fault`.
+    pub checks: i64,
+    /// The Lean tasks on the path whose first check of the task as it is now, not counting
+    /// faults and unsettled checks, solved it.
+    pub first_check: i64,
+    /// The Lean tasks on the path.
+    pub lean_tasks: i64,
+    /// The final project, on a certificate whose path has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectRef>,
+}
+
+/// The check that submitted a learner's final project, and its title.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct ProjectRef {
+    pub task: String,
+    pub check: Uuid,
+    /// The first theorem of the learner's plan; the course asks for no other title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The tasks a certificate covers, as the course has them.
+pub struct PathTasks<'a> {
+    pub tasks: &'a [String],
+    /// Those of them that are Lean tasks.
+    pub lean: &'a [String],
+    /// The final submission and the plan it is built on, when the path has them.
+    pub project: Option<(&'a str, &'a str)>,
+}
+
+/// The record of a learner's work on a path, from their rows as they are now; `None` when
+/// nothing on it is solved. `solved` is what the certificate lists.
+pub async fn record(
+    pool: &PgPool,
+    learner: Uuid,
+    course: &str,
+    statements: &BTreeMap<String, String>,
+    path: &PathTasks<'_>,
+    solved: &[Solved],
+) -> Result<Option<Record>, sqlx::Error> {
+    let (Some(worked_from), Some(worked_to)) = (
+        solved.iter().map(|s| s.solved_at).min(),
+        solved.iter().map(|s| s.solved_at).max(),
+    ) else {
+        return Ok(None);
+    };
+    // Only checks that settled with a verdict on the learner's work count: a `fault` is QED's
+    // own failure, and a check still running has no outcome yet.
+    let checks: i64 = sqlx::query_scalar(
+        "select count(*) from learner_checks
+         where learner_id = $1 and course = $2 and task = any($3)
+           and outcome is not null and outcome <> 'fault'",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(path.tasks)
+    .fetch_one(pool)
+    .await?;
+    // Each Lean task with its current version: a task changed later is solved again, and its
+    // first check is the first of that version.
+    let (lean, versions): (Vec<&str>, Vec<&str>) = path
+        .lean
+        .iter()
+        .filter_map(|t| statements.get(t).map(|v| (t.as_str(), v.as_str())))
+        .unzip();
+    let first_check: i64 = sqlx::query_scalar(
+        "select count(*) from (
+            select distinct on (c.task) c.outcome
+            from learner_checks c join unnest($3::text[], $4::text[]) as t(task, sha)
+              on t.task = c.task and t.sha = c.statement_sha256
+            where c.learner_id = $1 and c.course = $2
+              and c.outcome is not null and c.outcome <> 'fault'
+            order by c.task, c.created_at, c.id
+         ) first where outcome = 'solved'",
+    )
+    .bind(learner)
+    .bind(course)
+    .bind(&lean)
+    .bind(&versions)
+    .fetch_one(pool)
+    .await?;
+    let project = match path.project {
+        Some((task, plan_task)) => {
+            let check: Option<Uuid> = sqlx::query_scalar(
+                "select check_id from learner_solved
+                 where learner_id = $1 and course = $2 and task = $3 and statement_sha256 = $4",
+            )
+            .bind(learner)
+            .bind(course)
+            .bind(task)
+            .bind(statements.get(task))
+            .fetch_optional(pool)
+            .await?;
+            match check {
+                Some(check) => {
+                    let title = plan(pool, learner, course, plan_task)
+                        .await?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|d| d.line.map(|l| (l, d.name)))
+                        .min()
+                        .map(|(_, name)| name);
+                    Some(ProjectRef {
+                        task: task.to_string(),
+                        check,
+                        title,
+                    })
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    Ok(Some(Record {
+        worked_from,
+        worked_to,
+        checks,
+        first_check,
+        lean_tasks: lean.len() as i64,
+        project,
+    }))
+}
+
+/// A final project as its certificate shows it: what the check that submitted it judged.
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    /// The learner's theorems in the order of the file: kind, name, pretty-printed type.
+    pub theorems: Vec<(String, String, String)>,
+    pub outcome: Option<String>,
+    /// When the verification of the check's file finished.
+    pub checked_at: DateTime<Utc>,
+    pub kernels: Vec<KernelVerdict>,
+    /// Every axiom a declaration of the file rests on.
+    pub axioms: Vec<String>,
+    pub log_seq: Option<i64>,
+}
+
+/// A check as [`project`] reads it: verification, outcome, first and end line of the learner's.
+type ProjectCheckRow = (Option<Uuid>, Option<String>, i32, Option<i32>);
+/// A declaration as [`project`] reads it: name, kind, pretty-printed type, line, axioms.
+type ProjectDeclRow = (String, String, String, Option<i32>, Vec<String>);
+
+/// The final project a certificate's record names, by its check; `None` when the check has no
+/// verification.
+pub async fn project(pool: &PgPool, check: Uuid) -> Result<Option<Project>, sqlx::Error> {
+    let row: Option<ProjectCheckRow> = sqlx::query_as(
+        "select verification_id, outcome, proof_line, region_end from learner_checks where id = $1",
+    )
+    .bind(check)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(verification), outcome, start, end)) = row else {
+        return Ok(None);
+    };
+    let (recorded, checked_at, log_seq): (serde_json::Value, DateTime<Utc>, Option<i64>) =
+        sqlx::query_as(
+            "select v.kernels, v.finished_at, l.seq from verifications v
+             left join log_entries l on l.verification_id = v.id where v.id = $1",
+        )
+        .bind(verification)
+        .fetch_one(pool)
+        .await?;
+    let declared: Vec<ProjectDeclRow> = sqlx::query_as(
+        "select name, kind, type_text, line, axioms from declarations where verification_id = $1",
+    )
+    .bind(verification)
+    .fetch_all(pool)
+    .await?;
+    let lines = region_lines(start, end);
+    let mut theorems: Vec<(u32, String, String, String)> = declared
+        .iter()
+        .filter(|(name, kind, ..)| kind == "theorem" && !name.starts_with("qed_"))
+        .filter_map(|(name, kind, ty, line, _)| {
+            line.and_then(|l| u32::try_from(l).ok())
+                .filter(|l| lines.contains(l))
+                .map(|l| (l, kind.clone(), name.clone(), ty.clone()))
+        })
+        .collect();
+    theorems.sort();
+    let axioms = declared
+        .iter()
+        .flat_map(|d| d.4.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(Some(Project {
+        theorems: theorems
+            .into_iter()
+            .map(|(_, kind, name, ty)| (kind, name, ty))
+            .collect(),
+        outcome,
+        checked_at,
+        kernels: crate::read::kernels::from_json(&recorded)
+            .into_iter()
+            .map(|k| KernelVerdict {
+                name: k.name,
+                verdict: k.verdict,
+                counts: k.counts,
+            })
+            .collect(),
+        axioms,
+        log_seq,
+    }))
+}
 
 /// What a new certificate says.
 pub struct Issue<'a> {
@@ -882,6 +1706,7 @@ pub struct Issue<'a> {
     pub ai_use: Option<&'a str>,
     pub shown: bool,
     pub tasks: &'a [Solved],
+    pub record: Option<&'a Record>,
 }
 
 /// Issue a certificate, or return the one the account has for this course and part. Its ID is
@@ -902,8 +1727,9 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         let id = new_id();
         let done = sqlx::query(
             "insert into certificates
-                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown, toolchain)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown, toolchain,
+                 record)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              on conflict do nothing",
         )
         .bind(&id)
@@ -917,6 +1743,7 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         .bind(i.ai_use)
         .bind(i.shown)
         .bind(i.toolchain)
+        .bind(i.record.map(sqlx::types::Json))
         .execute(pool)
         .await?;
         if done.rows_affected() == 1 {
@@ -1016,25 +1843,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_error_counts_lines_from_the_proof() {
-        let log = "✔ [1/3] Built Lean\n\
-                   error: ./././Proof.lean:6:2: unsolved goals\n\
-                   case succ\n\
-                   k : Nat\n\
-                   ⊢ 0 + (k + 1) = k + 1\n\
-                   error: Lean exited with code 1\n\
-                   Some required builds logged failures:";
-        let m = first_error(log, 5).unwrap();
-        assert_eq!(
-            m,
-            "Line 2 of your proof: unsolved goals\ncase succ\nk : Nat\n⊢ 0 + (k + 1) = k + 1"
-        );
-        let other = "Proof.lean:2:0: error: unknown identifier 'foo'";
-        assert_eq!(
-            first_error(other, 5).unwrap(),
-            "Line 2, column 1, of the file: unknown identifier 'foo'"
-        );
-        assert!(first_error("Build completed successfully.", 5).is_none());
+    fn every_outcome_is_allowed_by_the_schema() {
+        let migration = include_str!("../../../../migrations/0432_learn_project_fingerprint.sql");
+        for code in learn_rules::CODES {
+            assert!(migration.contains(&format!("'{code}'")), "{code}");
+        }
+    }
+
+    /// A check added with its column, or a constraint added without `not valid`, scans the whole
+    /// table under the `alter`'s ACCESS EXCLUSIVE lock; on `declarations` every page would wait.
+    #[test]
+    fn the_course_migrations_add_checks_without_a_scan() {
+        let migrations = [
+            include_str!("../../../../migrations/0429_learn_requirements.sql"),
+            include_str!("../../../../migrations/0430_learn_outcomes.sql"),
+            include_str!("../../../../migrations/0431_course_module_graphs.sql"),
+            include_str!("../../../../migrations/0432_learn_project_fingerprint.sql"),
+            include_str!("../../../../migrations/0433_certificate_record.sql"),
+        ];
+        for sql in migrations {
+            let code: String = sql
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // `check (`, not `check`: table names such as `learner_checks` hold the word.
+            let checks = |s: &str| s.split_whitespace().any(|w| w == "check" || w == "check(");
+            for statement in code.split(';').map(str::trim) {
+                if !statement.starts_with("alter table") {
+                    continue;
+                }
+                for clause in statement.split(",\n") {
+                    assert!(
+                        !(clause.contains("add column") && checks(clause)),
+                        "a check added with its column scans the table: {clause}"
+                    );
+                }
+                if statement.contains("add constraint") && checks(statement) {
+                    assert!(
+                        statement.ends_with("not valid"),
+                        "a check is added without `not valid`: {statement}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn older_checks_run_to_the_end_of_the_file() {
+        assert_eq!(region_lines(5, Some(8)), 5..8);
+        assert!(region_lines(5, None).contains(&1000));
+        assert_eq!(region_lines(5, Some(3)), 5..5);
     }
 
     #[test]

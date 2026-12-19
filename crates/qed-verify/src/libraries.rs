@@ -70,9 +70,21 @@ fn refused(rel: &Path, what: &str) -> String {
 pub fn refuse_compiled(root: &Path, fetched: Option<&[(String, PathBuf)]>) -> Result<(), String> {
     let mut seen = 0usize;
     let Some(linked) = fetched else {
-        return scan(root, root, Lake::Refused, &mut seen);
+        return scan(root, root, Lake::Refused, None, &mut seen);
     };
-    scan(root, root, Lake::Fetched, &mut seen)?;
+    refuse_compiled_dependencies(root, linked, &BTreeMap::new())
+}
+
+/// The same checkout guard for an ordinary Lake fetch. A git dependency may
+/// declare one exact nested project directory, in which Lake can cache only
+/// its elaborated lakefile. Build output and every unrelated nested cache remain forbidden.
+pub fn refuse_compiled_dependencies(
+    root: &Path,
+    linked: &[(String, PathBuf)],
+    subdirs: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut seen = 0usize;
+    scan(root, root, Lake::Fetched, None, &mut seen)?;
     let lake = root.join(".lake");
     match std::fs::symlink_metadata(&lake) {
         Err(_) => return Ok(()),
@@ -84,7 +96,7 @@ pub fn refuse_compiled(root: &Path, fetched: Option<&[(String, PathBuf)]>) -> Re
         let p = lake.join(&name);
         match (name.as_str(), ft.is_dir()) {
             ("config", true) => {}
-            ("packages", true) => packages(root, &p, linked, &mut seen)?,
+            ("packages", true) => packages(root, &p, linked, subdirs, &mut seen)?,
             _ => {
                 return Err(refused(
                     &rel(root, &p),
@@ -111,6 +123,7 @@ fn packages(
     root: &Path,
     dir: &Path,
     linked: &[(String, PathBuf)],
+    subdirs: &BTreeMap<String, String>,
     seen: &mut usize,
 ) -> Result<(), String> {
     for (name, ft) in read_dir(root, dir)? {
@@ -131,12 +144,19 @@ fn packages(
                 "not a directory; a fetched package is a directory Lake cloned",
             ));
         }
-        scan(root, &p, Lake::ConfigOnly, seen)?;
+        let config_at = subdirs.get(&name).map(|s| p.join(s));
+        scan(root, &p, Lake::ConfigOnly, config_at.as_deref(), seen)?;
     }
     Ok(())
 }
 
-fn scan(root: &Path, dir: &Path, lake: Lake, seen: &mut usize) -> Result<(), String> {
+fn scan(
+    root: &Path,
+    dir: &Path,
+    lake: Lake,
+    config_at: Option<&Path>,
+    seen: &mut usize,
+) -> Result<(), String> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for (name, ft) in read_dir(root, &d)? {
@@ -155,7 +175,9 @@ fn scan(root: &Path, dir: &Path, lake: Lake, seen: &mut usize) -> Result<(), Str
                 if top && lake == Lake::Fetched {
                     continue;
                 }
-                if top && lake == Lake::ConfigOnly {
+                let nested_config =
+                    config_at == Some(d.as_path()) && name == ".lake" && ft.is_dir();
+                if (top || nested_config) && lake == Lake::ConfigOnly {
                     for (inner, ift) in read_dir(root, &p)? {
                         if inner != "config" || !ift.is_dir() {
                             return Err(refused(
@@ -434,6 +456,19 @@ mod tests {
 
     /// A checkout passes with sources only; each kind of file Lake or Lean would reuse instead of
     /// building is refused, wherever it is, and the repository's own `.git` is not read.
+    #[test]
+    fn only_the_locked_nested_package_may_have_a_config_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let base = root.join(".lake/packages/base");
+        std::fs::create_dir_all(base.join("lean/base/.lake/config")).unwrap();
+        let subdirs = BTreeMap::from([("base".into(), "lean/base".into())]);
+        assert!(refuse_compiled_dependencies(root, &[], &subdirs).is_ok());
+        assert!(refuse_compiled(root, Some(&[])).is_err());
+        std::fs::create_dir_all(base.join("lean/base/.lake/build")).unwrap();
+        assert!(refuse_compiled_dependencies(root, &[], &subdirs).is_err());
+    }
+
     #[test]
     fn a_checkout_with_compiled_files_is_refused() {
         let t = tempfile::tempdir().unwrap();

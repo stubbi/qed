@@ -41,7 +41,7 @@
       <p class="au-small">No email? Check your spam folder, or <a href="/auth">ask for a new code</a>.</p>
     {%- when Step::New with { handle, name, github: gh, email: em, reserved } %}
       <h1>Choose your handle</h1>
-      <p class="au-lead">Your page will be at qedsquare.com/@handle. {% if let Some(l) = gh %}You signed in with the GitHub account {{ l }}.{% endif %}{% if let Some(m) = em %}You signed in with {{ m }}.{% endif %}</p>
+      <p class="au-lead">Your page will be at qedsquare.com/handle. {% if let Some(l) = gh %}You signed in with the GitHub account {{ l }}.{% endif %}{% if let Some(m) = em %}You signed in with {{ m }}.{% endif %}</p>
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
       {%- if let Some(r) = reserved %}
       <a class="au-secondary au-go" href="/auth/github">Continue with GitHub as {{ r }}</a>
@@ -57,7 +57,7 @@
       </form>
     {%- when Step::In with { handle } %}
       <h1>You are signed in</h1>
-      <p class="au-lead">As <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      <p class="au-lead">As <a href="{{ handle|page }}">@{{ handle }}</a>.</p>
       <a class="au-primary au-go" href="/workspace">New proof</a>
       <a class="au-secondary au-go" href="/settings">Settings</a>
       {%- if github %}

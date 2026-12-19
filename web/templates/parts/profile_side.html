@@ -1,0 +1,45 @@
+      <header class="pf-side">
+        <div class="pf-who">
+          {%- if let Some(src) = side.avatar %}
+          <img class="pf-avatar" src="{{ src }}" alt="" width="240" height="240">
+          {%- else %}
+          <span class="pf-avatar pf-initials pf-h{{ side.hue }}" aria-hidden="true">{{ side.initials }}</span>
+          {%- endif %}
+          <div class="pf-names">
+            <h1 class="pf-name">{{ side.name }}</h1>
+            {%- if side.name != side.login %}
+            <p class="pf-handle">{{ side.login }}</p>
+            {%- endif %}
+          </div>
+        </div>
+        {%- if !side.claimed %}
+        <p class="pf-claim"><span class="pf-unclaimed">Not claimed yet</span> QED lists these results because the GitHub account <a href="https://github.com/{{ side.login }}" rel="nofollow">{{ side.login }}</a> owns their repositories. <a href="/auth">Sign in with GitHub to claim it</a>.</p>
+        {%- else if let Some(h) = side.claimed_by %}
+        <p class="pf-claim"><span class="pf-claimed">Claimed</span> by <a href="{{ h|page }}">{{ h }}</a>, who signed in as the GitHub account {{ side.login }}.</p>
+        {%- endif %}
+        {%- if !side.biography.is_empty() %}
+        <p class="pf-bio">{{ side.biography }}</p>
+        {%- endif %}
+        {%- if side.own %}
+        <a class="pf-edit" href="/settings#profile">Edit profile</a>
+        {%- else %}
+        <form method="post" action="/follows" class="pf-follow" data-follow="{{ side.key }}">
+          <input type="hidden" name="handle" value="{{ side.login }}"><input type="hidden" name="follow" value="1">
+          <button type="submit" aria-pressed="false">Follow</button>
+        </form>
+        {%- endif %}
+        <p class="pf-counts"><a href="{{ side.page }}/followers"><b>{{ side.followers }}</b> {% if side.followers == 1 %}follower{% else %}followers{% endif %}</a>{% if let Some(n) = side.following %} <span aria-hidden="true">·</span> <a href="{{ side.page }}/following"><b>{{ n }}</b> following</a>{% endif %}</p>
+        {%- if !side.facts.is_empty() %}
+        <dl class="pf-facts">
+          {%- for f in side.facts %}
+          <div><dt>{{ f.label }}</dt><dd>{% if let Some(h) = f.href %}<a href="{{ h }}"{% if !f.rel.is_empty() %} rel="{{ f.rel }}"{% endif %}>{{ f.text }}</a>{% else if let Some(iso) = f.iso %}<time datetime="{{ iso }}">{{ f.text }}</time>{% else %}{{ f.text }}{% endif %}{% if let Some(n) = f.note %} <span class="pf-note">{{ n }}</span>{% endif %}</dd></div>
+          {%- endfor %}
+        </dl>
+        {%- endif %}
+        <details class="pf-cite">
+          <summary>Cite these results</summary>
+          <pre>{{ side.bibtex }}</pre>
+          <p><a href="{{ side.page }}/cite.bib">BibTeX</a> <span aria-hidden="true">·</span> <a href="{{ side.page }}/cite.json">CSL-JSON</a></p>
+        </details>
+        <p class="pf-links"><a href="{{ side.page }}/feed.xml">Atom feed</a> <span aria-hidden="true">·</span> <a href="/api/v1/accounts/{{ side.key }}">JSON</a></p>
+      </header>
