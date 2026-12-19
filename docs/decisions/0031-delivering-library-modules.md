@@ -3,8 +3,8 @@
 Status: proposed, 7 Dec 2026; revised for #181. Delivers the files ADR 0028 records and ADR 0030's
 runs build. Takes ADR 0032's layout (#178) for registry environments. Amends ADR 0008, section 3
 (the worker's library mounts), ADR 0019 (library images) and ADR 0025, items 8 and 11 of its order of
-work, which assume today's library image. Builds on ADR 0025 (decisions 2 and 6) and ADR 0027
-(#173). The order of work is #175.
+work, which assume today's library image. Builds on ADR 0025 (decisions 2 and 6) and the page
+cache measurement of #173, a pull request closed unmerged. The order of work is #175.
 
 ## Context
 
@@ -26,7 +26,10 @@ work, which assume today's library image. Builds on ADR 0025 (decisions 2 and 6)
   layout. Its own timing and disk cost have yet to be measured.
 - **Page cache.** A read under gVisor fills the node's page cache, and the pages outlive the
   sandbox. Under a 64 MiB limit the reader's cgroup reclaimed its own pages as it read; under
-  2 GiB it left the whole measured closure (ADR 0027).
+  2 GiB it left the whole measured closure. Measured in #173 (closed unmerged, head 745395f):
+  after a read of the 1.46 GiB Ring closure, the next import filled 454 and 656 MiB of page cache
+  under 64 MiB and none under 2 GiB. The commands are in `scripts/bench/gvisor-imports/README.md`
+  ("Page cache warm-up").
 - **Lake's cache** at v4.33.1 and v4.36.0 checks a download only against a 64-bit hash
   (`src/lake/Lake/Build/Trace.lean:100-101`, `Config/Cache.lean:553-559`). v4.33.1's
   `lake cache get <mappings>` writes the mappings into the root package's scope (`CLI/Main.lean:497`)
