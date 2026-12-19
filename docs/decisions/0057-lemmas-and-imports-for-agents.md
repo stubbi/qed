@@ -13,7 +13,7 @@ Builds on ADR 0058 (proposed, branch `feat/library-given` at 0ad4428a, on the ow
 19 Dec 2026): QED takes the pinned library image as given, and its counted kernels no longer replay
 it, as ADR 0048 had them do. Library constants rest on QED's own build of the pinned sources, which
 Lean's kernel checked at build time; QED's counted kernels do not check them again (ADR 0058). Also
-builds on ADR 0056 (proposed, stubbi/qed#327, revised at 5b868849: QED checks a compiled export
+builds on ADR 0056 (proposed, stubbi/qed#327, revised at e9a1ec87: QED checks a compiled export
 against the pinned library image and the registry), ADR 0055 (accepted: the interactive lane, warm
 sandboxes, the quota, the library name table), ADR 0054 (proposed: the dense lane and fusion by
 rank), stubbi/qed#317 (the MathlibQR benchmark and the constants lane), the premise benchmark
@@ -213,7 +213,7 @@ keyed by environment.
 - for library constants: whether Lean registers it as an instance (with its class and priority), as
   a `simp` lemma, or as deprecated (with its replacement), which the export does not carry.
 
-For each environment it also keeps the module graph: every module of the image with its direct
+For each image digest it also keeps the module graph: every module of the image with its direct
 imports.
 
 **Where the data comes from.**
@@ -233,15 +233,15 @@ imports.
   measures it: 1 to 2.5 KB a constant, so 0.6 to 1.5 GB for the image's 612,940 constants and
   10,877 modules. A closure export with values would not fit the cap: Fermat's Last Theorem's
   611,659 declarations exported to 37.8 GB (`docs/sources.md`).
-- **Listed theorems**, those whose status is `verified` or `conditional`, from
-  `declarations.type_text`, keyed by the parser of Work 4 beside the constants in
-  `statement_shapes`, as the constants are computed today.
+- **Listed theorems**, those whose status is `verified` or `conditional` and whose statement has
+  at most 20,000 bytes, from `declarations.type_text`, keyed by the parser of Work 4 beside the
+  constants in `statement_shapes`, as the constants are computed today.
 - **ADR 0056 entries**, from their printed statements, the same way, once ADR 0056's Work 5
   records them.
 
-ADR 0055's name table, which `find_imports` reads once it ships, is keyed by the sealed replay
-today. ADR 0058 gives it its new key for a `given` image, the image digest, and it waits for that.
-Until then `find_imports` reads the indexer's module graph.
+ADR 0056 decision 2 and its Work 2 build ADR 0055's library name table under the image's digest,
+in place of the sealed replay's key, and ship it. `find_imports` reads that table once it ships,
+and the indexer's module graph until then.
 
 The one-database rule holds: the index lives in Postgres. A trie in qed-web's memory is added only
 if Work 4's times miss the target the owner sets (question 4).
@@ -270,19 +270,23 @@ whose source QED shows under ADR 0056 decision 7. Under that decision's recommen
 page shows the source only after a compile run of QED's that built that exact source. The item then
 carries `source_url`.
 
-**Matching.** Two candidate queries run in the requested environment. For `closes` and
-`advances`, the candidates are the declarations whose conclusion has the target's head symbol and
-whose conclusion constants all occur in the target. For `rewrites`, they are the declarations whose
+**Matching.** Two candidate queries run in the requested environment. For `closes` and `advances`,
+the candidates are the declarations whose conclusion has the target's head symbol and whose
+conclusion constants all occur in the target. For `rewrites`, they are the declarations whose
 conclusion is an `=` or an `↔` with a side that has the head symbol of a subterm of the target and
-whose constants all occur in that subterm, for up to 64 subterms. A theorem, or one side of it, can
-match a term up to instantiation only then, since instantiation replaces variables and keeps
-constants. Each query takes at most 2,000 candidates, those with the rarest constants first, as
-`constants::Resolved::rare` caps the constants lane (a cap chosen here). QED then matches each
-candidate's key path, or its side's, against the target's or the subterm's: a wildcard of the
-theorem matches any subterm, a wildcard of the goal matches anything, and a constant matches the
-same constant with the same number of arguments. Lean accepts no step without such a match, and a
-match does not make Lean accept it: the keys leave out instances, implicit arguments and whether a
-variable occurs twice. Lean decides at the agent's compile.
+whose constants all occur in that subterm, for up to 64 subterms (chosen here). A theorem, or one
+side of it, can match a term up to instantiation only then, since instantiation replaces variables
+and keeps constants. Each query takes at most 2,000 candidates, those with the rarest constants
+first, as `constants::Resolved::rare` caps the constants lane (a cap chosen here). Only statements
+of at most 20,000 bytes are keyed or fetched, the limit a query has (`crates/qed-web/src/api.rs`),
+so a longer statement is never a candidate. Today's structural lane has the same gap: it fetches up
+to 250 statements with no bound on their length. A separate pull request, the size bound on
+candidates, closes it for today's search. QED then matches each candidate's key path, or its side's,
+against the target's or the subterm's: a wildcard of the theorem matches any subterm, a wildcard of
+the goal matches anything, and a constant matches the same constant with the same number of
+arguments. Lean accepts no step without such a match, and a match does not make Lean accept it: the
+keys leave out instances, implicit arguments and whether a variable occurs twice. Lean decides at
+the agent's compile.
 
 **Fit and ranking.**
 
@@ -323,28 +327,37 @@ entries.
   Another owner's private rows are never returned, counted or ranked. Their rows in a shared index
   can change a query's time, as they can in today's search. The dense lane covers public rows
   only.
-- QED does not store the goals it receives. Metrics record a request's size, time and result
-  counts, never its text.
+- QED does not store the goals it receives. Metrics record a request's size, each lane's time and
+  the result counts, never its text.
 
 **Load.** Both tools run on the qed-web and Postgres that serve pages and intake, so each request
 is bounded:
 
 - a Postgres pool of their own, 4 connections in each qed-web process (chosen here), so that they
-  never take the 16 connections of qed-web's main pool (`crates/qed-web/src/main.rs`), which serve
-  pages and intake. A request that waits more than 1 s for a connection answers `busy`;
+  never take the connections of qed-web's main pool (`crates/qed-web/src/main.rs`), which serve
+  pages and intake. The main pool shrinks from 16 to 12, so a process still holds 16. The
+  `qed_web` role's limit of 48, 3 pods of 16 for a rolling update (stubbi/cloud
+  `deploy/apps/qed/db.yaml`), then still holds, and Postgres' budget does not change. Work 4
+  measures page p95 with the find pool full, on the database's 1-CPU primary. Raising the role's
+  limit and `max_connections` in stubbi/cloud is the fallback. A request that waits more than 1 s
+  (chosen here) for a connection answers `busy`;
 - one deadline of 2 s for each request, covering both candidate queries and the ranking (chosen
   here). Each query's statement timeout is what is left of it. A request that reaches it ends with
   `timeout` and a next step: a shorter goal, or `query` with fewer common words;
 - a rate limit per token and per client address, an IPv6 address counted by its /64, beside the
   existing 300 MCP requests a minute (`docs/mcp.md`): 60 calls a minute of `find_lemmas` and
-  `find_imports` together (chosen here);
+  `find_imports` together (chosen here). The limiter counts in each qed-web process
+  (`crates/qed-web/src/ratelimit.rs`), so two processes allow twice as much. Each process also
+  allows one request in flight per address and per token, so that one address cannot fill a
+  pool;
 - the input caps of decision 5, and the candidate cap above.
 
 **Latency.** The target comes from measurements. Today's search takes 133 ms at p50 and 254 ms at
 p95 on MathlibQR, and 444 and 830 ms on Lean statements as text, with the constants lane (eval
 runner, run 50480527776). The conclusion matcher's own times are measured in Work 1. Work 4's gate
 bounds the matcher alone, and the fused call at today's p95 plus a stated overhead, within one run,
-since the runner's speed varies between runs. The production target is owner question 4.
+since the runner's speed varies between runs. In production the same two bounds apply to the
+lanes' times that metrics record per request. The target is owner question 4.
 
 ### 3. Minimal imports
 
@@ -378,6 +391,9 @@ beside those of the environment's whole library, each name with its module, and 
   lemma's class to the goal's type may sit elsewhere, and the compile then fails with
   `failed to synthesize C T`. The agent sends that error as `missing`, and QED answers with the
   modules that declare an instance of `C` whose key matches `C T`, from the indexer's instance rows.
+  Work 3 ships before Work 4's capped parser, so until then QED reads only the class `C` and
+  answers with the modules that declare any instance of `C`, smallest closure first. It never
+  parses `T` without the cap.
 - **Tactic extensions and lemma sets.** `norm_num` and `positivity` extensions, `simp` sets and
   `gcongr` lemmas live in modules too. A missing one fails with "norm_num failed", "positivity
   failed" or "simp made no progress", which names nothing to look up. The answer cannot cover it.
@@ -417,15 +433,17 @@ reviewer reads its design and pull requests.
   a sandbox at no CPU. A memory request equal to its limit: 10 GiB, above the 7.9 GB that a busy
   sandbox with all of Mathlib reached (ADR 0055). A request that reaches any limit ends with the
   error `try_steps_limit`. It never falls back to the existing path, whose step limit is 1,800 s.
-- **Capacity.** Checks come first. `try_steps` has a pool of its own, with pods made for it with
-  the 10 GiB request, inside the `qed-verify` quota: at most 2 at once in the cluster at first
-  (chosen here), whatever the number of accounts. The cap is a count in Postgres that a request
-  takes before it leases a pod and gives back when the pod is deleted. A share of the build pool
-  would not hold: ADR 0055 decision 1's reserved room defaults to 0, and a ready sandbox's memory
-  request is fixed when its pod is made. `try_steps` queues below ADR 0056's checks and the /learn
-  course and is charged in CPU seconds from a bucket per account that checks do not share. Without
-  these, a few accounts with 4 requests each that import all of Mathlib would fill the quota's 81Gi
-  and its 18 or so free pods (ADR 0055 decision 8), and every check would wait.
+- **Capacity.** Checks come first. `try_steps` has a pool of its own, with pods made for it with the
+  10 GiB request, inside the `qed-verify` quota: at most 2 at once in the cluster at first (chosen
+  here), whatever the number of accounts. The cap is a set of lease rows in Postgres. A request
+  takes a row before it leases a pod and deletes it when the pod is deleted. Each row expires 90 s
+  after it was taken (the 60 s wall limit and a margin, chosen here), so a worker that dies leaks no
+  room; a worker that finds an expired row deletes its pod. A share of the build pool would not
+  hold: ADR 0055 decision 1's reserved room defaults to 0, and a ready sandbox's memory request is
+  fixed when its pod is made. `try_steps` queues below ADR 0056's checks and the /learn course and
+  is charged in CPU seconds from a bucket per account that checks do not share. Without these, a few
+  accounts with 4 requests each that import all of Mathlib would fill the quota's 81Gi and its 18 or
+  so free pods (ADR 0055 decision 8), and every check would wait.
 - **Lifecycle.** A request is not a run: no verifications row, no `run_steps`, no stored log, no
   attestation, no ADR 0053 journal. The lease is fenced by a request id. The worker reads the
   output frames and discards standard error. Kubelet's pod log, which can hold Lean's messages,
@@ -450,7 +468,12 @@ reviewer reads its design and pull requests.
 ### 5. The skill and MCP surface
 
 Each tool reaches the MCP server, the REST API with the same JSON, the OpenAPI document,
-`connect.md` and `skill/qed/SKILL.md` in the same change (AGENTS.md, "For agents").
+`connect.md` and `skill/qed/SKILL.md` in the same change (AGENTS.md, "For agents"). `find_imports`
+and `find_lemmas` ship off, behind the setting `QED_FIND_ENVIRONMENTS`, as ADR 0056 ships its path
+behind `QED_EXPORT_CHECKS`. The setting names the environments the two tools answer for, and names
+none until a tool's eval bar passes (decision 6). A missed production bar takes the environment out
+of the setting again. In the change that adds a tool, the skill names it in its table of tools
+only, with the setting.
 
 | Tool | REST | Title | `readOnlyHint` | Token |
 | --- | --- | --- | --- | --- |
@@ -505,8 +528,9 @@ proof.").
 **Errors.** As today: a code, a message and `next`. An environment QED does not serve answers
 `unknown_environment` with the served ones in `next`, as `POST /api/v1/modules/find` does. A goal
 QED cannot read answers with `goal.parsed: false` and an `answer` that says what to fix. Input over
-a cap answers `bad_request`, a refused rate answers `rate_limited`, and a query past the statement
-timeout answers `timeout`.
+a cap answers `bad_request`, a refused rate answers `rate_limited`, a full pool answers `busy`, and
+a request past its deadline answers `timeout`. An environment the setting does not name answers
+`find_off`, with `search_theorems` and `find_statement` in `next`.
 
 **Existing tools.** `search_theorems`'s description gains "For a goal in a proof you are writing,
 call find_lemmas." The MCP `instructions` gain the workflow in two sentences. `push_native_draft`
@@ -516,9 +540,10 @@ takes ADR 0056's export kind under that ADR's Work 7. No description names anoth
 **The skill.** A first version of the rule ships now, before any tool of this record, as its own
 docs pull request. It uses today's tools, `search_theorems` and `find_statement`, and says that
 QED's search covers registry listings now and library lemmas once the index ships. Works 3 and 4
-then replace its search and import steps. The `description` in SKILL.md's front matter adds:
-"Search QED before you compile: it finds the lemmas that fit a goal and the imports a proof needs."
-The section reads, once Works 3 and 4 have shipped:
+then replace its search and import steps, each only after its eval bar passes and the setting
+names the environment. The `description` in SKILL.md's front matter adds: "Search QED before you
+compile: it finds the lemmas that fit a goal and the imports a proof needs." The section reads,
+once both have passed:
 
 ```markdown
 ## Search first, compile last
@@ -616,16 +641,19 @@ cites as answers.
   QED's server seconds to A's compile CPU seconds, with the median ratio's 95% interval by
   bootstrap over problems. Tokens are reported the same way, with no bar.
 
-**Bars.** A step that misses its bar does not reach the skill text, and this record is revisited
-with the numbers. Each figure in this table is chosen here.
+**Bars.** A tool's workflow text joins the skill, and `QED_FIND_ENVIRONMENTS` names the
+environment, only after the tool's eval bar passes: Work 3's row for `find_imports`, and Work 4's
+eval row for `find_lemmas`. A missed production bar takes the environment out of the setting, and
+the skill's text goes back to the first version. A step that misses its bar is revisited with the
+numbers. Each figure in this table is chosen here.
 
 | Step | Bar |
 | --- | --- |
 | Work 2, the library index | Every step finishes within the 1,800 s step limit, its output is under 4 GiB and every module's under 64 MiB. Its module graph equals the imports recorded in the image's `.olean` files. Its constants equal the image's, less those decision 2 leaves out |
 | Work 3, `find_imports` | On 200 Left to Solve proofs, the returned header compiles 95% of them, after at most one `missing` round, and its closure is no larger than that of the proof's own header for 95% of them. Median import time and peak memory are reported against both the proof's own header and `import Mathlib` |
-| Work 4, the conclusion lane in the eval | On `premises`' test split, the lower end of the paired 95% interval (bootstrap over queries) of Recall@10, fused lane minus today's search, is above 0, in the signature style, the goal style and a short-name variant. In the same run, the matcher alone has p95 at most today's search's p95, and the fused call at most today's search's p95 plus 50 ms. Parsing every signature Work 2 indexed gives Lean's head symbol and key path for at least 95% of them |
-| Work 4, `find_lemmas` in production | p95 server time within the target of owner question 4 over the first week |
-| Work 5, agents | The lower end of the 95% interval of B's solve rate minus A's is above −5 points. On problems both solve, the median ratio of compile CPU seconds plus QED server seconds, B to A, is at most 0.75, with its interval below 1. Tokens are reported, with no bar |
+| Work 4, the conclusion lane in the eval | On `premises`' test split, the lower end of the paired 95% interval (bootstrap over queries) of Recall@10, fused lane minus today's search, is above 0, in the signature style, the goal style and a short-name variant. In the same run, the matcher alone has p95 at most today's search's p95, and the fused call at most today's search's p95 plus 50 ms. Parsing every signature Work 2 indexed gives Lean's head symbol and key path for at least 95% of them in every area of Mathlib; an area below it misses the bar. This part waits for Work 2 |
+| Work 4, `find_lemmas` in production | Over the first week with the setting on, from the times metrics record per lane: the matcher lane's p95 is at most the text lanes' p95 in the same calls, and the whole call's p95 at most the text lanes' p95 plus 50 ms |
+| Work 5, agents | The lower end of the 95% interval of B's solve rate minus A's is above −5 points. The bar assumes at most 26 of the 200 problems (13%) are discordant, solved by one arm only; with more, B must solve more problems than A to clear it. On problems both solve, the median ratio of compile CPU seconds plus QED server seconds, B to A, is at most 0.75, with its interval below 1. Tokens are reported, with no bar |
 | Work 6, `try_steps` | In the arm without local Lean, the lower end of the interval of the solve rate's gain is above 0, at a CPU cost per solved problem the owner accepts |
 
 ### 7. What QED never does
@@ -725,10 +753,12 @@ maintainers. QED would use it once Lean ships it, and does not fork Lean for it.
 
 The owner's rule sets the order: the library index comes first, then the tools that answer from it,
 then the benchmark that shows whether agents compile less. Each step is one pull request, and step 4
-two. Step 1 and the eval half of step 4 only measure and can start now. Steps 2 to 5 wait for the
-owner's acceptance of this record, and step 4's entries wait for ADR 0056's Work 5. Step 6 waits for
-the owner's yes to decision 4 and the second reviewer. No tool reaches production before the data it
-answers from. The skill's first version, with today's tools, ships before all of them (decision 5).
+two. Step 1 and the eval half of step 4 only measure and can start now; the eval half's key bar
+waits for Work 2's index. Steps 2 to 5 wait for the owner's acceptance of this record, and step 4's
+entries wait for ADR 0056's Work 5. Step 6 waits for the owner's yes to decision 4 and the second
+reviewer. No tool reaches production before the data it answers from, and Works 3 and 4 ship off,
+behind `QED_FIND_ENVIRONMENTS` (decision 5). The skill's first version, with today's tools, ships
+before all of them.
 
 1. The premise benchmark, stubbi/qed#340 (branch `feat/premise-eval` at 0b004173), with its
    numbers as the baseline (decision 6).
@@ -742,39 +772,49 @@ answers from. The skill's first version, with today's tools, ships before all of
    measurement on 200 Left to Solve proofs against their own headers and `import Mathlib`, the
    share that needed the fallback header, and the count of distinct import sets. Tests: the least
    closure on a fixture graph; a name two modules declare, reported in `choices`; a `failed to
-   synthesize` round; each input cap; the rate limit; another owner's private registry module in
-   `base` answers as unknown; the skill names `export_checks_off` with `qed push` as the next step
-   and keeps `native_decide` on the compile path as `conditional`. Bar: decision 6.
+   synthesize` round on the class alone, with `C (a ^ … ^ a)` at 4,000 bytes answered on a small
+   stack; each input cap; the rate limit; `find_off` for an environment the setting does not name;
+   another owner's private registry module in `base` answers as unknown; the skill names
+   `export_checks_off` with `qed push` as the next step and keeps `native_decide` on the compile
+   path as `conditional`. Bar: decision 6.
 4. `find_lemmas`. First in the eval: the term parser for Lean-printed goals (notation, short
    names, field notation, `≥`, `>` and `≠`) with its depth cap, the key scheme, both candidate
    queries with the candidate cap, the fit classes, the ranking, and a goal style for Work 1's
    queries (the signature's binders as hypotheses one a line, then `⊢` and the target). Tests:
    parser cases for each notation form, `p.Prime` with `p : ℕ`, a short name with two readings; a
-   20,000-byte goal `⊢ a ^ a ^ … ^ a = 0` and a goal nested 401 brackets deep each answer
-   `goal.parsed: false` on a thread with a small stack; `f x` with `f` bound keys as one wildcard;
+   20,000-byte goal `⊢ a ^ a ^ … ^ a = 0`, a goal nested 401 brackets deep, `¬¬…¬p`, `x.f.f…f`
+   and `∀ a, ∀ b, …`, each 401 levels deep, answer `goal.parsed: false` on a thread with a small
+   stack; `f x` with `f` bound keys as one wildcard;
    a `≥` goal that finds a `≤` lemma; `Nat.add_comm` found as `rewrites` for a goal whose head is
    not `+`; a `closes` step with `_` for an explicit term argument; a goal whose head has more than
    2,000 candidates reads 2,000; the parser run on every signature Work 2 indexed, with the share
-   whose head symbol and key path agree with Lean's keys reported by area. Then in production:
+   whose head symbol and key path agree with Lean's keys reported by area, once Work 2's index
+   exists. Then in production, behind the setting:
    keys for listed theorems in `statement_shapes`, queries filtered by visibility and listed status
    at query time, the owner-keyed lookup, entry keys once ADR 0056's Work 5 records entries,
-   `basis`, the collapse by `statement_sha256` and the cap per namespace, the pool of its own, the
-   deadline per request and the rate limit with IPv6 counted by /64; REST, MCP, OpenAPI,
+   `basis`, the collapse by `statement_sha256` and the cap per namespace, the pool of its own with
+   the main pool at 12, the deadline per request, the rate limit with IPv6 counted by /64 and one
+   request in flight per address and per token, and each lane's time in metrics; REST, MCP, OpenAPI,
    `connect.md` and the skill text of decision 5. Tests: another owner's private name answers
    exactly as an unknown name; a withdrawn theorem and a theorem of a project made private are gone
    from the next answer; a private entry adds nothing to a use count; no `sorryAx` constant, no
    unlisted theorem, no entry that no longer counts and no entry without a fetchable source is
-   returned; two entries named `OMA.solution` come back as two items with their own
+   returned; a listed theorem with a 1 MB statement is never a candidate; two entries named
+   `OMA.solution` come back as two items with their own
    `entry_sha256`; library items carry ADR 0058's basis and the image digest, and entries
    `verified`; every item with a `step` carries the note; a wrapper entry collapses under its
    library lemma and a fourth item from one namespace is dropped; with the pool held, pages and
    intake still get connections from the main pool; a refused rate, a busy pool and a deadline give
-   their codes; two addresses in one IPv6 /64 share a bucket. Bar: decision 6.
+   their codes; two addresses in one IPv6 /64 share a bucket; a second request in flight from one
+   address waits. Before the setting names an environment, a load run measures page p95 with the
+   find pool full on the 1-CPU primary; if pages slow by more than 10% (chosen here), the role's
+   limit is raised first. Bar: decision 6.
 5. The agent benchmark: the traced goals of the problem set and their Recall@10, the harness with
    its index and database that leave out the answers and its check of them, arms A and B, and the
    report. Bar: decision 6.
 6. `try_steps` (decision 4), only if the owner says yes and step 5 shows a gain for agents without
-   local Lean. Tests: the pool of its own and the cap in Postgres hold while checks queue; the wall
+   local Lean. Tests: the pool of its own and the cap in Postgres hold while checks queue; a lease
+   row whose worker died expires and its pod is deleted; the wall
    limit, the CPU limit and the memory limit each end in `try_steps_limit` and never fall back; no
    verifications row, log or journal is written; a lease with another request id is refused; a
    step that rests on `sorryAx` is dropped, with `axioms: "any"` too; the warm index is built
