@@ -79,8 +79,8 @@ pages whose status, statement or visibility changed (`seo::send_changed_pages`, 
 - When IndexNow refuses, the rows stay; the next round after the claim runs out sends them, after
   `Retry-After` on a 429 and ten minutes otherwise. A change during a round queues its row again
   with a newer time, and the round leaves it.
-- A re-check that changes only the date queues nothing. Pages listed before the migration were not
-  queued; the sitemaps carry them.
+- A re-check that changes only the date queues nothing. Pages listed before migration 0444 were
+  not queued; the sitemaps carry them.
 - Migration 0449 queued every listed public theorem once, when theorem pages moved to readable
   addresses (#359), so that IndexNow learns each new canonical address.
 - `/metrics` shows `qed_indexnow_queued` (counted up to 100,000) and `qed_indexnow_oldest_seconds`.
