@@ -380,7 +380,13 @@ async fn streams_are_bounded_per_follower_and_per_process() -> anyhow::Result<()
     );
     assert_eq!(refused.headers[header::RETRY_AFTER], "30");
     let body: Value = serde_json::from_str(&refused.body)?;
-    assert_eq!(body["error"], "too_many_streams", "{body}");
+    assert_eq!(body["error"]["code"], "too_many_streams", "{body}");
+    assert!(
+        body["error"]["next"]
+            .as_str()
+            .is_some_and(|n| n.contains(&format!("/api/v1/native/drafts/{id}"))),
+        "{body}"
+    );
     // A client that goes gives its place back.
     drop(open_streams.pop());
     let (status, _, events) = open(&site, &url, &[("authorization", &auth)]).await;

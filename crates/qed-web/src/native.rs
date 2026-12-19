@@ -218,7 +218,7 @@ fn settled(state: &str) -> bool {
 }
 
 /// The answer to a stream QED does not open: the client polls `GET /api/v1/native/drafts/{id}`.
-fn stream_refused(refused: crate::live::Refused) -> ApiError {
+fn stream_refused(refused: crate::live::Refused, id: Uuid) -> ApiError {
     let mut error = match refused {
         crate::live::Refused::Follower => ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -227,11 +227,13 @@ fn stream_refused(refused: crate::live::Refused) -> ApiError {
                 "This account follows {} drafts already.",
                 crate::live::PER_FOLLOWER
             ),
-            "Close a stream, or poll GET /api/v1/native/drafts/{id} meanwhile.",
+            format!("Close a stream, or poll GET /api/v1/native/drafts/{id} meanwhile."),
         ),
         crate::live::Refused::Process | crate::live::Refused::Stopping => ApiError::unavailable(
             "QED follows as many drafts as it can right now.",
-            "Poll GET /api/v1/native/drafts/{id} meanwhile, and open the stream again later.",
+            format!(
+                "Poll GET /api/v1/native/drafts/{id} meanwhile, and open the stream again later."
+            ),
         ),
     };
     error.header("retry-after", crate::live::RETRY_AFTER.into());
@@ -253,7 +255,7 @@ pub(crate) async fn events(
     let slot = state
         .changes
         .open(&format!("owner:{}", owner.id))
-        .map_err(stream_refused)?;
+        .map_err(|refused| stream_refused(refused, id))?;
     let token = bearer(&headers).unwrap_or_default().to_string();
     let (reader, checker, owner) = (state.clone(), state.clone(), owner.id);
     let allowed = move || {
