@@ -836,7 +836,7 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
 | Signed-in Home and profile HTML | 49,152 bytes uncompressed each |
-| Shared stylesheet | 101,500 bytes uncompressed, as served |
+| Shared stylesheet | 101,180 bytes uncompressed, as served |
 | Site script | 34,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |
