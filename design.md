@@ -395,7 +395,7 @@ inside the tab for tabs. Hover underlines text links, fills outlined controls wi
 | Kind | Pages | Head |
 | --- | --- | --- |
 | Display document | About, Connect your agent, Press | A label when it adds a fact (Connect shows its date; Press has none), title `clamp(40px, 5.3vw, 68px)`, lead 21 px; 86 px above and 89 px below, 55 and 45 px on phones |
-| Interior page | Workspace, statement search, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
+| Interior page | Workspace, statement search, Lean versions, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
 | Record | Theorem, run, published proof, proof graph | Owner and repository as the label, the name in JetBrains Mono `clamp(22px, 3vw, 34px)`, the evidence line |
 | Identity column | Profiles, their lists, the signed-in home | No page title; the name in the side column at 26 px |
 | Course | Learn | As [Learn](#learn) records |
@@ -425,7 +425,8 @@ The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
 
 The square follows [AGENTS.md](AGENTS.md#brand). The mark's square is 11 px after the 28 px
 wordmark. Status in a list is one 8 px square with the status word. The kernel strip appears only
-on run pages and the run detail of a theorem. Learn's progress squares and the certificate badge
+on run pages, the run detail of a theorem and the releases of `/toolchains`, where each square is a
+kernel of the release. Learn's progress squares and the certificate badge
 are the only other uses.
 
 ## Explore
@@ -836,7 +837,7 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | --- | --- |
 | Home HTML | 16,384 bytes uncompressed |
 | Signed-in Home and profile HTML | 49,152 bytes uncompressed each |
-| Shared stylesheet | 101,180 bytes uncompressed, as served |
+| Shared stylesheet | 101,125 bytes uncompressed, as served |
 | Site script | 34,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |

@@ -3,7 +3,7 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
-## 0443_toolchain_stats.sql (site, 19 Dec 2026)
+## 0446_toolchain_stats.sql (site, 19 Dec 2026)
 
 New materialized view `web_toolchain_stats`: per Lean toolchain, the public verified and
 conditional theorems (`listed`) and the newest finished QED run (`last_run`). A verification
@@ -11,7 +11,7 @@ belongs to the environment it names, else its build's. It reads no attestation. 
 it with the other summaries (`read::stats::VIEWS`); `/toolchains`, `GET /api/v1/toolchains` and
 `list_toolchains` read it. No verdict changes.
 
-## 0442_toolchain_demand.sql (site, 19 Dec 2026)
+## 0445_toolchain_demand.sql (site, 19 Dec 2026)
 
 New table `toolchain_demand`: one row per toolchain string, account and entry point (`native`,
 `batch`, `learn`) for a request QED refused because no environment serves the toolchain (ADR 0052).
