@@ -285,9 +285,10 @@ async fn a_queued_check_ends_with_in_flight_cap_at_its_deadline() {
     assert_eq!(s.state, "ended");
     assert_eq!(s.outcome.as_deref(), Some("in_flight_cap"));
     assert_eq!(s.code.as_deref(), Some("in_flight_cap"));
-    assert!(s.reason.unwrap().contains("1 checks in flight"));
+    // The cap it ended under is the account's cap at its deadline, raised to 2 meanwhile.
+    assert!(s.reason.unwrap().contains("2 checks in flight"));
     assert!(s.next_step.unwrap().contains("batch"));
-    assert_eq!(s.detail.unwrap()["in_flight_cap"], 1);
+    assert_eq!(s.detail.unwrap()["in_flight_cap"], 2);
     assert!(s.run_id.is_none() && s.verification_id.is_none());
     assert_eq!(expire_queued(&pool).await.unwrap(), 0);
     // No job was ever made for it.
