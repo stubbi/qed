@@ -419,8 +419,9 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-        // Needs a token: the test calls it below.
+        // Need a token: the test calls them below.
         ("put", "/api/v1/account/profile"),
+        ("get", "/api/v1/account/limits"),
         ("get", "/api/v1/packages/resolve"),
         (
             "get",
@@ -524,6 +525,14 @@ async fn answers_match_the_generated_schemas() {
             .await
         }
     };
+    let limits = a.req("GET", "/api/v1/account/limits", &headers, None).await;
+    assert_eq!(limits.status, StatusCode::OK, "{}", limits.body);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 200, &limits.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let anon = a.req("GET", "/api/v1/account/limits", &[], None).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 401, &anon.body);
+    assert!(problems.is_empty(), "{problems:?}");
     let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);

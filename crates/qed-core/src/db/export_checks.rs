@@ -43,8 +43,8 @@ use uuid::Uuid;
 use super::jobs;
 use super::runs::Claim;
 use crate::export_check::{
-    Code, DEFAULT_IN_FLIGHT_CAP, JOB_KIND, KernelTime, Path, QUEUED_SECS, Refusal, Request,
-    Serving, Via, Visibility, Wait, budget, defects,
+    Code, JOB_KIND, KernelTime, Path, QUEUED_SECS, Refusal, Request, Serving, Via, Visibility,
+    Wait, budget, defects,
 };
 
 /// The priority of an account's first check in flight that tries the lane:
@@ -152,67 +152,27 @@ pub async fn lock_account(tx: &mut PgConnection, account: Uuid) -> Result<(), sq
     Ok(())
 }
 
-/// What the owner set for an account.
+/// An account's limits on checks of submitted exports, as the owner set them in
+/// `account_limits` and `limit_plans` (`qed-worker limits`; docs/operations.md, "Limits per
+/// account").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
+    /// `export_checks_in_flight`: its checks in flight that try the lane (4 on the `default` plan).
     pub in_flight_cap: i32,
+    /// `kernel_seconds_past_30s_per_month`: its budget for `kernel_time: "batch"` (0 on the
+    /// `default` plan).
     pub kernel_budget_secs: i64,
 }
 
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            in_flight_cap: DEFAULT_IN_FLIGHT_CAP,
-            kernel_budget_secs: 0,
-        }
-    }
-}
-
-/// `account`'s limits: its row, or the defaults (a cap of 4, no budget).
+/// `account`'s limits, read with `conn` as `account_limits::effective` reads them but uncached:
+/// the cap and the budget are decided under the account's lock, and a limit the owner raised holds
+/// at once.
 pub async fn limits(conn: &mut PgConnection, account: Uuid) -> Result<Limits, sqlx::Error> {
-    let row: Option<(i32, i64)> = sqlx::query_as(
-        "select in_flight_cap, kernel_budget_secs from export_check_accounts where account_id = $1",
-    )
-    .bind(account)
-    .fetch_optional(conn)
-    .await?;
-    Ok(
-        row.map_or_else(Limits::default, |(in_flight_cap, kernel_budget_secs)| {
-            Limits {
-                in_flight_cap,
-                kernel_budget_secs,
-            }
-        }),
-    )
-}
-
-/// Set `account`'s cap on checks in flight and its monthly kernel-CPU budget; `None` keeps what
-/// is set. Only the owner does this (`qed-worker export-check-limits`). A lower cap stops no check
-/// in flight; it holds new ones back.
-pub async fn set_limits(
-    pool: &PgPool,
-    account: Uuid,
-    in_flight_cap: Option<i32>,
-    kernel_budget_secs: Option<i64>,
-) -> anyhow::Result<Limits> {
-    let (in_flight_cap, kernel_budget_secs): (i32, i64) = sqlx::query_as(
-        "insert into export_check_accounts (account_id, in_flight_cap, kernel_budget_secs)
-         values ($1, coalesce($2, $4), coalesce($3, 0))
-         on conflict (account_id) do update set
-             in_flight_cap = coalesce($2, export_check_accounts.in_flight_cap),
-             kernel_budget_secs = coalesce($3, export_check_accounts.kernel_budget_secs),
-             updated_at = now()
-         returning in_flight_cap, kernel_budget_secs",
-    )
-    .bind(account)
-    .bind(in_flight_cap)
-    .bind(kernel_budget_secs)
-    .bind(DEFAULT_IN_FLIGHT_CAP)
-    .fetch_one(pool)
-    .await?;
+    use super::account_limits::{Limit, load};
+    let l = load(&mut *conn, account).await?;
     Ok(Limits {
-        in_flight_cap,
-        kernel_budget_secs,
+        in_flight_cap: i32::try_from(l.get(Limit::ExportChecksInFlight)).unwrap_or(i32::MAX),
+        kernel_budget_secs: l.get(Limit::KernelSecondsPast30sPerMonth),
     })
 }
 

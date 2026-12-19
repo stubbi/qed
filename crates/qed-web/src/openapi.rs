@@ -27,6 +27,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/suggest"),
     ("get", "/api/v1/accounts/{handle}"),
     ("put", "/api/v1/account/profile"),
+    ("get", "/api/v1/account/limits"),
     ("get", "/api/v1/feed"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
@@ -184,6 +185,7 @@ pub fn document(origin: &str) -> Value {
     let suggestions = s.out::<r::Suggestions>();
     let profile = s.out::<r::Profile>();
     let profile_input = s.inp::<qed_core::db::profiles::ProfileInput>();
+    let account_limits = s.out::<r::AccountLimits>();
     let feed = s.out::<r::Feed>();
     let matches = s.out::<r::StatementMatches>();
     let witness = s.out::<r::WitnessPosted>();
@@ -317,6 +319,13 @@ pub fn document(origin: &str) -> Value {
                                       "401": err("A current QED access token is required"),
                                       "415": err("The body is not application/json (invalid_body)"),
                                       "422": err("A field is not valid; fields names it and nothing was saved")}))
+        }},
+        "/api/v1/account/limits": {"get": {
+            "tags": ["accounts"], "operationId": "getAccountLimits", "summary": "Your account's limits and what it used",
+            "description": "The limits in force for the account the credential belongs to: a QED access token's account, or a verification client's. Every account is on the plan default and gets the same limits unless QED's operator raised one for it; from says which. used is what the account used where QED counts it, and null where it does not yet. A request with a current credential counts against its account's api_requests_per_minute, whatever its method, and not against its address. The batch limits apply only to an account with batch_access, which QED's operator grants.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "responses": with(json!({"200": ok("The account's limits", account_limits),
+                                      "401": err("A current QED access token or verification credential is required")}))
         }},
         "/api/v1/feed": {"get": {
             "tags": ["accounts"], "operationId": "getFeed", "summary": "What changed: new results, runs and follows",
@@ -575,7 +584,7 @@ pub fn document(origin: &str) -> Value {
             "title": "QED REST API",
             "version": "1.0.0",
             "summary": "Lean theorems verified by QED: statements, kernel verdicts, runs and the signed log.",
-            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads a minute. Each account can upload 20 drafts an hour.",
+            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads a minute. A request with a credential counts against its account's limits instead, which GET /api/v1/account/limits shows: by default 600 API requests a minute and 20 new drafts an hour.",
             "license": {"name": "Apache-2.0", "identifier": "Apache-2.0"}
         },
         "servers": [{"url": origin}],

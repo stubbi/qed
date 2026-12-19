@@ -546,6 +546,16 @@ impl Wait {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_default_cap_is_the_default_plans() {
+        use crate::db::account_limits::Limit;
+        assert_eq!(
+            i64::from(DEFAULT_IN_FLIGHT_CAP),
+            Limit::ExportChecksInFlight.default_value()
+        );
+    }
+
     #[test]
     fn the_setting_names_environments_and_nothing_by_default() {
         assert!(Serving::parse(None).unwrap().is_off());

@@ -673,9 +673,24 @@ async fn with_the_opt_in_a_lane_time_limit_reserves_and_runs_with_the_step_limit
             ]]
         )
     );
-    db::set_limits(&s.pool, s.owner, None, Some(2 * budget::RESERVATION_SECS))
-        .await
-        .unwrap();
+    // The owner's budget for the account (`qed-worker limits set`).
+    qed_core::db::account_limits::set(
+        &s.pool,
+        &qed_core::db::account_limits::Target::Account {
+            id: s.owner,
+            handle: None,
+        },
+        &qed_core::db::account_limits::Change {
+            values: vec![(
+                qed_core::db::account_limits::Limit::KernelSecondsPast30sPerMonth,
+                2 * budget::RESERVATION_SECS,
+            )],
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .unwrap();
     let mut r = s.request().await;
     r.kernel_time = KernelTime::Batch;
     let id = s.check(&r).await;

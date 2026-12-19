@@ -1,17 +1,7 @@
 -- Checks of submitted exports (docs/decisions/0056-check-submitted-declarations.md, Work 6;
--- docs/verification.md, "Checks of submitted exports"). Additive: three new tables, a trigger, and
+-- docs/verification.md, "Checks of submitted exports"). Additive: two new tables, a trigger, and
 -- `export` added to the kinds of `runs` and `verifications`. Nothing writes a row here while
 -- `QED_EXPORT_CHECKS` names no environment, which is the default.
-
--- What the owner set for an account: its cap on checks in flight (4 without a row) and its monthly
--- kernel-CPU budget for `kernel_time: "batch"` (0 without a row). The owner sets them with
--- `qed-worker export-check-limits`; no other path writes them.
-create table export_check_accounts (
-    account_id          uuid primary key references identities(id),
-    in_flight_cap       integer not null default 4 check (in_flight_cap between 0 and 10000),
-    kernel_budget_secs  bigint not null default 0 check (kernel_budget_secs >= 0),
-    updated_at          timestamptz not null default now()
-);
 
 -- What an account's opt-in attempts hold and spent in one UTC month (`month`, its first day). An
 -- attempt with the opt-in adds its reservation to `reserved_secs` when it starts, only while the

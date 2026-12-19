@@ -4,7 +4,7 @@
 use super::*;
 use crate::db::testdb;
 use crate::export_check::tests::sample_request;
-use crate::export_check::{KERNEL_CPU_SECS, Stored};
+use crate::export_check::{DEFAULT_IN_FLIGHT_CAP, KERNEL_CPU_SECS, Stored};
 
 const ENV: &str = "v4.33.1-fc-9097e2f9";
 
@@ -29,6 +29,33 @@ async fn account(pool: &PgPool) -> Uuid {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+/// Set `account`'s limits on checks as the owner does (`qed-worker limits set`); `None` keeps one.
+async fn set_limits(
+    pool: &PgPool,
+    account: Uuid,
+    in_flight: Option<i32>,
+    kernel_secs: Option<i64>,
+) -> Result<(), crate::db::account_limits::Error> {
+    use crate::db::account_limits::{self, Change, Limit, Target};
+    let mut values = Vec::new();
+    if let Some(n) = in_flight {
+        values.push((Limit::ExportChecksInFlight, i64::from(n)));
+    }
+    if let Some(secs) = kernel_secs {
+        values.push((Limit::KernelSecondsPast30sPerMonth, secs));
+    }
+    let target = Target::Account {
+        id: account,
+        handle: None,
+    };
+    let change = Change {
+        values,
+        ..Change::default()
+    };
+    account_limits::set(pool, &target, &change, "test").await?;
+    Ok(())
 }
 
 fn request(owner: Uuid) -> Request {
@@ -970,4 +997,48 @@ async fn the_counts_of_the_cap_read_their_partial_indexes() {
         assert!(plan.contains(index), "{index} is not in the plan:\n{plan}");
         tx.rollback().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn the_limits_are_the_accounts_in_account_limits_or_its_plans() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let owner = account(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    // The `default` plan: a cap of 4 and no budget.
+    assert_eq!(
+        limits(&mut conn, owner).await.unwrap(),
+        Limits {
+            in_flight_cap: crate::export_check::DEFAULT_IN_FLIGHT_CAP,
+            kernel_budget_secs: 0
+        }
+    );
+    // A raise holds at once, with no cache between.
+    set_limits(&pool, owner, Some(9), Some(7200)).await.unwrap();
+    assert_eq!(
+        limits(&mut conn, owner).await.unwrap(),
+        Limits {
+            in_flight_cap: 9,
+            kernel_budget_secs: 7200
+        }
+    );
+}
+
+#[test]
+fn each_accounts_later_checks_rank_after_every_accounts_first_and_stay_on_their_side_of_0() {
+    assert_eq!(job_priority(Path::Lane, 0), LANE_PRIORITY);
+    assert_eq!(job_priority(Path::Lane, 1), LANE_PRIORITY + 1);
+    // A lane check stays below 0, so the room counts it as a check.
+    assert_eq!(job_priority(Path::Lane, 500), -1);
+    assert_eq!(job_priority(Path::Batch, 0), BATCH_PRIORITY);
+    assert_eq!(job_priority(Path::Batch, 7), BATCH_PRIORITY + 7);
+    assert_eq!(
+        job_priority(Path::Batch, 5000),
+        BATCH_PRIORITY + BATCH_RANKS - 1
+    );
+    assert_eq!(job_priority(Path::Batch, -3), BATCH_PRIORITY);
+    assert_eq!(job_class(KernelTime::Check), "S");
+    assert_eq!(job_class(KernelTime::Batch), "L");
 }

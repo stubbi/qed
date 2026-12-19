@@ -3,6 +3,34 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0457_account_limits.sql (engine, 19 Dec 2026)
+
+Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
+New table `limit_plans (name, api_requests_per_minute, mcp_requests_per_minute, drafts_per_hour,
+batch_items_per_hour, batch_bytes_per_hour, batch_items_in_flight, check_requests_per_minute,
+export_checks_in_flight, kernel_seconds_past_30s_per_month, upload_bytes_per_day, updated_at)`,
+every limit `bigint not null` with a check from 0 to its largest value, and one row `default`:
+600, 300, 20, 100, 104857600, 10, 600, 4, 0, 1073741824. New table `account_limits (account_id`
+primary key referencing `identities`, `plan` default `'default'` referencing `limit_plans`, one
+nullable override per limit with the same checks, `note`, `updated_at)`: a null override is the
+plan's value, and an account without a row is on `default`. New table `account_limit_changes (id,
+account_id, plan, changed_by, old_values, new_values, note, changed_at)` with the index
+`account_limit_changes_account`: every change to a plan or an account, exactly one of `account_id`
+and `plan` set. Writers: `qed-worker limits` and `issue-verification-token`, as the worker; the
+site reads them (`qed_core::db::account_limits::effective`, 30 s in each process) and writes none.
+
+Each row of `verification_clients` gave its `items_per_hour`, `bytes_per_hour` and `in_flight` to
+a new `account_limits` row as overrides, with a change by `migration 0457`, so no client's limit
+changed. Those three columns are read by nothing since, and keep their values for replicas on older
+code during a rollout; their checks now allow 1 to 100,000,000 items an hour, 1 to 1,000,000 in
+flight and 1 byte to 1 TiB an hour, where 0315 capped items at 10,000. `enabled`, `environments`
+and the credentials are unchanged: a grant is access, and a limit is a separate step.
+
+New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
+`source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
+the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
+0448. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+
 ## 0452_export_checks.sql (engine, 19 Dec 2026)
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
@@ -12,13 +40,15 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
   with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
   its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
   reservation it holds and what it was charged, when its counted kernels were done, and how it
-  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Partial indexes
-  serve the cap (`export_checks_in_flight`), the queue (`export_checks_queued`,
-  `export_checks_deadline`) and the advisory backlog (`export_checks_counted`). Writers: the site
-  inserts (`export_checks::create`); the worker updates.
-- New table `export_check_accounts`: an account's cap on checks in flight (4 without a row) and its
-  monthly kernel-CPU budget in seconds (0 without a row). Writer: `qed-worker
-  export-check-limits`, run by the owner.
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Every request is
+  stored private until ADR 0056's Work 9. Partial indexes serve the cap
+  (`export_checks_in_flight`: started lane checks), the rank of batch items
+  (`export_checks_batch_started`), the queue (`export_checks_queued`, `export_checks_deadline`),
+  the started checks by job for the waits and the metrics (`export_checks_started`) and the
+  advisory backlog (`export_checks_counted`); each count reads its index, which a test checks with
+  the plan. Writers: the site inserts (`export_checks::create`); the worker updates. An account's
+  cap and budget are `export_checks_in_flight` and `kernel_seconds_past_30s_per_month` of
+  `account_limits` and `limit_plans` (0457).
 - New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
   run and the seconds charged. Writer: worker.
 - New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a

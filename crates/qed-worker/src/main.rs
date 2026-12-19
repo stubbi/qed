@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 mod archive;
 mod backup;
+mod limits;
 mod service;
 
 #[derive(Parser)]
@@ -34,24 +35,38 @@ enum Cmd {
     },
     /// Revoke a QED account access token by its public identifier.
     RevokeNativeToken { id: uuid::Uuid },
-    /// Grant an existing identity a bounded verification-only credential.
+    /// Grant an existing identity a verification-only credential. The grant is access; its batch
+    /// limits are the account's (`limits`). A limit given here is set on the account, and one left
+    /// out keeps what the account has.
     IssueVerificationToken {
         #[arg(long)]
         owner: uuid::Uuid,
         #[arg(long, required = true)]
         environment: Vec<String>,
+        /// Sets the account's batch_items_per_hour.
         #[arg(long)]
-        items_per_hour: i32,
+        items_per_hour: Option<i64>,
+        /// Sets the account's batch_items_in_flight.
         #[arg(long)]
-        in_flight: i32,
+        in_flight: Option<i64>,
+        /// Sets the account's batch_bytes_per_hour.
         #[arg(long)]
-        bytes_per_hour: i64,
+        bytes_per_hour: Option<i64>,
+        /// Who grants it, kept with any limit it sets. Defaults to $QED_OPERATOR.
+        #[arg(long)]
+        by: Option<String>,
         /// New owner-only file, or `-` for explicitly redirected stdout (not a terminal).
         #[arg(long)]
         out: PathBuf,
     },
     /// Revoke a verification-only credential by its identifier.
     RevokeVerificationToken { id: uuid::Uuid },
+    /// Show, set or reset the limits of an account or a plan (docs/operations.md, "Limits per
+    /// account").
+    Limits {
+        #[command(subcommand)]
+        cmd: limits::Cmd,
+    },
     /// Give the queued jobs of one verification batch a priority, so that a qualification cohort
     /// runs ahead of a backlog of its class (ADR 0047). Lower runs first; a batch item is queued
     /// at 120.
@@ -59,16 +74,6 @@ enum Cmd {
         batch: uuid::Uuid,
         #[arg(long, value_parser = clap::value_parser!(i32).range(0..=1000))]
         priority: i32,
-    },
-    /// Set an account's limits on checks of submitted exports (ADR 0056, decision 4): how many it
-    /// may have in flight (4 without a setting) and its monthly kernel-CPU budget in hours for
-    /// checks that ask for `kernel_time: "batch"` (0 without a setting). Give one or both.
-    ExportCheckLimits {
-        account: uuid::Uuid,
-        #[arg(long, value_parser = clap::value_parser!(i32).range(0..=10000))]
-        in_flight: Option<i32>,
-        #[arg(long, value_parser = clap::value_parser!(i64).range(0..=1_000_000))]
-        kernel_budget_hours: Option<i64>,
     },
     /// Qualify one non-sensitive exact immutable allocation on the configured artifact store.
     QualifyRegistryStore,
@@ -215,16 +220,23 @@ async fn run() -> anyhow::Result<()> {
             items_per_hour,
             in_flight,
             bytes_per_hour,
+            by,
             out,
         } => {
+            let by = limits::operator(by.clone());
             let grant = qed_core::db::verification_batches::Grant {
                 owner: *owner,
                 environments: environment,
                 items_per_hour: *items_per_hour,
                 in_flight: *in_flight,
                 bytes_per_hour: *bytes_per_hour,
+                by: &by,
             };
             issue_verification_token(&config.database_url, grant, out).await?;
+            return Ok(());
+        }
+        Cmd::Limits { cmd } => {
+            limits::run(&config.database_url, cmd).await?;
             return Ok(());
         }
         Cmd::RevokeVerificationToken { id } => {
@@ -247,30 +259,6 @@ async fn run() -> anyhow::Result<()> {
             );
             eprintln!(
                 "{changed} queued jobs of verification batch {batch} now have priority {priority}."
-            );
-            return Ok(());
-        }
-        Cmd::ExportCheckLimits {
-            account,
-            in_flight,
-            kernel_budget_hours,
-        } => {
-            anyhow::ensure!(
-                in_flight.is_some() || kernel_budget_hours.is_some(),
-                "give --in-flight, --kernel-budget-hours or both"
-            );
-            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
-            let limits = qed_core::db::export_checks::set_limits(
-                &pool,
-                *account,
-                *in_flight,
-                kernel_budget_hours.map(|h| h * 3600),
-            )
-            .await?;
-            eprintln!(
-                "Account {account} may have {} checks in flight and {} hours of kernel CPU a month.",
-                limits.in_flight_cap,
-                limits.kernel_budget_secs / 3600
             );
             return Ok(());
         }
@@ -469,8 +457,8 @@ async fn run() -> anyhow::Result<()> {
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueVerificationToken { .. }
         | Cmd::RevokeVerificationToken { .. }
+        | Cmd::Limits { .. }
         | Cmd::PrioritizeBatch { .. }
-        | Cmd::ExportCheckLimits { .. }
         | Cmd::QualifyRegistryStore
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
@@ -673,43 +661,6 @@ mod verification_token_tests {
         assert!(
             matches!(cli.cmd, Cmd::IssueVerificationToken { out, .. } if out == std::path::Path::new("-"))
         );
-    }
-
-    #[test]
-    fn export_check_limits_name_an_account_and_bounded_values() {
-        let account = "00000000-0000-0000-0000-000000000003";
-        let parse = |args: &[&str]| {
-            let mut all = vec!["qed-worker", "export-check-limits", account];
-            all.extend_from_slice(args);
-            Cli::try_parse_from(all)
-        };
-        assert!(matches!(
-            parse(&["--in-flight", "8", "--kernel-budget-hours", "10"])
-                .unwrap()
-                .cmd,
-            Cmd::ExportCheckLimits {
-                in_flight: Some(8),
-                kernel_budget_hours: Some(10),
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&["--kernel-budget-hours", "0"]).unwrap().cmd,
-            Cmd::ExportCheckLimits {
-                in_flight: None,
-                kernel_budget_hours: Some(0),
-                ..
-            }
-        ));
-        for refused in [
-            &["--in-flight", "-1"][..],
-            &["--in-flight", "10001"],
-            &["--kernel-budget-hours", "-2"],
-            &["--in-flight", "many"],
-        ] {
-            assert!(parse(refused).is_err(), "{refused:?}");
-        }
-        assert!(Cli::try_parse_from(["qed-worker", "export-check-limits", "someone"]).is_err());
     }
 
     #[test]

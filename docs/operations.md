@@ -32,6 +32,12 @@ qed-worker submit-project --source-id … --repo … --commit … [--path …] [
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
+qed-worker limits show <account|plan:default>
+                                         the limits in force and where each comes from
+qed-worker limits set <account|plan:default> --<limit> <n> [--plan …] [--note …] [--by …]
+                                         raise or lower limits; see "Limits per account"
+qed-worker limits reset <account> [--note …] [--by …]
+                                         clear an account's overrides: it gets its plan's again
 qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          give the queued jobs of one verification batch another
                                          priority; lower runs first, and batch items queue at 120.
@@ -39,13 +45,6 @@ qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          (ADR 0047); in production, run it in the qed-worker pod.
                                          Below zero is for checks a person waits for
                                          (docs/verification.md, "Interactive checks")
-qed-worker export-check-limits <account-id> [--in-flight <0 to 10000>] [--kernel-budget-hours <h>]
-                                         set an account's cap on checks of submitted exports in
-                                         flight (4 without a setting) and its monthly kernel-CPU
-                                         budget for checks that ask for kernel_time "batch" (0
-                                         hours without a setting). The owner's decision per
-                                         account (docs/verification.md, "Checks of submitted
-                                         exports")
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
@@ -105,6 +104,105 @@ and keeps the minimum fixed across retries of the same version.
   writer. It needs exact-key listing under `sha256/`, object creation, object and version reads,
   and retention reads. Keep policy changes, retention writes and deletion outside this role.
 
+## Limits per account
+
+Every account has the same limits: those of the plan `default`. The owner raises one for an
+account by hand, and every change is kept with who made it and why
+(`migrations/0457_account_limits.sql`, `qed_core::db::account_limits`). A later plan, for pricing,
+is a new row of `limit_plans`.
+
+| Limit | `default` | Counted |
+| --- | --- | --- |
+| `api_requests_per_minute` | 600 | requests to `/api/v1` with the account's token or verification credential; each site process counts on its own |
+| `mcp_requests_per_minute` | 300 | MCP requests with a credential; each site process |
+| `drafts_per_hour` | 20 | new drafts in the last hour, from their rows; every upload also counts in each site process's hour |
+| `batch_items_per_hour` | 100 | verification batch items accepted in the last hour, from their rows |
+| `batch_bytes_per_hour` | 104857600 (100 MiB) | bytes of those batches |
+| `batch_items_in_flight` | 10 | batch items queued or running, from their jobs |
+| `check_requests_per_minute` | 600 | not yet: checks of submitted exports (ADR 0056) |
+| `export_checks_in_flight` | 4 | checks of submitted exports started at once that try the lane, from their rows; batch items are not held by it (verification.md, "Checks of submitted exports") |
+| `kernel_seconds_past_30s_per_month` | 0 | kernel CPU past 30 s a kernel of checks that ask for `kernel_time: "batch"`, reserved at each start and settled at its end, from `export_check_budgets` |
+| `upload_bytes_per_day` | 1073741824 (1 GiB) | not yet: uploaded exports (ADR 0056, Work 7) |
+
+0 refuses the action. The largest value of each is in its column's check; `limits set` refuses a
+value outside it before it writes anything. A request without a credential counts against its
+address, as before: 600 reads a minute, 300 MCP requests a minute, sign-in attempts and witness
+runs. Those protect the site, not an account.
+
+**Batch access is a grant, and a limit is a separate step.** Only an account with an enabled
+verification client grant can send batches (`issue-verification-token`, `docs/api.md`). Granting
+access never raises a limit by itself, and raising a batch limit gives no access. The three batch
+limits apply to granted accounts only.
+
+Run the commands in the `qed-worker` pod. The site applies a change within 30 s: each process keeps
+an account's limits that long. An account is its id or its handle: `alice` for the QED account
+`qed:alice`, or the whole handle, such as `github:alice`. `--by` names who makes the change; it
+defaults to `$QED_OPERATOR`, and a change without it is refused.
+
+Worked example: the account `qed:verification-run`, which QED's verification run and throughput
+benchmark send batches from, needs 100,000 batch items an hour.
+
+```sh
+kubectl -n qed exec deploy/qed-worker -- qed-worker issue-verification-token \
+  --owner <account-id> --environment <environment-id> --by "the owner" --out - > qedv-token
+kubectl -n qed exec deploy/qed-worker -- qed-worker limits set verification-run \
+  --batch-items-per-hour 100000 --batch-items-in-flight 2000 \
+  --batch-bytes-per-hour 10737418240 \
+  --note "verification run and throughput benchmark, 100,000 items an hour" --by "the owner"
+kubectl -n qed exec deploy/qed-worker -- qed-worker limits show verification-run
+```
+
+The first command grants access and leaves the limits alone; the second raises them. Raise the
+items in flight and the bytes with the items: at 100,000 items an hour, 10 in flight or 100 MiB
+an hour would refuse the batches first. `limits set` prints each value before and after.
+`limits reset verification-run --note "run over" --by "the owner"` takes the account back to its
+plan. The account reads its own limits and use at `GET /api/v1/account/limits`.
+
+The same in SQL, as the database owner, when the worker pod is not at hand. Keep the change with
+it:
+
+```sql
+begin;
+insert into account_limits (account_id)
+select id from identities where handle = 'qed:verification-run'
+on conflict (account_id) do nothing;
+with prior as (
+    select a.* from account_limits a join identities i on i.id = a.account_id
+    where i.handle = 'qed:verification-run' for update
+), raised as (
+    update account_limits a
+    set batch_items_per_hour = 100000, note = 'verification run', updated_at = now()
+    from prior where a.account_id = prior.account_id
+    returning a.*
+)
+insert into account_limit_changes (account_id, changed_by, old_values, new_values, note)
+select raised.account_id, 'the owner', to_jsonb(prior) - 'updated_at',
+       to_jsonb(raised) - 'updated_at', raised.note
+from prior join raised using (account_id);
+commit;
+-- Every account on a plan without an override, at once:
+with prior as (select * from limit_plans where name = 'default' for update),
+raised as (
+    update limit_plans p set drafts_per_hour = 30, updated_at = now()
+    from prior where p.name = prior.name returning p.*
+)
+insert into account_limit_changes (plan, changed_by, old_values, new_values)
+select raised.name, 'the owner', to_jsonb(prior), to_jsonb(raised)
+from prior join raised using (name);
+-- What an account gets, and where it comes from (a null override is the plan's):
+select p.name as plan, coalesce(a.batch_items_per_hour, p.batch_items_per_hour) as batch_items_per_hour,
+       a.batch_items_per_hour is not null as overridden
+from (select id from identities where handle = 'qed:verification-run') i
+left join account_limits a on a.account_id = i.id
+join limit_plans p on p.name = coalesce(a.plan, 'default');
+-- Who changed what, newest first:
+select changed_at, changed_by, old_values, new_values, note from account_limit_changes
+order by id desc limit 20;
+```
+
+`verification_clients.items_per_hour`, `in_flight` and `bytes_per_hour` are read by nothing since
+0457; migration 0457 copied each client's values into `account_limits`.
+
 ## Configuration of `qed-worker`
 
 | Variable | Default | Meaning |
@@ -128,7 +226,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_INTERACTIVE_RESERVED_RUNS` | `0` | Runs held for checks a person waits for (ADR 0055, decision 1), 0 to 32, across workers: course checks and drafts sent from the workspace, the API or MCP. Batch verify work leases the room less this many runs, a batch run taken up after a stop (ADR 0053) included; checks may take any free run. A held run stays empty while no check waits, so each costs batch work a run unless the `qed-verify` quota grows by a run with it. 0 holds none: checks borrow free slots as before. See "Room held for checks" in verification.md |
 | `QED_EXPORT_CHECKS` | unset (off) | Environment ids, separated by commas, in which QED checks submitted exports instead of compiling (ADR 0056). Unset or empty names none: the intake refuses every such request with `export_checks_off` and the worker starts no check loop. Name an environment only once ADR 0056's qualification gate passed for it and its reader, slots and kernels' export input are in the build. See "Checks of submitted exports" in verification.md |
-| `QED_EXPORT_CHECK_RUNS` | `4` | Checks of submitted exports one worker runs at once, 1 to 64. Only read while `QED_EXPORT_CHECKS` names an environment |
+| `QED_EXPORT_CHECK_RUNS` | `4` | Checks of submitted exports one worker runs at once, 1 to 64; checks that ask for `kernel_time: "batch"` take at most a quarter of them, at least one. Each running check counts as a verify run in the room the worker leases. Only read while `QED_EXPORT_CHECKS` names an environment |
 | `QED_STEP_MEMORY_BY_ENVIRONMENT` | the measured table | What each step of a standalone source that imports nothing requests, by environment and role: `<environment>:<build\|export\|kernel>=<memory>,…` (512Mi to 64Gi each) replaces the measured table in `crates/qed-worker/src/step_memory.rs` (1Gi for each role in `v4.36.0-core` and `v4.33.1-core`; a request below `QED_STEP_MEMORY_MIN` is raised to it), `off` turns it off. Other runs, roles and environments keep `QED_STEP_MEMORY`. A step over its request runs once more at `QED_STEP_MEMORY`, then faults. See "Step memory by environment" in verification.md |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 25 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
@@ -268,6 +366,12 @@ id: without it every open stream would read its check again on each change of an
 | `qed_modules_recorded_total` | counter | `visibility` |
 | `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (the next backoff would exhaust `QED_ROOM_WAIT_SECS`) |
+| `qed_export_checks_running` | gauge | `path`: checks of submitted exports whose job runs, read every 5 s (verification.md, "Checks of submitted exports") |
+| `qed_export_checks_waiting` | gauge | `wait`: `room` (a place in the cluster) or `cap` (the account's cap of checks in flight); `path` |
+| `qed_export_check_counted_seconds` | histogram | `path`: time from a check's request to its counted result, every wait included |
+| `qed_export_check_refusals_total` | counter | `at`: `intake` (the site) or `check` (the worker); `code` |
+| `qed_export_check_room_waits_total` | counter | Attempts whose kernels the cluster had no room for: the check's job went back to wait for room |
+| `qed_export_check_queue_moved_total` | counter | Queued checks past their deadline whose wait was the cluster's: their deadline moved on |
 | `qed_runs_taken_up_total` | counter | `outcome`: `resumed` (the run of a job or library replay root whose worker stopped went on under its id, with the step Jobs it left), `abandoned` (the job's claim could not take it up: too late, another environment, inputs that changed, or Jobs that could not be read) or `expired` (housekeeping abandoned a suspended run after `QED_ADOPT_SECS`) (ADR 0053) |
 | `qed_step_attempts_adopted_total` | counter | `from`: `journal` (an attempt of a run taken up read from its journal instead of running again), `job` (a step Job a stopped worker left, followed to its end) or `orphan` (such a Job no step took up, deleted). Every label is exposed at zero from start-up (ADR 0053) |
 | `qed_pair_group_members_total` | counter | Members that started in a pair group (ADR 0046) |
