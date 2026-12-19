@@ -208,8 +208,16 @@ fn notation(s: &str) -> Option<&'static str> {
 
 /// The names and notation of `text`, LaTeX commands read as the notation they write.
 fn tokens(text: &str) -> Vec<Tok> {
+    // ASCII notation, and arrows and separators that stand for no constant, so that `=>` is not
+    // read as `=` and `>`.
     const ASCII: &[(&str, &str)] = &[
         ("<->", "↔"),
+        ("<;>", ""),
+        ("->", ""),
+        ("=>", ""),
+        (":=", ""),
+        ("<|", ""),
+        ("|>", ""),
         ("<=", "≤"),
         (">=", "≥"),
         ("!=", "≠"),
@@ -248,7 +256,13 @@ fn tokens(text: &str) -> Vec<Tok> {
             match command.as_str() {
                 "mathbb" | "mathrm" | "operatorname" | "mathit" | "text" | "mathsf" => {
                     if chars.get(i) == Some(&'{') {
-                        let close = chars[i..].iter().position(|&c| c == '}').map(|p| i + p);
+                        // A brace closes within a few characters or the command is dropped, so
+                        // that text without closing braces costs linear time.
+                        let close = chars[i..]
+                            .iter()
+                            .take(BRACED)
+                            .position(|&c| c == '}')
+                            .map(|p| i + p);
                         if let Some(close) = close {
                             let inner: String = chars[i + 1..close].iter().collect();
                             i = close + 1;
@@ -330,6 +344,12 @@ pub fn of_statement(type_text: &str, uses: &[String]) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// The longest LaTeX argument read, `\\mathbb{R}` or `\\text{prime}`, in characters.
+const BRACED: usize = 64;
+/// The characters of a query read for mentions, and the most mentions kept.
+const MENTIONED_TEXT: usize = 4000;
+const MENTIONS: usize = 64;
+
 /// What a query mentions that may be a constant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mention {
@@ -343,13 +363,14 @@ pub enum Mention {
 /// The mentions of `q`, each once. A name with a dot is looked up by its exact name and, should
 /// none match, by its last part.
 pub fn mentions(q: &str) -> Vec<Mention> {
+    let q: String = q.chars().take(MENTIONED_TEXT).collect();
     let mut out: Vec<Mention> = Vec::new();
     let mut push = |m: Mention| {
-        if !out.contains(&m) {
+        if out.len() < MENTIONS && !out.contains(&m) {
             out.push(m);
         }
     };
-    for t in tokens(q) {
+    for t in tokens(&q) {
         match t {
             Tok::Sym(s) => {
                 if let Some((_, cs)) = NOTATION.iter().find(|(k, _)| *k == s) {
@@ -452,11 +473,11 @@ pub async fn resolve(pool: &PgPool, mentions: &[Mention]) -> Resolved {
     .bind(&lasts)
     .fetch_all(pool)
     .await;
-    // How many statements there are, as the planner's statistics have it: exact enough for a
-    // weight, and free to read.
+    // How many statements the most common constant is named by, which stands for how many there
+    // are. It changes only when the view is refreshed, so the scores a page continues after stay
+    // the same between pages.
     let listed: Result<f64, sqlx::Error> = sqlx::query_scalar(
-        "select greatest(reltuples, 1)::float8 from pg_class
-         where oid = 'statement_shapes'::regclass",
+        "select greatest(coalesce(max(n), 0), 1)::float8 from web_search_constants",
     )
     .fetch_one(pool)
     .await;
@@ -592,6 +613,22 @@ mod tests {
                 ]),
             ]
         );
+    }
+
+    #[test]
+    fn arrows_and_separators_name_no_constant() {
+        assert_eq!(
+            mentions("∀ f : ℕ → ℕ, (fun x => f x) = f -> True := rfl"),
+            vec![
+                Mention::Exact(vec!["Nat".into()]),
+                Mention::Exact(vec!["Eq".into()]),
+                Mention::Last(vec!["true".into()]),
+                Mention::Last(vec!["rfl".into(), "isrfl".into()]),
+            ]
+        );
+        // A LaTeX command whose brace never closes is dropped, in linear time.
+        let long = "\\text{".repeat(20_000);
+        assert!(mentions(&long).is_empty());
     }
 
     #[test]

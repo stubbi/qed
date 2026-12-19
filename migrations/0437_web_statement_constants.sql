@@ -24,6 +24,8 @@ where t.status in ('verified', 'conditional') and t.visibility = 'public'
 group by c.name;
 create unique index if not exists web_search_constants_key on web_search_constants (name);
 create index if not exists web_search_constants_last on web_search_constants (last);
+-- The most common constant's count, which a query's weights divide (constants::resolve).
+create index if not exists web_search_constants_n on web_search_constants (n desc);
 
 -- Views: the worker only reads them, and the site refreshes them (migrations/0401_access_roles.sql).
 revoke insert, update, delete on web_search_constants from qed_worker_access;

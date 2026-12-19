@@ -18,9 +18,16 @@ async fn statements_are_found_by_the_constants_they_name() {
     };
     seed(&db.pool).await;
     let pool = web_pool(&db.pool).await;
-    // The site computes the constants with the shapes and counts them with the slow views.
+    // The site computes the constants with the shapes and counts them with the slow views. Before
+    // PostgreSQL 17 its role cannot refresh a view (no MAINTAIN), so the owner does.
     while shapes::index_pending(&pool, 500).await.unwrap() > 0 {}
-    assert!(stats::refresh_slow(&pool).await.unwrap());
+    let maintain: bool =
+        sqlx::query_scalar("select current_setting('server_version_num')::int >= 170000")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let refresher = if maintain { &pool } else { &db.pool };
+    assert!(stats::refresh_slow(refresher).await.unwrap());
 
     let stored: Vec<String> = sqlx::query_scalar(
         "select s.constants from statement_shapes s

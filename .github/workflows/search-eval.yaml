@@ -11,10 +11,13 @@ on:
       - .github/workflows/search-eval.yaml
       - scripts/search-eval.sh
       - crates/qed-search-eval/**
+      - crates/qed-core/src/read/constants.rs
+      - crates/qed-core/src/read/explore.rs
       - crates/qed-core/src/read/query.rs
       - crates/qed-core/src/read/search.rs
       - crates/qed-core/src/read/shapes.rs
       - crates/qed-core/src/read/statement.rs
+      - crates/qed-core/src/read/stats.rs
       - crates/qed-core/src/read/suggest.rs
       - crates/qed-core/src/db/record.rs
       - migrations/**
