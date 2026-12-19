@@ -445,3 +445,142 @@ async fn a_later_claim_on_the_same_worker_waits_for_the_task_before_it() {
     assert_eq!(adopted_from(&out), Some(AdoptedFrom::Job));
     next.finish(&setup.dir).await;
 }
+
+/// A step Job is followed only for the identity of its own spec, as the API server stores it:
+/// one whose command was changed after it was made, or whose identity annotation names another
+/// step, is deleted when the run is taken up. One whose annotation was made for its changed spec
+/// is kept, but no step has that identity: the step that would write what it writes deletes it and
+/// runs as a new attempt.
+#[tokio::test]
+async fn a_step_job_is_followed_only_for_the_identity_of_its_own_spec() {
+    for tamper in ["command", "annotation", "both"] {
+        let (setup, journal) = adopting(writes_its_module);
+        setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+        tokio::select! {
+            r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+            () = running(&setup, 1) => {}
+        }
+        let left = step_jobs(&setup);
+        {
+            let mut kept = setup.cluster.kept.lock().unwrap();
+            let k = kept.values_mut().next().unwrap();
+            if tamper != "annotation" {
+                let pod = k.job.spec.as_mut().unwrap().template.spec.as_mut().unwrap();
+                pod.containers[0].command = Some(
+                    ["/bin/sh", "-c", "echo compiled > out.olean"]
+                        .map(String::from)
+                        .to_vec(),
+                );
+            }
+            let stored = k.job.clone();
+            let a = k.job.metadata.annotations.as_mut().unwrap();
+            let identity = match tamper {
+                "annotation" => "0".repeat(64),
+                "both" => {
+                    let name = stored.metadata.name.clone().unwrap();
+                    let seq: u32 = name.split('-').nth(2).unwrap().parse().unwrap();
+                    let spec = crate::kube::adopt::identity_spec(
+                        &stored_spec(&stored, &uid_of(&name)),
+                        &name,
+                        &uid_of(&name),
+                        seq,
+                        true,
+                    )
+                    .unwrap();
+                    crate::kube::adopt::identity_of(&spec, &a["qed.so/inputs-sha256"]).unwrap()
+                }
+                _ => a["qed.so/identity"].clone(),
+            };
+            a.insert("qed.so/identity".into(), identity);
+        }
+        fresh_directory(&setup);
+        let next = worker(&setup, &journal, |_| {});
+        let adopted = take_up(&next, &setup.dir, 1).await.unwrap();
+        let kept = usize::from(tamper == "both");
+        assert_eq!(
+            adopted,
+            Adopted {
+                kept,
+                removed: 1 - kept
+            },
+            "{tamper}"
+        );
+        setup.cluster.held.send_replace(vec![]);
+        let (out, _) = run(&next, sh(&setup.dir, "true")).await;
+        assert!(out.ok(), "{tamper}: {out:?}");
+        assert_eq!(adopted_from(&out), None, "{tamper}");
+        assert!(
+            setup.cluster.deleted.lock().unwrap().contains(&left[0]),
+            "{tamper}"
+        );
+        assert_eq!(step_jobs(&setup).len(), 2, "{tamper}: a Job of its own");
+    }
+}
+
+/// A step that reads `in` and writes `extra`, as no other step of these tests does.
+fn reads_in(dir: &Path) -> Command {
+    std::fs::create_dir_all(dir.join("extra")).unwrap();
+    Command {
+        argv: vec!["/usr/bin/env".into(), "true".into()],
+        cwd: dir.join("extra"),
+        rw: vec![dir.join("extra")],
+        ..sh(dir, "")
+    }
+}
+
+/// Copies onto the run's volume as the cluster ran them, by name.
+fn copies_in(setup: &Setup) -> usize {
+    setup
+        .cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|j| j.metadata.name.as_deref().unwrap().ends_with("-in"))
+        .count()
+}
+
+/// A step Job a stopped worker left that only reads what another step reads stays, and that
+/// step's copy onto the volume waits until no pod reads the paths it would clear and copy again:
+/// the Job is followed by its own step, with what it read unchanged.
+#[tokio::test]
+async fn a_copy_waits_for_a_step_job_that_reads_the_same_inputs() {
+    let (setup, journal) = adopting(writes_its_module);
+    setup.cluster.held.send_replace(vec!["/bin/sh".into()]);
+    tokio::select! {
+        r = run(&setup.exec, sh(&setup.dir, "true")) => panic!("the step ended: {r:?}"),
+        () = running(&setup, 1) => {}
+    }
+    let left = step_jobs(&setup);
+    fresh_directory(&setup);
+    // Room for the Job left and one step more.
+    let next = worker(&setup, &journal, |s| s.run_memory = "28Gi".into());
+    assert_eq!(take_up(&next, &setup.dir, 1).await.unwrap().kept, 1);
+    let before = copies_in(&setup);
+    let other = run(&next, reads_in(&setup.dir));
+    tokio::pin!(other);
+    tokio::select! {
+        r = &mut other => panic!("the copy did not wait: {r:?}"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    assert_eq!(
+        copies_in(&setup),
+        before,
+        "nothing copied while the Job reads `in`"
+    );
+    assert!(
+        !setup.cluster.deleted.lock().unwrap().contains(&left[0]),
+        "a Job that only shares what it reads stays"
+    );
+    // Its own step follows it; once it ended, the other step copies and runs.
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        setup.cluster.held.send_replace(vec![]);
+    };
+    let ((own, _), (other, _), ()) =
+        tokio::join!(run(&next, sh(&setup.dir, "true")), other, release);
+    assert!(own.ok() && other.ok(), "{own:?} {other:?}");
+    assert_eq!(adopted_from(&own), Some(AdoptedFrom::Job));
+    assert!(copies_in(&setup) > before, "then it copied");
+    next.finish(&setup.dir).await;
+}

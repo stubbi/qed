@@ -938,7 +938,16 @@ impl KubeExecutor {
             }
             drop(turn);
             let start = Instant::now();
-            released.await;
+            if run.steps.held_by_orphans(&changed) {
+                // A step Job a stopped worker left reads one of them: ask now and then whether its
+                // pod ended (ADR 0053, decision 8).
+                tokio::select! {
+                    () = released.as_mut() => {}
+                    () = tokio::time::sleep(adopt::ORPHAN_POLL) => self.release_ended(run).await,
+                }
+            } else {
+                released.await;
+            }
             measurement.copy_wait(start);
         };
         if send.is_empty() && removed.is_empty() && cleared.is_empty() && additions.is_none() {
@@ -1366,8 +1375,6 @@ impl KubeExecutor {
         let memory = self.settings.step_reservation_of(cmd)?;
         // The Job's identity, for the journal and for a worker that takes up the run (ADR 0053).
         let template = self.identity_template(&run, &dir, cmd)?;
-        // What the step copies onto or runs on.
-        let used: Vec<String> = reads.iter().chain(&claim_writes).cloned().collect();
         // What a run taken up has of this attempt already, by its inputs as they are now: an entry
         // of the journal, which needs no memory, or a Job that still runs, whose memory it holds.
         // Both are checked again once the step holds its paths.
@@ -1382,7 +1389,8 @@ impl KubeExecutor {
                 early = Early::Job(o);
             } else {
                 // A Job the step would delete before it copies anything need not end first.
-                self.drop_conflicting(&run, &used).await?;
+                self.drop_conflicting(&run, &reads, &claim_writes, false)
+                    .await?;
             }
         }
         let start = Instant::now();
@@ -1528,7 +1536,7 @@ impl KubeExecutor {
             let wait = cmd.timeout + Duration::from_secs(900);
             let follow = async {
                 let tx = tx;
-                self.follow_on_volume(&run, &o.name, wait, &tx, timing)
+                self.follow_on_volume(&run, &o.name, &o.uid, wait, &tx, timing)
                     .await
             };
             // Its log goes to the step only once it is known to stand for the attempt. The API
@@ -1584,8 +1592,10 @@ impl KubeExecutor {
         let (outcome, kept) = match followed {
             Some(followed) => followed,
             None => {
-                // Nothing a stopped worker left may read or write what this step copies or runs on.
-                self.drop_conflicting(&run, &used).await?;
+                // Nothing a stopped worker left may write what this step copies or runs on, or read
+                // what it writes. One that only reads what it reads stays: the copy waits for it.
+                self.drop_conflicting(&run, &reads, &claim_writes, true)
+                    .await?;
                 let mut measurement = StageMeasurement::new(StagingPhase::In);
                 let staged = self
                     .stage_in(
@@ -1630,7 +1640,7 @@ impl KubeExecutor {
                     cmd,
                 )?;
                 if let Some((id, inputs)) = &identity {
-                    adopt::annotate(&mut job, id, inputs, seq, &used, memory)?;
+                    adopt::annotate(&mut job, id, inputs, memory);
                     if let Some(spec) = job.spec.as_mut() {
                         spec.ttl_seconds_after_finished =
                             Some(i32::try_from(self.step_ttl.as_secs()).unwrap_or(i32::MAX));
@@ -1859,6 +1869,7 @@ impl KubeExecutor {
         &self,
         run: &Run,
         name: &str,
+        uid: &str,
         wait: Duration,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
@@ -1867,7 +1878,7 @@ impl KubeExecutor {
         let start = Instant::now();
         let ran = self
             .cluster
-            .follow_job(name, wait, log, run.fast_terminal_poll)
+            .follow_job(name, uid, wait, log, run.fast_terminal_poll)
             .await;
         timing.job_elapsed_ms = Some(elapsed_ms(start));
         let ran = ran?;

@@ -921,8 +921,11 @@ impl Drop for WorkDir {
 /// Dropping it stops the renewal, on every way out of a run, a panic included: a job whose run
 /// ended without a record is then left to the lease expiry (`jobs::release_expired`), never held
 /// `running` by a renewal that outlives its run.
+/// A job whose lease is renewed, under the claim of its mark (`jobs::Job::locked_at`).
+type Renewed = (Uuid, Option<chrono::DateTime<chrono::Utc>>);
+
 pub(crate) struct Leases {
-    renewing: Arc<Mutex<Vec<Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)>>>>,
+    renewing: Arc<Mutex<Vec<Option<Renewed>>>>,
     lost: Vec<Arc<AtomicBool>>,
     fences: Vec<crate::kube::Fence>,
     task: tokio::task::JoinHandle<()>,
@@ -954,7 +957,7 @@ impl Leases {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs((lease / 3).max(1) as u64)).await;
-                    let ids: Vec<Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)>> =
+                    let ids: Vec<Option<Renewed>> =
                         renewing.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     for (k, id) in ids.into_iter().enumerate() {
                         let Some((id, locked_at)) = id else { continue };

@@ -1,7 +1,9 @@
 //! Taking up the step Jobs of a run whose worker stopped (ADR 0053).
 //!
-//! Each step Job carries its identity: the SHA-256 of its pod spec and deadline, with the step dir
-//! numbered 0, and of the digest of its inputs as staged. Each attempt that ended and whose
+//! Each step Job carries its identity: the SHA-256 of its Job spec without what the API server
+//! adds, its name, placement and deletion after it ends, with the step dir numbered 0, and of the
+//! digest of its inputs as staged. A worker that finds the Job computes its identity again from the
+//! Job's own spec as the API server returns it, and follows it only when it matches. Each attempt that ended and whose
 //! outputs were copied back and checked is written to the run's journal, with the digests of its
 //! log and its archive in the staging bucket, before its Job is deleted. A worker that takes the
 //! run up starts its pipeline from the first step. For each attempt it computes the identity the
@@ -25,12 +27,24 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{KubeExecutor, Run, places, spec};
+use anyhow::Context as _;
+use serde_json::{Value, json};
 
 pub(super) const IDENTITY: &str = "qed.so/identity";
 pub(super) const INPUTS: &str = "qed.so/inputs-sha256";
-pub(super) const SEQ: &str = "qed.so/seq";
-pub(super) const PATHS: &str = "qed.so/paths";
 pub(super) const RESERVATION: &str = "qed.so/reservation";
+
+/// The identity's format: the second hashes the Job spec as the API server stores it, so that a
+/// worker can compute it again from a Job it lists.
+const IDENTITY_FORMAT: &str = "qed.step-job/v2";
+
+/// The labels the API server adds to a Job's pod template.
+const GENERATED_LABELS: [&str; 4] = [
+    "batch.kubernetes.io/job-name",
+    "batch.kubernetes.io/controller-uid",
+    "job-name",
+    "controller-uid",
+];
 
 /// The most log of one attempt the journal keeps. An attempt with more is not journaled, and a
 /// worker that takes up its run runs it again.
@@ -38,7 +52,7 @@ pub(super) const LOG_CAP: usize = 16 << 20;
 
 /// How often a step that waits for memory held by a step Job of a stopped worker asks whether the
 /// Job ended.
-const ORPHAN_POLL: Duration = Duration::from_secs(10);
+pub(super) const ORPHAN_POLL: Duration = Duration::from_secs(10);
 
 /// Where a run's journal is kept: PostgreSQL in the worker (`run_step_journal`).
 #[async_trait]
@@ -177,11 +191,142 @@ pub(super) fn inputs_sha256(items: &BTreeMap<String, Item>) -> anyhow::Result<St
 /// The identity of a step Job: its spec, from `template` (the Job as [`spec::step_job`] makes it
 /// with the step dir numbered 0 and before any placement), and the digest of its inputs.
 pub(super) fn identity(template: &Job, inputs_sha256: &str) -> anyhow::Result<String> {
-    Ok(qed_core::canonical::sha256_of(&serde_json::json!({
-        "format": "qed.step-job/v1",
-        "spec": template.spec,
+    let spec = serde_json::to_value(template.spec.as_ref().context("a Job without a spec")?)?;
+    identity_of(
+        &identity_spec(&spec, "qed-identity", "", 0, false)?,
+        inputs_sha256,
+    )
+}
+
+pub(super) fn identity_of(spec: &Value, inputs_sha256: &str) -> anyhow::Result<String> {
+    Ok(qed_core::canonical::sha256_of(&json!({
+        "format": IDENTITY_FORMAT,
+        "spec": spec,
         "inputs_sha256": inputs_sha256,
     }))?)
+}
+
+/// A step Job's spec as its identity has it: as the API server stores it, without the defaults
+/// and the selector and labels the server adds, the node its pod prefers or requires, and when the
+/// Job is deleted after it ends, with its step directory numbered 0 where it is numbered `seq`.
+/// `name` and `uid` are the Job's, for the selector and labels; `admitted` for a Job as the API
+/// server returns it, which has them. The rest stays: its template's own labels, which the network
+/// policies select on, its image, command, mounts, volumes, deadlines and profile.
+pub(super) fn identity_spec(
+    spec: &Value,
+    name: &str,
+    uid: &str,
+    seq: u32,
+    admitted: bool,
+) -> anyhow::Result<Value> {
+    let mut spec = spec.clone();
+    let mut own = spec["template"]["metadata"]["labels"]
+        .as_object()
+        .context("a step Job without labels")?
+        .clone();
+    for key in GENERATED_LABELS {
+        own.remove(key);
+    }
+    let own = Value::Object(own);
+    spec.as_object_mut()
+        .context("a Job spec that is not an object")?
+        .remove("ttlSecondsAfterFinished");
+    let pod = spec["template"]["spec"]
+        .as_object_mut()
+        .context("a Job without a pod spec")?;
+    if let Some(affinity) = pod.remove("affinity") {
+        anyhow::ensure!(
+            placement_only(&affinity),
+            "the Job's affinity is not a node's"
+        );
+    }
+    if let Some(mounts) = pod
+        .get_mut("containers")
+        .and_then(|c| c.get_mut(0))
+        .and_then(|c| c.get_mut("volumeMounts"))
+        .and_then(Value::as_array_mut)
+    {
+        for m in mounts
+            .iter_mut()
+            .filter(|m| m["mountPath"] == spec::STEP_OUT)
+        {
+            anyhow::ensure!(
+                m["subPath"] == spec::step_dir(seq).as_str(),
+                "the Job's step directory is not its own"
+            );
+            m["subPath"] = json!(spec::step_dir(0));
+        }
+    }
+    let mut out = super::strict_dependency::normalize_job(spec, name, uid, &own, admitted, false)?;
+    out["template"]["metadata"] = json!({ "labels": own });
+    Ok(out)
+}
+
+/// Whether `affinity` only places the pod on named nodes, as the executor sets it.
+fn placement_only(affinity: &Value) -> bool {
+    let fields_only = |term: &Value| {
+        term.as_object()
+            .is_some_and(|t| t.keys().all(|k| k == "matchFields"))
+            && term["matchFields"].as_array().is_some_and(|f| {
+                f.iter().all(|r| {
+                    r["key"] == "metadata.name"
+                        && r["operator"] == "In"
+                        && r.as_object().is_some_and(|r| r.len() == 3)
+                })
+            })
+    };
+    let Some(a) = affinity.as_object() else {
+        return false;
+    };
+    let Some(node) = a.get("nodeAffinity").and_then(Value::as_object) else {
+        return a.is_empty();
+    };
+    a.len() == 1
+        && node.iter().all(|(k, v)| match k.as_str() {
+            "preferredDuringSchedulingIgnoredDuringExecution" => {
+                v.as_array().is_some_and(|terms| {
+                    terms.iter().all(|t| {
+                        t.as_object().is_some_and(|t| t.len() == 2)
+                            && t["weight"].is_number()
+                            && fields_only(&t["preference"])
+                    })
+                })
+            }
+            "requiredDuringSchedulingIgnoredDuringExecution" => {
+                v.as_object().is_some_and(|r| r.len() == 1)
+                    && v["nodeSelectorTerms"]
+                        .as_array()
+                        .is_some_and(|terms| terms.iter().all(fields_only))
+            }
+            _ => false,
+        })
+}
+
+/// The seq of a step Job of `run` named as the executor names it: `qed-<run>-<seq>-step`.
+fn seq_of(name: &str, run: &str) -> Option<u32> {
+    let digits = name
+        .strip_prefix(&format!("qed-{}-", super::short(run)))?
+        .strip_suffix("-step")?;
+    let seq: u32 = digits.parse().ok()?;
+    (format!("{seq:04}") == digits).then_some(seq)
+}
+
+/// What a step Job's pod reads and writes of the run's volume, by the mounts of its spec.
+fn run_mounts(spec: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    for m in spec["template"]["spec"]["containers"][0]["volumeMounts"].as_array()? {
+        if m["name"] != "run" {
+            continue;
+        }
+        let sub = m["subPath"].as_str().filter(|s| !s.is_empty())?;
+        qed_verify::transfer::check_rel(sub).ok()?;
+        if m["readOnly"] == true {
+            reads.push(sub.to_string());
+        } else {
+            writes.push(sub.to_string());
+        }
+    }
+    Some((reads, writes))
 }
 
 /// Whether the journal and adoption may stand for an attempt of `cmd`. A counted replay retry's
@@ -286,10 +431,14 @@ impl Ended {
 #[derive(Debug)]
 pub(super) struct Orphan {
     pub name: String,
+    /// The Job's UID: a Job of the same name made since is another Job.
+    pub uid: String,
+    /// Computed again from the Job's own spec and the digest of its inputs.
     pub identity: String,
     pub seq: u32,
-    /// What its step mounts and writes, relative to the run.
-    pub paths: Vec<String>,
+    /// What its pod reads and writes of the run's volume, by its spec's mounts.
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
     pub reservation: u64,
     pub node: String,
     pub ended: bool,
@@ -297,43 +446,63 @@ pub(super) struct Orphan {
     pub held_mib: Option<u32>,
     /// It counts as a live pod of the run.
     pub live: bool,
+    /// Its paths, held on the run's volume until a step follows it to its end or it is deleted
+    /// ([`places::Steps::hold_paths`]).
+    pub hold: Option<u64>,
+}
+
+/// Whether `s` is a SHA-256 in lowercase hex.
+fn is_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Orphan {
-    /// The orphan a listed Job is, when it is a step Job with every annotation and a node.
-    fn of(job: &super::cluster::KeptJob) -> Option<Orphan> {
-        if !job.name.ends_with("-step") {
-            return None;
-        }
+    /// The orphan a listed Job of `run` is: a step Job named as the executor names it, whose pod
+    /// runs on a node and is the Job's own, and whose identity, computed again from its spec and
+    /// the digest of its inputs, is the one it was made with. Its identity annotation is only
+    /// compared; its reads and writes come from its spec.
+    fn of(job: &super::cluster::KeptJob, run: &str) -> Option<Orphan> {
+        let seq = seq_of(&job.name, run)?;
         let a = &job.annotations;
-        let identity = a.get(IDENTITY)?.clone();
-        if identity.len() != 64 || !identity.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let paths: Vec<String> = serde_json::from_str(a.get(PATHS)?).ok()?;
-        if paths
-            .iter()
-            .any(|p| qed_verify::transfer::check_rel(p).is_err())
+        let inputs = a.get(INPUTS).filter(|d| is_digest(d))?;
+        let identity = match identity_spec(&job.spec, &job.name, &job.uid, seq, true)
+            .and_then(|spec| identity_of(&spec, inputs))
         {
+            Ok(identity) => identity,
+            Err(error) => {
+                tracing::warn!(job = %job.name, error = %format!("{error:#}"),
+                    "a step Job's spec is not one the executor makes; it is deleted");
+                return None;
+            }
+        };
+        if a.get(IDENTITY) != Some(&identity) {
+            tracing::warn!(job = %job.name,
+                "a step Job's spec is not the one its identity names; it is deleted");
             return None;
         }
+        let (reads, writes) = run_mounts(&job.spec)?;
         Some(Orphan {
             name: job.name.clone(),
+            uid: job.uid.clone(),
             identity,
-            seq: a.get(SEQ)?.parse().ok()?,
-            paths,
+            seq,
+            reads,
+            writes,
             reservation: a.get(RESERVATION)?.parse().ok()?,
             node: job.node.clone()?,
             ended: job.ended,
             held_mib: None,
             live: false,
+            hold: None,
         })
     }
 
-    fn overlaps(&self, paths: &[String]) -> bool {
-        self.paths
-            .iter()
-            .any(|a| paths.iter().any(|b| places::overlaps(a, b)))
+    /// Whether a step that reads `reads` and writes `writes` would change what the orphan reads
+    /// or writes, or read what it writes. Two that only read a path do not conflict.
+    fn conflicts(&self, reads: &[String], writes: &[String]) -> bool {
+        places::any_overlap(&self.writes, reads)
+            || places::any_overlap(&self.writes, writes)
+            || places::any_overlap(&self.reads, writes)
     }
 }
 
@@ -395,13 +564,26 @@ impl Run {
         Some(orphans.remove(i))
     }
 
-    /// Give back what `orphan` held of the run's memory and placement.
+    /// Give back what `orphan` held of the run's memory, placement and paths: a step followed it
+    /// to its end, or it is gone.
     pub(super) fn release(&self, orphan: &mut Orphan) {
+        self.pod_ended(orphan);
+        if let Some(hold) = orphan.hold.take() {
+            self.steps.let_go(hold);
+        }
+    }
+
+    /// Give back what `orphan`'s pod held of the run's memory and placement once it ended. Its
+    /// outputs stay held until a step copies them back or it is deleted.
+    fn pod_ended(&self, orphan: &mut Orphan) {
         if let Some(mib) = orphan.held_mib.take() {
             self.steps.give_back(mib);
         }
         if std::mem::take(&mut orphan.live) {
             self.placement.leave();
+        }
+        if let Some(hold) = orphan.hold {
+            self.steps.ended(hold);
         }
     }
 
@@ -559,7 +741,7 @@ impl KubeExecutor {
         let mut removed = 0;
         let mut orphans = Vec::new();
         for job in self.cluster.jobs_of_run(run).await? {
-            match Orphan::of(&job) {
+            match Orphan::of(&job, run) {
                 Some(o) => orphans.push(o),
                 None => {
                     fence.check(run)?;
@@ -573,8 +755,9 @@ impl KubeExecutor {
         Ok((orphans, removed))
     }
 
-    /// Hold the run's memory and placement for the orphans that still run, and delete those for
-    /// which it has no room or that run on another node than the others.
+    /// Hold the paths of the orphans on the run's volume, and the run's memory and placement for
+    /// those that still run; delete those for which it has no room or that run on another node
+    /// than the others.
     pub(super) async fn hold_orphans(&self, run: &Run) -> anyhow::Result<()> {
         let Some(adoption) = &run.adoption else {
             return Ok(());
@@ -582,6 +765,10 @@ impl KubeExecutor {
         let mut dropped = Vec::new();
         let node = {
             let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            for o in orphans.iter_mut() {
+                let reads = if o.ended { Vec::new() } else { o.reads.clone() };
+                o.hold = Some(run.steps.hold_paths(&o.name, reads, o.writes.clone()));
+            }
             let mut i = 0;
             while i < orphans.len() {
                 let o = &mut orphans[i];
@@ -623,20 +810,38 @@ impl KubeExecutor {
         removed
     }
 
-    /// Delete the orphans of `run` whose step used one of `paths`: a step that copies them or runs
-    /// on them would change what the orphan reads or writes (ADR 0053, decision 8).
-    pub(super) async fn drop_conflicting(&self, run: &Run, paths: &[String]) -> anyhow::Result<()> {
+    /// Delete the orphans of `run` that a step reading `reads` and writing `writes` conflicts
+    /// with: it would change what the orphan reads or writes, or read what it writes (ADR 0053,
+    /// decision 8). An orphan that only reads what the step reads stays, and the step's copy onto
+    /// the volume waits until its pod ended. With `taken`, also an orphan a step took and has not
+    /// followed yet: that step holds no path, so its follow then fails and its attempt runs again.
+    pub(super) async fn drop_conflicting(
+        &self,
+        run: &Run,
+        reads: &[String],
+        writes: &[String],
+        taken: bool,
+    ) -> anyhow::Result<()> {
         let Some(adoption) = &run.adoption else {
             return Ok(());
         };
         let conflicting: Vec<Orphan> = {
             let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
-            let (out, keep): (Vec<_>, Vec<_>) = orphans.drain(..).partition(|o| o.overlaps(paths));
+            let (out, keep): (Vec<_>, Vec<_>) =
+                orphans.drain(..).partition(|o| o.conflicts(reads, writes));
             *orphans = keep;
             out
         };
         for o in conflicting {
             self.drop_orphan(run, o).await?;
+        }
+        if taken {
+            for (hold, job) in run.steps.conflicting_holds(reads, writes) {
+                run.fenced()?;
+                self.cluster.remove_job(&job).await?;
+                run.steps.let_go(hold);
+                crate::metrics::step_adopted("orphan");
+            }
         }
         Ok(())
     }
@@ -658,7 +863,9 @@ impl KubeExecutor {
         }
     }
 
-    async fn release_ended(&self, run: &Run) {
+    /// Give back what the orphans whose pods ended held of the run's memory and placement, and
+    /// of the paths they read.
+    pub(super) async fn release_ended(&self, run: &Run) {
         let Some(adoption) = &run.adoption else {
             return;
         };
@@ -675,8 +882,14 @@ impl KubeExecutor {
                 let mut orphans = adoption.orphans.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(o) = orphans.iter_mut().find(|o| o.name == name) {
                     o.ended = true;
-                    run.release(o);
+                    run.pod_ended(o);
                 }
+            }
+        }
+        // An orphan a step took holds the paths it reads until its pod ended, too.
+        for (hold, job) in run.steps.reading_holds() {
+            if self.cluster.job_ended(&job).await.unwrap_or(false) {
+                run.steps.ended(hold);
             }
         }
     }
@@ -751,21 +964,13 @@ impl KubeExecutor {
 }
 
 /// Annotate a step Job with what a worker that takes up its run needs to match it to a step.
-pub(super) fn annotate(
-    job: &mut Job,
-    identity: &str,
-    inputs_sha256: &str,
-    seq: u32,
-    paths: &[String],
-    reservation: u64,
-) -> anyhow::Result<()> {
+/// The identity is only compared with the one computed from the Job's spec; the digest of its
+/// inputs, which only the worker that staged them can compute, and its reservation are read.
+pub(super) fn annotate(job: &mut Job, identity: &str, inputs_sha256: &str, reservation: u64) {
     let a = job.metadata.annotations.get_or_insert_with(BTreeMap::new);
     a.insert(IDENTITY.into(), identity.into());
     a.insert(INPUTS.into(), inputs_sha256.into());
-    a.insert(SEQ.into(), seq.to_string());
-    a.insert(PATHS.into(), serde_json::to_string(paths)?);
     a.insert(RESERVATION.into(), reservation.to_string());
-    Ok(())
 }
 
 /// The run id of a run directory, as its Jobs' `qed.so/run` label has it.

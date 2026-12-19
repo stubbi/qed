@@ -158,6 +158,32 @@ struct FakeCluster {
 }
 
 /// A kept step Job: its spec and, once it ended, its exit code and log.
+/// The UID the fake API server gives the Job `name`.
+fn uid_of(name: &str) -> String {
+    format!("uid-{name}")
+}
+
+/// A Job's spec as the API server stores it: with the selector and the labels it generates from
+/// the Job's name and UID.
+fn stored_spec(job: &Job, uid: &str) -> Value {
+    let name = job.metadata.name.clone().unwrap();
+    let mut spec = serde_json::to_value(job.spec.as_ref().unwrap()).unwrap();
+    spec["selector"] =
+        serde_json::json!({"matchLabels": {"batch.kubernetes.io/controller-uid": uid}});
+    let labels = spec["template"]["metadata"]["labels"]
+        .as_object_mut()
+        .unwrap();
+    for (k, v) in [
+        ("batch.kubernetes.io/job-name", &name),
+        ("job-name", &name),
+        ("batch.kubernetes.io/controller-uid", &uid.to_string()),
+        ("controller-uid", &uid.to_string()),
+    ] {
+        labels.insert(k.into(), Value::String(v.clone()));
+    }
+    spec
+}
+
 struct KeptRun {
     job: Job,
     ended: tokio::sync::watch::Receiver<Option<(i32, String)>>,
@@ -457,15 +483,18 @@ impl Cluster for FakeCluster {
                 task: task.abort_handle(),
             },
         );
-        self.follow_job(&name, wait, log, fast_terminal_poll).await
+        self.follow_job(&name, &uid_of(&name), wait, log, fast_terminal_poll)
+            .await
     }
     async fn follow_job(
         &self,
         name: &str,
+        uid: &str,
         _wait: Duration,
         log: &Sender<Vec<u8>>,
         _fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
+        anyhow::ensure!(uid == uid_of(name), "the Job {name} is another Job");
         let mut ended = self
             .kept
             .lock()
@@ -497,6 +526,8 @@ impl Cluster for FakeCluster {
             .filter(|(_, k)| k.job.metadata.labels.as_ref().unwrap()["qed.so/run"] == run)
             .map(|(name, k)| KeptJob {
                 name: name.clone(),
+                uid: uid_of(name),
+                spec: stored_spec(&k.job, &uid_of(name)),
                 annotations: k.job.metadata.annotations.clone().unwrap_or_default(),
                 node: Some("node-a".into()),
                 ended: k.ended.borrow().is_some(),

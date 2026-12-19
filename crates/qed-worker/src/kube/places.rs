@@ -2,8 +2,9 @@
 //! once the steps it reads from have finished; here a step waits for its share of the run's
 //! memory, then until no other step of the run writes what it reads or writes, or reads what it
 //! writes. A step's copy onto the volume also waits while a step that already has its inputs reads
-//! a path the copy would change. And while a pod of the run is live, every other pod of the run
-//! must go to its node: the run's ReadWriteOnce volume is attached there.
+//! a path the copy would change, and while a step Job a stopped worker left reads or writes it
+//! (ADR 0053). And while a pod of the run is live, every other pod of the run must go to its node:
+//! the run's ReadWriteOnce volume is attached there.
 
 use std::sync::Mutex;
 
@@ -22,6 +23,19 @@ pub(super) struct Steps {
 struct Held {
     next: u64,
     claims: Vec<Claim>,
+    holds: Vec<Hold>,
+}
+
+/// The paths a step Job a stopped worker left uses on the volume, until a step follows it to its
+/// end or it is deleted (ADR 0053, decision 8). No step's claim waits for it; a copy onto the
+/// volume does.
+struct Hold {
+    id: u64,
+    /// Read while its pod runs.
+    reads: Vec<String>,
+    /// Written while its pod runs, and its outputs on the volume until a step copies them back.
+    writes: Vec<String>,
+    job: String,
 }
 
 /// The paths of the volume, relative to it, that one step reads and writes.
@@ -40,7 +54,7 @@ pub(super) fn overlaps(a: &str, b: &str) -> bool {
     a == b || under(a, b) || under(b, a)
 }
 
-fn any_overlap(a: &[String], b: &[String]) -> bool {
+pub(super) fn any_overlap(a: &[String], b: &[String]) -> bool {
     a.iter().any(|x| b.iter().any(|y| overlaps(x, y)))
 }
 
@@ -128,12 +142,87 @@ impl Steps {
         self.released.notified()
     }
 
-    /// Whether a step other than `claimed` whose inputs are on the volume reads one of `paths`.
+    /// Whether a step other than `claimed` whose inputs are on the volume reads one of `paths`,
+    /// or a step Job a stopped worker left uses one ([`Steps::hold_paths`]).
     pub(super) fn read_while_running(&self, paths: &[String], claimed: &Claimed<'_>) -> bool {
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.claims
             .iter()
             .any(|c| c.id != claimed.id && c.staged && any_overlap(paths, &c.reads))
+            || held
+                .holds
+                .iter()
+                .any(|h| any_overlap(paths, &h.reads) || any_overlap(paths, &h.writes))
+    }
+
+    /// Whether a step Job a stopped worker left uses one of `paths`.
+    pub(super) fn held_by_orphans(&self, paths: &[String]) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .any(|h| any_overlap(paths, &h.reads) || any_overlap(paths, &h.writes))
+    }
+
+    /// Hold the paths the step Job `job` a stopped worker left reads and writes, until
+    /// [`Steps::let_go`]: no copy onto the volume changes them meanwhile.
+    pub(super) fn hold_paths(&self, job: &str, reads: Vec<String>, writes: Vec<String>) -> u64 {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.next += 1;
+        let id = held.next;
+        held.holds.push(Hold {
+            id,
+            reads,
+            writes,
+            job: job.into(),
+        });
+        id
+    }
+
+    /// The held Job's pod ended: it reads nothing more, and its outputs stay held.
+    pub(super) fn ended(&self, hold: u64) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.holds.iter_mut().find(|h| h.id == hold) {
+            h.reads.clear();
+        }
+        drop(held);
+        self.released.notify_waiters();
+    }
+
+    /// The holds, with their Jobs, of step Jobs whose pods may still read.
+    pub(super) fn reading_holds(&self) -> Vec<(u64, String)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .filter(|h| !h.reads.is_empty())
+            .map(|h| (h.id, h.job.clone()))
+            .collect()
+    }
+
+    /// Let go of a hold.
+    pub(super) fn let_go(&self, hold: u64) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds.retain(|h| h.id != hold);
+        drop(held);
+        self.released.notify_waiters();
+    }
+
+    /// The holds, with their Jobs, of the step Jobs a step that reads `reads` and writes `writes`
+    /// would change what they read or write, or read what they write.
+    pub(super) fn conflicting_holds(
+        &self,
+        reads: &[String],
+        writes: &[String],
+    ) -> Vec<(u64, String)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.holds
+            .iter()
+            .filter(|h| {
+                any_overlap(&h.writes, reads)
+                    || any_overlap(&h.writes, writes)
+                    || any_overlap(&h.reads, writes)
+            })
+            .map(|h| (h.id, h.job.clone()))
+            .collect()
     }
 }
 
