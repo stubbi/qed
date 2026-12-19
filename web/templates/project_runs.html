@@ -1,31 +1,30 @@
 {% extends "layout.html" %}
 {% block root %}qed-project{% endblock %}
 {% block main %}
-    <article class="rc" aria-labelledby="h-name">
-    <header class="rc-head qa-gutter">
-{% include "parts/project_where.html" %}
-      <h1 id="h-name" class="rc-name"><a href="{{ project_href }}">{{ place.name }}</a></h1>
-      <p class="rc-ev"><span class="rc-muted">Runs, newest first</span></p>
-    </header>
+    <article class="th qa-gutter" aria-labelledby="h-name">
+    {%- let runs_tab = true %}
+{% include "parts/project_head.html" %}
 
-    <div class="rc-body qa-gutter">
-    <div class="rc-main">
-      <section class="rc-sec" aria-labelledby="h-runs">
-        <h2 id="h-runs">Runs</h2>
+    <div class="th-grid">
+    <div class="th-main">
+      <h2 class="sr-only" id="h-runs">Runs</h2>
+      <div class="th-box">
+        <p class="th-run"><b>Runs, newest first</b></p>
         {%- if runs.is_empty() %}
-        <p class="rc-muted">No run yet.</p>
+        <p class="th-sub">No run yet.</p>
         {%- else %}
-        <ol class="rc-runs">
+        <ol class="th-runs">
         {%- for r in runs %}
-          <li><a href="{{ r.href }}">{{ r.title }}</a><span class="rc-result {{ r.class }}">{{ r.result }}</span>{{ r.strip|safe }}<time datetime="{{ r.date_iso }}">{{ r.date }}</time><span class="rc-muted">{{ r.detail }}</span></li>
+          <li><span class="rc-result {{ r.class }}"><i aria-hidden="true"></i></span><div><a href="{{ r.href }}">{{ r.title }}</a><p class="rc-muted">{{ r.result }}{% if !r.env.is_empty() %} · {{ r.env }}{% endif %} · {{ r.kernels }} {{ r.strip|safe }}{% if !r.commit.is_empty() %} · commit <code>{{ r.commit }}</code>{% endif %}</p></div><span class="rc-muted">{{ r.duration }}</span><time datetime="{{ r.date_iso }}" title="{{ r.date_title }}">{{ r.date }}</time><span></span></li>
         {%- endfor %}
         </ol>
         {%- endif %}
-        {%- if let Some(h) = next %}
-        <p class="pf-next"><a href="{{ h }}" rel="next">Older runs <span aria-hidden="true">→</span></a></p>
-        {%- endif %}
-      </section>
+      </div>
+      {%- if let Some(h) = next %}
+      <p class="pf-next"><a href="{{ h }}" rel="next">Older runs <span aria-hidden="true">→</span></a></p>
+      {%- endif %}
     </div>
+{% include "parts/project_side.html" %}
     </div>
     </article>
 {% endblock %}

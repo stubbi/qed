@@ -117,7 +117,7 @@ code, kbd, samp { font-family: var(--mono); font-size: 0.86em; }
 .sf-header .sf-key{color:var(--qa-muted);border-color:var(--control)}
 .qd .qa-header .qa-find{display:none}
 /* Phones: the icon stands for the field and for Explore, so the header keeps one row at 320 px. */
-@media (max-width:599px){.sf-header,.qd .qa-header .qa-find+a{display:none}.qd .qa-header .qa-find{display:inline-flex;min-width:24px;justify-content:center}}
+@media (max-width:599px){.qa-header .sf,.qd .qa-header .qa-find+a{display:none}.qd .qa-header .qa-find{display:inline-flex;min-width:24px;justify-content:center}}
 @media (max-width:759px){.sf-main{height:56px;font-size:16px}.sf.sf-main button{min-width:76px;padding:0 14px;font-size:13px}}
 
 /* Approved registry home. See design.md and ADR 0010. */
@@ -775,7 +775,6 @@ body.home-page { background:#000; }
 .qd .rc-where a:hover { color:var(--qa-ink); text-decoration-color:currentColor; }
 .qd h1.rc-name { max-width:none; font:400 clamp(22px,3vw,34px)/1.3 var(--mono); letter-spacing:-.01em; overflow-wrap:anywhere; text-wrap:wrap; }
 .qd h1.rc-name a { text-decoration:none; }
-.qd .rc-title { max-width:70ch; margin-top:10px; font:italic 400 19px/1.45 var(--display); color:var(--qa-body); }
 .qd .rc-ev { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; margin-top:18px; font-size:14px; }
 .qd .rc-status { font-weight:600; }
 .qd .rc-muted { color:var(--qa-muted); }
@@ -806,10 +805,8 @@ body.home-page { background:#000; }
 .qd .rc-chips code.cond { border-color:var(--warn); }
 .qd .rc-axiom { margin-top:14px; font-size:14px; color:var(--qa-body); }
 .qd .rc-axiom .rc-code { margin-top:8px; white-space:pre-wrap; }
-.qd :is(.rc-rows,.rc-runs,.rc-defs,.th-rows,.th-runs) { list-style:none; margin:0; padding:0; }
-.qd .rc-rows li, .qd .rc-runs li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 14px; padding:10px 0; border-top:1px solid var(--qa-rule); font-size:14px; overflow-wrap:anywhere; }
-.qd .rc-runs li { align-items:center; }
-.qd .rc-runs time { font-variant-numeric:tabular-nums; }
+.qd :is(.rc-rows,.rc-defs,.th-rows,.th-runs) { list-style:none; margin:0; padding:0; }
+.qd .rc-rows li { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 14px; padding:10px 0; border-top:1px solid var(--qa-rule); font-size:14px; overflow-wrap:anywhere; }
 .qd .rc-defs li { padding:10px 0; border-top:1px solid var(--qa-rule); }
 .qd .rc-defs .rc-code { margin-top:6px; white-space:pre-wrap; font-size:12.5px; }
 .qd .rc-more { margin-top:14px; }
@@ -916,6 +913,8 @@ body.home-page { background:#000; }
 .qd .th-r { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; margin-left:auto; }
 .qd :is(.th-r,.th-side,.th-crumb) a { color:var(--qa-body); }
 .qd .th-box .rc-code { border-radius:0; }
+.qd .th-run:only-child { border:0; }
+.qd .th .sf-header { max-width:none; height:36px; margin:12px 0 0; }
 .qd :is(.th,.rn) .rc-result { display:inline-flex; align-items:center; gap:6px; }
 .qd :is(.th,.rn) .pass { color:var(--good); }
 .qd .th-rows { border:1px solid var(--qa-rule); border-radius:3px; }

@@ -5,9 +5,10 @@
 use askama::Template;
 use axum::response::Response;
 use qed_core::address::{project_path, project_runs_path, run_path};
+use qed_core::read::kernels;
 use qed_core::read::registry::{self, Project};
 use qed_core::read::theorems::{self, RecentFilter, RecentKey, Sort};
-use qed_core::read::verifications::{self, RecentRun};
+use qed_core::read::verifications::{self, ProjectRun};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -34,27 +35,52 @@ pub struct Place {
     pub name: String,
 }
 
-/// The latest run, as the bar under the name shows it.
-pub struct LatestRun {
-    pub href: Option<String>,
-    pub result: &'static str,
-    pub class: &'static str,
-    pub strip: String,
-    pub date: String,
-    pub date_iso: String,
+/// The header and the About sidebar both pages of a project share, laid out like a theorem's.
+pub struct Shell {
+    pub place: Place,
+    /// The status pill: its word, and whether it is the conditional one. None while the project
+    /// has no result QED verified.
+    pub pill: Option<(&'static str, bool)>,
+    pub description: Option<String>,
+    pub project_href: String,
+    pub runs_href: String,
+    /// The tab counts: results, and runs ("30+" past one page).
+    pub results_n: String,
+    pub runs_n: String,
+    pub facts: Facts,
+    /// The other Lake projects of the repository: the last part of the address, the address and
+    /// the page.
+    pub others: Vec<(String, String, String)>,
 }
 
-/// One run in a project's list of runs.
+/// The newest sealed run, as the bar over the results shows it.
+pub struct LatestRun {
+    pub href: String,
+    /// The run as its address names it: `abc12345`.
+    pub short: String,
+    pub result: &'static str,
+    pub class: &'static str,
+    pub date: String,
+    pub date_iso: String,
+    pub date_title: String,
+}
+
+/// One run in a project's list of runs, as a theorem's Runs tab shows it.
 pub struct RunRow {
     pub href: String,
     /// What the run was, as its page and the theorem Runs tab name it.
     pub title: String,
     pub result: &'static str,
     pub class: &'static str,
+    pub env: String,
+    /// One small square per counted kernel.
     pub strip: String,
+    pub kernels: String,
+    pub commit: String,
+    pub duration: String,
     pub date: String,
     pub date_iso: String,
-    pub detail: String,
+    pub date_title: String,
 }
 
 #[derive(Template)]
@@ -62,16 +88,12 @@ pub struct RunRow {
 pub struct ProjectPage {
     pub meta: Meta,
     pub chrome: Chrome,
-    pub place: Place,
-    pub description: Option<String>,
+    pub shell: Shell,
     pub latest: Option<LatestRun>,
-    pub count: String,
+    /// A run waiting or running, in words, when there is one.
+    pub pending: Option<&'static str>,
     pub cards: Vec<Card>,
     pub next: Option<String>,
-    pub runs_href: String,
-    pub facts: Facts,
-    /// The other Lake projects of the repository: address and page.
-    pub others: Vec<(String, String)>,
     /// What the search field sends besides the words: the project's address, which keeps the
     /// search on explore inside the project.
     pub within: Vec<(String, String)>,
@@ -82,7 +104,7 @@ pub struct Facts {
     pub results: String,
     pub last_verified: Option<(String, String)>,
     pub toolchain: Option<String>,
-    /// The full commit and its first 12 characters.
+    /// The full commit and its first 7 characters.
     pub commit: Option<(String, String)>,
     pub licence: Option<String>,
     pub fields: Vec<(String, String)>,
@@ -95,8 +117,7 @@ pub struct Facts {
 pub struct RunsPage {
     pub meta: Meta,
     pub chrome: Chrome,
-    pub place: Place,
-    pub project_href: String,
+    pub shell: Shell,
     pub runs: Vec<RunRow>,
     pub next: Option<String>,
 }
@@ -123,8 +144,6 @@ pub async fn get(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> Respons
 async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult {
     let p = load(st, id).await?;
     let path = project_path(address);
-    let repository = registry::repository_projects(&st.db, id).await?;
-    let place = place(address, &p.name, &repository);
     let label = label(address, &p.name);
 
     let after = q.after.as_deref().and_then(RecentKey::decode);
@@ -143,29 +162,30 @@ async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult
     } else {
         None
     };
-    let latest = verifications::latest_of(&st.db, &[id])
+    // The newest sealed run heads the results. A run that waits or runs is named apart: it has no
+    // verdict yet, and the results still rest on the sealed one.
+    let runs = verifications::of_project(&st.db, id, None, RUNS_PAGE + 1).await?;
+    let latest = runs.first().map(latest_run);
+    let pending = verifications::latest_of(&st.db, &[id])
         .await?
-        .into_iter()
-        .next()
-        .map(|r| latest_run(&r));
+        .first()
+        .and_then(|r| match r.result.as_str() {
+            "queued" => Some("A run is queued"),
+            "running" => Some("A run is running"),
+            _ => None,
+        });
+    let shell = shell(st, &p, address, runs.len()).await?;
 
-    let facts = facts(&p);
-    let description = p
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(String::from);
     // Facts first, as on a theorem's page. The authors' description fills what is left, under
     // their name: it is their claim, not QED's.
     const WORDS: &str = " In the authors' words: ";
-    let facts_only = format!("{label}, a Lean project on QED: {}.", facts.results);
+    let facts_only = format!("{label}, a Lean project on QED: {}.", shell.facts.results);
     let room = super::DESCRIPTION_MAX.saturating_sub(facts_only.chars().count() + WORDS.len() + 1);
-    let summary = match description.as_deref().filter(|_| room >= 30) {
+    let summary = match shell.description.as_deref().filter(|_| room >= 30) {
         Some(d) => format!("{facts_only}{WORDS}{}", util::clip(d, room)),
         None => format!(
             "{label}, a Lean project on QED: {}, with the runs that checked them.",
-            facts.results
+            shell.facts.results
         ),
     };
     let mut meta = Meta::new(st, &path, &label, &summary).in_context("Lean project");
@@ -181,7 +201,7 @@ async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult
                 "@type": "SoftwareSourceCode",
                 "@id": format!("{url}#project"),
                 "name": label,
-                "description": description,
+                "description": shell.description,
                 "url": url,
                 "codeRepository": p.repo_url,
                 "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},
@@ -200,20 +220,12 @@ async fn page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult
     let page = ProjectPage {
         meta,
         chrome: Chrome::new(st, "explore"),
-        place,
-        description,
+        shell,
         latest,
-        count: util::n(p.theorems),
+        pending,
         cards: rows.iter().map(Card::plain).collect(),
         next,
-        runs_href: project_runs_path(address),
         within: vec![("project".into(), address.to_string())],
-        facts,
-        others: repository
-            .iter()
-            .filter(|a| a.as_str() != address)
-            .map(|a| (a.clone(), project_path(a)))
-            .collect(),
     };
     Ok(html(&page, robots))
 }
@@ -230,7 +242,6 @@ pub async fn runs(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> Respon
 async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageResult {
     let p = load(st, id).await?;
     let path = project_runs_path(address);
-    let repository = registry::repository_projects(&st.db, id).await?;
     let label = label(address, &p.name);
     let after = q
         .after
@@ -239,6 +250,13 @@ async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageR
         .map(|k| (k.at, k.id));
     let mut found = verifications::of_project(&st.db, id, after, RUNS_PAGE + 1).await?;
     let more = found.len() as i64 > RUNS_PAGE;
+    // The tab counts from the first page, which a later page reads once more.
+    let first_page = match after {
+        None => found.len(),
+        Some(_) => verifications::of_project(&st.db, id, None, RUNS_PAGE + 1)
+            .await?
+            .len(),
+    };
     found.truncate(RUNS_PAGE as usize);
     let next = if more {
         found.last().map(|r| {
@@ -272,23 +290,31 @@ async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageR
                 &r.result,
                 r.reason.as_deref(),
             );
-            let seconds = (r.finished_at - r.started_at).num_milliseconds() as f64 / 1000.0;
-            let mut detail = vec![util::duration(seconds)];
-            if let Some(t) = &r.toolchain {
-                detail.push(util::lean_version(t));
-            }
-            if let Some(c) = &r.commit {
-                detail.push(format!("commit {}", util::short(c, 7)));
-            }
+            let counted: Vec<_> = marks(&r.kernels).into_iter().filter(|m| m.counts).collect();
+            let tally = kernels::tally(&kernels::from_json(&r.kernels));
             RunRow {
                 href: run_path(r.id),
                 title,
                 result,
                 class,
-                strip: strip_html(&marks(&r.kernels), false),
-                date: util::when(&r.finished_at),
+                env: r
+                    .toolchain
+                    .as_deref()
+                    .map(util::lean_version)
+                    .unwrap_or_default(),
+                strip: strip_html(&counted, false),
+                kernels: format!("{} of {} kernels", tally.accepted, tally.counted),
+                commit: r
+                    .commit
+                    .as_deref()
+                    .map(|c| util::short(c, 7))
+                    .unwrap_or_default(),
+                duration: util::duration(
+                    (r.finished_at - r.started_at).num_milliseconds() as f64 / 1000.0,
+                ),
+                date: util::day(&r.finished_at),
                 date_iso: util::rfc3339(&r.finished_at),
-                detail: detail.join(" · "),
+                date_title: util::when(&r.finished_at),
             }
         })
         .collect();
@@ -313,12 +339,47 @@ async fn runs_page(st: &Shared, id: Uuid, address: &str, q: &PageQuery) -> PageR
     let page = RunsPage {
         meta,
         chrome: Chrome::new(st, "explore"),
-        place: place(address, &p.name, &repository),
-        project_href: project_path(address),
+        shell: shell(st, &p, address, first_page).await?,
         runs,
         next,
     };
     Ok(html(&page, Some("noindex, follow")))
+}
+
+/// The header and sidebar of the project `p` at `address`, whose first page of runs holds `runs`.
+async fn shell(st: &Shared, p: &Project, address: &str, runs: usize) -> Result<Shell, PageError> {
+    let repository = registry::repository_projects(&st.db, p.id).await?;
+    let verified = p.theorems - p.conditional;
+    let pill = if verified > 0 {
+        Some(("Verified", false))
+    } else if p.conditional > 0 {
+        Some(("Conditional", true))
+    } else {
+        None
+    };
+    Ok(Shell {
+        place: place(address, &p.name, &repository),
+        pill,
+        description: p
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(String::from),
+        project_href: project_path(address),
+        runs_href: project_runs_path(address),
+        results_n: util::n(p.theorems),
+        runs_n: super::theorem::count_label(runs, RUNS_PAGE as usize),
+        facts: facts(p),
+        others: repository
+            .iter()
+            .filter(|a| a.as_str() != address)
+            .map(|a| {
+                let last = a.rsplit('/').next().unwrap_or(a).to_string();
+                (last, a.clone(), project_path(a))
+            })
+            .collect(),
+    })
 }
 
 /// How a project is named in titles: its address, or its own name for an address QED gave it
@@ -367,21 +428,17 @@ fn place(address: &str, name: &str, repository: &[String]) -> Place {
     }
 }
 
-fn latest_run(r: &RecentRun) -> LatestRun {
+fn latest_run(r: &ProjectRun) -> LatestRun {
     let (result, class) = super::run::result_word(&r.result);
-    let kernels = marks(&r.kernels);
+    let href = run_path(r.id);
     LatestRun {
-        href: r.run.map(run_path),
+        short: href.rsplit('/').next().unwrap_or_default().to_string(),
+        href,
         result,
         class,
-        // A run that waits or runs has no kernel verdicts yet.
-        strip: if kernels.is_empty() {
-            String::new()
-        } else {
-            strip_html(&kernels, true)
-        },
-        date: util::when(&r.finished_at),
+        date: util::day(&r.finished_at),
         date_iso: util::rfc3339(&r.finished_at),
+        date_title: util::when(&r.finished_at),
     }
 }
 
@@ -401,7 +458,7 @@ fn facts(p: &Project) -> Facts {
         commit: p
             .latest_commit
             .as_ref()
-            .map(|c| (c.clone(), util::short(c, 12))),
+            .map(|c| (c.clone(), util::short(c, 7))),
         licence: p.licence.clone(),
         fields: p
             .fields
