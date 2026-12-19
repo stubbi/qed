@@ -6,10 +6,12 @@
 //! | [`Reader`] | the reader's delta mode and the name table (Work 3, `feat/export-delta`) | [`NoReader`]: every check ends `fault` |
 //! | [`Kernels`] on the lane | slots (Work 4, `feat/kernel-slots`) | [`NoSlots`]: every check takes the batch path |
 //! | [`super::steps::ExportInput`] | the kernels' export input (Work 4, `feat/kernel-export-input`) | `NoExportInput`: every kernel faults |
+//! | [`super::steps::PodCluster`] | the attach stream to bare pods (Work 4, `feat/kernel-slots`), and an admission rule for kernel pods in stubbi/cloud | `NoPods`: every kernel faults, no pod is made |
 //! | [`Registry`] | registry entries (Work 5, `feat/registry-entries`) | [`NoRegistry`]: nothing is known, nothing recorded |
 //! | [`Reuse`] | #325's table (`feat/identical-input-cache`) | [`NoReuse`]: nothing is answered from it |
-//! | [`Advisory`] | closure exports (Work 12) | [`NoAdvisory`]: no advisory step |
+//! | [`Advisory`] | closure exports (Work 12) | [`NoAdvisory`]: one advisory step that faults, and the record says `none` |
 //! | [`CountedJournal`] | ADR 0053 for tier runs (ADR 0055, Work 6) | [`WaitForSeal`]: the answer waits for the seal |
+//! | [`Given`] | ADR 0058's table of images taken as given (`feat/library-given`, #343) | [`NoneGiven`]: every check is refused with `library_not_given` |
 //!
 //! None of it runs while `QED_EXPORT_CHECKS` names no environment, the default.
 
@@ -34,8 +36,10 @@ pub struct Read {
     pub form: String,
     /// The library modules the header imports, by name.
     pub library_modules: Vec<String>,
-    /// The library image's digest and its name table's SHA-256.
+    /// The library image the reader resolved names against, as it reports it. The attestation
+    /// names the mounted environment's image instead; the reader's must be the same.
     pub image: String,
+    /// The SHA-256 of the image's name table.
     pub name_table_sha256: String,
     /// The library constant's `closure_sha256` or the statement entry's `entry_sha256` that a
     /// pair's target resolved to.
@@ -45,9 +49,9 @@ pub struct Read {
     pub digest: DeclarationsDigest,
     /// What the analysis claims of the submission: the theorem, its polarity and axioms.
     pub claim: ReadClaim,
-    /// The analysis as a step: `analyze`, counted. `Rejected` when the submission does not state
-    /// what the request asks (the target's statement differs, a forbidden axiom): the run fails
-    /// without a kernel.
+    /// The analysis as a step: `analyze`. The checker counts it whatever the reader says.
+    /// `Rejected` when the submission does not state what the request asks (the target's
+    /// statement differs): the run fails without a kernel.
     pub step: StepRecord,
 }
 
@@ -111,8 +115,10 @@ pub struct KernelJob<'a> {
     pub read: &'a Read,
     /// The CPU each counted kernel may use.
     pub limit: Limit,
-    /// The run's directory, `<work root>/qed-run-<run id>`.
+    /// The run's directory on the worker, `<work root>/qed-kernels-<run id>`: never a run volume.
     pub work: &'a Path,
+    /// The run, which names its kernel pods.
+    pub run: uuid::Uuid,
     /// The index of the first kernel step.
     pub first_idx: u32,
     pub observer: &'a dyn Observer,
@@ -132,6 +138,26 @@ pub struct KernelRun {
     pub finalize: Option<std::time::Duration>,
 }
 
+/// What one attempt's path did.
+#[derive(Debug, Clone, Default)]
+pub struct Attempted {
+    /// Each kernel it reported. The checker matches them to the environment's counted kernels
+    /// (`rules::matched`): one it did not report, or reported twice, is a fault.
+    pub runs: Vec<KernelRun>,
+    /// The cluster had no room for a kernel: nothing of the attempt is judged, and the check's job
+    /// waits for room (`jobs::wait_for_room`) instead of ending in a fault.
+    pub no_room: Option<crate::room::NoRoom>,
+}
+
+impl From<Vec<KernelRun>> for Attempted {
+    fn from(runs: Vec<KernelRun>) -> Attempted {
+        Attempted {
+            runs,
+            no_room: None,
+        }
+    }
+}
+
 /// The counted kernels on one path: warm slots on the lane, step pods on the batch path.
 #[async_trait]
 pub trait Kernels: Send + Sync {
@@ -139,7 +165,7 @@ pub trait Kernels: Send + Sync {
     /// lane for a cold one (decision 5).
     async fn ready(&self, request: &Request) -> bool;
     /// Run each counted kernel once, each with `job.limit` of CPU.
-    async fn run(&self, job: KernelJob<'_>) -> Vec<KernelRun>;
+    async fn run(&self, job: KernelJob<'_>) -> Attempted;
     /// Release what the path holds for the run in `work` once its attempts are over.
     async fn finish(&self, _work: &Path) {}
 }
@@ -153,8 +179,8 @@ impl Kernels for NoSlots {
     async fn ready(&self, _: &Request) -> bool {
         false
     }
-    async fn run(&self, _: KernelJob<'_>) -> Vec<KernelRun> {
-        Vec::new()
+    async fn run(&self, _: KernelJob<'_>) -> Attempted {
+        Attempted::default()
     }
 }
 
@@ -230,11 +256,21 @@ impl Reuse for NoReuse {
     }
 }
 
+/// What the advisory steps did.
+#[derive(Debug, Clone)]
+pub struct Advised {
+    /// The mode they ran in (`full` or `trimmed`), or `none` when none ran: the attestation's
+    /// `export_check.advisory`.
+    pub mode: String,
+    /// Steps that do not count (`counts: false`).
+    pub steps: Vec<StepRecord>,
+}
+
 /// The advisory kernels and the comparator, on a closure export trusted code assembles (decision
 /// 5), each with 30 s of CPU, before the run is sealed and listed (decision 10).
 #[async_trait]
 pub trait Advisory: Send + Sync {
-    /// Steps that do not count (`counts: false`), from `first_idx`.
+    /// Run them in `mode`, from `first_idx`.
     async fn run(
         &self,
         request: &Request,
@@ -243,11 +279,15 @@ pub trait Advisory: Send + Sync {
         limit: Limit,
         first_idx: u32,
         observer: &dyn Observer,
-    ) -> Vec<StepRecord>;
+    ) -> Advised;
 }
 
-/// Production's advisory steps until closure exports land: none.
+/// Production's advisory steps until closure exports land: one step, `advisory:none`, that faults
+/// and does not count, so the record says that no advisory kernel ran and its mode is `none`.
 pub struct NoAdvisory;
+
+/// The name of [`NoAdvisory`]'s step.
+pub const NO_ADVISORY_STEP: &str = "advisory:none";
 
 #[async_trait]
 impl Advisory for NoAdvisory {
@@ -257,10 +297,57 @@ impl Advisory for NoAdvisory {
         _: &Read,
         _: AdvisoryMode,
         _: Limit,
-        _: u32,
-        _: &dyn Observer,
-    ) -> Vec<StepRecord> {
-        Vec::new()
+        first_idx: u32,
+        observer: &dyn Observer,
+    ) -> Advised {
+        let at = super::steps::now();
+        let step = StepRecord {
+            idx: first_idx,
+            name: NO_ADVISORY_STEP.into(),
+            kind: qed_core::run::StepKind::Kernel,
+            command: Vec::new(),
+            image: String::new(),
+            sandbox: String::new(),
+            started_at: at.clone(),
+            finished_at: at,
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: None,
+            signal: None,
+            verdict: qed_core::run::StepVerdict::Fault,
+            counts: false,
+            reason: "this worker has no advisory kernels for checks of submitted exports yet \
+                     (ADR 0056, Work 12)"
+                .into(),
+            log: None,
+            outputs: Default::default(),
+        };
+        observer
+            .step_started(first_idx, NO_ADVISORY_STEP, step.kind, &[])
+            .await;
+        observer.step_finished(&step).await;
+        Advised {
+            mode: "none".into(),
+            steps: vec![step],
+        }
+    }
+}
+
+/// ADR 0058's table of the library images QED takes as given, by environment and image digest.
+pub trait Given: Send + Sync {
+    /// Whether QED takes `image` (a reference pinned by digest) as given in `environment`.
+    fn given(&self, environment: &str, image: &str) -> bool;
+}
+
+/// Production's table until ADR 0058's lands on main (`library_basis::GIVEN`, #343): no image is
+/// taken as given for this kind, so every check is refused with `library_not_given` and no run of
+/// this kind is sealed on an image the table does not name.
+pub struct NoneGiven;
+
+impl Given for NoneGiven {
+    fn given(&self, _: &str, _: &str) -> bool {
+        false
     }
 }
 

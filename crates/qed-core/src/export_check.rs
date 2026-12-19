@@ -57,9 +57,24 @@ pub struct Serving {
 impl Serving {
     pub const VAR: &'static str = "QED_EXPORT_CHECKS";
 
-    /// The setting's value, as the process's environment gives it.
+    /// The setting's value, as the process's environment gives it. This is the one reader of
+    /// `QED_EXPORT_CHECKS`: a value that is not UTF-8 stops the process at start instead of
+    /// turning the path off.
     pub fn from_env() -> anyhow::Result<Serving> {
-        Serving::parse(std::env::var(Serving::VAR).ok().as_deref())
+        Serving::from_var(std::env::var(Serving::VAR))
+    }
+
+    /// [`Serving::from_env`] of what `std::env::var` returned.
+    pub fn from_var(value: Result<String, std::env::VarError>) -> anyhow::Result<Serving> {
+        match value {
+            Ok(v) => Serving::parse(Some(&v)),
+            Err(std::env::VarError::NotPresent) => Serving::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+                "{} is not UTF-8: give environment ids such as v4.33.1-fc-9097e2f9, separated by \
+                 commas, or leave it empty to serve none",
+                Serving::VAR
+            ),
+        }
     }
 
     /// Parse the setting. An id must look like an environment id (`v4.33.1-fc-9097e2f9`), so that
@@ -314,6 +329,15 @@ pub enum Code {
     /// The check could not reach a verdict for a reason of QED's own: a slot and its retry both
     /// faulted, or the worker lost the check. A fault, never a verdict.
     Fault,
+    /// QED does not take the environment's library image as given (ADR 0058): no check of this
+    /// kind runs on it. No run is recorded.
+    LibraryNotGiven,
+    /// The analysis says the submission rests on an axiom other than `propext`,
+    /// `Classical.choice` and `Quot.sound` (decision 4): this path gives verified results only.
+    AxiomNotAllowed,
+    /// QED's cluster had no room for the check's kernels within its limit of waiting for room.
+    /// A fault, never a verdict; it is never the account's cap.
+    NoRoom,
 }
 
 impl Code {
@@ -326,6 +350,9 @@ impl Code {
             Code::KernelTimeLimit => "kernel_time_limit",
             Code::Refused => "refused",
             Code::Fault => "fault",
+            Code::LibraryNotGiven => "library_not_given",
+            Code::AxiomNotAllowed => "axiom_not_allowed",
+            Code::NoRoom => "no_room",
         }
     }
 
@@ -338,6 +365,9 @@ impl Code {
             "kernel_time_limit" => Code::KernelTimeLimit,
             "refused" => Code::Refused,
             "fault" => Code::Fault,
+            "library_not_given" => Code::LibraryNotGiven,
+            "axiom_not_allowed" => Code::AxiomNotAllowed,
+            "no_room" => Code::NoRoom,
             _ => return None,
         })
     }
@@ -377,12 +407,49 @@ impl Refusal {
         Refusal {
             code: Code::InFlightCap,
             message: format!(
-                "This account already had {cap} checks in flight, its cap, and none ended within \
-                 {QUEUED_SECS} s."
+                "This account had {cap} checks in flight, its cap, all of them running, and none \
+                 ended within the {QUEUED_SECS} s this one waited. A busy cluster never ends a \
+                 check this way: while one of the account's checks waits for room, this one keeps \
+                 its place."
             ),
-            next_step: "Send the check again when one of yours ends, or send many checks as one \
-                        batch (POST /api/v1/verification-batches): batch items wait their turn \
-                        instead of ending."
+            next_step: format!(
+                "Send the check again when one of yours ends, or ask QED to raise the account's cap \
+                 of {cap}."
+            ),
+            renews_at: None,
+            defect: None,
+        }
+    }
+
+    pub fn library_not_given(environment: &str, image: &str) -> Refusal {
+        Refusal {
+            code: Code::LibraryNotGiven,
+            message: format!(
+                "QED does not take the library image of {environment} ({image}) as given (ADR \
+                 0058), so it checks no submitted export against it."
+            ),
+            next_step: "Send the Lean source instead: QED compiles it and checks the result \
+                        (POST /api/v1/native/projects/{project}/drafts with the source)."
+                .into(),
+            renews_at: None,
+            defect: None,
+        }
+    }
+
+    pub fn axiom_not_allowed(axioms: &[String]) -> Refusal {
+        Refusal {
+            code: Code::AxiomNotAllowed,
+            message: format!(
+                "The submission rests on {}, beyond propext, Classical.choice and Quot.sound. \
+                 Checks of submitted exports give verified results only (ADR 0056, decision 4).",
+                if axioms.is_empty() {
+                    "an axiom".to_string()
+                } else {
+                    axioms.join(", ")
+                }
+            ),
+            next_step: "Send the Lean source instead: QED compiles it and lists a result that \
+                        rests on other axioms as conditional."
                 .into(),
             renews_at: None,
             defect: None,
@@ -410,9 +477,84 @@ impl Refusal {
     }
 }
 
+/// Requests the intake refused since the process started, by code: `db::export_checks::create`
+/// counts them, and the site's `/metrics` shows them as
+/// `qed_export_check_refusals_total{at="intake"}`. A refusal makes no row, so this is where they
+/// are counted.
+static INTAKE_REFUSALS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Count one refusal at intake with `code`.
+pub fn note_intake_refusal(code: Code) {
+    if let Ok(mut m) = INTAKE_REFUSALS.lock() {
+        *m.entry(code.as_str()).or_default() += 1;
+    }
+}
+
+/// The intake's refusals so far, by code.
+pub fn intake_refusals() -> Vec<(&'static str, u64)> {
+    INTAKE_REFUSALS
+        .lock()
+        .map(|m| m.iter().map(|(k, v)| (*k, *v)).collect())
+        .unwrap_or_default()
+}
+
+/// What a check that is not running waits for. The two waits are distinct in a check's status,
+/// in the metrics and in what they end with (docs/verification.md, "Checks of submitted exports").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wait {
+    /// Its account's own cap: the account has its cap of checks in flight and all of them run.
+    /// It starts when one ends, and ends with [`Code::InFlightCap`] after [`QUEUED_SECS`].
+    Cap,
+    /// Room in QED's cluster: its kernels, or those of a check of its account ahead of it, wait
+    /// for a place. It keeps its place and never ends with [`Code::InFlightCap`] for this wait.
+    Room,
+}
+
+impl Wait {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Wait::Cap => "cap",
+            Wait::Room => "room",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Wait> {
+        match s {
+            "cap" => Some(Wait::Cap),
+            "room" => Some(Wait::Room),
+            _ => None,
+        }
+    }
+
+    /// What the requester may do meanwhile.
+    pub fn next_step(self) -> String {
+        match self {
+            Wait::Cap => format!(
+                "Nothing yet: this check starts when one of your checks in flight ends. If none \
+                 ends within {QUEUED_SECS} s it ends with in_flight_cap, and you can send it again."
+            ),
+            Wait::Room => "Nothing: QED's cluster is full, and this check keeps its place and \
+                           starts when there is room. Places go to accounts in turn."
+                .into(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_default_cap_is_the_default_plans() {
+        use crate::db::account_limits::Limit;
+        assert_eq!(
+            i64::from(DEFAULT_IN_FLIGHT_CAP),
+            Limit::ExportChecksInFlight.default_value()
+        );
+    }
 
     #[test]
     fn the_setting_names_environments_and_nothing_by_default() {
@@ -447,10 +589,44 @@ pub(crate) mod tests {
             Code::KernelTimeLimit,
             Code::Refused,
             Code::Fault,
+            Code::LibraryNotGiven,
+            Code::AxiomNotAllowed,
+            Code::NoRoom,
         ] {
             assert_eq!(Code::parse(c.as_str()), Some(c));
             assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());
         }
+        for w in [Wait::Cap, Wait::Room] {
+            assert_eq!(Wait::parse(w.as_str()), Some(w));
+            assert_eq!(serde_json::to_value(w).unwrap(), w.as_str());
+        }
+    }
+
+    #[test]
+    fn the_two_waits_say_different_things() {
+        assert!(Wait::Cap.next_step().contains("in_flight_cap"));
+        assert!(!Wait::Room.next_step().contains("in_flight_cap"));
+        assert!(Wait::Room.next_step().contains("keeps its place"));
+        let r = Refusal::in_flight_cap(4);
+        assert!(r.message.contains("all of them running"), "{}", r.message);
+        assert!(!r.next_step.contains("batch"), "{}", r.next_step);
+    }
+
+    #[test]
+    fn a_setting_that_is_not_utf8_stops_the_start() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'v', 0xff]);
+        assert!(Serving::from_var(Err(std::env::VarError::NotUnicode(bad))).is_err());
+        assert!(
+            Serving::from_var(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_off()
+        );
+        assert!(
+            Serving::from_var(Ok("v4.33.1-fc-9097e2f9".into()))
+                .unwrap()
+                .serves("v4.33.1-fc-9097e2f9")
+        );
     }
 
     #[test]

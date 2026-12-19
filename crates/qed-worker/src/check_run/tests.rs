@@ -31,7 +31,15 @@ use super::seams::{
 use super::*;
 
 const ENV: &str = "v4.33.1-fc-9097e2f9";
-const IMAGE: &str = "ghcr.io/stubbi/qed-env@sha256:ab24a654";
+const IMAGE: &str = "ghcr.io/stubbi/qed-env@sha256:ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654";
+
+/// The environment's counted kernels, by name and binary.
+fn counted_kernels() -> Vec<(String, String)> {
+    vec![
+        ("leanchecker".into(), "b1".repeat(32)),
+        ("lean4lean".into(), "b3".repeat(32)),
+    ]
+}
 
 /// A request in `env` from nobody in particular, as the intake would make it.
 pub(crate) fn request_in(env: &str) -> Request {
@@ -130,8 +138,12 @@ fn canonical_of(export_sha256: &str) -> Vec<u8> {
     format!("canonical lines of {export_sha256}\n").into_bytes()
 }
 
-/// The reader double: the verdict or refusal it holds, for every export.
-struct FakeReader(Mutex<Result<StepVerdict, ReadError>>);
+/// The reader double: the verdict or refusal it holds, for every export, and a change to what it
+/// reads.
+struct FakeReader(
+    Mutex<Result<StepVerdict, ReadError>>,
+    Mutex<Option<fn(&mut Read)>>,
+);
 
 #[async_trait]
 impl Reader for FakeReader {
@@ -144,6 +156,9 @@ impl Reader for FakeReader {
         read.canonical_sha256 = qed_core::sha256_hex(&canonical);
         read.canonical_bytes = canonical.len() as u64;
         read.step = analyze_step(verdict);
+        if let Some(change) = *self.1.lock().unwrap() {
+            change(&mut read);
+        }
         Ok(read)
     }
 }
@@ -158,6 +173,10 @@ struct FakeKernels {
     calls: Mutex<Vec<Limit>>,
     /// Run before the kernels end: a test's way to lose the lease mid-run.
     during: Mutex<Option<During>>,
+    /// The names the next run reports its kernels by, instead of the environment's two.
+    names: Mutex<Option<Vec<&'static str>>>,
+    /// The next run finds no room in the cluster.
+    no_room: Mutex<Option<crate::room::NoRoom>>,
 }
 
 impl FakeKernels {
@@ -167,6 +186,8 @@ impl FakeKernels {
             script: Mutex::new(script.into()),
             calls: Mutex::new(Vec::new()),
             during: Mutex::new(None),
+            names: Mutex::new(None),
+            no_room: Mutex::new(None),
         })
     }
     fn limits(&self) -> Vec<Limit> {
@@ -179,7 +200,7 @@ impl Kernels for FakeKernels {
     async fn ready(&self, _: &Request) -> bool {
         self.ready
     }
-    async fn run(&self, job: KernelJob<'_>) -> Vec<KernelRun> {
+    async fn run(&self, job: KernelJob<'_>) -> Attempted {
         assert!(
             job.read.canonical.starts_with(job.work),
             "the kernels read the run's copy"
@@ -191,12 +212,18 @@ impl Kernels for FakeKernels {
             f().await;
         }
         let ends = self.script.lock().unwrap().pop_front().unwrap_or_default();
-        ends.into_iter()
+        let names = self.names.lock().unwrap().take();
+        let no_room = self.no_room.lock().unwrap().take();
+        let runs = ends
+            .into_iter()
             .enumerate()
             .map(|(i, ended)| {
                 let mut step = analyze_step(StepVerdict::Skipped);
                 step.idx = job.first_idx + i as u32;
-                step.name = format!("kernel:{}", ["leanchecker", "lean4lean"][i % 2]);
+                let name = names
+                    .as_ref()
+                    .map_or(["leanchecker", "lean4lean"][i % 2], |n| n[i]);
+                step.name = format!("kernel:{name}");
                 step.kind = StepKind::Kernel;
                 step.cpu_ms = ended.cpu_ms;
                 step.exit_code = ended.exit_code;
@@ -208,7 +235,8 @@ impl Kernels for FakeKernels {
                     finalize: self.ready.then(|| Duration::from_millis(400)),
                 }
             })
-            .collect()
+            .collect();
+        Attempted { runs, no_room }
     }
 }
 
@@ -232,6 +260,7 @@ fn timed_out() -> Ended {
     Ended {
         exit_code: None,
         cpu_ms: 30_000,
+        wall_ms: 30_000,
         timed_out: true,
         fault: false,
     }
@@ -241,6 +270,15 @@ fn faulted() -> Ended {
     Ended {
         fault: true,
         ..Ended::default()
+    }
+}
+
+/// ADR 0058's table: the test image of the test environment, while it holds `true`.
+struct FakeGiven(Mutex<bool>);
+
+impl seams::Given for FakeGiven {
+    fn given(&self, environment: &str, image: &str) -> bool {
+        *self.0.lock().unwrap() && environment == ENV && image == IMAGE
     }
 }
 
@@ -297,6 +335,9 @@ struct Setup {
     steps: Arc<FakeKernels>,
     registry: Arc<FakeRegistry>,
     reuse: Arc<FakeReuse>,
+    given: Arc<FakeGiven>,
+    /// The environment's counted kernels as the checker knows them.
+    counted: Mutex<Vec<(String, String)>>,
     serving: Serving,
 }
 
@@ -306,8 +347,16 @@ fn environment() -> EnvironmentRecord {
         toolchain: "leanprover/lean4:v4.33.1".into(),
         lean_githash: "9097e2f9".into(),
         packages: BTreeMap::new(),
-        images: BTreeMap::from([("library".into(), IMAGE.into())]),
-        tools: Vec::new(),
+        images: BTreeMap::from([(LIBRARY_ROLE.into(), IMAGE.into())]),
+        tools: counted_kernels()
+            .into_iter()
+            .map(|(name, sha256)| qed_core::attestation::Tool {
+                name,
+                version: "1".into(),
+                sha256,
+                from: "test".into(),
+            })
+            .collect(),
         verifier: "qed-verify test".into(),
         verifier_sha256: "ee".repeat(32),
         kernel_profile: "fc".into(),
@@ -335,11 +384,16 @@ async fn setup(slots: Arc<FakeKernels>, steps: Arc<FakeKernels>) -> Option<Setup
         _root: root,
         blobs,
         owner,
-        reader: Arc::new(FakeReader(Mutex::new(Ok(StepVerdict::Ok)))),
+        reader: Arc::new(FakeReader(
+            Mutex::new(Ok(StepVerdict::Ok)),
+            Mutex::new(None),
+        )),
         slots,
         steps,
         registry: Arc::new(FakeRegistry::default()),
         reuse: Arc::new(FakeReuse::default()),
+        given: Arc::new(FakeGiven(Mutex::new(true))),
+        counted: Mutex::new(counted_kernels()),
         serving: Serving::only([ENV]),
     })
 }
@@ -355,8 +409,11 @@ impl Setup {
             work_root: work,
             serving: self.serving.clone(),
             blobs: self.blobs.clone(),
-            kube: None,
             environments: BTreeMap::from([(ENV.to_string(), environment())]),
+            counted: BTreeMap::from([(ENV.to_string(), self.counted.lock().unwrap().clone())]),
+            given: self.given.clone(),
+            room_wait_secs: 3600,
+            reserved: 0,
             defects: &[],
             reader: self.reader.clone(),
             slots: self.slots.clone(),
@@ -394,10 +451,16 @@ impl Setup {
     }
 
     async fn claim(&self) -> jobs::Job {
-        jobs::claim(&self.pool, "w", &[JOB_KIND.into()], &["S".into()], 60)
-            .await
-            .unwrap()
-            .expect("a check job")
+        jobs::claim(
+            &self.pool,
+            "w",
+            &[JOB_KIND.into()],
+            &["S".into(), "L".into()],
+            60,
+        )
+        .await
+        .unwrap()
+        .expect("a check job")
     }
 
     async fn ended(&self, id: Uuid) -> db::Status {
@@ -483,7 +546,8 @@ async fn with_slots_off_a_check_runs_as_step_pods_and_seals_every_field() {
     assert_eq!(record.via, "rest");
     assert_eq!(record.kernel_time, "check");
     assert_eq!(record.counted_result, "at_seal");
-    assert_eq!(record.advisory, "full");
+    // No advisory kernel ran: the record says so, and a step that does not count says why.
+    assert_eq!(record.advisory, "none");
     assert_eq!(record.attempts.len(), 1);
     let attempt = &record.attempts[0];
     assert_eq!((attempt.number, attempt.path.as_str()), (1, "batch"));
@@ -509,9 +573,11 @@ async fn with_slots_off_a_check_runs_as_step_pods_and_seals_every_field() {
         vec![
             (0, "analyze", true),
             (1, "kernel:leanchecker", true),
-            (2, "kernel:lean4lean", true)
+            (2, "kernel:lean4lean", true),
+            (3, seams::NO_ADVISORY_STEP, false),
         ]
     );
+    assert_eq!(a.steps[3].verdict, StepVerdict::Fault);
     // The log, the run, the job, the registry and the table.
     assert_eq!(count(&s.pool, "select count(*) from log_entries").await, 1);
     let run: (String, Option<String>) =
@@ -586,17 +652,45 @@ async fn a_kernel_at_30_s_without_the_opt_in_ends_with_kernel_time_limit() {
     assert_eq!(a.claim.result, qed_core::run::RunResult::Fault);
     assert!(a.claim.reason.contains("30 s of CPU"), "{}", a.claim.reason);
     assert!(s.registry.recorded.lock().unwrap().is_empty());
+    // A fault is no answer to a repeated request.
+    assert!(s.reuse.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn with_the_opt_in_a_lane_time_limit_reserves_and_runs_with_the_step_limit() {
     let s = setup_or_skip!(
         FakeKernels::new(true, vec![vec![timed_out(), accepted(900)]]),
-        FakeKernels::new(true, vec![vec![accepted(95_000), accepted(20_000)]])
+        // Kubernetes reports no CPU time: the first kernel took 95 s of its container's time.
+        FakeKernels::new(
+            true,
+            vec![vec![
+                Ended {
+                    exit_code: Some(0),
+                    wall_ms: 95_000,
+                    ..Ended::default()
+                },
+                accepted(20_000)
+            ]]
+        )
     );
-    db::set_limits(&s.pool, s.owner, None, Some(2 * budget::RESERVATION_SECS))
-        .await
-        .unwrap();
+    // The owner's budget for the account (`qed-worker limits set`).
+    qed_core::db::account_limits::set(
+        &s.pool,
+        &qed_core::db::account_limits::Target::Account {
+            id: s.owner,
+            handle: None,
+        },
+        &qed_core::db::account_limits::Change {
+            values: vec![(
+                qed_core::db::account_limits::Limit::KernelSecondsPast30sPerMonth,
+                2 * budget::RESERVATION_SECS,
+            )],
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .unwrap();
     let mut r = s.request().await;
     r.kernel_time = KernelTime::Batch;
     let id = s.check(&r).await;
@@ -665,17 +759,199 @@ async fn a_rejection_fails_and_makes_no_entry() {
 
 #[tokio::test]
 async fn no_counted_kernel_is_never_a_pass() {
-    // An environment whose counted kernels read no export: nothing runs on either path.
+    // The path ran none of the environment's counted kernels: each is a fault.
     let s = setup_or_skip!(
         FakeKernels::new(false, vec![]),
-        FakeKernels::new(true, vec![vec![]])
+        FakeKernels::new(true, vec![vec![], vec![]])
     );
     let id = s.check(&s.request().await).await;
     let status = s.ended(id).await;
     assert_eq!(status.outcome.as_deref(), Some("fault"));
     let (a, _) = s.attestation(id).await;
     assert_eq!(a.claim.result, qed_core::run::RunResult::Fault);
+    let missing: Vec<_> = a
+        .steps
+        .iter()
+        .filter(|s| s.counts && s.kind == StepKind::Kernel)
+        .map(|s| (s.name.as_str(), s.verdict, s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        missing,
+        vec![
+            (
+                "kernel:leanchecker",
+                StepVerdict::Fault,
+                "the attempt did not run it"
+            ),
+            (
+                "kernel:lean4lean",
+                StepVerdict::Fault,
+                "the attempt did not run it"
+            ),
+        ]
+    );
+    // An environment with no counted kernel: nothing runs, and a step says so.
+    *s.counted.lock().unwrap() = Vec::new();
+    let id = s.check(&s.request().await).await;
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    let (a, _) = s.attestation(id).await;
     assert!(a.steps.iter().any(|s| s.name == "kernel:none"));
+}
+
+#[tokio::test]
+async fn a_path_that_reports_one_of_two_counted_kernels_is_no_pass() {
+    // Each path reports leanchecker alone, which accepts: lean4lean never ran.
+    let s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![accepted(900)]]),
+        FakeKernels::new(true, vec![vec![accepted(900)]])
+    );
+    let id = s.check(&s.request().await).await;
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    let (a, _) = s.attestation(id).await;
+    assert_ne!(a.claim.result, qed_core::run::RunResult::Pass);
+    let attempts = &a.export_check.as_ref().unwrap().attempts;
+    assert_eq!(
+        attempts.len(),
+        2,
+        "the lane's missing kernel is a fault, retried"
+    );
+    assert!(
+        attempts[1]
+            .kernels
+            .iter()
+            .any(|k| k.name == "kernel:lean4lean" && k.end == "fault")
+    );
+}
+
+#[tokio::test]
+async fn a_kernel_reported_twice_or_not_counted_is_a_fault() {
+    for names in [
+        vec!["leanchecker", "leanchecker"],
+        vec!["leanchecker", "nanoda"],
+    ] {
+        let s = setup_or_skip!(
+            FakeKernels::new(false, vec![]),
+            FakeKernels::new(true, vec![vec![accepted(900), accepted(900)]])
+        );
+        *s.steps.names.lock().unwrap() = Some(names.clone());
+        let id = s.check(&s.request().await).await;
+        let status = s.ended(id).await;
+        assert_eq!(status.outcome.as_deref(), Some("fault"), "{names:?}");
+        let reason = status.reason.unwrap();
+        assert!(
+            reason.contains("not a counted kernel of the environment, or ran twice"),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_conditional_claim_or_another_axiom_is_refused_without_a_run() {
+    let changes: [fn(&mut Read); 2] = [
+        |r| r.claim.conditional = true,
+        |r| r.claim.axioms.push("sorryAx".into()),
+    ];
+    for change in changes {
+        let s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(900), accepted(900)]]),
+            FakeKernels::new(true, vec![])
+        );
+        *s.reader.1.lock().unwrap() = Some(change);
+        let id = s.check(&s.request().await).await;
+        let status = s.ended(id).await;
+        assert_eq!(status.outcome.as_deref(), Some("refused"));
+        assert_eq!(status.code.as_deref(), Some("axiom_not_allowed"));
+        assert!(status.run_id.is_none());
+        assert!(s.slots.limits().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_library_image_is_the_environments_and_must_be_taken_as_given() {
+    let s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![accepted(900), accepted(900)]]),
+        FakeKernels::new(true, vec![])
+    );
+    // Not in ADR 0058's table: refused, no run.
+    *s.given.0.lock().unwrap() = false;
+    let id = s.check(&s.request().await).await;
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("refused"));
+    assert_eq!(status.code.as_deref(), Some("library_not_given"));
+    assert!(status.run_id.is_none());
+    // A reader that resolved names against another image: a fault, never an attestation of it.
+    *s.given.0.lock().unwrap() = true;
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.image = "ghcr.io/stubbi/qed-env@sha256:".to_string() + &"cd".repeat(32);
+    });
+    let id = s.check(&s.request().await).await;
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    assert!(
+        status
+            .reason
+            .unwrap()
+            .contains("not the environment's image")
+    );
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        0
+    );
+    assert!(s.slots.limits().is_empty());
+}
+
+#[tokio::test]
+async fn a_cluster_with_no_room_puts_the_job_back_and_the_check_waits_started() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(
+            true,
+            vec![
+                vec![accepted(900), accepted(900)],
+                vec![accepted(900), accepted(900)]
+            ]
+        )
+    );
+    *s.steps.no_room.lock().unwrap() = Some(crate::room::NoRoom::new(
+        "the quota allows no more pods",
+        Duration::from_secs(3),
+    ));
+    let r = s.request().await;
+    let id = db::create(&s.pool, &s.serving, &r).await.unwrap().id();
+    let job = s.claim().await;
+    s.checker().run(&job).await.unwrap();
+    let status = s.ended(id).await;
+    assert_eq!(status.state, "started", "a busy cluster ends no check");
+    assert_eq!(status.wait, Some(qed_core::export_check::Wait::Room));
+    assert!(status.next_step.unwrap().contains("room"));
+    let first_run = status.run_id.unwrap();
+    let job_state: String = sqlx::query_scalar("select state from jobs where id = $1")
+        .bind(job.id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_state, "queued");
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        0
+    );
+    // Once there is room it runs again from the start.
+    sqlx::query("update jobs set run_after = now() where id = $1")
+        .bind(job.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let again = s.claim().await;
+    s.checker().run(&again).await.unwrap();
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("pass"));
+    let abandoned: String = sqlx::query_scalar("select state from runs where id = $1")
+        .bind(first_run)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(abandoned, "abandoned");
 }
 
 #[tokio::test]
@@ -777,41 +1053,21 @@ async fn a_repeated_private_request_is_answered_from_the_table() {
 }
 
 #[tokio::test]
-async fn a_public_request_never_takes_an_answer() {
+async fn a_public_request_is_checked_private_until_work_9() {
     let s = setup_or_skip!(
-        FakeKernels::new(
-            true,
-            vec![
-                vec![accepted(900), accepted(900)],
-                vec![accepted(900), accepted(900)]
-            ]
-        ),
+        FakeKernels::new(true, vec![vec![accepted(900), accepted(900)]]),
         FakeKernels::new(true, vec![])
     );
     let mut r = s.request().await;
     r.visibility = Visibility::Public;
-    let first = s.check(&r).await;
-    assert_eq!(s.ended(first).await.outcome.as_deref(), Some("pass"));
-    assert!(
-        s.reuse.0.lock().unwrap().is_empty(),
-        "a public run answers nothing later"
-    );
-    // Even with a private answer on the table under the same spec, a public request runs.
-    let spec = qed_core::export_check::reuse::spec_sha256(
-        &r,
-        &qed_core::sha256_hex(&canonical_of(&r.export.sha256)),
-        Some(&"c1".repeat(32)),
-    )
-    .unwrap();
-    let sealed = s.ended(first).await.verification_id.unwrap();
-    s.reuse
-        .0
-        .lock()
-        .unwrap()
-        .insert((s.owner, spec, "4e".repeat(32)), sealed);
-    let second = s.check(&r).await;
-    assert_eq!(s.ended(second).await.outcome.as_deref(), Some("pass"));
-    assert_eq!(s.slots.limits().len(), 2);
+    let id = s.check(&r).await;
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("pass"));
+    // `attestation` asserts the verification is private and the owner's.
+    let (a, _) = s.attestation(id).await;
+    let Subject::Export(subject) = &a.subject else {
+        panic!("the subject is not of the kind export");
+    };
+    assert_eq!(subject.visibility, Visibility::Private);
 }
 
 #[tokio::test]
@@ -824,11 +1080,11 @@ async fn known_declarations_run_no_kernel_and_name_what_they_reuse() {
     *s.registry.known.lock().unwrap() = Some(vec![ReusedEntry {
         entry_sha256: "e1".repeat(32),
         verification: earlier.clone(),
-        kernels: ["leanchecker", "lean4lean"]
-            .iter()
-            .map(|k| ReusedKernel {
-                kernel: k.to_string(),
-                binary_sha256: "b1".repeat(32),
+        kernels: counted_kernels()
+            .into_iter()
+            .map(|(kernel, binary_sha256)| ReusedKernel {
+                kernel,
+                binary_sha256,
                 kernel_build_sha256: "b2".repeat(32),
             })
             .collect(),
@@ -854,17 +1110,48 @@ async fn known_declarations_run_no_kernel_and_name_what_they_reuse() {
             ("kernel:leanchecker", true.into())
         ]
     );
-    // A known entry without kernel results is no reason to run none.
-    *s.registry.known.lock().unwrap() = Some(vec![]);
-    s.slots
-        .script
-        .lock()
-        .unwrap()
-        .push_back(vec![accepted(900), accepted(900)]);
-    let r = s.request().await;
-    let id = s.check(&r).await;
-    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("pass"));
-    assert_eq!(s.slots.limits().len(), 1);
+    // Entries that do not cover the declaration with exactly the environment's kernels are no
+    // reason to run none: none at all; another binary; the kernels of two entries merged; another
+    // declaration's entry.
+    let entry = |entry: String, kernels: &[(&str, String)]| ReusedEntry {
+        entry_sha256: entry,
+        verification: earlier.clone(),
+        kernels: kernels
+            .iter()
+            .map(|(k, b)| ReusedKernel {
+                kernel: k.to_string(),
+                binary_sha256: b.clone(),
+                kernel_build_sha256: "b2".repeat(32),
+            })
+            .collect(),
+    };
+    let (b1, b3) = ("b1".repeat(32), "b3".repeat(32));
+    let short: Vec<Vec<ReusedEntry>> = vec![
+        vec![],
+        vec![entry(
+            "e1".repeat(32),
+            &[("leanchecker", b1.clone()), ("lean4lean", "b9".repeat(32))],
+        )],
+        vec![
+            entry("e1".repeat(32), &[("leanchecker", b1.clone())]),
+            entry("e1".repeat(32), &[("lean4lean", b3.clone())]),
+        ],
+        vec![entry(
+            "e7".repeat(32),
+            &[("leanchecker", b1.clone()), ("lean4lean", b3.clone())],
+        )],
+    ];
+    for (i, entries) in short.into_iter().enumerate() {
+        *s.registry.known.lock().unwrap() = Some(entries);
+        s.slots
+            .script
+            .lock()
+            .unwrap()
+            .push_back(vec![accepted(900), accepted(900)]);
+        let id = s.check(&s.request().await).await;
+        assert_eq!(s.ended(id).await.outcome.as_deref(), Some("pass"));
+        assert_eq!(s.slots.limits().len(), i + 1, "case {i} ran its kernels");
+    }
 }
 
 #[tokio::test]
@@ -969,9 +1256,11 @@ async fn the_loop_runs_checks_as_they_come_and_stops() {
     let (stop, stopped) = watch::channel(false);
     let (_cancel, cancelled) = watch::channel(false);
     let wake = Arc::new(Notify::new());
+    let (_room, rooms) = watch::channel(crate::room::Lease::Any);
     let looping = tokio::spawn(check_loop(
         checker,
         2,
+        rooms,
         stopped.clone(),
         cancelled,
         wake.clone(),
@@ -1075,4 +1364,28 @@ fn the_number_of_checks_at_once_is_a_whole_number_from_1_to_64() {
     for bad in ["0", "65", "-1", "four"] {
         assert!(runs_at_once(&var(Some(bad))).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn checks_with_the_opt_in_take_at_most_a_quarter_of_the_places() {
+    assert_eq!(opt_in_places(1), 1);
+    assert_eq!(opt_in_places(4), 1);
+    assert_eq!(opt_in_places(16), 4);
+    assert_eq!(classes(false), vec!["S".to_string()]);
+    assert_eq!(classes(true), vec!["S".to_string(), "L".to_string()]);
+}
+
+#[tokio::test]
+async fn a_worker_without_a_cluster_does_not_spin_waiting_for_room() {
+    // The room's sender is gone, as on a worker with no cluster: the loop still sleeps.
+    let (room, mut rooms) = watch::channel(crate::room::Lease::Any);
+    drop(room);
+    let woke = tokio::time::timeout(Duration::from_millis(200), room_read(&mut rooms)).await;
+    assert!(woke.is_err());
+    // A new reading wakes it.
+    let (room, mut rooms) = watch::channel(crate::room::Lease::Any);
+    room.send(crate::room::Lease::Within(3)).unwrap();
+    tokio::time::timeout(Duration::from_millis(200), room_read(&mut rooms))
+        .await
+        .unwrap();
 }

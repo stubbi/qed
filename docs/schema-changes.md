@@ -62,13 +62,15 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
   with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
   its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
   reservation it holds and what it was charged, when its counted kernels were done, and how it
-  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Partial indexes
-  serve the cap (`export_checks_in_flight`), the queue (`export_checks_queued`,
-  `export_checks_deadline`) and the advisory backlog (`export_checks_counted`). Writers: the site
-  inserts (`export_checks::create`); the worker updates.
-- New table `export_check_accounts`: an account's cap on checks in flight (4 without a row) and its
-  monthly kernel-CPU budget in seconds (0 without a row). Writer: `qed-worker
-  export-check-limits`, run by the owner.
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Every request is
+  stored private until ADR 0056's Work 9. Partial indexes serve the cap
+  (`export_checks_in_flight`: started lane checks), the rank of batch items
+  (`export_checks_batch_started`), the queue (`export_checks_queued`, `export_checks_deadline`),
+  the started checks by job for the waits and the metrics (`export_checks_started`) and the
+  advisory backlog (`export_checks_counted`); each count reads its index, which a test checks with
+  the plan. Writers: the site inserts (`export_checks::create`); the worker updates. An account's
+  cap and budget are `export_checks_in_flight` and `kernel_seconds_past_30s_per_month` of
+  `account_limits` and `limit_plans` (0457).
 - New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
   run and the seconds charged. Writer: worker.
 - New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a

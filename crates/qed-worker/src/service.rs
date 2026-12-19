@@ -99,7 +99,13 @@ async fn serve_until_stopped(
     };
     // Read before anything starts, so that a wrong value stops the worker at once.
     let export_checks = qed_core::export_check::Serving::from_env()?;
-    let check_runs = qed_worker::check_run::runs_at_once(&|name| std::env::var(name).ok())?;
+    // Read only when a check may run, so that a setting for checks never stops a worker that
+    // runs none.
+    let check_runs = if export_checks.is_off() {
+        0
+    } else {
+        qed_worker::check_run::runs_at_once(&|name| std::env::var(name).ok())?
+    };
     let (app, trust) = tokio::select! {
         biased;
         signal = shutdown.wait() => {
@@ -170,12 +176,13 @@ async fn serve_until_stopped(
     }
 
     let (cancel, cancelled) = watch::channel(false);
-    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled.clone());
+    let (mut job_loops, rooms) = app::take_jobs_with_room(&app, stopped.clone(), cancelled.clone());
     // Checks of submitted exports, only where `QED_EXPORT_CHECKS` names an environment (ADR 0056).
     qed_worker::check_run::start(
         &app,
         export_checks,
         check_runs,
+        rooms,
         stopped.clone(),
         cancelled,
         &mut job_loops,
