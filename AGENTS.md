@@ -232,8 +232,10 @@ same pull request.
 - An address, once public, keeps working. A page that moves answers 308 to its new address, and
   the sitemap, `llms.txt`, feeds, the data files and IndexNow move with it. A page that is removed
   leaves the sitemap in the same change.
-- IndexNow learns of a page that is listed, changes status or is withdrawn through
-  `POST /internal/indexnow`. Nothing calls it yet (#302).
+- IndexNow learns of every theorem page that is listed, changes status or is checked again:
+  qed-web sends them once a minute (`seo::send_changed_pages`, migration 0444), when
+  `QED_INDEXNOW_ENABLED` is set. A new kind of indexable page joins that round in the same pull
+  request. `POST /internal/indexnow` sends a list of pages by hand.
 - Native releases and their proof pages (`/r/…`) are not in the sitemaps and have no Markdown copy
   yet (#303).
 - `/.well-known/security.txt` (`seo::security_txt`, RFC 9116) names the reporting channel of

@@ -198,7 +198,9 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_REGION` | | The bucket that holds step logs; credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Unset, logs are read from `QED_BLOB_DIR` |
 | `QED_PISA_URL` | | The PISA server; unset uses the fake |
 | `QED_LOG_KEYS` | | `key_id:hex` of each public key that signs heads |
-| `QED_INDEXNOW_KEY`, `QED_INDEXNOW_ENABLED` | | IndexNow key file and pings |
+| `QED_INDEXNOW_KEY` | derived from `QED_SECRET` | The IndexNow key, served at `/{key}.txt` |
+| `QED_INDEXNOW_ENABLED` | off | Send changed theorem pages to IndexNow (docs/seo.md) |
+| `QED_INDEXNOW_ENDPOINT` | `https://api.indexnow.org/IndexNow` | Where submissions go; tests use a fake |
 | `QED_INTERNAL_TOKEN` | derived from `QED_SECRET` | Bearer token for `/internal/*` |
 | `QED_REDIRECT_HOSTS` | All QED public hosts, listed in `config.rs` | Aliases answered with HTTP 308 to the origin; the canonical host is excluded. Legacy `qed.so` API and MCP routes remain direct |
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |

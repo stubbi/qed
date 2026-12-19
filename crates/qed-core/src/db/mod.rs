@@ -12,6 +12,7 @@ pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
 pub mod follows;
+pub mod indexnow;
 pub mod jobs;
 pub mod learn;
 pub mod library_replay;

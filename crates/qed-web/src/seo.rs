@@ -360,9 +360,9 @@ pub struct IndexNowBody {
     pub theorems: Vec<String>,
 }
 
-/// `POST /internal/indexnow`: the worker calls this when a page is listed, changes verdict or is
-/// withdrawn. Needs `Authorization: Bearer $QED_INTERNAL_TOKEN`. Answers 429 with `Retry-After`
-/// when IndexNow asks QED to slow down, so the worker can back off.
+/// `POST /internal/indexnow`: send a list of pages to IndexNow by hand; changed theorem pages go
+/// out on their own ([`send_changed_pages`]). Needs `Authorization: Bearer $QED_INTERNAL_TOKEN`.
+/// Answers 429 with `Retry-After` when IndexNow asks QED to slow down.
 pub async fn indexnow_hook(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -393,7 +393,7 @@ pub async fn indexnow_hook(
     urls.extend(b.theorems.iter().map(|s| st.cfg.url(&util::slug_path(s))));
     urls.sort();
     urls.dedup();
-    let Some(key) = st.cfg.indexnow_key.clone() else {
+    if st.cfg.indexnow_key.is_none() {
         return (
             StatusCode::OK,
             Json(
@@ -401,17 +401,57 @@ pub async fn indexnow_hook(
             ),
         )
             .into_response();
-    };
+    }
     if !st.cfg.indexnow_enabled {
         tracing::info!(count = urls.len(), "IndexNow disabled; not sending");
         return (StatusCode::OK, Json(json!({"sent": 0, "skipped": urls.len(), "reason": "QED_INDEXNOW_ENABLED is not set", "would_send": urls}))).into_response();
     }
-    let client = reqwest::Client::new();
+    match submit(&st, &urls).await {
+        Ok(sent) => (StatusCode::OK, Json(json!({"sent": sent}))).into_response(),
+        Err(Refused::RateLimited { sent, after }) => {
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"sent": sent, "error": {"code": "rate_limited", "message": "IndexNow asked QED to slow down.", "next": "Send the rest after Retry-After seconds."}}))).into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(after));
+            resp
+        }
+        Err(Refused::Failed { sent, message, next }) => (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": message, "next": next}}))).into_response(),
+    }
+}
+
+/// Why IndexNow did not take every URL of a submission.
+#[derive(Debug)]
+pub enum Refused {
+    /// IndexNow answered 429; send the rest after `after` seconds.
+    RateLimited { sent: usize, after: u64 },
+    /// IndexNow refused the batch or did not answer.
+    Failed {
+        sent: usize,
+        message: String,
+        next: &'static str,
+    },
+}
+
+/// The longest wait for IndexNow's answer.
+const INDEXNOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Send `urls` to IndexNow, 10,000 to a request (its limit). Answers how many it took.
+pub async fn submit(st: &Shared, urls: &[String]) -> Result<usize, Refused> {
+    let Some(key) = st.cfg.indexnow_key.clone() else {
+        return Ok(0);
+    };
+    let client = reqwest::Client::builder()
+        .timeout(INDEXNOW_TIMEOUT)
+        .build()
+        .map_err(|e| Refused::Failed {
+            sent: 0,
+            message: format!("The HTTP client did not start: {e}"),
+            next: "Send again later.",
+        })?;
     let mut sent = 0;
     for chunk in urls.chunks(10_000) {
         let body = json!({"host": st.cfg.host, "key": key, "keyLocation": st.cfg.url(&format!("/{key}.txt")), "urlList": chunk});
         match client
-            .post("https://api.indexnow.org/IndexNow")
+            .post(&st.cfg.indexnow_endpoint)
             .json(&body)
             .send()
             .await
@@ -421,26 +461,93 @@ pub async fn indexnow_hook(
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("3600")
-                    .to_string();
-                let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"sent": sent, "error": {"code": "rate_limited", "message": "IndexNow asked QED to slow down.", "next": "Send the rest after Retry-After seconds."}}))).into_response();
-                if let Ok(v) = HeaderValue::from_str(&after) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, v);
-                }
-                return resp;
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(3600);
+                return Err(Refused::RateLimited { sent, after });
             }
             Ok(r) if r.status().is_success() => sent += chunk.len(),
             Ok(r) => {
                 let status = r.status().as_u16();
                 tracing::warn!(status, "IndexNow refused a batch");
-                return (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": format!("IndexNow answered {status}."), "next": "Check the key file and the host, then send again."}}))).into_response();
+                return Err(Refused::Failed {
+                    sent,
+                    message: format!("IndexNow answered {status}."),
+                    next: "Check the key file and the host, then send again.",
+                });
             }
             Err(e) => {
-                return (StatusCode::BAD_GATEWAY, Json(json!({"sent": sent, "error": {"code": "unavailable", "message": format!("IndexNow did not answer: {e}"), "next": "Send again later."}}))).into_response();
+                return Err(Refused::Failed {
+                    sent,
+                    message: format!("IndexNow did not answer: {e}"),
+                    next: "Send again later.",
+                });
             }
         }
     }
-    (StatusCode::OK, Json(json!({"sent": sent}))).into_response()
+    Ok(sent)
+}
+
+/// Why a round of [`send_changed_pages`] sent nothing.
+#[derive(Debug)]
+pub enum RoundFailed {
+    Database(sqlx::Error),
+    Refused(Refused),
+}
+
+/// One round of [`send_changed_pages`]: send the theorem pages that changed since the last round
+/// and move the cursor once IndexNow took them. `Ok(None)` when another replica holds the round.
+pub async fn send_changed_round(
+    st: &Shared,
+    settle_secs: i64,
+) -> Result<Option<usize>, RoundFailed> {
+    let round = qed_core::db::indexnow::next(&st.db, 10_000, settle_secs)
+        .await
+        .map_err(RoundFailed::Database)?;
+    let Some(round) = round else {
+        return Ok(None);
+    };
+    let urls: Vec<String> = round
+        .slugs
+        .iter()
+        .map(|s| st.cfg.url(&util::slug_path(s)))
+        .collect();
+    if !urls.is_empty() {
+        submit(st, &urls).await.map_err(RoundFailed::Refused)?;
+    }
+    round.sent().await.map_err(RoundFailed::Database)?;
+    Ok(Some(urls.len()))
+}
+
+/// Tell IndexNow, once a minute, about theorem pages that were listed, changed status or were
+/// checked again (migration 0444). Runs only with a key and `QED_INDEXNOW_ENABLED`; one replica
+/// sends at a time. After a refusal it waits ten minutes, or as long as IndexNow asks.
+pub async fn send_changed_pages(st: Shared) {
+    if st.cfg.indexnow_key.is_none() || !st.cfg.indexnow_enabled {
+        tracing::info!("IndexNow is off: no key or QED_INDEXNOW_ENABLED unset");
+        return;
+    }
+    loop {
+        let wait = match send_changed_round(&st, qed_core::db::indexnow::SETTLE_SECS).await {
+            // A full round may have more behind it.
+            Ok(Some(10_000)) => 1,
+            Ok(Some(n)) => {
+                if n > 0 {
+                    tracing::info!(pages = n, "IndexNow took the changed pages");
+                }
+                60
+            }
+            Ok(None) => 60,
+            Err(RoundFailed::Refused(Refused::RateLimited { after, .. })) => {
+                tracing::warn!(after, "IndexNow asked QED to slow down");
+                after.max(60)
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "sending changed pages to IndexNow failed");
+                600
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
 }
 
 /// `/opensearch.xml`
