@@ -664,7 +664,8 @@ async fn projects_have_pages() {
         Some("https://qedsquare.com/leanprover-community/mathlib4")
     );
     assert!(
-        r.body.contains(&format!("href=\"{path}/{name}\"")),
+        r.body
+            .contains(&format!("href=\"{path}/{}\"", qed_web::util::seg(&name))),
         "{path} lists {name}"
     );
     assert!(r.body.contains("\"SoftwareSourceCode\""), "{}", r.body);
