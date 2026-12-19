@@ -48,11 +48,15 @@ fn the_entry_key_is_stable() {
     assert_eq!(
         crate::canonical::to_vec(&e.key_json()).map(String::from_utf8),
         Ok(Ok(format!(
-            r#"{{"constants":[{{"kind":"theorem","name":"OMA.solution"}}],"entries":["{c}","{d}"],"environment":"{ENV}","form":"qed.canonical-export/v1","kind":"theorem","levels":[],"library":[{{"closure_sha256":"{b}","module":"Init.Prelude","name":"Nat"}},{{"closure_sha256":"{a}","module":"Mathlib.Data.Nat.Prime.Defs","name":"Nat.Prime"}}],"lines_sha256":"{l}","schema":"qed.entry/v1"}}"#,
+            r#"{{"axioms":["propext"],"closure_sha256":"{four}","constants":[{{"kind":"theorem","name":"OMA.solution","statement_sha256":"{three}","type_sha256":"{one}","value_sha256":"{two}"}}],"copy":false,"entries":["{c}","{d}"],"environment":"{ENV}","form":"qed.canonical-export/v1","kind":"theorem","levels":[],"library":[{{"closure_sha256":"{b}","module":"Init.Prelude","name":"Nat"}},{{"closure_sha256":"{a}","module":"Mathlib.Data.Nat.Prime.Defs","name":"Nat.Prime"}}],"lines_sha256":"{l}","schema":"qed.entry/v1","statement":false}}"#,
             c = h('c'),
             d = h('d'),
             a = h('a'),
             b = h('b'),
+            one = h('1'),
+            two = h('2'),
+            three = h('3'),
+            four = h('4'),
             l = crate::sha256_hex(b"#THM OMA.solution\n"),
         )))
     );
@@ -103,6 +107,23 @@ fn the_entry_key_covers_its_inputs() {
             }),
         ),
         ("entries", Box::new(|e| e.entries.push(h('f')))),
+        // Boundary review, round 1, L4: everything stored beside the key is under it.
+        ("closure", Box::new(|e| e.closure_sha256 = h('9'))),
+        ("axioms", Box::new(|e| e.axioms.clear())),
+        (
+            "statement",
+            Box::new(|e| {
+                e.statement = true;
+                e.axioms.push(SORRY_AXIOM.into());
+            }),
+        ),
+        ("copy", Box::new(|e| e.copy = true)),
+        ("type", Box::new(|e| e.constants[0].type_sha256 = h('8'))),
+        ("value", Box::new(|e| e.constants[0].value_sha256 = None)),
+        (
+            "statement hash",
+            Box::new(|e| e.constants[0].statement_sha256 = Some(h('7'))),
+        ),
     ];
     for (what, change) in changes {
         let mut e = base.clone();
@@ -113,9 +134,7 @@ fn the_entry_key_covers_its_inputs() {
     e.library.reverse();
     e.entries.reverse();
     e.entries.push(h('c'));
-    e.closure_sha256 = h('9');
-    e.axioms.clear();
-    e.constants[0].type_sha256 = h('8');
+    e.axioms.push("propext".into());
     assert_eq!(e.key(), key);
 }
 
@@ -127,6 +146,7 @@ fn the_module_hash_covers_its_header_and_entries() {
     ];
     let key = ModuleKey {
         environment: ENV,
+        image_digest: "ghcr.io/stubbi/qed-env@sha256:e",
         lean_module: "Challenge.C42",
         imports: &imports,
         entries: vec![(h('1'), h('2'))],
@@ -134,7 +154,7 @@ fn the_module_hash_covers_its_header_and_entries() {
     assert_eq!(
         crate::canonical::to_vec(&key.json()).map(String::from_utf8),
         Ok(Ok(format!(
-            r#"{{"entries":[{{"entry_sha256":"{one}","lines_sha256":"{two}"}}],"environment":"{ENV}","imports":[{{"library":"Mathlib.Data.Nat.Prime.Defs"}},{{"registry":"{c}"}}],"module":"Challenge.C42","schema":"qed.registry-module/v1"}}"#,
+            r#"{{"entries":[{{"entry_sha256":"{one}","lines_sha256":"{two}"}}],"environment":"{ENV}","image":"ghcr.io/stubbi/qed-env@sha256:e","imports":[{{"library":"Mathlib.Data.Nat.Prime.Defs"}},{{"registry":"{c}"}}],"module":"Challenge.C42","schema":"qed.registry-module/v1"}}"#,
             one = h('1'),
             two = h('2'),
             c = h('c'),
@@ -157,6 +177,10 @@ fn the_module_hash_covers_its_header_and_entries() {
         },
         ModuleKey {
             environment: "v4.36.0-core",
+            ..key.clone()
+        },
+        ModuleKey {
+            image_digest: "ghcr.io/stubbi/qed-env@sha256:s",
             ..key.clone()
         },
     ] {
@@ -317,4 +341,90 @@ fn a_public_request_sees_only_public_records() {
     assert_eq!(Scope::of("public", o), Scope::Public);
     assert_eq!(Scope::of("private", o), Scope::Owner(o));
     assert_eq!(Scope::Public.owner(), None);
+}
+
+/// Boundary review, round 1, L5. A private name's module part is the submission's module, and
+/// the display name drops the private prefix as the printer does.
+#[test]
+fn a_private_name_belongs_to_its_own_module() {
+    assert_eq!(private_name_problem("Nat.foo", "Sol"), None);
+    assert_eq!(private_name_problem("_private.Sol.0.Nat.foo", "Sol"), None);
+    assert_eq!(private_name_problem("_private.A.B.0.foo", "A.B"), None);
+    let other = private_name_problem("_private.Mathlib.X.0.Nat.Prime", "Sol").unwrap();
+    assert!(other.contains("Mathlib.X"), "{other}");
+    for malformed in [
+        "_private.Sol",
+        "_private.Sol.0",
+        "_private.0.foo",
+        "_private.Sol.foo",
+    ] {
+        assert!(
+            private_name_problem(malformed, "Sol").is_some(),
+            "{malformed}"
+        );
+    }
+    assert_eq!(display_name("_private.Sol.0.Nat.foo"), "Nat.foo");
+    assert_eq!(display_name("_private.A.B.0.foo"), "foo");
+    assert_eq!(display_name("Nat.foo"), "Nat.foo");
+}
+
+/// Boundary review, round 1, M3: what the registry records of a run comes from its sealed
+/// attestation, and a run whose counted kernels do not all name one module gives none.
+#[test]
+fn run_facts_come_from_the_sealed_attestation() {
+    use crate::run::{StepKind, StepVerdict};
+    let mut a = crate::attestation::tests::sample();
+    a.environment
+        .images
+        .insert("environment".into(), "img@sha256:e".into());
+    a.environment.verifier_sha256 = h('9');
+    let template = a.steps[0].clone();
+    let kernel = |name: &str, module: &str, verdict| {
+        let mut s = template.clone();
+        s.name = format!("kernel:{name}");
+        s.kind = StepKind::Kernel;
+        s.verdict = verdict;
+        for (k, v) in [
+            ("registry_module_sha256", module.to_string()),
+            ("binary_sha256", crate::sha256_hex(name.as_bytes())),
+            (
+                "kernel_build_sha256",
+                crate::sha256_hex(format!("b{name}").as_bytes()),
+            ),
+            ("parser", format!("{name}@1:src/export.rs")),
+        ] {
+            s.outputs.insert(k.into(), v.into());
+        }
+        s
+    };
+    a.steps = vec![
+        kernel("lc", &h('f'), StepVerdict::Ok),
+        kernel("l4l", &h('f'), StepVerdict::Rejected),
+    ];
+    let f = RunFacts::of(&a).unwrap();
+    assert_eq!(f.module_sha256, h('f'));
+    assert_eq!(f.image_digest, "img@sha256:e");
+    assert_eq!(
+        f.kernels
+            .iter()
+            .map(|k| (k.kernel.as_str(), k.accepted))
+            .collect::<Vec<_>>(),
+        [("lc", true), ("l4l", false)]
+    );
+    let mut other = a.clone();
+    other.steps[1] = kernel("l4l", &h('e'), StepVerdict::Ok);
+    assert!(RunFacts::of(&other).unwrap_err().contains("another"));
+    let mut fault = a.clone();
+    fault.steps[1].verdict = StepVerdict::Fault;
+    assert!(RunFacts::of(&fault).is_err());
+    let mut none = a.clone();
+    none.steps.clear();
+    assert!(RunFacts::of(&none).is_err());
+    let mut no_build = a.clone();
+    no_build.steps[0].outputs.remove("kernel_build_sha256");
+    assert!(RunFacts::of(&no_build).is_err());
+    // A kernel recorded for the reader only is no counted kernel.
+    let mut advisory = a.clone();
+    advisory.steps[1].counts = false;
+    assert_eq!(RunFacts::of(&advisory).unwrap().kernels.len(), 1);
 }

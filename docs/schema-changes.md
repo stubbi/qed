@@ -45,10 +45,10 @@ the new tables and never claims a check job.
 ## 0450_registry_entries.sql (engine, 19 Dec 2026)
 
 Registry entries and registry modules of ADR 0056, decision 6 (docs/verification.md, "Registry
-entries"). Ten new tables: `registry_namespaces`, `registry_modules`, `registry_module_closure`,
-`registry_entries`, `registry_constants`, `registry_library_refs`, `registry_bindings`,
-`registry_checks`, `registry_check_kernels` and `registry_trusted_checks`. Nothing else changes,
-and nothing is backfilled.
+entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `registry_module_closure`,
+`registry_entries`, `registry_module_entries`, `registry_constants`, `registry_library_refs`,
+`registry_bindings`, `registry_checks`, `registry_check_kernels`, `registry_trusted_checks` and
+`registry_run_imports`. Nothing else changes, and nothing is backfilled.
 
 - Lock behaviour: the tables are new and empty, so their indexes build at once. The foreign keys
   take a SHARE ROW EXCLUSIVE lock on `environments`, `identities` and `verifications` until the
@@ -61,9 +61,46 @@ and nothing is backfilled.
 - A module and an entry are once per scope: `(module_sha256, scope_owner)` and
   `(entry_sha256, scope_owner)` are unique, with `nulls not distinct` for the public scope. A
   lookup probes each scope on its own key, so another owner's private row is never read.
+- An entry may be in many modules of its scope: `registry_module_entries` lists each module's
+  entries in order, and a run that repeats an entry its scope holds lists the stored row again.
+- A namespace binds each name, and each display name (a name without its private prefix), once
+  per scope: `registry_bindings_key` and `registry_bindings_display`.
+- A run is the check of one module: `registry_checks.verification_id` is unique. The module, the
+  environment, the image and the kernels' results are read from the run's sealed attestation.
+- `registry_run_imports` holds the registry modules each run of the export kind imported, so a
+  defect record finds a run that made no module.
 - Whether a module counts is computed when asked, from `registry_checks`, its kernels' verdicts,
   `registry_trusted_checks` and the active defect records. Nothing is updated when a record
   arrives or is withdrawn.
+
+## 0448_web_project_pages.sql (site, 19 Dec 2026)
+
+New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on
+`repo_key is not null`: a project page finds the other Lake projects of its repository with it.
+
+New table `web_project_runs (verification_id, project_id, finished_at)` with the index
+`web_project_runs_recent (project_id, finished_at desc, verification_id desc)`: each QED run under
+the project of its build, else of its candidate, so that a page of a project's runs reads one page
+of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`,
+with its `search_path` pinned to the schema.
+The backfill is one insert from `verifications`, `builds` and `candidates`. No verdict or
+attestation changes.
+
+## 0447_project_addresses.sql (engine, 18 Dec 2026)
+
+New column `projects.address` (text, not null, unique index `projects_address`): the path a
+project's pages live under. `owner/repo` for a GitHub repository, `owner/repo/dir` for a Lake
+project in one of its directories, `src/host/path` for other hosts, `handle/project` for a project
+of a QED account, `{o}/{r}` from `repo_url` for a registered project with a GitHub repository and
+no key, and `p/slug` for the rest, and for any address with a segment `-`. The function `project_address(repo_key, slug, owner_id,
+repo_url)` computes it, and the trigger `projects_address` sets it on every insert and on every
+update of those four columns; an address another project holds falls back to `p/slug`. Writer:
+the trigger, so every writer of `projects` gives the same address. The backfill is one statement with
+the trigger off. Of the projects that name one address, repositories come first, so that a GitHub
+owner keeps its address against a QED project of the same name (ADR 0013); then registered
+projects, then account projects, each oldest first. The others get `p/slug`. The index is built
+right after it. No verdict or attestation changes.
+
 ## 0446_toolchain_stats.sql (site, 19 Dec 2026)
 
 New materialized view `web_toolchain_stats`: per Lean toolchain, the public verified and

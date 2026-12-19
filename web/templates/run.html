@@ -1,13 +1,13 @@
 {% extends "layout.html" %}
 {% block root %}qed-run{% endblock %}
 {% block main %}
-    <article class="rc" aria-labelledby="h-run"{% if live %} data-live-run="/v/{{ id }}/events"{% endif %}>
+    <article class="rc" aria-labelledby="h-run"{% if live %} data-live-run="{{ path }}/events"{% endif %}>
     <header class="rc-head qa-gutter">
       <p class="qa-label">Run <code>{{ short_id }}</code></p>
       <h1 id="h-run" class="rc-name">{% if let Some(h) = subject_href %}<a href="{{ h }}">{{ subject }}</a>{% else %}{{ subject }}{% endif %}</h1>
       <p class="rc-ev"><span class="rc-result {{ result_class }}" id="run-result">{{ result }}</span>{{ strip|safe }}<span id="run-steps">{{ steps_passed }} of {{ steps.len() }} steps passed</span><span class="rc-muted"><time datetime="{{ started_iso }}">{{ started }}</time> · {{ duration }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}</p>
       {%- if let Some(r) = reason %}<p class="rc-note">{{ r }}</p>{% endif %}
-      {%- if live %}<p class="rc-caption" id="run-live" role="status">In progress. <a href="/v/{{ id }}">Reload</a> to see how far it has got.</p>{% endif %}
+      {%- if live %}<p class="rc-caption" id="run-live" role="status">In progress. <a href="{{ path }}">Reload</a> to see how far it has got.</p>{% endif %}
     </header>
 
     <div class="rc-body qa-gutter">

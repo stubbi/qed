@@ -1,17 +1,24 @@
 //! Registry entries against Postgres: scopes, the closure limit, counting and
-//! `entry_not_counted`, the cascade under a `may_accept` record, and a withdrawal.
+//! `entry_not_counted`, the cascade under a `may_accept` record, a withdrawal, and the round 1
+//! review's findings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use futures::TryStreamExt;
+
 use super::super::testdb;
 use super::*;
 use crate::registry_entries::counting::{Effect, LibraryImage, Reason};
+use crate::run::{StepKind, StepVerdict};
 
 const E: &str = "v4.33.1-fc-e";
 const S: &str = "v4.33.1-fc-s";
+const T: &str = "v4.33.1-fc-t";
 const IMAGE: &str = "ghcr.io/stubbi/qed-env@sha256:e";
 const NEW_IMAGE: &str = "ghcr.io/stubbi/qed-env@sha256:s";
+const LC: &str = "qed-leanchecker";
+const L4L: &str = "qed-lean4lean";
 
 fn h(c: char) -> String {
     c.to_string().repeat(64)
@@ -55,7 +62,63 @@ fn link<'a>(environment: &str, earlier: &[&str], image: &'a Table) -> Link<'a> {
         environment: environment.into(),
         earlier: earlier.iter().map(|e| e.to_string()).collect(),
         image,
+        counted: [E, S, T]
+            .iter()
+            .map(|e| (e.to_string(), [LC, L4L].map(String::from).into()))
+            .collect(),
     }
+}
+
+/// A counted kernel's result: its name, the name its binary's hash is made from, and whether it
+/// accepted.
+type Kernel = (&'static str, String, bool);
+
+fn kernels(lc: &str, l4l: &str) -> Vec<Kernel> {
+    vec![(LC, lc.into(), true), (L4L, l4l.into(), true)]
+}
+
+fn binary(name: &str) -> String {
+    crate::sha256_hex(name.as_bytes())
+}
+
+/// A sealed attestation of a run in `env` with `image`, whose counted kernels checked the
+/// registry module `module_sha256`.
+fn attestation(env: &str, image: &str, module_sha256: &str, kernels: &[Kernel]) -> Attestation {
+    let mut a = crate::attestation::tests::sample();
+    a.environment.id = env.into();
+    a.environment
+        .images
+        .insert("environment".into(), image.into());
+    a.environment.verifier_sha256 = verifier();
+    a.run.run_id = format!("r{}", N.fetch_add(1, Ordering::Relaxed));
+    let step = a.steps[0].clone();
+    a.steps = kernels
+        .iter()
+        .enumerate()
+        .map(|(i, (name, bin, accepted))| {
+            let mut s = step.clone();
+            s.idx = i as u32;
+            s.name = format!("kernel:{name}");
+            s.kind = StepKind::Kernel;
+            s.counts = true;
+            s.verdict = if *accepted {
+                StepVerdict::Ok
+            } else {
+                StepVerdict::Rejected
+            };
+            for (k, v) in [
+                ("registry_module_sha256", module_sha256.to_string()),
+                ("binary_sha256", binary(bin)),
+                ("kernel_build_sha256", binary(&format!("build-{bin}"))),
+                ("parser", format!("{name}@0000000:src/export.rs")),
+            ] {
+                s.outputs.insert(k.into(), v.into());
+            }
+            s
+        })
+        .collect();
+    a.claim.result = RunResult::of_steps(&a.steps);
+    a.seal().unwrap()
 }
 
 struct Fx {
@@ -67,7 +130,7 @@ struct Fx {
 
 async fn fixture() -> Option<Fx> {
     let pool = testdb::pool().await?;
-    for env in [E, S] {
+    for env in [E, S, T] {
         sqlx::query(
             "insert into environments (id, toolchain) values ($1, 'leanprover/lean4:v4.33.1')",
         )
@@ -97,13 +160,80 @@ async fn fixture() -> Option<Fx> {
         pool,
         alice: ids[0],
         bob: ids[1],
-        gate: ExportChecks::parse(&format!("{E},{S}")).unwrap(),
+        gate: ExportChecks::parse(&format!("{E},{S},{T}")).unwrap(),
     })
 }
 
+/// A module to record: one theorem `name` of 64 bytes, importing the library module `Lib`, checked
+/// in E with E's image by both counted kernels.
+#[derive(Clone)]
+struct Draft {
+    owner: Uuid,
+    visibility: &'static str,
+    namespace: String,
+    lean_module: String,
+    imports: Vec<Import>,
+    entries: Vec<Entry>,
+    kernels: Vec<Kernel>,
+}
+
+fn draft(
+    owner: Uuid,
+    visibility: &'static str,
+    namespace: &str,
+    lean_module: &str,
+    name: &str,
+) -> Draft {
+    Draft {
+        owner,
+        visibility,
+        namespace: namespace.into(),
+        lean_module: lean_module.into(),
+        imports: vec![Import::Library("Lib".into())],
+        entries: vec![theorem(name, 64)],
+        kernels: kernels("lc", "l4l"),
+    }
+}
+
+impl Draft {
+    fn on(mut self, imports: &[&Recorded]) -> Self {
+        self.imports.extend(
+            imports
+                .iter()
+                .map(|r| Import::Registry(r.module_sha256.clone())),
+        );
+        self
+    }
+    fn sized(mut self, bytes: usize) -> Self {
+        let name = self.entries[0].constants[0].name.clone();
+        self.entries[0] = theorem(&name, bytes);
+        self
+    }
+    fn binaries(mut self, lc: &str, l4l: &str) -> Self {
+        self.kernels = kernels(lc, l4l);
+        self
+    }
+    fn with(mut self, entry: Entry) -> Self {
+        self.entries.push(entry);
+        self
+    }
+    fn new_module(&self, verification_id: Uuid) -> NewModule {
+        NewModule {
+            verification_id,
+            lean_module: self.lean_module.clone(),
+            imports: self.imports.clone(),
+            namespace: self.namespace.clone(),
+            entries: self.entries.clone(),
+        }
+    }
+    fn sha(&self) -> String {
+        self.new_module(Uuid::nil()).module_sha256(E, IMAGE)
+    }
+}
+
 impl Fx {
-    /// A sealed verification in `environment` of a candidate `owner` asked for with `visibility`.
-    async fn verification(&self, owner: Uuid, visibility: &str, environment: &str) -> Uuid {
+    /// A sealed run of a candidate `owner` asked for with `visibility`.
+    async fn run(&self, owner: Uuid, visibility: &str, a: &Attestation) -> Uuid {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let candidate: Uuid = sqlx::query_scalar(
             "insert into candidates (source_id, external_id, kind, visibility, owner_id)
@@ -119,11 +249,13 @@ impl Fx {
             "insert into verifications (candidate_id, environment_id, verifier_version,
                  started_at, finished_at, result, attestation, attestation_sha256, visibility,
                  owner_id)
-             values ($1, $2, 'test', now(), now(), 'pass', '{}', $3, $4, $5) returning id",
+             values ($1, $2, 'test', now(), now(), $3, $4, $5, $6, $7) returning id",
         )
         .bind(candidate)
-        .bind(environment)
-        .bind(format!("{n:064x}"))
+        .bind(&a.environment.id)
+        .bind(a.claim.result.as_str())
+        .bind(serde_json::to_value(a).unwrap())
+        .bind(&a.attestation_sha256)
         .bind(visibility)
         .bind((visibility == "private").then_some(owner))
         .fetch_one(&self.pool)
@@ -131,7 +263,12 @@ impl Fx {
         .unwrap()
     }
 
-    /// Record `m`, committing only when it is recorded.
+    /// The module `d` with a sealed run whose kernels checked it.
+    async fn seal(&self, d: &Draft) -> NewModule {
+        let a = attestation(E, IMAGE, &d.sha(), &d.kernels);
+        d.new_module(self.run(d.owner, d.visibility, &a).await)
+    }
+
     async fn record(&self, m: &NewModule) -> Result<Recorded, RecordError> {
         self.record_with(m, &Limits::INITIAL).await
     }
@@ -139,48 +276,30 @@ impl Fx {
     async fn record_with(&self, m: &NewModule, limits: &Limits) -> Result<Recorded, RecordError> {
         let mut tx = self.pool.begin().await.unwrap();
         let r = record_module(&mut tx, &self.gate, limits, m).await;
-        if r.is_ok() {
-            tx.commit().await.unwrap();
-        }
+        tx.commit().await.unwrap();
         r
     }
 
-    /// A module of `owner`'s with one theorem `name`, `bytes` long, importing `imports`.
-    async fn module(
-        &self,
-        owner: Uuid,
-        visibility: &str,
-        namespace: &str,
-        lean_module: &str,
-        name: &str,
-        imports: &[&Recorded],
-    ) -> NewModule {
-        NewModule {
-            environment: E.into(),
-            image_digest: IMAGE.into(),
-            name_table_sha256: h('7'),
-            lean_module: lean_module.into(),
-            imports: std::iter::once(Import::Library("Lib".into()))
-                .chain(
-                    imports
-                        .iter()
-                        .map(|r| Import::Registry(r.module_sha256.clone())),
-                )
-                .collect(),
-            namespace: namespace.into(),
-            entries: vec![theorem(name, 64)],
-            verification_id: self.verification(owner, visibility, E).await,
-            verifier_sha256: verifier(),
-            kernels: kernels("lc", "l4l"),
-        }
+    async fn add(&self, d: Draft) -> Recorded {
+        let m = self.seal(&d).await;
+        self.record(&m).await.unwrap()
     }
-}
 
-/// `m` with its one theorem `bytes` long.
-fn sized(mut m: NewModule, bytes: usize) -> NewModule {
-    let name = m.entries[0].constants[0].name.clone();
-    m.entries[0] = theorem(&name, bytes);
-    m
+    /// A re-check of `r` in `env` with `image` by `kernels`, run by `owner` with `visibility`.
+    async fn recheck(
+        &self,
+        r: &Recorded,
+        (owner, visibility): (Uuid, &str),
+        (env, image): (&str, &str),
+        kernels: &[Kernel],
+    ) -> Result<Uuid, RecordError> {
+        let a = attestation(env, image, &r.module_sha256, kernels);
+        let v = self.run(owner, visibility, &a).await;
+        let mut tx = self.pool.begin().await.unwrap();
+        let result = record_check(&mut tx, &self.gate, r.id, v).await;
+        tx.commit().await.unwrap();
+        result.map(|()| v)
+    }
 }
 
 fn theorem(name: &str, bytes: usize) -> Entry {
@@ -212,25 +331,6 @@ fn theorem(name: &str, bytes: usize) -> Entry {
     }
 }
 
-/// Two counted kernels whose binaries are named after `a` and `b`.
-fn kernels(a: &str, b: &str) -> Vec<KernelResult> {
-    [("qed-leanchecker", a), ("qed-lean4lean", b)]
-        .iter()
-        .map(|(k, bin)| KernelResult {
-            kernel: (*k).into(),
-            binary_sha256: crate::sha256_hex(bin.as_bytes()),
-            kernel_build_sha256: crate::sha256_hex(format!("build-{bin}").as_bytes()),
-            parser: format!("{k}@0000000:src/export.rs"),
-            accepted: true,
-            cpu_ms: 120,
-        })
-        .collect()
-}
-
-fn binary(name: &str) -> String {
-    crate::sha256_hex(name.as_bytes())
-}
-
 fn defect(id: &str, effect: Effect, affects: &[String]) -> Defect {
     Defect {
         id: id.into(),
@@ -246,6 +346,17 @@ fn export(bytes: u64) -> Sizes {
         declarations: 1,
         modules: 0,
     }
+}
+
+async fn touched(pool: &PgPool, d: &Defect) -> Vec<Touched> {
+    touched_by(pool, d).try_collect().await.unwrap()
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("select count(*) from {table}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 macro_rules! fixture {
@@ -268,19 +379,17 @@ async fn private_entries_never_resolve_for_another_account() {
     let fx = fixture!();
     let (alice, bob) = (fx.alice, fx.bob);
     let p = fx
-        .record(
-            &fx.module(alice, "private", "alice/drafts", "Draft.A", "A.secret", &[])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(
+            alice,
+            "private",
+            "alice/drafts",
+            "Draft.A",
+            "A.secret",
+        ))
+        .await;
     let q = fx
-        .record(
-            &fx.module(alice, "public", "alice/public", "Pub.B", "B.open", &[])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(alice, "public", "alice/public", "Pub.B", "B.open"))
+        .await;
     let mine = Scope::Owner(alice);
     let theirs = Scope::Owner(bob);
     let missing = h('e');
@@ -376,7 +485,7 @@ async fn private_entries_never_resolve_for_another_account() {
 
     // A public result never rests on a private entry: a public run cannot import one.
     let public_on_private = fx
-        .module(alice, "public", "alice/public", "Pub.C", "C.open", &[&p])
+        .seal(&draft(alice, "public", "alice/public", "Pub.C", "C.open").on(&[&p]))
         .await;
     assert!(matches!(
         fx.record(&public_on_private).await,
@@ -384,13 +493,10 @@ async fn private_entries_never_resolve_for_another_account() {
     ));
     // Bob's identical private declaration is his own entry; Alice's scope holds hers once.
     let bobs = fx
-        .record(
-            &fx.module(bob, "private", "bob/drafts", "Draft.A", "A.secret", &[])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(bob, "private", "bob/drafts", "Draft.A", "A.secret"))
+        .await;
     assert_eq!(bobs.module_sha256, p.module_sha256);
+    assert_eq!(bobs.reused, 0);
     assert_eq!(
         find_module(&fx.pool, theirs, &p.module_sha256)
             .await
@@ -400,14 +506,13 @@ async fn private_entries_never_resolve_for_another_account() {
         "bob/drafts"
     );
     let again = fx
-        .module(
+        .seal(&draft(
             alice,
             "private",
             "alice/drafts2",
             "Draft.A",
             "A.secret",
-            &[],
-        )
+        ))
         .await;
     assert!(matches!(
         fx.record(&again).await,
@@ -415,7 +520,7 @@ async fn private_entries_never_resolve_for_another_account() {
     ));
     // A namespace belongs to the account whose name it starts with.
     let squat = fx
-        .module(bob, "private", "alice/x", "Draft.Z", "Z.z", &[])
+        .seal(&draft(bob, "private", "alice/x", "Draft.Z", "Z.z"))
         .await;
     assert!(matches!(
         fx.record(&squat).await,
@@ -423,38 +528,195 @@ async fn private_entries_never_resolve_for_another_account() {
     ));
 }
 
-/// A namespace binds a Lean module name and a declaration name once, for good.
+/// A namespace binds a Lean module name and a declaration name once, for good, and a display
+/// name once: `_private.Sol2.0.foo` prints as `foo`, which the namespace binds already (boundary
+/// review, round 1, L5). A private name of another module is refused.
 #[tokio::test]
-async fn a_namespace_binds_each_name_once() {
+async fn a_namespace_binds_each_name_and_display_name_once() {
     let fx = fixture!();
     let a = fx.alice;
-    fx.record(
-        &fx.module(a, "private", "alice/pr-1", "Sol", "OMA.solution", &[])
-            .await,
-    )
-    .await
-    .unwrap();
-    let mut same_name = fx
-        .module(a, "private", "alice/pr-1", "Sol2", "OMA.solution", &[])
+    fx.add(draft(a, "private", "alice/pr-1", "Sol", "OMA.solution"))
         .await;
+    let mut same_name = draft(a, "private", "alice/pr-1", "Sol2", "OMA.solution");
     same_name.entries[0].lines.push('y');
+    let same_name = fx.seal(&same_name).await;
     assert!(matches!(
         fx.record(&same_name).await,
         Err(RecordError::NameBound(n)) if n == "OMA.solution"
     ));
     let same_module = fx
-        .module(a, "private", "alice/pr-1", "Sol", "OMA.other", &[])
+        .seal(&draft(a, "private", "alice/pr-1", "Sol", "OMA.other"))
         .await;
     assert!(matches!(
         fx.record(&same_module).await,
         Err(RecordError::ModuleNameBound(_))
     ));
     // Another namespace, the unit of work Left to Solve uses per pull request, binds it again.
-    let mut next = fx
-        .module(a, "private", "alice/pr-2", "Sol", "OMA.solution", &[])
-        .await;
+    let mut next = draft(a, "private", "alice/pr-2", "Sol", "OMA.solution");
     next.entries[0].lines.push('z');
-    fx.record(&next).await.unwrap();
+    fx.add(next).await;
+
+    // Display names.
+    let shown = fx
+        .seal(&draft(
+            a,
+            "private",
+            "alice/pr-1",
+            "Sol2",
+            "_private.Sol2.0.OMA.solution",
+        ))
+        .await;
+    assert!(matches!(
+        fx.record(&shown).await,
+        Err(RecordError::NameBound(n)) if n == "_private.Sol2.0.OMA.solution"
+    ));
+    let foreign = fx
+        .seal(&draft(
+            a,
+            "private",
+            "alice/pr-3",
+            "Sol",
+            "_private.Mathlib.X.0.Nat.Prime",
+        ))
+        .await;
+    assert!(matches!(
+        fx.record(&foreign).await,
+        Err(RecordError::Invalid(p)) if p.contains("Mathlib.X")
+    ));
+    let own = fx
+        .add(draft(
+            a,
+            "private",
+            "alice/pr-3",
+            "Sol",
+            "_private.Sol.0.helper",
+        ))
+        .await;
+    let n = resolve_name(
+        &fx.pool,
+        Scope::Owner(a),
+        "alice/pr-3",
+        "_private.Sol.0.helper",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(n.entry_sha256, own.entries[0]);
+}
+
+/// Production review, round 1, H1. A run that repeats a declaration its scope holds already
+/// lists the stored entry again instead of failing, in another namespace and in the same one;
+/// a module may list only entries the scope holds (decision 6's known declarations).
+#[tokio::test]
+async fn a_run_that_repeats_an_entry_lists_it_again() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let pr1 = fx
+        .add(draft(a, "private", "alice/pr-1", "Sol", "aux").with(theorem("sol1", 64)))
+        .await;
+    let pr2 = fx
+        .add(draft(a, "private", "alice/pr-2", "Sol", "aux").with(theorem("sol2", 64)))
+        .await;
+    assert_eq!(pr2.reused, 1);
+    assert_eq!(pr2.entries[0], pr1.entries[0]);
+    assert_eq!(count(&fx.pool, "registry_entries").await, 3);
+    // In the same namespace too: the name stays bound to the same entry.
+    let again = fx
+        .add(draft(a, "private", "alice/pr-1", "Sol3", "aux").with(theorem("sol3", 64)))
+        .await;
+    assert_eq!(again.reused, 1);
+    // A module of entries the scope holds only.
+    let known = fx
+        .add(draft(a, "private", "alice/known", "Known", "aux").with(theorem("sol1", 64)))
+        .await;
+    assert_eq!(known.reused, 2);
+    assert_eq!(count(&fx.pool, "registry_entries").await, 4);
+    // Each module loads its own list, the shared entry included.
+    let scope = Scope::Owner(a);
+    for r in [&pr1, &pr2, &again, &known] {
+        let c = closure(
+            &fx.pool,
+            scope,
+            std::slice::from_ref(&r.module_sha256),
+            export(1),
+            &Limits::INITIAL,
+        )
+        .await
+        .unwrap();
+        let loaded = load(&fx.pool, &c).await.unwrap();
+        assert_eq!(
+            loaded[0]
+                .entries
+                .iter()
+                .map(|e| e.entry_sha256.clone())
+                .collect::<Vec<_>>(),
+            r.entries
+        );
+        let same = table(IMAGE, 'c');
+        assert_eq!(
+            module_counting(&fx.pool, r.id, &link(E, &[], &same), &[], &verifier())
+                .await
+                .unwrap(),
+            vec![]
+        );
+    }
+    // A public run's identical declaration is a public entry of its own.
+    let public = fx
+        .add(draft(a, "public", "alice/lib", "Lib.Aux", "aux"))
+        .await;
+    assert_eq!(public.reused, 0);
+    assert_eq!(
+        find_entry(&fx.pool, Scope::Public, &pr1.entries[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .module
+            .id,
+        public.id
+    );
+}
+
+/// Production review, round 1, M2. A module refused after some of its rows were written leaves
+/// none of them, though the caller commits the transaction it ran in; its hash stays free.
+#[tokio::test]
+async fn a_refused_module_leaves_nothing() {
+    let fx = fixture!();
+    let a = fx.alice;
+    fx.add(draft(a, "private", "alice/pr-1", "Sol", "OMA.solution"))
+        .await;
+    let tables = [
+        "registry_modules",
+        "registry_module_closure",
+        "registry_entries",
+        "registry_module_entries",
+        "registry_constants",
+        "registry_library_refs",
+        "registry_bindings",
+        "registry_checks",
+        "registry_check_kernels",
+        "registry_trusted_checks",
+        "registry_run_imports",
+    ];
+    let mut before = Vec::new();
+    for t in tables {
+        before.push(count(&fx.pool, t).await);
+    }
+    // Refused at its bindings, after its module, entries and constants were written.
+    let late = draft(a, "private", "alice/pr-1", "Sol2", "fresh").with(theorem("OMA.solution", 80));
+    let m = fx.seal(&late).await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_module(&mut tx, &fx.gate, &Limits::INITIAL, &m).await;
+    assert!(matches!(r, Err(RecordError::NameBound(_))), "{r:?}");
+    // The caller's transaction is usable and commits.
+    sqlx::query("select 1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    for (t, b) in tables.iter().zip(&before) {
+        assert_eq!(count(&fx.pool, t).await, *b, "{t}");
+    }
+    // The same module in another namespace records.
+    let mut elsewhere = m.clone();
+    elsewhere.namespace = "alice/pr-2".into();
+    fx.record(&elsewhere).await.unwrap();
 }
 
 /// Decision 1 holds for the whole closure, read from stored sizes: a chain of 100 private
@@ -469,18 +731,16 @@ async fn the_closure_limit_covers_a_chain_of_private_modules() {
     let mut chain: Vec<Recorded> = Vec::new();
     for i in 0..100 {
         let imports: Vec<&Recorded> = chain.last().into_iter().collect();
-        let m = fx
-            .module(
-                a,
-                "private",
-                "alice/chain",
-                &format!("Chain.M{i}"),
-                &format!("T{i}"),
-                &imports,
-            )
-            .await;
-        let m = sized(m, each);
-        chain.push(fx.record(&m).await.unwrap());
+        let d = draft(
+            a,
+            "private",
+            "alice/chain",
+            &format!("Chain.M{i}"),
+            &format!("T{i}"),
+        )
+        .on(&imports)
+        .sized(each);
+        chain.push(fx.add(d).await);
     }
     let last = chain.last().unwrap();
     let scope = Scope::Owner(a);
@@ -535,37 +795,24 @@ async fn the_closure_limit_covers_a_chain_of_private_modules() {
         ..Limits::INITIAL
     };
     let side = fx
-        .module(
-            a,
-            "private",
-            "alice/chain",
-            "Chain.Side",
-            "Side",
-            &[&chain[98]],
-        )
+        .add(draft(a, "private", "alice/chain", "Chain.Side", "Side").on(&[&chain[98]]))
         .await;
-    let side = fx.record(&side).await.unwrap();
-    let both = closure(
-        &fx.pool,
-        scope,
-        &[last.module_sha256.clone(), side.module_sha256.clone()],
-        export(1),
-        &tight,
-    )
-    .await
-    .unwrap();
-    assert_eq!(both.modules().len(), 101);
+    let both = [last.module_sha256.clone(), side.module_sha256.clone()];
+    let union = closure(&fx.pool, scope, &both, export(1), &tight)
+        .await
+        .unwrap();
+    assert_eq!(union.modules().len(), 101);
     let fewer = Limits {
         modules: 100,
         ..tight
     };
     assert!(matches!(
-        closure(&fx.pool, scope, &[last.module_sha256.clone(), side.module_sha256.clone()], export(1), &fewer).await,
+        closure(&fx.pool, scope, &both, export(1), &fewer).await,
         Err(IntakeError::OverLimit(e)) if e.limit == crate::registry_entries::Limit::Modules
     ));
     // The module limit at record time.
     let child = fx
-        .module(a, "private", "alice/chain", "Chain.Child", "Child", &[last])
+        .seal(&draft(a, "private", "alice/chain", "Chain.Child", "Child").on(&[last]))
         .await;
     assert!(matches!(
         fx.record_with(
@@ -586,17 +833,11 @@ async fn the_closure_limit_covers_a_chain_of_private_modules() {
 async fn counting_follows_the_chain_the_image_and_rechecks() {
     let fx = fixture!();
     let a = fx.alice;
-    let x = fx
-        .record(&fx.module(a, "public", "alice/lib", "Lib.X", "X", &[]).await)
-        .await
-        .unwrap();
+    let public = (a, "public");
+    let x = fx.add(draft(a, "public", "alice/lib", "Lib.X", "X")).await;
     let y = fx
-        .record(
-            &fx.module(a, "public", "alice/lib", "Lib.Y", "Y", &[&x])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(a, "public", "alice/lib", "Lib.Y", "Y").on(&[&x]))
+        .await;
     let scope = Scope::Public;
     let c = closure(
         &fx.pool,
@@ -615,14 +856,13 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
             .unwrap(),
         vec![]
     );
-    // Decision 13: a successor counts it at once.
+    // Decision 13: a successor counts it at once; its trusted checks are due there.
     assert_eq!(
         counting(&fx.pool, &c, &link(S, &[E], &same), &[], &v)
             .await
             .unwrap()
             .len(),
-        2,
-        "trusted checks are due in S"
+        2
     );
     // Outside the chain it does not count.
     let other = counting(&fx.pool, &c, &link(S, &[], &same), &[], &v)
@@ -649,21 +889,9 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
     }
     // S's kernels re-check both with S's image; then they count there.
     for r in [&x, &y] {
-        let mut tx = fx.pool.begin().await.unwrap();
-        record_check(
-            &mut tx,
-            r.id,
-            &NewCheck {
-                verification_id: fx.verification(a, "public", S).await,
-                environment: S.into(),
-                image_digest: NEW_IMAGE.into(),
-                verifier_sha256: v.clone(),
-                kernels: kernels("lc", "l4l"),
-            },
-        )
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
+        fx.recheck(r, public, (S, NEW_IMAGE), &kernels("lc", "l4l"))
+            .await
+            .unwrap();
     }
     assert!(
         counting(&fx.pool, &c, &link(S, &[E], &changed), &[], &v)
@@ -672,24 +900,12 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
     );
 
     // A rejection in a re-check takes X back, with Y, whose closure holds it.
-    let mut tx = fx.pool.begin().await.unwrap();
     let mut rejecting = kernels("lc", "l4l-new");
-    rejecting[1].accepted = false;
-    let rv = fx.verification(a, "public", S).await;
-    record_check(
-        &mut tx,
-        x.id,
-        &NewCheck {
-            verification_id: rv,
-            environment: S.into(),
-            image_digest: IMAGE.into(),
-            verifier_sha256: v.clone(),
-            kernels: rejecting,
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    rejecting[1].2 = false;
+    let rv = fx
+        .recheck(&x, public, (S, IMAGE), &rejecting)
+        .await
+        .unwrap();
     match module_counting(&fx.pool, y.id, &link(S, &[E], &same), &[], &v).await {
         Err(IntakeError::NotCounted(n)) => {
             assert_eq!(n.subject.as_deref(), Some(y.module_sha256.as_str()));
@@ -703,10 +919,7 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
 
     // Trusted checks under a new verifier are due once, and a refusal is recorded per verifier.
     let v2 = h('8');
-    let fresh = fx
-        .record(&fx.module(a, "public", "alice/lib", "Lib.Z", "Z", &[]).await)
-        .await
-        .unwrap();
+    let fresh = fx.add(draft(a, "public", "alice/lib", "Lib.Z", "Z")).await;
     let cz = closure(
         &fx.pool,
         scope,
@@ -741,60 +954,216 @@ async fn counting_follows_the_chain_the_image_and_rechecks() {
     }
 }
 
+/// Boundary review, round 1, M1 and M2, from stored records: an acceptance made with another
+/// image does not stand in for the made one, and a re-check by one counted kernel is no
+/// acceptance.
+#[tokio::test]
+async fn only_a_full_acceptance_with_the_links_image_or_the_made_one_counts() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let x = fx
+        .add(draft(a, "public", "alice/lib", "Lib.X", "X").binaries("lc", "l4l-bad"))
+        .await;
+    let bad = defect("d1", Effect::MayAccept, &[binary("l4l-bad")]);
+    let v = verifier();
+    // S, where Lib.c changed, re-checks X with both kernels and accepts it.
+    fx.recheck(&x, (a, "public"), (S, NEW_IMAGE), &kernels("lc", "l4l"))
+        .await
+        .unwrap();
+    // T goes back to E's image: S's acceptance proves nothing there, and E's is taken back.
+    let e_image = table(IMAGE, 'c');
+    match module_counting(
+        &fx.pool,
+        x.id,
+        &link(T, &[E, S], &e_image),
+        std::slice::from_ref(&bad),
+        &v,
+    )
+    .await
+    {
+        Err(IntakeError::NotCounted(n)) => assert_eq!(n.findings[0].reason, Reason::NotRechecked),
+        other => panic!("{other:?}"),
+    }
+    // A re-check by one of T's kernels alone is no acceptance either.
+    fx.recheck(&x, (a, "public"), (T, IMAGE), &kernels("lc", "l4l")[..1])
+        .await
+        .unwrap();
+    assert!(
+        module_counting(
+            &fx.pool,
+            x.id,
+            &link(T, &[E, S], &e_image),
+            std::slice::from_ref(&bad),
+            &v
+        )
+        .await
+        .is_err()
+    );
+    // Both of T's kernels: it counts in T.
+    fx.recheck(&x, (a, "public"), (T, IMAGE), &kernels("lc-t", "l4l-t"))
+        .await
+        .unwrap();
+    assert!(
+        module_counting(&fx.pool, x.id, &link(T, &[E, S], &e_image), &[bad], &v)
+            .await
+            .is_ok()
+    );
+}
+
+/// Boundary review, round 1, M3. What a module and a check record comes from the sealed run, and
+/// a run is the check of the one module its kernels name, in that module's scope.
+#[tokio::test]
+async fn a_check_is_read_from_its_sealed_run() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let x = fx.add(draft(a, "public", "alice/lib", "Lib.X", "X")).await;
+    let y = fx.add(draft(a, "public", "alice/lib", "Lib.Y", "Y")).await;
+    // A run whose kernels checked X is no check of Y.
+    let run_x = fx
+        .run(
+            a,
+            "public",
+            &attestation(S, IMAGE, &x.module_sha256, &kernels("lc", "l4l")),
+        )
+        .await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_check(&mut tx, &fx.gate, y.id, run_x).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("another module")),
+        "{r:?}"
+    );
+    record_check(&mut tx, &fx.gate, x.id, run_x).await.unwrap();
+    // Recording it again is ignored.
+    record_check(&mut tx, &fx.gate, x.id, run_x).await.unwrap();
+    tx.commit().await.unwrap();
+    let checks: i64 =
+        sqlx::query_scalar("select count(*) from registry_checks where verification_id = $1")
+            .bind(run_x)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(checks, 1);
+    // A private copy of X in Alice's scope has X's hash; the public run is no check of it.
+    let private_x = fx
+        .add(draft(a, "private", "alice/drafts", "Lib.X", "X"))
+        .await;
+    assert_eq!(private_x.module_sha256, x.module_sha256);
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_check(&mut tx, &fx.gate, private_x.id, run_x).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("scope")),
+        "{r:?}"
+    );
+    tx.rollback().await.unwrap();
+    // A stored attestation that no longer hashes to its seal gives nothing.
+    let run = fx
+        .run(
+            a,
+            "public",
+            &attestation(S, IMAGE, &x.module_sha256, &kernels("lc", "l4l")),
+        )
+        .await;
+    sqlx::query(
+        "update verifications set attestation = jsonb_set(attestation, '{environment,images,environment}', '\"other@sha256:x\"')
+         where id = $1",
+    )
+    .bind(run)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let mut tx = fx.pool.begin().await.unwrap();
+    let r = record_check(&mut tx, &fx.gate, x.id, run).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("seal")),
+        "{r:?}"
+    );
+    tx.rollback().await.unwrap();
+    // A module whose run's kernels named another module is refused.
+    let d = draft(a, "public", "alice/lib", "Lib.W", "W");
+    let wrong = fx
+        .run(
+            a,
+            "public",
+            &attestation(E, IMAGE, &y.module_sha256, &d.kernels),
+        )
+        .await;
+    let r = fx.record(&d.new_module(wrong)).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("another module")),
+        "{r:?}"
+    );
+}
+
 /// Decision 13: a `may_accept` record against a binary that accepted X takes back X and
 /// everything whose closure held it, at once; a module beside it keeps counting. A re-check by
-/// unaffected kernels in a successor counts there.
+/// unaffected kernels in a successor counts there. Every run it touches is read in one pass,
+/// runs that made no module but imported one included (production review, round 1, M3, M4).
 #[tokio::test]
 async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
     let fx = fixture!();
     let a = fx.alice;
-    let mut xm = fx.module(a, "public", "alice/lib", "Lib.X", "X", &[]).await;
-    xm.kernels = kernels("lc", "l4l-bad");
-    let x = fx.record(&xm).await.unwrap();
+    let x = fx
+        .add(draft(a, "public", "alice/lib", "Lib.X", "X").binaries("lc", "l4l-bad"))
+        .await;
     let y = fx
-        .record(
-            &fx.module(a, "public", "alice/lib", "Lib.Y", "Y", &[&x])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(a, "public", "alice/lib", "Lib.Y", "Y").on(&[&x]))
+        .await;
     let z = fx
-        .record(
-            &fx.module(a, "private", "alice/pr-1", "Sol", "OMA.solution", &[&y])
-                .await,
+        .add(draft(a, "private", "alice/pr-1", "Sol", "OMA.solution").on(&[&y]))
+        .await;
+    let w = fx.add(draft(a, "public", "alice/lib", "Lib.W", "W")).await;
+    // A run that imported Y and made no module, and one that imported W only.
+    let pair_run = fx
+        .run(
+            a,
+            "private",
+            &attestation(E, IMAGE, &h('a'), &kernels("lc", "l4l")),
         )
+        .await;
+    let beside_run = fx
+        .run(
+            a,
+            "private",
+            &attestation(E, IMAGE, &h('b'), &kernels("lc", "l4l")),
+        )
+        .await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    record_run_imports(&mut tx, pair_run, &[y.id])
         .await
         .unwrap();
-    let w = fx
-        .record(&fx.module(a, "public", "alice/lib", "Lib.W", "W", &[]).await)
+    record_run_imports(&mut tx, beside_run, &[w.id])
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     let r = defect("qed-defect-1", Effect::MayAccept, &[binary("l4l-bad")]);
     let same = table(IMAGE, 'c');
     let v = verifier();
     let l = link(E, &[], &same);
 
-    let touched = touched_by(&fx.pool, &r, None, 100).await.unwrap();
-    let ids: Vec<ModuleId> = touched.iter().map(|t| t.id).collect();
-    assert_eq!(ids, vec![x.id, y.id, z.id]);
-    assert_eq!(touched[2].scope_owner, Some(a));
-    let runs: Vec<Uuid> = sqlx::query_scalar(
-        "select verification_id from registry_modules where id = any($1) order by id",
-    )
-    .bind(ids.iter().map(|i| i.0).collect::<Vec<_>>())
-    .fetch_all(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        touched
-            .iter()
-            .map(|t| t.verification_id)
-            .collect::<Vec<_>>(),
-        runs
-    );
-    // Pages.
-    let page = touched_by(&fx.pool, &r, Some(x.id), 1).await.unwrap();
-    assert_eq!(page.iter().map(|t| t.id).collect::<Vec<_>>(), vec![y.id]);
+    let runs: BTreeMap<Uuid, Option<ModuleId>> = touched(&fx.pool, &r)
+        .await
+        .into_iter()
+        .map(|t| (t.verification_id, t.module))
+        .collect();
+    let made: Vec<(Uuid, i64)> =
+        sqlx::query_as("select verification_id, id from registry_modules where id = any($1)")
+            .bind([x.id, y.id, z.id].map(|m| m.0).to_vec())
+            .fetch_all(&fx.pool)
+            .await
+            .unwrap();
+    let mut expected: BTreeMap<Uuid, Option<ModuleId>> = made
+        .into_iter()
+        .map(|(v, id)| (v, Some(ModuleId(id))))
+        .collect();
+    expected.insert(pair_run, None);
+    assert_eq!(runs, expected);
+    // In order of verification id, each once.
+    let order: Vec<Uuid> = touched(&fx.pool, &r)
+        .await
+        .iter()
+        .map(|t| t.verification_id)
+        .collect();
+    assert!(order.windows(2).all(|p| p[0] < p[1]));
 
     for m in [x.id, y.id, z.id] {
         match module_counting(&fx.pool, m, &l, std::slice::from_ref(&r), &v).await {
@@ -813,6 +1182,20 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
     }
     assert!(
         module_counting(&fx.pool, w.id, &l, std::slice::from_ref(&r), &v)
+            .await
+            .is_ok()
+    );
+    // The run that made no module: relist, and its listing, ask run_counting.
+    assert_eq!(
+        run_counting(&fx.pool, pair_run, &l, std::slice::from_ref(&r), &v)
+            .await
+            .unwrap_err()
+            .code(),
+        "entry_not_counted"
+    );
+    assert!(run_counting(&fx.pool, pair_run, &l, &[], &v).await.is_ok());
+    assert!(
+        run_counting(&fx.pool, beside_run, &l, std::slice::from_ref(&r), &v)
             .await
             .is_ok()
     );
@@ -836,21 +1219,9 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
     );
 
     // S's unaffected kernels re-check X: it counts in S, and still not in E.
-    let mut tx = fx.pool.begin().await.unwrap();
-    record_check(
-        &mut tx,
-        x.id,
-        &NewCheck {
-            verification_id: fx.verification(a, "public", S).await,
-            environment: S.into(),
-            image_digest: IMAGE.into(),
-            verifier_sha256: v.clone(),
-            kernels: kernels("lc", "l4l-fixed"),
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    fx.recheck(&x, (a, "public"), (S, IMAGE), &kernels("lc", "l4l-fixed"))
+        .await
+        .unwrap();
     assert!(
         module_counting(
             &fx.pool,
@@ -867,6 +1238,19 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
             .await
             .is_err()
     );
+    // A run's imports stay in its scope: Bob's run cannot name Alice's private module.
+    let bobs = fx
+        .run(
+            fx.bob,
+            "private",
+            &attestation(E, IMAGE, &h('c'), &kernels("lc", "l4l")),
+        )
+        .await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    assert!(matches!(
+        record_run_imports(&mut tx, bobs, &[z.id]).await,
+        Err(RecordError::UnknownImport(_))
+    ));
 }
 
 /// A record that withdraws a defect gives back what it took, except what another active record
@@ -875,26 +1259,18 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
 async fn a_withdrawal_gives_back_only_what_no_other_record_holds() {
     let fx = fixture!();
     let a = fx.alice;
-    let mut xm = fx.module(a, "public", "alice/lib", "Lib.X", "X", &[]).await;
-    xm.kernels = kernels("lc", "l4l-1");
-    let x = fx.record(&xm).await.unwrap();
-    let mut wm = fx.module(a, "public", "alice/lib", "Lib.W", "W", &[]).await;
-    wm.kernels = kernels("lc-2", "l4l-2");
-    let w = fx.record(&wm).await.unwrap();
+    let x = fx
+        .add(draft(a, "public", "alice/lib", "Lib.X", "X").binaries("lc", "l4l-1"))
+        .await;
+    let w = fx
+        .add(draft(a, "public", "alice/lib", "Lib.W", "W").binaries("lc-2", "l4l-2"))
+        .await;
     let y = fx
-        .record(
-            &fx.module(a, "public", "alice/lib", "Lib.Y", "Y", &[&x])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(a, "public", "alice/lib", "Lib.Y", "Y").on(&[&x]))
+        .await;
     let both = fx
-        .record(
-            &fx.module(a, "public", "alice/lib", "Lib.XW", "XW", &[&x, &w])
-                .await,
-        )
-        .await
-        .unwrap();
+        .add(draft(a, "public", "alice/lib", "Lib.XW", "XW").on(&[&x, &w]))
+        .await;
     let r1 = defect("r1", Effect::MayAccept, &[binary("l4l-1")]);
     let r2 = defect("r2", Effect::MayAccept, &[binary("lc-2")]);
     let same = table(IMAGE, 'c');
@@ -914,20 +1290,18 @@ async fn a_withdrawal_gives_back_only_what_no_other_record_holds() {
         assert!(!counts(m, vec![r1.clone(), r2.clone()]).await);
     }
     // r1 is withdrawn: relist asks again of everything it touched, under r2 alone.
-    let touched: Vec<ModuleId> = touched_by(&fx.pool, &r1, None, 100)
+    let touched_modules: Vec<ModuleId> = touched(&fx.pool, &r1)
         .await
-        .unwrap()
         .iter()
-        .map(|t| t.id)
+        .filter_map(|t| t.module)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    assert_eq!(touched, vec![x.id, y.id, both.id]);
-    let after: BTreeMap<ModuleId, bool> = {
-        let mut m = BTreeMap::new();
-        for id in &touched {
-            m.insert(*id, counts(*id, vec![r2.clone()]).await);
-        }
-        m
-    };
+    assert_eq!(touched_modules, vec![x.id, y.id, both.id]);
+    let mut after = BTreeMap::new();
+    for id in &touched_modules {
+        after.insert(*id, counts(*id, vec![r2.clone()]).await);
+    }
     assert!(after[&x.id]);
     assert!(after[&y.id]);
     assert!(!after[&both.id], "W is still held by r2");
@@ -948,20 +1322,16 @@ async fn a_withdrawal_gives_back_only_what_no_other_record_holds() {
 }
 
 /// What the kernels read: every entry of the closure with its lines, in import order, each hash
-/// checked again. A stored entry that no longer hashes to its key is refused.
+/// checked again. A stored entry whose lines or any field beside its key changed is refused
+/// (boundary review, round 1, L4), and so is a module whose image changed.
 #[tokio::test]
 async fn loading_a_closure_checks_every_hash() {
     let fx = fixture!();
     let a = fx.alice;
-    let x = fx
-        .record(&fx.module(a, "public", "alice/lib", "Lib.X", "X", &[]).await)
-        .await
-        .unwrap();
-    let mut ym = fx
-        .module(a, "private", "alice/pr-1", "Sol", "OMA.solution", &[&x])
-        .await;
-    ym.entries[0].entries = vec![x.entries[0].clone()];
-    let y = fx.record(&ym).await.unwrap();
+    let x = fx.add(draft(a, "public", "alice/lib", "Lib.X", "X")).await;
+    let mut yd = draft(a, "private", "alice/pr-1", "Sol", "OMA.solution").on(&[&x]);
+    yd.entries[0].entries = vec![x.entries[0].clone()];
+    let y = fx.add(yd.clone()).await;
     let c = closure(
         &fx.pool,
         Scope::Owner(a),
@@ -979,39 +1349,93 @@ async fn loading_a_closure_checks_every_hash() {
             .collect::<Vec<_>>(),
         ["Lib.X", "Sol"]
     );
-    assert_eq!(loaded[1].entries[0].entry, ym.entries[0]);
-    assert_eq!(loaded[1].imports, ym.imports);
+    assert_eq!(loaded[1].entries[0].entry, yd.entries[0]);
+    assert_eq!(loaded[1].imports, yd.imports);
+    assert_eq!(loaded[1].image_digest, IMAGE);
     assert_eq!(loaded[1].entries[0].entry_sha256, y.entries[0]);
 
     // An entry may refer only to entries of its closure, never to a statement entry.
-    let mut stray = fx
-        .module(a, "private", "alice/pr-2", "Sol", "OMA.solution", &[])
-        .await;
+    let mut stray = draft(a, "private", "alice/pr-2", "Sol", "OMA.solution");
     stray.entries[0].entries = vec![x.entries[0].clone()];
+    let stray = fx.seal(&stray).await;
     assert!(matches!(
         fx.record(&stray).await,
         Err(RecordError::Invalid(_))
     ));
 
-    sqlx::query("update registry_entries set lines = lines || ' ' where entry_sha256 = $1")
+    for tamper in [
+        "update registry_entries set lines = lines || ' ' where entry_sha256 = $1",
+        "update registry_entries set statement = true, axioms = '{propext,sorryAx}' where entry_sha256 = $1",
+        "update registry_entries set axioms = '{}' where entry_sha256 = $1",
+        "update registry_entries set copy = true where entry_sha256 = $1",
+        "update registry_constants set type_sha256 = repeat('8', 64)
+          where entry_id = (select id from registry_entries where entry_sha256 = $1)",
+        "update registry_modules set image_digest = 'other@sha256:x'
+          where id = (select me.module_id from registry_module_entries me
+                      join registry_entries e on e.id = me.entry_id where e.entry_sha256 = $1)",
+    ] {
+        sqlx::query(tamper)
+            .bind(&x.entries[0])
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let c = closure(
+            &fx.pool,
+            Scope::Owner(a),
+            std::slice::from_ref(&y.module_sha256),
+            export(1),
+            &Limits::INITIAL,
+        )
+        .await
+        .unwrap();
+        let e = load(&fx.pool, &c).await.unwrap_err();
+        assert_eq!(e.code(), "registry_entry_damaged", "{tamper}");
+        assert!(e.to_string().contains(&x.module_sha256), "{e}");
+        // Put it back for the next change.
+        sqlx::query(
+            "update registry_entries set lines = rtrim(lines, ' '), statement = false,
+                 axioms = '{propext}', copy = false
+             where entry_sha256 = $1",
+        )
         .bind(&x.entries[0])
         .execute(&fx.pool)
         .await
         .unwrap();
-    let e = load(&fx.pool, &c).await.unwrap_err();
-    assert_eq!(e.code(), "registry_entry_damaged");
-    assert!(e.to_string().contains(&x.module_sha256), "{e}");
+        sqlx::query(
+            "update registry_constants set type_sha256 = repeat('1', 64)
+             where entry_id = (select id from registry_entries where entry_sha256 = $1)",
+        )
+        .bind(&x.entries[0])
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        sqlx::query("update registry_modules set image_digest = $1")
+            .bind(IMAGE)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        // Read again: the closure carries each module's image as it was read.
+        let c = closure(
+            &fx.pool,
+            Scope::Owner(a),
+            std::slice::from_ref(&y.module_sha256),
+            export(1),
+            &Limits::INITIAL,
+        )
+        .await
+        .unwrap();
+        load(&fx.pool, &c).await.unwrap();
+    }
 }
 
 /// Nothing is recorded unless QED_EXPORT_CHECKS names the environment, and only a sealed QED run
-/// whose kernels all accepted makes entries.
+/// that passed, whose counted kernels all accepted, makes entries.
 #[tokio::test]
 async fn nothing_is_recorded_while_the_path_is_off() {
     let mut fx = fixture!();
     let a = fx.alice;
-    let m = fx
-        .module(a, "private", "alice/pr-1", "Sol", "OMA.solution", &[])
-        .await;
+    let d = draft(a, "private", "alice/pr-1", "Sol", "OMA.solution");
+    let m = fx.seal(&d).await;
     fx.gate = ExportChecks::off();
     assert!(matches!(
         fx.record(&m).await,
@@ -1022,21 +1446,18 @@ async fn nothing_is_recorded_while_the_path_is_off() {
         fx.record(&m).await,
         Err(RecordError::ExportChecksOff(_))
     ));
-    let n: i64 = sqlx::query_scalar("select count(*) from registry_modules")
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(count(&fx.pool, "registry_modules").await, 0);
+    assert_eq!(count(&fx.pool, "registry_namespaces").await, 0);
 
     fx.gate = ExportChecks::parse(E).unwrap();
-    let mut rejected = m.clone();
-    rejected.kernels[1].accepted = false;
+    let mut rejected = d.clone();
+    rejected.kernels[1].2 = false;
+    let rejected = fx.seal(&rejected).await;
     assert!(matches!(
         fx.record(&rejected).await,
-        Err(RecordError::Invalid(_))
+        Err(RecordError::Verification(_))
     ));
-    let mut fault = m.clone();
-    fault.verification_id = fx.verification(a, "private", E).await;
+    let fault = fx.seal(&d).await;
     sqlx::query("update verifications set result = 'fault' where id = $1")
         .bind(fault.verification_id)
         .execute(&fx.pool)
@@ -1049,13 +1470,63 @@ async fn nothing_is_recorded_while_the_path_is_off() {
     fx.record(&m).await.unwrap();
 }
 
+/// Production review, round 1, L5: a name lookup probes each scope on the bindings' key with that
+/// scope's own key, never reading a row of another scope to filter it out.
+#[tokio::test]
+async fn name_lookups_probe_each_scope_on_its_key() {
+    let fx = fixture!();
+    fx.add(draft(
+        fx.alice,
+        "private",
+        "alice/pr-1",
+        "Sol",
+        "OMA.solution",
+    ))
+    .await;
+    for (sql, name) in [
+        (resolve_module_sql(), "Sol"),
+        (resolve_name_sql(), "OMA.solution"),
+    ] {
+        let mut tx = fx.pool.begin().await.unwrap();
+        sqlx::query("set local enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::query_scalar(&format!("explain (costs off) {sql}"))
+            .bind("alice/pr-1")
+            .bind(if name == "Sol" { "module" } else { "constant" })
+            .bind(name)
+            .bind(Some(fx.bob))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.lines()
+                .any(|l| l.contains("Index Cond") && l.contains("scope_owner IS NULL")),
+            "{plan}"
+        );
+        assert!(
+            plan.lines()
+                .any(|l| l.contains("Index Cond") && l.contains("scope_owner =")),
+            "{plan}"
+        );
+        assert!(
+            !plan
+                .lines()
+                .any(|l| l.contains("Filter") && l.contains("scope_owner")),
+            "{plan}"
+        );
+    }
+}
+
 /// The worker appends records and never changes or removes one; the site only reads them.
 #[tokio::test]
 async fn the_worker_appends_and_the_site_reads() {
     let fx = fixture!();
     let worker = super::super::roles::as_role(&fx.pool, "qed_worker_access").await;
     let m = fx
-        .module(fx.alice, "public", "alice/lib", "Lib.X", "X", &[])
+        .seal(&draft(fx.alice, "public", "alice/lib", "Lib.X", "X"))
         .await;
     let mut tx = worker.begin().await.unwrap();
     let x = record_module(&mut tx, &fx.gate, &Limits::INITIAL, &m)
@@ -1077,6 +1548,8 @@ async fn the_worker_appends_and_the_site_reads() {
             "update registry_check_kernels set verdict = 'accepted'",
         ),
         (&worker, "delete from registry_trusted_checks"),
+        (&worker, "delete from registry_module_entries"),
+        (&worker, "delete from registry_run_imports"),
         (
             &web,
             "insert into registry_namespaces (name, owner_id) select 'bob/x', id from identities limit 1",

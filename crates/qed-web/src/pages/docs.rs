@@ -92,17 +92,14 @@ fn mcp_tools() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The theorem the examples read: the newest listed one, or a well-known name.
+/// The theorem the examples read, as the API names it (`{project}/{name}`): the newest listed
+/// one, or a well-known name.
 async fn example(st: &Shared) -> String {
     qed_core::read::theorems::latest(&st.db, 1)
         .await
         .ok()
         .and_then(|v| v.into_iter().next())
-        .map(|r| {
-            util::slug_path(&r.slug)
-                .trim_start_matches("/t/")
-                .to_string()
-        })
+        .map(|r| format!("{}/{}", util::seg(&r.project_slug), util::seg(&r.name)))
         .unwrap_or_else(|| "mathlib/Nat.Prime.two_le".into())
 }
 
@@ -195,7 +192,7 @@ pub async fn page_markdown(
                 ));
             }
             md.push_str(&format!(
-                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next. Theorem pages are resources at {o}/t/{{project}}/{{name}}, as markdown.\n\n## REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer.\n\n"
+                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next. Theorem pages are resources at their addresses, {o}/{{project address}}/{{name}}, such as {o}/leanprover-community/mathlib4/Nat.Prime.two_le, as markdown.\n\n## REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer.\n\n"
             ));
             for (method, path, summary) in crate::openapi::summaries(o) {
                 md.push_str(&format!("- {method} {path}: {summary}\n"));

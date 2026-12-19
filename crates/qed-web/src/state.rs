@@ -52,6 +52,7 @@ pub struct AppState {
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     profile_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    project_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
@@ -127,6 +128,7 @@ impl AppState {
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
             profile_bounds: Mutex::new(None),
+            project_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
@@ -319,6 +321,21 @@ impl AppState {
         }
         let b = Arc::new(qed_core::read::owners::indexed_bounds(&self.db, size).await?);
         if let Ok(mut guard) = self.profile_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first address of each project sitemap shard, read again at most every ten minutes.
+    pub async fn project_bounds(&self, size: i64) -> Result<Arc<Vec<String>>, sqlx::Error> {
+        if let Ok(guard) = self.project_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::read::registry::indexed_address_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.project_bounds.lock() {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)

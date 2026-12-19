@@ -76,7 +76,7 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     .unwrap();
     let a = app_seeded(&pool, |_| {}).await;
     let label = format!("Disproof of {name}");
-    let tpath = format!("/t/{project}/{}", qed_web::util::seg(&name));
+    let tpath = theorem_page(&pool, &slug).await;
 
     // The page.
     let page = a.get(&tpath).await;
@@ -370,7 +370,7 @@ async fn related_lists_name_a_disproof_with_its_status_and_date() {
     }
     let app = app_seeded(&pool, |_| {}).await;
     let page = app
-        .get(&format!("/t/{}/{}", a.1, qed_web::util::seg(&a.2)))
+        .get(&theorem_page(&pool, &format!("{}/{}", a.1, a.2)).await)
         .await;
     assert_eq!(page.status, StatusCode::OK);
     let related = page
@@ -395,11 +395,7 @@ async fn related_lists_name_a_disproof_with_its_status_and_date() {
         assert!(li.contains("erified"), "every item has its status: {li}");
     }
     let page = app
-        .get(&format!(
-            "/t/{}/{}",
-            others[0].1,
-            qed_web::util::seg(&others[0].2)
-        ))
+        .get(&theorem_page(&pool, &format!("{}/{}", others[0].1, others[0].2)).await)
         .await;
     assert_eq!(page.status, StatusCode::OK);
     let other_html = others[1].2.replace('.', ".<wbr>").replace('_', "_<wbr>");

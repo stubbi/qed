@@ -1,5 +1,5 @@
 -- Registry entries and registry modules (docs/decisions/0056-check-submitted-declarations.md,
--- decision 6; docs/verification.md, "Registry entries"). Additive: ten new tables, nothing
+-- decision 6; docs/verification.md, "Registry entries"). Additive: twelve new tables, nothing
 -- else changes. No row is written while QED_EXPORT_CHECKS names no environment, and it names none
 -- until ADR 0056's qualification gate passes.
 --
@@ -15,9 +15,9 @@
 -- retried rather than queue writes to those tables behind a long transaction.
 set local lock_timeout = '2s';
 
--- A namespace belongs to one account, whose name is its first part (`lefttosolve/pr-5812`). It
--- binds each Lean module name once, to one registry module, and each declaration name once, to
--- one entry, for good.
+-- A namespace belongs to one account, whose name is its first part (`lefttosolve/pr-5812`). In
+-- each scope it binds each Lean module name once, to one registry module, and each declaration
+-- name and display name once, to one entry, for good.
 create table registry_namespaces (
     id          bigint generated always as identity primary key,
     name        text not null unique check (length(name) between 4 and 255),
@@ -33,9 +33,9 @@ create table registry_modules (
     id                    bigint generated always as identity primary key,
     module_sha256         text not null check (module_sha256 ~ '^[0-9a-f]{64}$'),
     environment_id        text not null references environments(id),
-    -- The pinned library image, taken as given (ADR 0058), and its name table.
+    -- The pinned library image, taken as given (ADR 0058), whose name table is keyed on it alone.
+    -- Under module_sha256, from the sealed run's attestation.
     image_digest          text not null check (length(image_digest) between 1 and 512),
-    name_table_sha256     text not null check (name_table_sha256 ~ '^[0-9a-f]{64}$'),
     lean_module           text not null check (length(lean_module) between 1 and 512),
     -- The header's imports in order: {"library": "<module>"} or {"registry": "<module_sha256>"}.
     imports               jsonb not null check (jsonb_typeof(imports) = 'array'),
@@ -75,15 +75,15 @@ create table registry_module_closure (
 -- Everything whose closure holds a module, for the cascade when it stops counting.
 create index registry_module_closure_member on registry_module_closure (member_id, module_id);
 
--- One Lean declaration that every counted kernel of its run accepted: a definition, theorem or
--- opaque, or an inductive block. Once per scope: entry_sha256 (`qed.entry/v1`) and scope_owner
--- are the module's key and scope.
+-- One Lean declaration that every counted kernel of a run accepted: a definition, theorem or
+-- opaque, or an inductive block. Once per scope: entry_sha256 (`qed.entry/v1`, which covers every
+-- column here) and scope_owner are its key and scope. A module lists it in
+-- registry_module_entries; a later run of the same scope that repeats it lists the same row, so
+-- an entry belongs to every module that lists it.
 create table registry_entries (
     id              bigint generated always as identity primary key,
-    module_id       bigint not null references registry_modules(id),
-    position        integer not null check (position >= 0),
     entry_sha256    text not null check (entry_sha256 ~ '^[0-9a-f]{64}$'),
-    scope_owner     uuid,
+    scope_owner     uuid references identities(id),
     environment_id  text not null references environments(id),
     kind            text not null check (kind in ('definition', 'theorem', 'opaque', 'inductive')),
     levels          text[] not null,
@@ -99,12 +99,21 @@ create table registry_entries (
     statement       boolean not null,
     -- A theorem the same as a library theorem of its name (decision 2).
     copy            boolean not null,
-    unique (module_id, position),
     check (not statement or kind = 'theorem'),
     check (not copy or kind = 'theorem')
 );
 create unique index registry_entries_key on registry_entries (entry_sha256, scope_owner)
     nulls not distinct;
+
+-- The entries of a module, in the run's order. An entry of the same scope may be in many modules.
+create table registry_module_entries (
+    module_id  bigint not null references registry_modules(id),
+    position   integer not null check (position >= 0),
+    entry_id   bigint not null references registry_entries(id),
+    primary key (module_id, position),
+    unique (module_id, entry_id)
+);
+create index registry_module_entries_entry on registry_module_entries (entry_id, module_id);
 
 -- Each name an entry adds, with the hashes the reader compares a client's types with.
 create table registry_constants (
@@ -130,20 +139,27 @@ create table registry_library_refs (
 );
 
 -- What a namespace binds: a Lean module name to a module, or a declaration name to an entry's
--- constant. A name binds once, for good. scope_owner is the module's.
+-- constant. A name binds once per scope, for good; scope_owner is the module's. A lookup probes
+-- each scope it may see on registry_bindings_key with its own key, so another owner's private
+-- binding is never read. A declaration's display name (the name without a private prefix, as
+-- Lean prints it) is bound once per scope too, so no two entries of a namespace print alike.
 create table registry_bindings (
     namespace_id  bigint not null references registry_namespaces(id),
     kind          text not null check (kind in ('module', 'constant')),
     name          text not null check (length(name) between 1 and 4096),
+    display_name  text not null check (length(display_name) between 1 and 4096),
     module_id     bigint not null references registry_modules(id),
     entry_id      bigint references registry_entries(id),
     position      integer,
     scope_owner   uuid,
     created_at    timestamptz not null default now(),
-    primary key (namespace_id, kind, name),
     check ((kind = 'module') = (entry_id is null)),
     check ((entry_id is null) = (position is null))
 );
+create unique index registry_bindings_key on registry_bindings
+    (namespace_id, kind, name, scope_owner) nulls not distinct;
+create unique index registry_bindings_display on registry_bindings
+    (namespace_id, kind, display_name, scope_owner) nulls not distinct;
 
 -- Each run that checked a module: the run that made it (`made`), and re-checks in later links of
 -- its environment's chain (`recheck`), with the counted kernels' results. Counting reads these
@@ -157,8 +173,10 @@ create table registry_checks (
     image_digest     text not null check (length(image_digest) between 1 and 512),
     verifier_sha256  text not null check (verifier_sha256 ~ '^[0-9a-f]{64}$'),
     recorded_at      timestamptz not null default now(),
-    unique (module_id, verification_id)
+    -- A run checks one module: its kernel steps name it (qed_core::registry_entries::RunFacts).
+    unique (verification_id)
 );
+create index registry_checks_module on registry_checks (module_id);
 -- A defect record names verifiers, images, environments, binaries and kernel builds: the modules
 -- it touches are found from these (registry_entries::touched_by).
 create index registry_checks_verifier on registry_checks (verifier_sha256);
@@ -192,9 +210,20 @@ create table registry_trusted_checks (
     check (passed = (reason is null))
 );
 
+-- The registry modules each run of the export kind imported, as its header named them: what
+-- relist asks of a run that made no module, or one recorded after relist read the modules a record
+-- touches (ADR 0052, decision 6).
+create table registry_run_imports (
+    verification_id  uuid not null references verifications(id),
+    module_id        bigint not null references registry_modules(id),
+    primary key (verification_id, module_id)
+);
+create index registry_run_imports_module on registry_run_imports (module_id, verification_id);
+
 -- The worker appends; it never changes or removes a row (0401_access_roles.sql gave it every verb
 -- on later tables by default). The site reads.
 revoke update, delete on registry_namespaces, registry_modules, registry_module_closure,
-    registry_entries, registry_constants, registry_library_refs, registry_bindings,
-    registry_checks, registry_check_kernels, registry_trusted_checks
+    registry_entries, registry_module_entries, registry_constants, registry_library_refs,
+    registry_bindings, registry_checks, registry_check_kernels, registry_trusted_checks,
+    registry_run_imports
     from qed_worker_access;

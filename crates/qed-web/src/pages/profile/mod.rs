@@ -1,8 +1,8 @@
 //! `/{handle}`: the page of an account, or of a GitHub owner whose repositories QED verified,
 //! unclaimed until someone signs in as that owner. A side column says who it is; the main column
-//! has tabs with their own addresses: the overview, results, projects and certificates, and the
-//! lists of followers and follows. `cite.bib`, `cite.json` and `feed.xml` give the profile's
-//! citation and its newest results.
+//! has tabs at `?tab=`: the overview, results, projects and certificates, and the lists of
+//! followers and follows. `cite.bib`, `cite.json` and `feed.xml` under the profile's address give
+//! its citation and its newest results.
 
 mod cite;
 pub(crate) mod overview;
@@ -26,6 +26,8 @@ use crate::util;
 pub struct ProfileQuery {
     /// Where a list starts: the cursor of the previous page's last entry.
     pub after: Option<String>,
+    /// The tab: `results`, `projects`, `certificates`, `followers` or `following`.
+    pub tab: Option<String>,
 }
 
 /// Who stands behind the page.
@@ -38,7 +40,7 @@ pub enum Standing {
     Account,
 }
 
-/// The pages under a profile, by the last segment of their address.
+/// The pages under a profile: the tabs, at `?tab={name}`, and the files, at `/{file}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sub {
     Overview,
@@ -53,35 +55,58 @@ pub enum Sub {
 }
 
 impl Sub {
-    /// The page `/{handle}/{segment}`, if there is one.
-    pub fn parse(segment: &str) -> Option<Sub> {
-        Some(match segment {
-            "results" => Sub::Results,
-            "projects" => Sub::Projects,
-            "certificates" => Sub::Certificates,
-            "followers" => Sub::Followers,
-            "following" => Sub::Following,
-            "cite.bib" => Sub::CiteBib,
-            "cite.json" => Sub::CiteJson,
-            "feed.xml" => Sub::Feed,
-            _ => return None,
-        })
+    /// The tabs and files by name. A tab's name is its `?tab=` value and was the last segment of
+    /// its old address `/{handle}/{tab}`; a file's is the last segment of its address.
+    const NAMES: [(&'static str, Sub); 8] = [
+        ("results", Sub::Results),
+        ("projects", Sub::Projects),
+        ("certificates", Sub::Certificates),
+        ("followers", Sub::Followers),
+        ("following", Sub::Following),
+        ("cite.bib", Sub::CiteBib),
+        ("cite.json", Sub::CiteJson),
+        ("feed.xml", Sub::Feed),
+    ];
+
+    /// The tab or file with this name.
+    fn parse(name: &str) -> Option<Sub> {
+        Self::NAMES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, sub)| *sub)
+    }
+
+    /// The tab a `?tab=` value names; files are not tabs.
+    pub fn tab(name: &str) -> Option<Sub> {
+        Self::parse(name).filter(|s| s.is_tab())
+    }
+
+    /// The file a last segment names: `cite.bib`, `cite.json` or `feed.xml`.
+    pub fn file(name: &str) -> Option<Sub> {
+        Self::parse(name).filter(|s| !s.is_tab())
+    }
+
+    fn is_tab(self) -> bool {
+        !matches!(
+            self,
+            Sub::Overview | Sub::CiteBib | Sub::CiteJson | Sub::Feed
+        )
+    }
+
+    fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, sub)| *sub == self)
+            .map_or("", |(n, _)| *n)
     }
 
     /// The address of this page under the profile page `page`.
-    fn path(self, page: &str) -> String {
-        let tail = match self {
-            Sub::Overview => return page.to_string(),
-            Sub::Results => "results",
-            Sub::Projects => "projects",
-            Sub::Certificates => "certificates",
-            Sub::Followers => "followers",
-            Sub::Following => "following",
-            Sub::CiteBib => "cite.bib",
-            Sub::CiteJson => "cite.json",
-            Sub::Feed => "feed.xml",
-        };
-        format!("{page}/{tail}")
+    pub fn path(self, page: &str) -> String {
+        match self {
+            Sub::Overview => page.to_string(),
+            s if s.is_tab() => format!("{page}?tab={}", s.name()),
+            s => format!("{page}/{}", s.name()),
+        }
     }
 }
 
@@ -158,9 +183,9 @@ async fn claim_on_sight(st: &AppState, login: &str) {
     }
 }
 
-/// `/{name}` and `/{name}/{sub}`. `root` is whether the request came to `/{name}` rather than
-/// `/@{name}`. An unknown name at the root is usually a mistyped page of the site, so it gets the
-/// site's own 404.
+/// `/{name}`, `/{name}?tab={tab}` and `/{name}/{file}`. `root` is whether the request came to
+/// `/{name}` rather than `/@{name}`. An unknown name at the root is usually a mistyped page of the
+/// site, so it gets the site's own 404.
 pub async fn get(
     st: Shared,
     handle: &str,
@@ -193,12 +218,13 @@ async fn inner(
         Ok(who) => who,
         Err(login) => {
             // One address per page: the login in lower case.
-            let mut to = sub.path(&owners::page(&login));
+            let mut at = owners::page(&login);
             if md_path {
-                to.push_str(".md");
+                at.push_str(".md");
             }
+            let mut to = sub.path(&at);
             if let Some(a) = &q.after {
-                to.push_str(&format!("?after={}", util::q(a)));
+                to = util::with_query(&to, "after", a);
             }
             return Ok(Redirect::permanent(&to).into_response());
         }
@@ -208,7 +234,7 @@ async fn inner(
         && !as_md
         && let Some(a) = &q.after
     {
-        let to = format!("{}?after={}", Sub::Results.path(&who.page), util::q(a));
+        let to = util::with_query(&Sub::Results.path(&who.page), "after", a);
         return Ok(Redirect::permanent(&to).into_response());
     }
     if who.account.is_none() {
@@ -664,20 +690,24 @@ mod tests {
 
     #[test]
     fn every_page_has_an_address_under_the_profile() {
+        for s in ["cite.bib", "cite.json", "feed.xml"] {
+            let sub = Sub::file(s).expect(s);
+            assert_eq!(sub.path("/ada"), format!("/ada/{s}"));
+            assert_eq!(Sub::tab(s), None);
+        }
         for s in [
             "results",
             "projects",
             "certificates",
             "followers",
             "following",
-            "cite.bib",
-            "cite.json",
-            "feed.xml",
         ] {
-            let sub = Sub::parse(s).expect(s);
-            assert_eq!(sub.path("/ada"), format!("/ada/{s}"));
+            let sub = Sub::tab(s).expect(s);
+            assert_eq!(Sub::file(s), None);
+            assert_eq!(sub.path("/ada"), format!("/ada?tab={s}"));
         }
         assert_eq!(Sub::parse("avatar"), None);
+        assert_eq!(Sub::tab("overview"), None);
         assert_eq!(Sub::Overview.path("/@learn"), "/@learn");
     }
 }
