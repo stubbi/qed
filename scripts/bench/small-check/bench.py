@@ -318,7 +318,8 @@ def fc_inputs(args, ind):
             print(f"warning: cannot resolve import {mod}", flush=True)
             return
         src = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{path}"],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, text=True, check=True, timeout=300,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout
         for m2 in header(src)[1]:
             resolve(m2)
         rel = mod.replace(".", "/") + ".lean"
@@ -416,6 +417,22 @@ def fc(b, args):
             try:
                 b.note(kind="elab", name="warm-elab FC proof", runtime=rt, rep=rep,
                        elab=json.loads((sigr / "elab.json").read_text()))
+            except (OSError, ValueError):
+                pass
+            # The challenge's statement elaborated as source on top of the library, then the proof.
+            sigs = Path(args.scratch) / f"fc-sigsrc-{rt}-{rep}"
+            sigs.mkdir()
+            (sigs / "input.lean").write_text("\n".join(
+                [header((ind / (m_.replace(".", "/") + ".lean")).read_text())[2] for m_ in local]
+                + [body]))
+            os.chmod(sigs, 0o777)
+            os.chmod(sigs / "input.lean", 0o644)
+            b.box(rt, "warm-elab: import library, elaborate challenge source and proof",
+                  [LEAN33, "--run", "/in/elab.lean", ",".join(["Lean", *lib_imports]), "/sig", "nowait"],
+                  [*m, (sigs, "/sig", "rw")], e, rep=rep)
+            try:
+                b.note(kind="elab", name="warm-elab FC challenge source + proof", runtime=rt, rep=rep,
+                       elab=json.loads((sigs / "elab.json").read_text()))
             except (OSError, ValueError):
                 pass
             for f in ("export0.ndjson", "export-c.ndjson"):
@@ -546,7 +563,7 @@ def cr(b, args):
     else:
         course = json.loads(Path(args.course).read_text())
         body = header(course_file(course, "P.5", 1))[2]
-        lean, envs, extra, modlist, head, extras = LEAN36, ["LEAN_SYSROOT=/opt/lean/v4.36.0"], [], "Lean", [], ""
+        lean, envs, extra, modlist, head, extras = LEAN36, ["LEAN_SYSROOT=/opt/lean/v4.36.0"], [], "Init", [], ""
     (src / "input.lean").write_text(body)
     for d in (work, src):
         os.chmod(d, 0o755)

@@ -97,7 +97,11 @@ jobs:
         run: |
           set -eux
           git init -q /mnt/b/oma
-          git -C /mnt/b/oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT"
+          export GIT_TERMINAL_PROMPT=0
+          for i in 1 2 3 4; do
+            timeout 120 git -C /mnt/b/oma fetch -q --depth 1 --filter=blob:none https://github.com/lefttosolve2/open-math-agents "$OMA_COMMIT" && break
+            sleep 15
+          done
           git -C /mnt/b/oma update-ref refs/heads/bench FETCH_HEAD
           git -C /mnt/b/oma symbolic-ref HEAD refs/heads/bench
           git -C /mnt/b/oma show HEAD:lean-toolchain || true
@@ -109,7 +113,7 @@ jobs:
           git -C /mnt/b/oma show "HEAD:$proof" > "/mnt/b/oma/$proof"
           echo "PROOF=$proof" >> "$GITHUB_ENV"
           wc -c "/mnt/b/oma/$proof"; head -5 "/mnt/b/oma/$proof"
-          git -C /mnt/b/oma ls-tree -r --name-only HEAD | grep -i -E "288037|^[^/]*$" | head -40
+          git -C /mnt/b/oma ls-tree -r --name-only HEAD | grep -i -E "288037|^[^/]*$" | head -40 || true
       - name: Formal Conjectures phases, native and runsc
         timeout-minutes: 100
         run: python3 scripts/bench/small-check/bench.py fc --verify "$VERIFY" --timer "$RUNNER_TEMP/timer" --out "$RUNNER_TEMP/out/fc" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --proof "$PROOF" --reps 2

@@ -28,7 +28,9 @@ unsafe def main (args : List String) : IO UInt32 := do
       if (← (sig / "go").pathExists) then break
       IO.sleep 1
   let t2 ← IO.monoNanosNow
-  let env ← if extra.isEmpty then pure env else importModules (base ++ extra) {} (loadExts := true)
+  let env ← if extra.isEmpty then pure env else do
+    enableInitializersExecution
+    importModules (base ++ extra) {} (loadExts := true)
   let t3 ← IO.monoNanosNow
   let src ← IO.FS.readFile (sig / "input.lean")
   let inputCtx := Parser.mkInputContext src "input.lean"
