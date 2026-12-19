@@ -2227,6 +2227,7 @@ mod tests {
                         .bind(3600_i64)
                         .bind("waiting for room")
                         .bind("room wait budget exhausted")
+                        .bind(None::<DateTime<Utc>>)
                         .fetch_one(&pool)
                         .await?
                 }
