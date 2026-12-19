@@ -235,8 +235,6 @@
   var initSuggest = function (input, pick) {
     if (!input || !input.form || !window.fetch || !window.JSON) return;
     var form = input.form, id = input.id + "-sg";
-    // A project's search suggests from the project.
-    var scope = function () { var w = form.elements.project; return w ? "&project=" + encodeURIComponent(w.value) : ""; };
     var box = document.createElement("div");
     box.className = "sg"; box.id = id; box.hidden = true;
     box.setAttribute("role", "listbox");
@@ -349,15 +347,15 @@
     var ask = function (text) {
       var key = text.replace(/^\s+/, "").slice(0, 120);
       if (key.trim().length < 2) { box.innerHTML = ""; options = []; shown = null; open(false); return; }
-      var at = scope(), ck = key + at;
-      if (cache[ck]) { render(cache[ck]); return; }
+      var w = form.elements.project, u = "/api/v1/suggest?q=" + encodeURIComponent(key) + (w ? "&project=" + encodeURIComponent(w.value) : "");
+      if (cache[u]) { render(cache[u]); return; }
       if (ctl) ctl.abort();
       ctl = window.AbortController ? new AbortController() : null;
-      fetch("/api/v1/suggest?q=" + encodeURIComponent(key) + at, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
+      fetch(u, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) {
           if (!d) return;
-          cache[ck] = d;
+          cache[u] = d;
           if (input.value === text) render(d);
         })
         .catch(function () {});
