@@ -283,7 +283,7 @@ def slots(a):
     k = pairs.index(pick)
     res = out / f"pair-{k}"
     head = json.loads((res / "input").read_bytes().split(b"\n", 1)[0])
-    pool = " ".join(head["imports"])
+    pool = " ".join(".".join(m) for m in head["imports"])
     rows = []
     for kernel, argv in (("leanchecker", "/x/qed-leanchecker-export"),
                          ("lean4lean", "/x/qed-lean4lean-export " + " ".join(FUEL))):
