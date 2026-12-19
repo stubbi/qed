@@ -69,7 +69,9 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
     assert_eq!(v436.matches("class=\"k acc\"").count(), 12, "{v436}");
 
     assert!(
-        page.contains("A release is wanted when 3 accounts at least 7 days old ask for it within 180 days. QED adds wanted releases in the order they were asked for."),
+        page.contains(
+            "A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+        ),
         "the rail names the account age"
     );
     for promise in [
@@ -77,6 +79,7 @@ async fn toolchains_page_lists_served_releases_and_kernels() {
         "being added",
         "next in line",
         "runs start cold",
+        "in the order they were asked for",
     ] {
         assert!(!page.contains(promise), "{promise}");
     }

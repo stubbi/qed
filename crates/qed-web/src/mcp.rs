@@ -322,7 +322,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("List fields")),
         Tool::new(
             "list_toolchains",
-            "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted (state onboarding) when 3 accounts at least 7 days old ask for it within 180 days. QED adds wanted releases in the order they were asked for.",
+            "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted (state onboarding) when 3 accounts at least 7 days old ask for it within 180 days.",
             input::<NoArgs>(),
         )
         .with_title("List Lean versions")
