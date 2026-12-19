@@ -453,7 +453,7 @@ MUTATIONS = [
      "      - name: Allow bubblewrap a user namespace\n", "      - name: Let bubblewrap in\n",
      "test_qualify_environments"),
     ("the qualification runs the corpora when bubblewrap does not start", "scripts/qualify-environments.sh",
-     '|| fail "bubblewrap does not start a sandbox in $ref"', '|| true', "test_qualify_environments"),
+     '||\n  fail "bubblewrap does not start a sandbox in $ref"', '|| true', "test_qualify_environments"),
     ("the qualification passes when the unsandboxed attacks ran nothing", "scripts/qualify-environments.sh",
      '"$work/logs/$env.unsandboxed.log" || return 1', '"$work/logs/$env.unsandboxed.log" || true',
      "test_qualify_environments"),

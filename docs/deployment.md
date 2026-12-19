@@ -199,9 +199,9 @@ dependencies are described in [ADR 0008](decisions/0008-environment-images.md).
 
 ### Image size
 
-The verify image is 15,255,432,623 bytes uncompressed with Lean v4.33.1, v4.35.0, v4.36.0 and
+The verify image is 15,490,581,482 bytes uncompressed with Lean v4.33.1, v4.35.0, v4.36.0 and
 v4.37.1, up from 7,872,198,823 bytes before v4.35.0 and v4.37.1 were added (CI runs 50343019805 and
-50395405108). Each toolchain adds about 3.7 GB. Every toolchain is a layer of its own, so a node
+50510483947). Each toolchain adds about 3.7 GB; QED's lean4lean for v4.35.0 adds about 0.2 GB more. Every toolchain is a layer of its own, so a node
 that has the image pulls only the layers of a new toolchain. Before an image with a new toolchain
 is deployed, check the free disk of the QED Lean nodes and the time a first pull takes in
 stubbi/cloud.
