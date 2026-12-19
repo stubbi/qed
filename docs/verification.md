@@ -1352,7 +1352,8 @@ The runs shared four cores, so wall times vary by up to a third between runs; an
 v4.35.0 and v4.37.1 alone took 49 to 82 s for Lean's kernels and lean4lean. These runs predate
 QED's lean4lean for v4.35.0 and the replay of `Lean`. The same CI job passes the corpus's good pair
 and the project cases through every kernel and the comparator in each environment
-(`scripts/smoke-image.sh`), and runs the attack and statement corpora in each.
+(`scripts/smoke-image.sh`), and runs the attack and statement corpora in each
+([Attacks](#attacks)).
 
 **Measured on `Init` and `Lean`, one replay at a time.** CI run 50493876902 replayed the `Init` and
 `Lean` of v4.35.0 and v4.37.1 with every kernel of their environments, on a GitHub-hosted runner
@@ -2002,6 +2003,22 @@ they are not a production throughput result.
 
 `crates/qed-verify/tests/attacks.rs` runs every attack in a real sandbox with a real toolchain
 (`QED_TEST_ENV`). Each must end non-pass, and each test names the reason it expects.
+`QED_TEST_SANDBOX` (`bwrap` or `bwrap-userns`) names the sandbox the steps must get; the corpus then
+fails when that sandbox does not start, instead of running its steps unconfined.
+
+CI runs the corpus in the verify image (`scripts/qualify-environments.sh`). The corpus process runs
+as user 65534 with no capabilities and no new privileges, as a production pod does, and puts each
+step in a nested bubblewrap sandbox (`bwrap-userns`, [Pair groups](#pair-groups)). The test
+`step_identity` prints both identities into the CI log. This harness sits outside the trust
+boundary: it runs on GitHub's ephemeral runners, never in production, and no verdict comes from it.
+Its container lifts Docker's seccomp and AppArmor profiles and its masked `/proc` paths, which
+bubblewrap needs to make a user namespace and mount a fresh `/proc` there.
+
+One attack runs without a sandbox. `n10_dependency_adds_false` has a fetch step, and a nested
+sandbox gives a step no network: only the root `bwrap` sandbox adds one through `slirp4netns`. CI
+runs `n10` as user 65534 with no capabilities and no network at all, so it checks the verdict and
+not the containment of a fetch step. A production fetch step's network is the pod's, under its
+network policy ([Kubernetes (production)](#kubernetes-production)).
 
 - The 26 attacks written against the prototype (`a01`–`a18` with variants) and the 7 proofs of
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
