@@ -755,6 +755,9 @@ pub(crate) async fn claim_due(
     }
 
     match state {
+        "failed" if !rows.is_empty() && rt.given => tracing::error!(environment = %id.environment,
+            "a root of the library replay failed; QED takes this image as given, so runs still \
+             list (ADR 0058), and no more roots run"),
         "failed" if !rows.is_empty() => tracing::error!(environment = %id.environment,
             "a root of the library replay failed; no run in this image lists, and no more roots run"),
         "stuck" => tracing::error!(environment = %id.environment, stuck = ?s.stuck,
