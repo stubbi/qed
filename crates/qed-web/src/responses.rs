@@ -846,8 +846,9 @@ pub struct Status {
     pub indexnow: IndexNow,
 }
 
-/// Theorem pages waiting to be sent to IndexNow (docs/seo.md, IndexNow). A page IndexNow refuses
-/// stays queued, so a small `oldest_queued_seconds` while `enabled` means pages are being taken.
+/// Theorem pages waiting to be sent to IndexNow. A page IndexNow refuses stays queued, so a small
+/// `oldest_queued_seconds` while `enabled` means pages are being taken. Both counts are 0 while
+/// `enabled` is false.
 #[derive(Serialize, JsonSchema)]
 pub struct IndexNow {
     /// Whether this site sends changed pages to IndexNow.
