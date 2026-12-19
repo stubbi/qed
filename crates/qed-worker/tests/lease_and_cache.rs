@@ -852,6 +852,7 @@ async fn a_verify_job_waits_while_its_library_replay_is_pending() {
         library_image: LIBRARY_IMAGE.into(),
         mode: qed_verify::library_replay::Mode::PerModule,
         modules_per_root: 48,
+        tuning: Default::default(),
     };
     let rt = qed_worker::library_replay::Runtime::load(&setting, &h.app.library_identities)
         .expect("a replay");

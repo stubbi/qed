@@ -419,19 +419,24 @@ impl KubeCluster {
                         break p.metadata.name.unwrap_or_default();
                     }
                     if started.elapsed() > self.patience.placement
-                        && let Some(why) = no_node(&p).or_else(|| {
+                        && let Some((why, memory)) = no_node(&p).or_else(|| {
                             spread
                                 .and_then(|rule| rule.blocked(&p))
-                                .map(|message| clip(message, 240))
+                                .map(|message| (clip(message, 240), false))
                         })
                     {
-                        return Err(NoRoom::new(
-                            format!(
-                                "no node had room for the step's pod for {}: {why}",
-                                minutes(self.patience.placement)
-                            ),
-                            started.elapsed(),
-                        )
+                        let why = format!(
+                            "no node had room for the step's pod for {}: {why}",
+                            minutes(self.patience.placement)
+                        );
+                        // The scheduler found no node with the memory the pod asks for. Too little
+                        // CPU, too many pods or volumes, or a spread rule that blocks it, say
+                        // nothing of its memory.
+                        return Err(if memory {
+                            NoRoom::for_no_node(why, started.elapsed())
+                        } else {
+                            NoRoom::new(why, started.elapsed())
+                        }
                         .into());
                     }
                     waiting = Some(p);
@@ -734,9 +739,10 @@ fn refused(e: kube::Error, what: &str) -> anyhow::Error {
 }
 
 /// The scheduler's message when no node has room for the pod: too little CPU, memory or disk
-/// left, or too many pods or volumes on every node that may take it. A pod that no node may take
-/// (a taint, a selector) does not wait for room, and is not named here.
-fn no_node(p: &Pod) -> Option<String> {
+/// left, or too many pods or volumes on every node that may take it; and whether it names too
+/// little memory. A pod that no node may take (a taint, a selector) does not wait for room, and is
+/// not named here.
+fn no_node(p: &Pod) -> Option<(String, bool)> {
     let c = p
         .status
         .as_ref()?
@@ -749,7 +755,7 @@ fn no_node(p: &Pod) -> Option<String> {
         && ["Insufficient ", "Too many pods", "exceed max volume count"]
             .iter()
             .any(|s| m.contains(s)))
-    .then(|| clip(m, 240))
+    .then(|| (clip(m, 240), m.contains("Insufficient memory")))
 }
 
 /// What one ResourceQuota allows and counts, from its status: what the API server enforces.
@@ -1946,6 +1952,7 @@ mod tests {
             why.starts_with("the cluster refused the step's pod for ") && why.ends_with(quota),
             "{why}"
         );
+        assert!(!refusal.no_node, "a quota's refusal is a wait for room");
 
         let policy = "Error creating: pods \"step-x\" is forbidden: ValidatingAdmissionPolicy \
             'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
@@ -2118,6 +2125,21 @@ mod tests {
             why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),
             "{why}"
         );
+        assert!(
+            refusal.no_node,
+            "the scheduler found no node with its memory"
+        );
+
+        // Too little CPU on every node is no room too, but says nothing of the pod's memory.
+        let cpu = "0/6 nodes are available: 2 node(s) didn't match Pod's node affinity/selector, \
+            4 Insufficient cpu.";
+        let e = quick(api(cpu), Duration::from_millis(100))
+            .wait("step", Duration::from_secs(30), &log, None, false)
+            .await
+            .unwrap_err();
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.why.ends_with(cpu), "{}", refusal.why);
+        assert!(!refusal.no_node, "it waits for room");
 
         let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
         let outcome = quick(api(tainted), Duration::from_millis(100))

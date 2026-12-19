@@ -315,7 +315,7 @@ class ProductionCheck(unittest.TestCase):
             return change
 
         self.with_status(holding(6000))
-        self.assertFails(self.check(1), "6000 verify jobs are held for a library replay, which keeps a run")
+        self.assertFails(self.check(1), "6000 verify jobs are held for a library replay, which keeps up to")
         self.with_status(holding(0))
         self.assertNotIn("held for a library replay", self.check(1).stdout)
 

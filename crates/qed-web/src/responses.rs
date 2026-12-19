@@ -814,8 +814,62 @@ pub struct LibraryReplayCurrent {
     pub set_sha256: Option<String>,
     /// When a root under this key last changed, in RFC 3339.
     pub updated_at: String,
-    /// Up to 5 roots under this key that have not passed, the most recently updated first.
+    /// Up to 10 roots under this key that have not passed: fails, then faults, then roots
+    /// waiting, then running ones, then roots split into halves, each the most recently updated
+    /// first.
     pub not_passed: Vec<LibraryReplayRoot>,
+    /// What the worker that replays the image plans for this key; null until it wrote it.
+    pub plan: Option<LibraryReplayPlan>,
+    /// Verify jobs of the environment that wait for the replay now. They wait without using an
+    /// attempt while the plan is pending.
+    pub held_jobs: i64,
+}
+
+/// What the worker plans for a library image under one key, and where the replay stands.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayPlan {
+    /// pending: roots are left and the environment's verify jobs wait for the set. stalled: roots
+    /// are left, but none ended for six hours, so the jobs run without a set until one does.
+    /// stuck: a root faulted on each attempt and cannot be split, so no set can be sealed under
+    /// this key; the other roots still run and the jobs run without a set. failed: a root was
+    /// rejected. sealed: a set covers the image.
+    #[schemars(extend("enum" = ["pending", "stalled", "stuck", "failed", "sealed"]))]
+    pub state: String,
+    /// per-module or shared: how a root's targets share a kernel process.
+    #[schemars(extend("enum" = ["per-module", "shared"]))]
+    pub mode: String,
+    /// The most modules the plan gives a root.
+    pub modules_per_root: i32,
+    /// Roots that run at once, each as a run of its own.
+    pub runs: i32,
+    /// The memory a root's steps ask for on its first, second and third attempt, in bytes.
+    pub memory_bytes: Vec<i64>,
+    /// The image's modules.
+    pub modules: i32,
+    /// Roots of the plan, with each split root replaced by its halves.
+    pub roots: i32,
+    /// Roots split into halves after they ran out of memory or time.
+    pub split: i32,
+    /// Roots that neither passed nor failed nor are stuck.
+    pub left: i32,
+    /// Up to 10 stuck roots, with why.
+    pub stuck: Vec<LibraryReplayStuckRoot>,
+    /// All stuck roots.
+    pub stuck_count: i64,
+    /// When the first root under this key got its row, in RFC 3339.
+    pub started_at: Option<String>,
+    /// When a root under this key last ended with a record, in RFC 3339.
+    pub progress_at: Option<String>,
+    /// When the worker last wrote the plan, in RFC 3339. It writes it about once a minute while
+    /// it runs.
+    pub updated_at: String,
+}
+
+/// A root that faulted on each of its attempts and cannot be split.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayStuckRoot {
+    pub root: String,
+    pub why: String,
 }
 
 /// An earlier key of a library image's replay.
@@ -844,13 +898,15 @@ pub struct LibraryReplayRoot {
     /// or `=M` for a module checked to declare nothing.
     pub root: String,
     /// A fail is final and stops the replay. A fault is tried again after a backoff, up to 3
-    /// attempts; then it stays and the replay ends without a set.
+    /// attempts, with more memory each time. A root of several targets that ran out of memory or
+    /// time is then split into halves; any other stays a fault, stuck, and no set can be sealed
+    /// under this key.
     #[schemars(extend("enum" = ["running", "waiting", "fail", "fault"]))]
     pub state: String,
     /// Attempts used, of 3.
     pub attempts: i32,
     /// Runs of the root cut off without a record for a reason outside it: its worker stopped, or
-    /// the cluster had no room for a step's retry with 16 GiB. The first 40 use no attempt.
+    /// the cluster had no room for a step's retry with more memory. The first 40 use no attempt.
     pub interruptions: i32,
     /// Why the root ended or waits, as the worker recorded it; null while it runs. URLs are
     /// replaced with `<url>`, and a reason longer than 400 characters is cut and ends in `…`.
@@ -861,6 +917,76 @@ pub struct LibraryReplayRoot {
     pub finished_at: Option<String>,
     /// When the root last changed, in RFC 3339.
     pub updated_at: String,
+    /// The modules the root replays.
+    pub modules: i32,
+    /// Times the root waited for room since its last record. Each wait doubles the one before,
+    /// from one minute up to fifteen.
+    pub room_waits: i32,
+    /// When the root may run again, in RFC 3339.
+    pub run_after: String,
+    /// True when the root was split into two halves, which replace it in the plan.
+    pub split: bool,
+    /// Why the root stays a fault under this key, when the worker found it stuck; null otherwise.
+    pub stuck: Option<String>,
+    /// What the root's last record says of its steps; null before its first record.
+    pub evidence: Option<LibraryReplayEvidence>,
+}
+
+/// What a root's last record says of its attempt: numbers and QED's own step names, no log.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayEvidence {
+    /// The attempt the record is of.
+    pub attempt: Option<u32>,
+    /// per-module or shared.
+    pub mode: Option<String>,
+    /// The root's modules and kernel targets.
+    pub modules: Option<u64>,
+    pub targets: Option<u64>,
+    /// The memory the attempt's steps asked for, in bytes; null in records before 19 Dec 2026.
+    pub memory_bytes: Option<u64>,
+    /// The memory a step asked for that the cluster had no room for, in bytes, when the root had
+    /// no interruption left to wait with: the attempt ended as a fault for want of memory. Null
+    /// otherwise.
+    pub refused_memory_bytes: Option<u64>,
+    /// The steps the cluster had no room for, by name; empty otherwise.
+    pub refused_steps: Vec<String>,
+    /// Each step that ran, in order.
+    pub steps: Vec<LibraryReplayStep>,
+}
+
+/// One step of a root's attempt.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayStep {
+    /// `check:library-parts`, `check:modules`, or `kernel:<name>` for a counted kernel.
+    pub name: String,
+    #[schemars(extend("enum" = ["ok", "rejected", "fault"]))]
+    pub verdict: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub wall_ms: Option<u64>,
+    /// The most resident memory measured, in bytes; null in the cluster, which measures none.
+    pub peak_memory_bytes: Option<u64>,
+    /// shared or per-module, for a kernel step.
+    pub module_replay_mode: Option<String>,
+    /// For a fault: memory (killed at its limit), exit_128 (the container runtime's code, which
+    /// runsc 20261012.0 also gives a memory kill), or time (its time limit). Null otherwise.
+    #[schemars(extend("enum" = ["memory", "exit_128", "time", null]))]
+    pub resource: Option<String>,
+    /// Each run of the step in the cluster, in order.
+    pub runs: Vec<LibraryReplayStepRun>,
+}
+
+/// One run of a step in the cluster.
+#[derive(Serialize, JsonSchema)]
+pub struct LibraryReplayStepRun {
+    /// The pod's memory limit, in bytes.
+    pub memory_limit_bytes: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub out_of_memory: Option<bool>,
+    pub timed_out: Option<bool>,
+    /// The container's own run time, in milliseconds.
+    pub container_wall_ms: Option<u64>,
 }
 
 /// What went wrong with one field of a request.

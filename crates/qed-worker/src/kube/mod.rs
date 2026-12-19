@@ -1959,7 +1959,16 @@ impl KubeExecutor {
                 .run_counted_replay_canary(cmd, log, asked, most, timings, policy)
                 .await;
         }
-        let first = self.run_once(&cmd, log, asked, timings, policy).await?;
+        // More than the step memory needs a node with that much free. When no node has it, the
+        // refusal says how much the step asked for, so that a library replay root counts it as an
+        // interruption, bounded by its interruptions, and not as a wait for room without end (ADR
+        // 0048, decision 4). A quota's refusal stays a wait for room.
+        let step_memory = spec::memory_bytes(&self.settings.step_memory)?;
+        let first = match self.run_once(&cmd, log, asked, timings, policy).await {
+            Ok(first) => first,
+            Err(e) if asked > step_memory => return Err(asking(e, asked)),
+            Err(e) => return Err(e),
+        };
         if !first.may_be_out_of_memory() {
             return Ok(first);
         }
@@ -1980,7 +1989,7 @@ impl KubeExecutor {
             local::runtime_error_retry_notice(asked, most)
         };
         let _ = log.send(notice).await;
-        let above_step_memory = most > spec::memory_bytes(&self.settings.step_memory)?;
+        let above_step_memory = most > step_memory;
         let again = match self
             .run_once(
                 &Command {
@@ -1995,18 +2004,7 @@ impl KubeExecutor {
             .await
         {
             Ok(again) => again,
-            // More than a step asks for needs a node with that much free. A refusal says how much,
-            // so that a library replay root counts it (ADR 0048).
-            Err(e) if above_step_memory => {
-                return Err(match crate::room::no_room(&e) {
-                    Some(refusal) => crate::room::NoRoom {
-                        retry_memory: Some(most),
-                        ..refusal.clone()
-                    }
-                    .into(),
-                    None => e,
-                });
-            }
+            Err(e) if above_step_memory => return Err(asking(e, most)),
             Err(e) => return Err(e),
         };
         Ok(Outcome {
@@ -2447,6 +2445,19 @@ fn without_query_strings(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `e` with the memory a refused step asked for, when no node had room for it
+/// (`NoRoom::retry_memory`). A quota's refusal stays a wait for room: a run that ends frees it.
+fn asking(e: anyhow::Error, memory: u64) -> anyhow::Error {
+    match crate::room::no_room(&e) {
+        Some(refusal) if refusal.no_node => crate::room::NoRoom {
+            retry_memory: Some(memory),
+            ..refusal.clone()
+        }
+        .into(),
+        _ => e,
+    }
 }
 
 #[cfg(test)]

@@ -1724,7 +1724,12 @@ fn replay_library(
             modules: None,
         };
         let r = rt
-            .block_on(pipeline::run_library_root(&ctx, &root, &kernels.sha256()))
+            .block_on(pipeline::run_library_root(
+                &ctx,
+                &root,
+                &kernels.sha256(),
+                16 << 30,
+            ))
             .unwrap();
         eprintln!("{}: {} {}", r.root, r.result.as_str(), r.reason);
         for s in &r.steps {
