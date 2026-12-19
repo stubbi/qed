@@ -45,8 +45,9 @@ answer. It is run through search and through `find_statement`.
 one theorem. `docs/research/premise-retrieval.md` describes them and their results. With them
 on, as by default, the theorems they ask about (about 1,350) are loaded without the constants
 their proofs cite, so how often a theorem is used does not count those citations. That changes
-the database the other sets search a little: against #317's run, R@10 on MathlibQR and on the
-statements is the same, and MRR moved by at most 0.002. `--premises 0 --closing 0` loads the
+the database the other sets search a little. Against #317's run, R@10 on MathlibQR and on the
+statements is the same; R@1 and MRR move by up to 0.008 between runs of the same code anyway,
+since the partial stage ranks an unordered 2,000 matches. `--premises 0 --closing 0` loads the
 corpus unchanged.
 
 Each query falls in a dev or a test split by its hash. Tune on dev; report test and every query.

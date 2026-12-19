@@ -115,13 +115,12 @@ object a line, with the ranks at which its answers were found. The workflow uplo
 
 ## Results
 
-Run [50524502180](https://github.com/stubbi/qed/actions/runs/50524502180) at `0b004173`, 19
-December 2026. Its R@10 on MathlibQR and on the statements are #317's (0.124 → 0.332 on listed theorems), and
-MRR moved by at most 0.002, so loading the corpus without the proofs asked about barely moves
-the other sets. Recall is the same as
-in the run before it (50521171090) for every lane but `find_statement`, which moved by 0.002 to
-0.008. Times are from this run only. Its runner was slow: search on MathlibQR took 235 ms at the
-median and 454 ms at p95, against 172 and 348 the run before.
+Run [50528497794](https://github.com/stubbi/qed/actions/runs/50528497794) at `8fe47955`, 19
+December 2026. Two runs before it, at `88f01ace` and `0b004173`, had a bug in the sketch: a
+theorem variable applied to arguments (`f x`) was keyed wrongly and matched nothing. The constants
+lane and today's search gave the same recall in all three runs, to within 0.001; full text and
+`find_statement` vary a little from run to run (see Limits). Search on MathlibQR
+took 139 ms at the median and 271 ms at p95 in this run.
 
 ### `premises`
 
@@ -133,25 +132,25 @@ Every query, by the statement without its name (`term` for the sketch):
 
 | Lane | Recall@1 | Recall@10 | Recall@50 | any@10 | all@10 | MRR | p50 ms | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| search, full text alone | 0.001 | 0.002 ± 0.002 | 0.003 | 0.010 | 0.001 | 0.006 | 436 | 887 |
-| constants lane alone | 0.013 | 0.043 ± 0.010 | 0.090 | 0.109 | 0.016 | 0.055 | 22 | 57 |
-| search + constants ×4 (today) | 0.013 | 0.050 ± 0.010 | 0.116 | 0.130 | 0.021 | 0.066 | 844 | 1481 |
-| find_statement | 0.011 | 0.039 ± 0.010 | 0.061 | 0.086 | 0.019 | 0.050 | 1530 | 2058 |
-| conclusion match (sketch), `term` | 0.026 | 0.071 ± 0.013 | 0.119 | 0.140 | 0.042 | 0.078 | 2 | 6 |
-| today + conclusion match, fused | 0.019 | 0.085 ± 0.014 | 0.168 | 0.176 | 0.042 | 0.087 | 848 | 1484 |
-| constants lane + conclusion match, fused | 0.020 | 0.081 ± 0.014 | 0.156 | 0.167 | 0.042 | 0.086 | 25 | 59 |
-| the same, by the `target` | 0.023 | 0.082 ± 0.014 | 0.151 | 0.162 | 0.047 | 0.081 | 11 | 34 |
+| search, full text alone | 0.002 | 0.003 ± 0.003 | 0.004 | 0.009 | 0.002 | 0.006 | 233 | 495 |
+| constants lane alone | 0.013 | 0.043 ± 0.010 | 0.090 | 0.109 | 0.016 | 0.055 | 13 | 34 |
+| search + constants ×4 (today) | 0.013 | 0.050 ± 0.010 | 0.116 | 0.130 | 0.021 | 0.066 | 511 | 914 |
+| find_statement | 0.012 | 0.039 ± 0.010 | 0.062 | 0.085 | 0.019 | 0.049 | 935 | 1272 |
+| conclusion match (sketch), `term` | 0.027 | 0.079 ± 0.014 | 0.132 | 0.149 | 0.049 | 0.082 | 2 | 6 |
+| today + conclusion match, fused | 0.019 | 0.093 ± 0.015 | 0.178 | 0.185 | 0.050 | 0.090 | 515 | 919 |
+| constants lane + conclusion match, fused | 0.021 | 0.090 ± 0.015 | 0.166 | 0.180 | 0.050 | 0.091 | 15 | 36 |
+| the same, by the `target` | 0.025 | 0.090 ± 0.015 | 0.161 | 0.172 | 0.054 | 0.087 | 8 | 22 |
 | dense | not built | | | | | | | |
 
 Recall@10 by query, with p50 / p95 ms:
 
 | Lane | `named` | `statement` | `target` |
 | --- | --- | --- | --- |
-| search, full text alone | 0.001 (463 / 957) | 0.002 (436 / 887) | 0.013 (91 / 319) |
-| constants lane alone | 0.041 (24 / 84) | 0.043 (22 / 57) | 0.043 (8 / 31) |
-| search + constants ×4 (today) | 0.054 (974 / 1580) | 0.050 (844 / 1481) | 0.046 (127 / 524) |
-| today + conclusion match, fused | 0.090 (977 / 1583) | 0.085 (848 / 1484) | 0.077 (131 / 527) |
-| constants lane + conclusion match, fused | 0.082 (28 / 87) | 0.081 (25 / 59) | 0.082 (11 / 34) |
+| search, full text alone | 0.003 (262 / 553) | 0.003 (233 / 495) | 0.013 (57 / 180) |
+| constants lane alone | 0.041 (14 / 51) | 0.043 (13 / 34) | 0.043 (5 / 18) |
+| search + constants ×4 (today) | 0.054 (592 / 988) | 0.050 (511 / 914) | 0.046 (82 / 325) |
+| today + conclusion match, fused | 0.097 (594 / 993) | 0.093 (515 / 919) | 0.084 (85 / 329) |
+| constants lane + conclusion match, fused | 0.091 (17 / 55) | 0.090 (15 / 36) | 0.090 (8 / 22) |
 
 ### `closing`
 
@@ -159,14 +158,14 @@ Recall@10 by query, with p50 / p95 ms:
 
 | Lane | Recall@1 | Recall@10 | Recall@50 | MRR | p50 ms | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| search, full text alone | 0.003 | 0.006 ± 0.008 | 0.009 | 0.003 | 325 | 773 |
-| constants lane alone | 0.029 | 0.094 ± 0.031 | 0.150 | 0.048 | 20 | 44 |
-| search + constants ×4 (today) | 0.032 | 0.106 ± 0.033 | 0.182 | 0.054 | 714 | 1348 |
-| find_statement | 0.050 | 0.076 ± 0.028 | 0.097 | 0.057 | 1472 | 2109 |
-| conclusion match (sketch), `term` | 0.076 | 0.159 ± 0.039 | 0.218 | 0.103 | 2 | 6 |
-| today + conclusion match, fused | 0.050 | 0.191 ± 0.042 | 0.297 | 0.093 | 720 | 1349 |
-| constants lane + conclusion match, fused | 0.047 | 0.179 ± 0.041 | 0.265 | 0.089 | 23 | 48 |
-| the same, by the `target` | 0.059 | 0.174 ± 0.040 | 0.321 | 0.101 | 10 | 34 |
+| search, full text alone | 0.003 | 0.006 ± 0.008 | 0.009 | 0.003 | 211 | 446 |
+| constants lane alone | 0.029 | 0.094 ± 0.031 | 0.150 | 0.048 | 11 | 25 |
+| search + constants ×4 (today) | 0.032 | 0.106 ± 0.033 | 0.182 | 0.054 | 427 | 829 |
+| find_statement | 0.053 | 0.076 ± 0.028 | 0.100 | 0.060 | 930 | 1254 |
+| conclusion match (sketch), `term` | 0.088 | 0.191 ± 0.042 | 0.279 | 0.122 | 2 | 6 |
+| today + conclusion match, fused | 0.056 | 0.209 ± 0.043 | 0.344 | 0.103 | 428 | 830 |
+| constants lane + conclusion match, fused | 0.056 | 0.203 ± 0.043 | 0.315 | 0.100 | 14 | 28 |
+| the same, by the `target` | 0.071 | 0.203 ± 0.043 | 0.374 | 0.118 | 7 | 22 |
 
 With the name, today's search finds 0.126; by the `target`, 0.112.
 
@@ -177,55 +176,56 @@ The split ADR 0057 sets its bars on, Recall@10:
 | Lane | `premises` (531) | `closing` (163) |
 | --- | ---: | ---: |
 | search + constants ×4 (today), `statement` | 0.050 ± 0.015 | 0.110 ± 0.048 |
-| conclusion match (sketch) | 0.063 ± 0.017 | 0.215 ± 0.063 |
-| today + conclusion match, fused, `statement` | 0.075 ± 0.018 | 0.252 ± 0.067 |
-| constants lane + conclusion match, fused, `target` | 0.072 ± 0.018 | 0.245 ± 0.066 |
+| conclusion match (sketch) | 0.067 ± 0.018 | 0.239 ± 0.065 |
+| today + conclusion match, fused, `statement` | 0.082 ± 0.019 | 0.270 ± 0.068 |
+| constants lane + conclusion match, fused, `target` | 0.079 ± 0.019 | 0.270 ± 0.068 |
 
 ### Reading them
 
 - **Today's search finds few premises.** It puts 5% of the answers among its first 10 results,
-  and has one there for 13% of the queries. Full text finds almost none: a statement's words are its own,
-  and a premise's are another theorem's. What search finds, it finds by the constants lane.
+  and has one there for 13% of the queries. Full text finds almost none: a statement's words are
+  its own, and a premise's are another theorem's. What search finds, it finds by the constants
+  lane.
 - **A leaked name adds little.** `named` and `statement` differ by less than the margin in every
   lane. These sets do not need the name hidden to be honest, but the report keeps both.
 - **The target is as good as the statement and far cheaper.** For today's search, Recall@10
-  0.046 against 0.050, at p95 524 ms against 1,481 ms. Long statements are what make search slow:
-  the statements set of the same run takes 1,405 ms at p95.
+  0.046 against 0.050, at p95 325 ms against 914 ms. Long statements are what make search slow:
+  the statements set of the same run takes 872 ms at p95.
 - **The conclusion match finds what search does not.** Of the `premises` queries with an answer
-  among the first 10, 35 have one from both, 96 from today's search only, 107 from the sketch only
-  (`closing`: 11, 25, 43). Fusing them raises Recall@10 by about 0.035 on `premises` and 0.085 on
-  `closing`.
+  among the first 10, 36 have one from both, 96 from today's search only, 115 from the sketch only
+  (`closing`: 12, 24, 53). Fusing them raises Recall@10 from 0.050 to 0.093 on `premises` and
+  from 0.106 to 0.209 on `closing`.
 - **Full text adds nothing to a goal lane.** The constants lane and the sketch fused, by the
-  target, come within 0.003 of today's search and the sketch fused on `premises`, and within 0.017
-  on `closing`, at 34 ms p95 instead of 1,484.
+  target, come within 0.003 of today's search and the sketch fused on `premises`, and within 0.006
+  on `closing`, at 22 ms p95 instead of 919.
 - **Most of what proofs cite is out of reach from the statement.** No lane has Recall@50 above
-  0.17 on `premises`. A proof cites lemmas for side goals and for steps deep inside it.
-- **The sketch misses what needs unfolding.** It misses 266 of the 340 `closing` answers within
+  0.18 on `premises`. A proof cites lemmas for side goals and for steps deep inside it.
+- **The sketch misses what needs unfolding.** It misses 245 of the 340 `closing` answers within
   50. Among them: `Finset.card_add_le` from `Finset.card_image₂_le` (`s + t` is
-  `image₂ (· + ·) s t`), `Submonoid.op_sup` from `OrderIso.map_sup` (an order isomorphism applied
-  through a coercion), `AddSubgroup.copy_eq` from `SetLike.coe_injective` (`Injective` applied to
-  its arguments), and `MulHom.fst_comp_prod` from `MulHom.ext`, whose conclusion `f = g` matches
-  every equation and ranks below more specific ones. Text cannot see through a definition.
-  Lean's `DiscrTree`, with reducible unfolding and instances, does.
+  `image₂ (· + ·) s t`), `Set.image_mul_left_Ici` from `OrderIso.image_Ici` (an order isomorphism
+  applied through a coercion), `AddSubgroup.copy_eq` from `SetLike.coe_injective` (`Injective`
+  applied to its arguments), and `MulHom.fst_comp_prod` from `MulHom.ext`, whose conclusion
+  `f = g` matches every equation and ranks below more specific ones. Text cannot see through a
+  definition. Lean's `DiscrTree`, with reducible unfolding and instances, does.
 
 ### Against ADR 0057's bars
 
 - *Recall@10 beats the baseline by more than the 95% margin on `premises`' test split.* The
-  constants lane and the sketch fused, by the target: 0.072 against 0.050 ± 0.015, a gain of
-  0.022. That is more than the baseline's margin, but the two intervals overlap; a paired
-  interval over the same queries is the better test for Work 2.
-- *p95 at most that of `search_theorems` on MathlibQR in the same run* (454 ms): the constants
-  lane and the sketch fused take 34 ms. Today's search fused with the sketch takes 1,484 ms and
+  constants lane and the sketch fused, by the target: 0.079 against 0.050 ± 0.015, a gain of
+  0.029, about twice the baseline's margin. The two intervals still overlap a little; a paired interval
+  over the same queries is the better test for Work 2.
+- *p95 at most that of `search_theorems` on MathlibQR in the same run* (271 ms): the constants
+  lane and the sketch fused take 22 ms. Today's search fused with the sketch takes 919 ms and
   fails it. The sketch runs in memory; a lane in Postgres adds its candidate query.
-- *Target, not gate: R@10 of 0.6 on `closing`.* The best here is 0.252 on the test split.
+- *Target, not gate: R@10 of 0.6 on `closing`.* The best here is 0.270 on the test split.
 
 ### What to build first
 
 ADR 0057's Work 2, shaped by these numbers: conclusion keys in `statement_shapes` (the head, the
 preorder keys with explicit arity, the heads of each side of an `=` or `↔`), a candidate query by
 head, the matcher in Rust, fused with the constants lane. It should send the goal's target and
-leave full text out. Measured here, that is Recall@10 0.050 → 0.082 on `premises` and
-0.106 → 0.174 on `closing`, at 34 ms p95 instead of 1,481. The next gain is in Lean's own keys
+leave full text out. Measured here, that is Recall@10 0.050 → 0.090 on `premises` and
+0.106 → 0.203 on `closing`, at 22 ms p95 instead of 914. The next gain is in Lean's own keys
 (ADR 0057's Lean-side indexer), for the unfolding the sketch cannot do.
 
 ## Limits
@@ -241,5 +241,6 @@ leave full text out. Measured here, that is Recall@10 0.050 → 0.082 on `premis
   other environments.
 - **Times.** As on MathlibQR, runner speed varies about 1.8× between runs; compare times within
   one run. The sketch's times are in memory.
-- **`find_statement` varies.** Its recall moved by up to 0.008 between two runs of the same
-  code; the other lanes gave the same numbers.
+- **Some lanes vary.** Between runs of the same code, `find_statement` moved by up to 0.012 on a
+  test split and full text by up to 0.003 (its partial stage ranks an unordered 2,000 matches).
+  The constants lane and the sketch gave the same numbers every run.
