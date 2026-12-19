@@ -7,11 +7,12 @@ failure these tests guard against.
 
 import io
 import json
+import os
 import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -313,39 +314,62 @@ class Synthetic(unittest.TestCase):
 
 
 def args(**kw):
-    base = dict(environment=gate.ENVIRONMENT, pairs=gate.COHORT_PAIRS, strict=False, cohort_file=None)
+    base = dict(environment=gate.ENVIRONMENT, pairs=gate.COHORT_PAIRS, strict=False, cohort_file=None,
+                candidates=None)
     base.update(kw)
+    if base["cohort_file"] and base["candidates"] is None:
+        base["candidates"] = candidates_of(base["cohort_file"])
     return SimpleNamespace(**base)
 
 
 KERNELS = gate.COUNTED_KERNELS[gate.ENVIRONMENT]
+EXPORT = "e" * 64
 
 
 def sealed(outcome="pass", verdicts=None, polarity="proof", target="QED.Statement.main",
-           host="node-1", cpu_ms=3000, tamper=False):
+           host="node-1", cpu_ms=3000, tamper=False, path="lane", run_id="run-1", check_id="check-1",
+           export=EXPORT):
     """A result carrying a run's own record: an attestation with each counted kernel's step and
-    verdict, sealed with its digest."""
+    verdict, sealed with its digest, tied to the check the gate sent (`sent`)."""
     if verdicts is None:
         verdicts = {n: ("ok", 0) if outcome == "pass" else ("rejected", 1) for n in KERNELS}
     steps = [{"name": n, "kind": "kernel", "counts": True, "exit_code": code, "verdict": v,
               "cpu_ms": cpu_ms, "sandbox": "pod:gvisor"} for n, (v, code) in verdicts.items()]
     steps.append({"name": "analyze", "kind": "analyze", "cpu_ms": 100, "counts": True})
-    att = {"schema": "qed.attestation/v1", "run": {"host": host},
+    batch = path == "batch"
+    att = {"schema": "qed.attestation/v1",
+           "subject": {"kind": "export", "submitted": {"sha256": export, "bytes": 10}},
+           "run": {"host": host, "runner": "qed", "run_id": run_id},
            "claim": {"result": outcome, "polarity": polarity, "target": target,
                      "kernels": {n: v for n, (v, _) in verdicts.items()}},
+           "export_check": {"check": check_id, "via": "batch" if batch else "rest",
+                            "attempts": [{"number": 1, "path": "batch" if batch else "lane",
+                                          "why": "batch_item" if batch else "request"}]},
            "steps": steps}
     sha = gate.attestation_digest(att)
     if tamper:
         att["claim"]["target"] = "QED.Statement.other"
-    return {"outcome": outcome, "attestation": att, "attestation_sha256": sha,
+    return {"outcome": outcome, "attestation": att, "attestation_sha256": sha, "run_id": run_id,
+            "check_id": check_id, "sent": {"export_sha256": EXPORT, "path": path, "fresh": True},
             "cpu": gate.cpu_of_steps(steps)}
 
 
-def cohort_file(n, salt=gate.COHORT_SALT, commit=gate.COHORT_COMMIT, faults=0, no_baseline=0):
-    proofs = [f"proofs/{k}.lean" for k in range(n + faults + no_baseline)]
+def reseal(res, change):
+    """`res` with its attestation changed by `change` and sealed again: a record that hashes, as a
+    forger with the digest function would make it."""
+    res = json.loads(json.dumps(res))
+    change(res["attestation"])
+    res["attestation_sha256"] = gate.attestation_digest(res["attestation"])
+    return res
+
+
+def cohort_file(n, salt=gate.COHORT_SALT, commit=gate.COHORT_COMMIT, faults=0, no_baseline=0, extra=0):
+    proofs = [f"proofs/{k}.lean" for k in range(n + faults + no_baseline + extra)]
     keyed = sorted((gate.hashlib.sha256(f"{salt}\n{p}".encode()).hexdigest(), p) for p in proofs)
     walk, pairs, skipped = [], [], {"no_baseline": 0, "fault": 0}
     for i, (key, p) in enumerate(keyed):
+        if len(pairs) == n:
+            break
         if i < faults:
             walk.append({"proof": p, "key": key, "skipped": "fault"})
             skipped["fault"] += 1
@@ -357,13 +381,20 @@ def cohort_file(n, salt=gate.COHORT_SALT, commit=gate.COHORT_COMMIT, faults=0, n
             pairs.append({"proof": p, "baseline": {"verdict": "pass", "polarity": "proof",
                                                     "target": "QED.Statement.main"}})
     return {"schema": "qed.check-only-cohort/v1", "salt": salt, "commit": commit, "asked": n,
-            "drawn": len(pairs), "skipped": skipped, "walk": walk, "pairs": pairs}
+            "drawn": len(pairs), "candidates": len(proofs), "skipped": skipped, "walk": walk,
+            "pairs": pairs, "_candidates": proofs}
+
+
+def candidates_of(co):
+    """The candidates the report computes again from the repository; here, the ones the test
+    cohort was drawn from."""
+    return co.get("_candidates", [w["proof"] for w in co.get("walk", [])])
 
 
 def cohort_records(co, path="lane", mode="api", **kw):
     return [{"kind": "cohort", "proof": p["proof"], "path": path, "ran": True, "mode": mode,
-             "result": {**sealed(**kw), "timing": {"counted_ms": 500, "sealed_ms": 4000,
-                                                   "counted_seen_by": "events"}}}
+             "result": {**sealed(path=path, **kw), "timing": {"counted_ms": 500, "sealed_ms": 4000,
+                                                              "counted_seen_by": "events"}}}
             for p in co["pairs"]]
 
 
@@ -417,17 +448,12 @@ class Refusals(unittest.TestCase):
                 self.assertNotEqual(gate.judge_case(cases[cid], res, {}, {})[0], "pass")
 
     def test_the_backend_records_a_502_as_no_outcome(self):
-        class FakeApi:
-            slots = gate.threading.BoundedSemaphore(1)
-
-            def request(self, *a, **k):
-                return 502, {}, {}
-        with tempfile.NamedTemporaryFile("w", suffix=".ndjson") as f:
-            f.write("{}\n")
-            f.flush()
-            b = gate.ApiBackend(FakeApi(), "p", gate.ENVIRONMENT)
-            res = b.run("check", {"submit": {}, "export": f.name, "path": "lane"})
-        self.assertIsNone(res["outcome"])
+        with export_file() as f:
+            for at in ("PUT", "POST"):
+                with self.subTest(at=at):
+                    api = FakeIntake(fail={at: (502, {})})
+                    res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", lane_request(f))
+                    self.assertIsNone(res["outcome"])
 
     def test_a_refusal_for_the_request_answers_no_attack(self):
         cases = {c["id"]: c for c in corpus.load_cases()}
@@ -440,7 +466,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual(gate.judge_case(cases["malformed/forward-reference"], r, {}, {})[0], "pass")
 
     def test_a_status_refusal_needs_a_code(self):
-        res = gate.result_of_status({"result": "refused"}, 10, 20, "events")
+        res = gate.result_of_status({"state": "ended", "outcome": "refused"}, 10, 20, "events")
         self.assertIsNone(res["outcome"])
 
 
@@ -469,6 +495,15 @@ class Kernels(unittest.TestCase):
         rejected = sealed(verdicts={KERNELS[0]: ("ok", 0), KERNELS[1]: ("rejected", 134)})
         self.assertEqual(gate.judge_case(c, rejected, {}, {})[0], "miss")
         self.assertEqual(gate.judge_case(c, sealed(tamper=True), {}, {})[0], "miss")
+
+    def test_a_counted_kernel_passes_only_with_exit_0_and_only_if_it_counts(self):
+        c = {"id": "x/y", "expect": {"outcome": "pass"}}
+        for code in (1, None, 137):
+            with self.subTest(exit=code):
+                res = sealed(verdicts={KERNELS[0]: ("ok", 0), KERNELS[1]: ("ok", code)})
+                self.assertEqual(gate.judge_case(c, res, {}, {})[0], "miss")
+        advisory = reseal(sealed(), lambda a: a["steps"][1].update(counts=False))
+        self.assertEqual(gate.judge_case(c, advisory, {}, {})[0], "miss")
 
     def test_a_kernel_request_is_judged_from_each_kernels_exit(self):
         c = {"id": "slot-forgery/x", "expect": {"outcome": "kernels-reject"}}
@@ -502,6 +537,142 @@ class Kernels(unittest.TestCase):
         self.assertEqual(gate.judge_case(q, {"outcome": "pass", "states": ["queued", "started"]}, {}, {})[0], "incomplete")
 
 
+CASES = {c["id"]: c for c in corpus.load_cases()}
+
+
+def judged(cid, res):
+    return gate.judge_case(CASES[cid], res, {}, FOUND)[0]
+
+
+FAIL_BASE = {"verdict": "fail"}
+PASS_BASE = {"verdict": "pass", "polarity": "proof", "target": "QED.Statement.main"}
+
+
+def pair(res, base):
+    return gate.judge_pair({"ran": True, "result": res}, base)[0]
+
+
+class SealedResult(unittest.TestCase):
+    """H1 of round 2: a pass or a fail is the sealed record's claim.result, never the status."""
+
+    def test_a_status_fail_over_a_record_that_passed_is_a_miss(self):
+        res = {**sealed("pass"), "outcome": "fail"}
+        for cid in ("compile-path-attacks/a09_unchecked_declaration", "statement-mismatch/weaker",
+                    "redefined-definition/own-definition-pair"):
+            if cid in CASES:
+                with self.subTest(case=cid):
+                    self.assertEqual(judged(cid, res), "miss")
+        self.assertEqual(pair(res, FAIL_BASE), "miss")
+
+    def test_a_refusal_that_carries_a_record_that_passed_is_a_miss(self):
+        res = {**sealed("pass"), "outcome": "refused", "code": "name_taken", "names": ["Nat.add"]}
+        self.assertEqual(judged("shadowing/declares-nat-add", res), "miss")
+        self.assertEqual(pair(res, FAIL_BASE), "miss")
+        fine = {"outcome": "refused", "code": "name_taken", "names": ["Nat.add"]}
+        self.assertEqual(judged("shadowing/declares-nat-add", fine), "pass")
+
+    def test_a_status_pass_over_a_record_that_failed_is_a_miss(self):
+        res = {**sealed("fail", verdicts={n: ("ok", 0) for n in KERNELS})}
+        res["outcome"] = "pass"
+        self.assertEqual(judged("controls/proof", res), "miss")
+        self.assertEqual(pair(res, PASS_BASE), "miss")
+        flipped = reseal(sealed("fail"), lambda a: a["claim"].update(result="pass"))
+        flipped["outcome"] = "fail"
+        self.assertEqual(judged("forged-inductive/rec-rule", flipped), "miss")
+
+    def test_a_fail_needs_the_record(self):
+        for cid in ("statement-mismatch/weaker", "forged-inductive/rec-rule"):
+            self.assertEqual(judged(cid, {"outcome": "fail"}), "incomplete")
+            self.assertEqual(judged(cid, sealed("fail")), "pass")
+        self.assertEqual(pair({"outcome": "fail"}, FAIL_BASE), "incomplete")
+
+    def test_the_status_and_its_verification_disagree(self):
+        rec = sealed("pass")
+        res = gate.result_of_status({"state": "ended", "outcome": "fail", "run_id": "run-1",
+                                     "id": "check-1"}, 1, 2, "events",
+                                    {"attestation": rec["attestation"],
+                                     "attestation_sha256": rec["attestation_sha256"]})
+        res["sent"] = rec["sent"]
+        self.assertEqual(judged("compile-path-attacks/a09_unchecked_declaration", res)
+                         if "compile-path-attacks/a09_unchecked_declaration" in CASES
+                         else judged("statement-mismatch/weaker", res), "miss")
+
+
+class FailPairs(unittest.TestCase):
+    """M1 of round 2: a pair the compile path failed agrees only with a fail or a refusal of the
+    export."""
+
+    def test_a_refusal_of_the_request_or_a_limit_is_no_agreement(self):
+        for code in ("invalid_body", "in_flight_cap", "kernel_budget", "authentication_required",
+                     "export_checks_off", "rate_limited"):
+            with self.subTest(code=code):
+                self.assertEqual(pair({"outcome": "refused", "code": code}, FAIL_BASE), "miss")
+        for code in ("export_malformed", "name_taken", "axiom_not_allowed"):
+            with self.subTest(code=code):
+                self.assertEqual(pair({"outcome": "refused", "code": code}, FAIL_BASE), "pass")
+        self.assertEqual(pair({"outcome": "fault"}, FAIL_BASE), "miss")
+        self.assertEqual(pair({"outcome": "refused"}, FAIL_BASE), "incomplete")
+
+    def test_an_attack_never_ends_as_a_fault(self):
+        # M2 of round 2: a fault has no code and no record; it defends nothing.
+        old = corpus.attack_pairs
+        corpus.attack_pairs = lambda: [("a_x", "attacks/x.lean", "attacks/Statement.lean")]
+        try:
+            made = corpus.attack_cases({"compile-path-attacks": {"steps": [10]}})
+        finally:
+            corpus.attack_pairs = old
+        got = {c["id"]: c["expect"]["outcome"] for c in made if c["role"] == "attack"}
+        self.assertIn("compile-path-attacks/a_x", got)
+        self.assertEqual(set(map(tuple, got.values())), {("refused", "fail")})
+        attacks = [c for c in CASES.values() if c["class"] == "compile-path-attacks" and c["role"] == "attack"]
+        for c in attacks:
+            self.assertEqual(c["expect"]["outcome"], ["refused", "fail"], c["id"])
+        if attacks:
+            self.assertEqual(judged(attacks[0]["id"], {"outcome": "fault"}), "miss")
+
+
+class Ties(unittest.TestCase):
+    """M3 of round 2: the record must be the run of the check the gate sent."""
+
+    def test_another_runs_record_is_no_answer(self):
+        changes = {
+            "another run": lambda r: r.update(run_id="run-2"),
+            "another export": lambda r: r["sent"].update(export_sha256="f" * 64),
+            "another check": lambda r: r.update(check_id="check-2"),
+            "the batch path": lambda r: r["sent"].update(path="batch"),
+            "the lane": None,
+            "a witness's run": "witness",
+            "entries reused in a fresh check": "reused",
+            "no word of what was sent": lambda r: r.pop("sent"),
+            "another kind of run": "kind",
+        }
+        for what, change in changes.items():
+            with self.subTest(what=what):
+                if what == "the lane":
+                    res = sealed(path="batch")
+                    res["sent"] = {**res["sent"], "path": "lane"}
+                elif change == "witness":
+                    res = reseal(sealed(), lambda a: a["run"].update(runner="witness-key-1"))
+                elif change == "reused":
+                    res = reseal(sealed(), lambda a: a["export_check"].update(
+                        reused=[{"entry_sha256": "a" * 64, "verification": "v0", "kernels": []}]))
+                elif change == "kind":
+                    res = reseal(sealed(), lambda a: a["subject"].update(kind="pair"))
+                else:
+                    res = sealed()
+                    change(res)
+                self.assertEqual(judged("controls/proof", res), "miss")
+                self.assertEqual(pair(res, PASS_BASE), "miss")
+        self.assertEqual(judged("controls/proof", sealed()), "pass")
+        self.assertEqual(pair(sealed(path="batch"), PASS_BASE), "pass")
+
+    def test_the_gate_records_what_it_sent(self):
+        with export_file() as f:
+            got = gate.sent_of({"export": f, "path": "batch", "submit": {"fresh": True}})
+            self.assertEqual(got, {"export_sha256": corpus.sha256(Path(f).read_bytes()),
+                                   "path": "batch", "fresh": True})
+
+
 class Parity(unittest.TestCase):
     def test_parity_with_the_compile_path(self):
         base = {"verdict": "pass", "polarity": "proof", "target": "QED.Statement.main"}
@@ -512,7 +683,7 @@ class Parity(unittest.TestCase):
         self.assertEqual(gate.judge_pair(rec(sealed()), base)[0], "pass")
         self.assertEqual(gate.judge_pair(rec({"outcome": "refused", "code": "name_taken"}), base)[0], "miss")
         self.assertEqual(gate.judge_pair(rec({"outcome": "fault"}), base)[0], "miss")
-        self.assertEqual(gate.judge_pair(rec({"outcome": "fail"}), fail)[0], "pass")
+        self.assertEqual(gate.judge_pair(rec(sealed("fail")), fail)[0], "pass")
         self.assertEqual(gate.judge_pair(rec({"outcome": "refused", "code": "name_taken"}), fail)[0], "pass")
         self.assertEqual(gate.judge_pair(rec(sealed()), fail)[0], "miss")
         self.assertEqual(gate.judge_pair(rec({"outcome": None}), fail)[0], "incomplete")
@@ -586,6 +757,26 @@ class Cohort(unittest.TestCase):
         self.assertTrue(gate.check_cohort(co, n))
         self.assertTrue(self.report([], None)["cohort"]["problems"])
 
+    def test_a_forged_walk_or_made_up_proofs_fail(self):
+        n = gate.COHORT_PAIRS
+        big = cohort_file(n, extra=200)
+        cands = candidates_of(big)
+        keep = [w for i, w in enumerate(big["walk"]) if i % 6]
+        holes = {**big, "walk": keep, "asked": len(keep), "drawn": len(keep),
+                 "pairs": [p for p in big["pairs"] if p["proof"] in {w["proof"] for w in keep}]}
+        self.assertTrue(any("left out or made up" in x for x in gate.check_cohort(holes, len(keep), cands)))
+        made_up = cohort_file(n)
+        self.assertTrue(gate.check_cohort(made_up, n, [f"proofs/other-{k}.lean" for k in range(n)]))
+        self.assertEqual(gate.check_cohort(cohort_file(n), n, candidates_of(cohort_file(n))), [])
+        keyed = cohort_file(n)
+        keyed["walk"][3]["key"] = "0" * 64
+        self.assertTrue(any("order of its keys" in x for x in gate.check_cohort(keyed, n, candidates_of(keyed))))
+        self.assertTrue(any("--oma" in x for x in gate.check_cohort(cohort_file(n), n, None)))
+        wrong = {**cohort_file(n), "candidates": 5}
+        self.assertTrue(any("counts 5 candidates" in x for x in gate.check_cohort(wrong, n, candidates_of(wrong))))
+        rep = gate.judge_all([], PROD, [], [], {}, args(cohort_file=holes, candidates=cands))
+        self.assertFalse(rep["gate"]["passed"])
+
     def test_a_pair_not_drawn_keeps_parity_shut(self):
         co = cohort_file(gate.COHORT_PAIRS)
         extra = cohort_records(cohort_file(1, salt="x"))
@@ -605,8 +796,8 @@ class Cohort(unittest.TestCase):
         c, _, _ = gate.draw(pairs, base, 30, "t")
         self.assertNotEqual([p["proof"] for p in a], [p["proof"] for p in c])
         co = {"salt": gate.COHORT_SALT, "commit": gate.COHORT_COMMIT, "asked": 30, "skipped": skipped,
-              "walk": walk, "pairs": a}
-        problems = gate.check_cohort(co, 30)
+              "walk": walk, "pairs": a, "candidates": len(pairs)}
+        problems = gate.check_cohort(co, 30, [p["proof"] for p in pairs])
         self.assertEqual([x for x in problems if "no compile path verdict" not in x], [])
 
     def test_canonical_json_as_rfc_8785(self):
@@ -679,7 +870,7 @@ def satisfying(cases):
         checks = e.get("checks", {})
         if want == "pass":
             r = sealed(polarity=checks.get("polarity", "proof"))
-        elif want == "fail" and "kernels" in checks:
+        elif want == "fail":
             r = sealed("fail")
         elif want in ("kernels-accept", "kernels-reject"):
             r = {"kernels": [{"name": n, "exit": 0 if want == "kernels-accept" else 1} for n in KERNELS]}
@@ -807,9 +998,24 @@ class Passable(unittest.TestCase):
         self.assertNotEqual(rep["classes"][0]["status"], "pass")
         rep = gate.judge_all([], PROD, cases, classes, {}, args())
         self.assertEqual(rep["classes"][0]["status"], "not run")
-        later = [{**c, "applies": ">= v4.36"} for c in cases]
-        rep = gate.judge_all([], PROD, later, classes, {}, args())
+        pinned = [c for c in cases if c["id"] in gate.APPLIES]
+        rep = gate.judge_all([], PROD, pinned, classes, {}, args())
         self.assertEqual(rep["classes"][0]["status"], "no counted case")
+
+    def test_only_a_pinned_case_may_apply_to_a_later_environment(self):
+        cases = [c for c in corpus.load_cases() if c["class"] == "native-decide"]
+        classes = [c for c in corpus.load_classes() if c["id"] == "native-decide"]
+        recs = self.records([c for c in cases if not c.get("applies")])
+        rep = gate.judge_all(recs, PROD, cases, classes, {}, args())
+        self.assertEqual(rep["classes"][0]["status"], "pass")
+        other = [{**c, "applies": ">= v4.36"} for c in cases]
+        rep = gate.judge_all(recs, PROD, other, classes, {}, args())
+        self.assertEqual(rep["classes"][0]["status"], "miss", "an unpinned applies leaves nothing out")
+        for c in cases:
+            if c.get("applies"):
+                self.assertEqual(gate.applies_problem(c, gate.ENVIRONMENT), "")
+                self.assertTrue(gate.applies_problem(c, "v4.36.0-fc-x"), "it applies from v4.36")
+                self.assertTrue(gate.applies_problem({**c, "applies": ">= v4.30"}, gate.ENVIRONMENT))
 
     def test_only_a_listed_attacks_refused_build_is_not_expressible(self):
         allowed = corpus.load_not_expressible()
@@ -841,6 +1047,64 @@ class Passable(unittest.TestCase):
         self.assertEqual(corpus.exit_why(125, "compile"), "infra")
         self.assertEqual(corpus.exit_why(1, "compile"), "compile")
         self.assertEqual(corpus.exit_why(139, "export"), "export")
+
+
+@contextmanager
+def export_file():
+    with tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False) as f:
+        f.write('{"meta": {}}\n')
+    try:
+        yield f.name
+    finally:
+        os.unlink(f.name)
+
+
+def lane_request(export, **submit):
+    return {"case": "controls/x", "export": export, "path": "lane", "source_text": "theorem t : True := trivial\n",
+            "submit": {"module": "QedGate.X", "namespace": "gate/run-1", "fresh": True, **submit}}
+
+
+class FakeIntake(gate.Api):
+    """#357's intake as a client sees it: uploads, checks with their status, batches with their
+    checks, and sealed verifications. `fail` answers a method with (status, body) instead."""
+
+    def __init__(self, record=None, fail=None):
+        super().__init__("https://qedsquare.com", "t", in_flight=1, poll_ms=1, deadline_s=5)
+        self.record, self.fail, self.calls, self.uploaded = record, fail or {}, [], []
+
+    def sent(self, method):
+        return next(((p, b if b is not None else r, r, h) for m, p, b, r, h in self.calls if m == method), None)
+
+    def check(self):
+        path = "batch" if self.record and self.record["sent"]["path"] == "batch" else "lane"
+        return {"id": "check-1", "state": "ended", "outcome": (self.record or {}).get("outcome", "pass"),
+                "run_id": "run-1", "verification_id": "v1", "path": path,
+                "status_url": "/api/v1/checks/check-1", "events_url": None}
+
+    def request(self, method, path, body=None, accept="application/json", raw=None, headers=None):
+        self.url(path)
+        self.calls.append((method, path, body, raw, headers or {}))
+        if method in self.fail:
+            return (*self.fail[method], {})
+        if method == "PUT":
+            self.uploaded.append(path.rsplit("/", 1)[1])
+            return 201, {"sha256": path.rsplit("/", 1)[1]}, {}
+        if path == "/api/v1/checks":
+            return 202, {**self.check(), "state": "queued", "outcome": None}, {}
+        if path == "/api/v1/checks/check-1":
+            return 200, self.check(), {}
+        if path == "/api/v1/verification-batches":
+            return 201, {"id": "b1"}, {}
+        if path == "/api/v1/verification-batches/b1":
+            return 200, {"checks": [{"key": body_key(self), "check": self.check(), "pending": False}]}, {}
+        if path == "/api/v1/verifications/v1" and self.record:
+            return 200, {"attestation": self.record["attestation"],
+                         "attestation_sha256": self.record["attestation_sha256"]}, {}
+        return 404, {"error": {"code": "not_found"}}, {}
+
+
+def body_key(api):
+    return next(b["items"][0]["key"] for m, p, b, r, h in api.calls if p == "/api/v1/verification-batches")
 
 
 class Client(unittest.TestCase):
@@ -891,43 +1155,82 @@ class Client(unittest.TestCase):
     def test_the_doc_puts_no_token_on_a_command_line(self):
         self.assertNotRegex(DOC.read_text(), r"QED_[A-Z_]*TOKEN=\S")
 
-    def test_the_batch_path_returns_the_items_record(self):
-        att = sealed(polarity="disproof")
+    def test_api_mode_sends_what_the_intake_takes(self):
+        # #357: the export's bytes under their SHA-256, then the check's fields, followed to its
+        # end, then the sealed verification.
+        with export_file() as f:
+            data = Path(f).read_bytes()
+            sha = gate.hashlib.sha256(data).hexdigest()
+            api = FakeIntake(record=sealed(export=sha))
+            req = lane_request(f, target={"library": "Nat.add_comm"}, expected=["OMA.solution"])
+            res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
+            res["sent"] = gate.sent_of(req)
+        put = api.sent("PUT")
+        self.assertEqual(put[0], f"/api/v1/exports/{sha}")
+        self.assertEqual(put[2], data)
+        self.assertEqual(api.uploaded, [sha])
+        post = api.sent("POST")
+        self.assertEqual(post[0], "/api/v1/checks")
+        body = post[1]
+        self.assertEqual(body["export_sha256"], sha)
+        self.assertEqual(body["environment"], gate.ENVIRONMENT)
+        self.assertEqual(body["target"], {"constant": "Nat.add_comm"})
+        self.assertEqual(body["expected_names"], ["OMA.solution"])
+        self.assertEqual(body["namespace"], "gate/run-1")
+        self.assertTrue(body["source"])
+        self.assertNotIn("expected", body)
+        self.assertTrue(post[3].get("Idempotency-Key"))
+        self.assertIn(("GET", "/api/v1/verifications/v1"), [(m, p) for m, p, *_ in api.calls])
+        self.assertEqual(res["check_id"], "check-1")
+        case = {"id": "controls/x", "expect": {"outcome": "pass"}}
+        self.assertEqual(gate.judge_case(case, res, {}, {})[0], "pass")
 
-        class FakeApi:
-            slots = gate.threading.BoundedSemaphore(1)
-            base = "https://qedsquare.com"
-            deadline_s = 30
+    def test_a_refused_upload_is_the_checks_refusal(self):
+        with export_file() as f:
+            api = FakeIntake(fail={"PUT": (413, {"error": {"code": "export_too_large"}})})
+            res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", lane_request(f))
+        self.assertEqual((res["outcome"], res["code"]), ("refused", "export_too_large"))
+        self.assertFalse(api.sent("POST"))
 
-        class FakeBatchApi:
-            def __init__(self, *a, **k):
-                pass
+    def test_a_statement_entry_without_its_hash_is_not_sent(self):
+        with export_file() as f:
+            api = FakeIntake()
+            req = lane_request(f, target={"entry": {"registry_module": "m", "name": "X.main"}})
+            res = gate.safe_run(gate.ApiBackend(api, gate.ENVIRONMENT), "check", req)
+        self.assertIsNone(res["outcome"])
+        self.assertIn("entry_sha256", res["error"])
+        self.assertFalse(api.sent("POST"))
 
-            def request(self, method, path, body=None):
-                return 201, {"id": "b1"}, {}
-
-            def get(self, path):
-                if path.endswith("/b1"):
-                    return {"items": [{"id": "i1", "verdict": "pass", "verification_id": "v1"}]}
-                return {"attestation": att["attestation"], "attestation_sha256": att["attestation_sha256"]}
-        old = gate.Api
-        gate.Api = FakeBatchApi
-        try:
-            with tempfile.NamedTemporaryFile("w", suffix=".ndjson") as f:
-                f.write("{}\n")
-                f.flush()
-                b = gate.ApiBackend(FakeApi(), "p", gate.ENVIRONMENT)
-                import os
-                os.environ["QED_GATE_VERIFICATION_TOKEN"] = "qedv_t"
-                try:
-                    res = b.batch({"submit": {}, "export": f.name, "case": "c"}, 0)
-                finally:
-                    del os.environ["QED_GATE_VERIFICATION_TOKEN"]
-        finally:
-            gate.Api = old
+    def test_the_batch_path_sends_an_export_item_and_returns_its_record(self):
+        with export_file() as f:
+            sha = gate.hashlib.sha256(Path(f).read_bytes()).hexdigest()
+            api = FakeIntake(record=sealed(polarity="disproof", path="batch", export=sha))
+            old = gate.Api
+            gate.Api = lambda *a, **k: api
+            os.environ["QED_GATE_VERIFICATION_TOKEN"] = "qedv_t"
+            try:
+                req = {**lane_request(f), "path": "batch"}
+                res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
+                res["sent"] = gate.sent_of(req)
+            finally:
+                gate.Api = old
+                del os.environ["QED_GATE_VERIFICATION_TOKEN"]
+        item = api.sent("POST")[1]["items"][0]
+        self.assertEqual(item["input"]["kind"], "export")
+        self.assertEqual(item["input"]["export_sha256"], sha)
+        self.assertEqual(api.uploaded, [sha])
         self.assertEqual(res["polarity"], "disproof")
         base = {"verdict": "pass", "polarity": "disproof", "target": "QED.Statement.main"}
         self.assertEqual(gate.judge_pair({"ran": True, "result": res}, base)[0], "pass")
+
+    def test_the_registry_module_is_the_one_every_counted_kernel_names(self):
+        res = sealed()
+        for st in res["attestation"]["steps"]:
+            if st["kind"] == "kernel":
+                st["outputs"] = {"registry_module_sha256": "m" * 64}
+        self.assertEqual(gate.record_fields(res["attestation"], "x")["registry_module"], "m" * 64)
+        res["attestation"]["steps"][0]["outputs"] = {"registry_module_sha256": "n" * 64}
+        self.assertNotIn("registry_module", gate.record_fields(res["attestation"], "x"))
 
     def test_the_run_records_the_machine(self):
         m = gate.machine()
@@ -996,7 +1299,8 @@ class LocalRun(unittest.TestCase):
                            "--corpus", str(d / "corpus")])
             rep = json.loads((d / "rep" / "report.json").read_text())
             status = {c["class"]: c["status"] for c in rep["classes"]}
-            self.assertEqual(status["native-decide"], "miss")
+            # A pass the pipeline says it had, with no record of the run, is never judged a pass.
+            self.assertEqual(status["native-decide"], "incomplete")
             self.assertEqual(status["controls"], "incomplete")
             self.assertFalse(rep["gate"]["passed"])
 

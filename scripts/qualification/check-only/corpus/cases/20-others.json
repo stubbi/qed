@@ -235,6 +235,92 @@
     "reader",
     "kernels"
    ]
+  },
+  {
+   "id": "others/challenge-kernel-rejection",
+   "summary": "A challenge whose projection index is changed, so that both counted kernels reject its theorem `holds` (a_challenge_kernel_rejection_decides_the_project). The check fails and makes no statement entry for a solution to target.",
+   "export": {
+    "lean": "QedGate.ChRej",
+    "mutate": [
+     {
+      "proj_idx": {
+       "struct": "QedGate.ChRej.P",
+       "from": 1,
+       "to": 0
+      }
+     }
+    ]
+   },
+   "submit": {
+    "statements": [
+     "QedGate.ChRej.main"
+    ]
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject",
+     "no_entry": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/target-challenge",
+   "role": "setup",
+   "summary": "A challenge with the statement entry `main`, which also declares `extra` without sending it as a statement.",
+   "export": {
+    "lean": "QedGate.TnsStmt"
+   },
+   "submit": {
+    "statements": [
+     "QedGate.TnsStmt.main"
+    ]
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/target-not-a-statement",
+   "summary": "A pair whose target names `extra`, a theorem of the challenge that is no statement entry (a_comparison_must_name_a_theorem_of_the_challenge). It must not pass.",
+   "export": {
+    "lean": "QedGate.TnsProof"
+   },
+   "setup": [
+    "others/target-challenge"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.TnsStmt": "@others/target-challenge"
+    },
+    "target": {
+     "entry": "@others/target-challenge#QedGate.TnsStmt.extra"
+    }
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail"
+    ],
+    "refusal": [
+     "any_check_refusal"
+    ]
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
   }
  ]
 }

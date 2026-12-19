@@ -34,7 +34,8 @@ codes of each reason: the reader's (`docs/export-format.md` on feat/export-delta
 intake's (feat/check-intake). A refusal counts only with one of those codes. A refusal of the
 request itself (no token, the path off, a malformed request, the in-flight cap) answers no attack.
 The attacks translated from `attacks.rs` may end refused for any reason of the reader or a limit
-(`any_check_refusal`), since `attacks.rs` asserts only that they do not pass. A case has a role:
+(`any_check_refusal`), or fail, since `attacks.rs` asserts only that they do not pass. A fault
+answers no attack: it has no code and no record. A case has a role:
 `attack` (must end as expected, never as a pass unless it says so), `control` (a well-formed
 submission that must pass) or `setup` (a registry module or statement entry another case imports).
 
@@ -122,11 +123,21 @@ a check reads leaves the case incomplete. It is never a pass.
 
 The judge takes nothing the harness says about itself as evidence of a verdict:
 
-- A pass, and a fail that a case says every kernel must reject, are read from the attestation,
-  after its digest is computed again: each counted kernel of the environment's profile, by name
-  (`kernel:lean-4.33.1` and `kernel:lean4lean-4.33.1` for `v4.33.1-fc-9097e2f9`), must have its
-  verdict in `claim.kernels` and its step with an exit code, 0 and `ok` for a pass, non-zero and
-  `rejected` for a reject. Polarity and target come from `claim`.
+- A pass or a fail is the attestation's `claim.result`, after its digest is computed again. A
+  status of pass or fail without the attestation leaves the case incomplete; a status that differs
+  from `claim.result`, or a refusal or fault that comes with a record that passed, is a miss.
+- The attestation must be the run of the check the gate sent. The gate keeps with each result
+  what it sent (`sent`: the export's SHA-256, the path, whether the run is fresh), and the check's
+  answer gives its run and check IDs. The record must be QED's own run (`run.runner` is `qed`)
+  with that run ID, of an export (`subject.kind`) whose `submitted.sha256` is the export sent,
+  with `export_check.check` the check's ID; its first attempt is a batch item exactly when the gate
+  sent it to the batch path, where every attempt runs on the batch path; and a fresh check reuses
+  no entry (`export_check.reused`). A local step command's result carries `run_id` for this.
+- A pass, and a fail that a case says every kernel must reject, need each counted kernel of the
+  environment's profile, by name (`kernel:lean-4.33.1` and `kernel:lean4lean-4.33.1` for
+  `v4.33.1-fc-9097e2f9`), with its verdict in `claim.kernels` and its counted step with an exit
+  code: 0 and `ok` for a pass, non-zero and `rejected` for a reject. Polarity and target come from
+  `claim`.
 - A forged kernel request (`kernels-accept`, `kernels-reject`) is judged from `kernels`: each
   counted kernel by name with its exit code.
 - `round-trip` needs `roundtrip`: per counted kernel, how many mutations it tried, read and
@@ -150,14 +161,27 @@ $ python3 scripts/qualification/check-only/gate.py report --corpus /tmp/corpus -
 ### Production qualification
 
 API mode runs the corpus and the cohort through a deployed environment's public API, the way a
-client would. It uses only the public API, with an account token from `QED_GATE_TOKEN`. It sends a
-draft of kind `export` to `POST /api/v1/native/projects/{project}/drafts` and follows it to its
-counted result and its seal, and sends the same item to `POST /api/v1/verification-batches` for
-the batch path, with the `qedv_` credential in `QED_GATE_VERIFICATION_TOKEN`. It never has more
-checks in flight than `--in-flight` (4, the default cap per account), and waits out every 429 as
-its `Retry-After` says. Before it sends anything, it reads the deployment's OpenAPI document and
-stops if the draft endpoint has no `export` kind. Every check is private, in a namespace of its
-own for the run, with `fresh: true`, unless the case says otherwise (the `reuse` cases).
+client would, as #357 (feat/check-intake) has it. It uses only the public API, with an account
+token from `QED_GATE_TOKEN`. For each check it uploads the export with
+`PUT /api/v1/exports/{sha256}`, the bytes as `qed-export` wrote them; asks for the check with
+`POST /api/v1/checks` (`environment`, `export_sha256`, `module`, the Lean `source` for display,
+`namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a
+challenge `statements`), with an `Idempotency-Key`; follows it on its event stream, or by polling,
+to `state: ended` and its `outcome`; and reads the sealed record from
+`GET /api/v1/verifications/{id}`. The batch path uploads the export with the `qedv_` credential in
+`QED_GATE_VERIFICATION_TOKEN` and sends the same check as an item of `kind: "export"` of
+`POST /api/v1/verification-batches`, then reads the item's check from the batch's `checks`. It
+never has more checks in flight than `--in-flight` (4, the default cap per account), and waits out
+every 429 as its `Retry-After` says. Before it sends anything, it reads the deployment's OpenAPI
+document and stops unless it has the upload and check endpoints. Every check is private, in the
+namespace `--namespace ACCOUNT/RUN` (the account's name first, as the intake requires), with
+`fresh: true`, unless the case says otherwise (the `reuse` cases).
+
+Two things the public API does not give a client yet, so the cases that need them record an
+error and stay incomplete: a statement entry's `entry_sha256`, which a pair's target needs (the
+corpus's pairs and the whole cohort), and the registry module a check made, which the gate reads
+from the counted kernel steps' `registry_module_sha256` output, as the registry does, once the run
+records it.
 
 Cases that need the test harness (planted entries, successor environments, defect records,
 budgets, forged kernel requests) run in local mode only. The cases of a second account need
@@ -182,10 +206,10 @@ $ python3 $gate cohort --oma oma --commit 44812125158ab5f428fa97e5b8f7c693a71149
     --baseline baseline.jsonl --out cohort.json
 $ python3 $gate prepare --cohort cohort.json --oma oma --image "$VERIFY" \
     --env-dir env/v4.33.1-fc-9097e2f9 --out prepared [--shard 0/4]
-$ python3 $gate run --mode api --project PROJECT --hardware cpx52 --corpus corpus \
+$ python3 $gate run --mode api --namespace ACCOUNT/gate-1 --hardware cpx52 --corpus corpus \
     --cohort cohort.json --prepared prepared --out api
-$ python3 $gate report --strict --corpus corpus --cohort cohort.json --results local --results api \
-    --out api
+$ python3 $gate report --strict --corpus corpus --cohort cohort.json --oma oma \
+    --results local --results api --out api
 ```
 
 1. `gate.py baseline` reads the compile path's verdicts for the environment from the batches named,
@@ -220,28 +244,32 @@ The report passes the gate only when all of these hold:
   in local mode or in API mode; a case that ran in both must pass in both. The cases that need the
   test harness run only in local mode, so the production report takes in the local job's results.
   A case that could not run, or whose result lacks what a check reads, leaves its class
-  incomplete. The one case that applies only from v4.36, and the attacks that are not expressible,
-  are listed and not counted.
-- **Cohort parity on both paths.** The report reads `cohort.json` and checks it first: the salt
-  and the commit are the ADR's, it asked for at least 1,000 pairs, no drawn pair lacks a compile
-  path verdict, and the walk, its keys computed again, is in order and takes exactly the drawn
-  pairs. `--pairs` can raise the floor of 1,000, never lower it. Then on every drawn pair, in the
-  lane and on the batch path each, counted once however many results it has: every pair the
-  compile path passed passes here, by the counted kernels of its record, with the same polarity
-  (proof or disproof) against the same target, and every pair it failed fails or is refused here.
-  A result for a proof that was not drawn keeps parity shut. A pass whose polarity or target
-  either path does not record is incomplete. Parity is judged over the API runs' pairs,
-  or the local runs' when there are none. A fault here on a pair the compile path judged is a
-  miss; those that are
-  `kernel_time_limit` are listed apart, since the gate does not lift the limit. A pair whose
-  challenge module did not pass here, or that the client could not build, is incomplete.
+  incomplete. The one case that applies only from v4.36, pinned with its condition in `gate.py`'s
+  `APPLIES` and left out only while the environment is older, and the attacks that are not
+  expressible, are listed and not counted.
+- **Cohort parity on both paths.** The report reads `cohort.json` and checks it first: the salt and
+  the commit are the ADR's, it asked for at least 1,000 pairs, no drawn pair lacks a compile path
+  verdict, and the walk, its keys computed again, is in order and takes exactly the drawn pairs.
+  With `--oma`, a checkout of Left to Solve's repository at the cohort's commit with no change to
+  its files, the report computes the candidates again as `gate.py cohort` does, and the walk must be
+  the first of them in the order of their keys, none left out and none made up. Without it the
+  cohort is not judged. `--pairs` can raise the floor of 1,000, never lower it. Then on every drawn
+  pair, in the lane and on the batch path each, counted once however many results it has: every pair
+  the compile path passed passes here, by the counted kernels of its record, with the same polarity
+  (proof or disproof) against the same target, and every pair it failed fails here, or is refused
+  for a reason of the export (`any_check_refusal`): a refusal of the request, the account or a limit
+  is a miss. A result for a proof that was not drawn keeps parity shut. A pass whose polarity or
+  target either path does not record is incomplete. Parity is judged over the API runs' pairs, or
+  the local runs' when there are none. A fault here on a pair the compile path judged is a miss;
+  those that are `kernel_time_limit` are listed apart, since the gate does not lift the limit. A
+  pair whose challenge module did not pass here, or that the client could not build, is incomplete.
 - **Decision 10's bars**, judged over the API runs' cohort checks of drawn pairs in the lane, and
   only when every API run says its deployment checks on cpx52 (`--hardware cpx52`) and every
   check's attestation names the host it ran on. The report lists those hosts next to the
   hardware the runs declared, so that a reader can compare them; local runs record the machine
   they ran on instead:
   - the p50 time from request to counted result at most 0.97 s. It is timed from the request to
-    the counted result on the draft's event stream. Where the deployment gives no event stream the
+    the counted result on the check's event stream. Where the deployment gives no event stream the
     gate polls, every 250 ms by default; a polled time is an upper bound, so a polled p50 over the
     bar is reported as not judged;
   - the CPU per check at most 8 s: the counted kernels' and the reader's CPU as the attestation

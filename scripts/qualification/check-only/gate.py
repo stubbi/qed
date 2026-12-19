@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
@@ -247,14 +248,41 @@ def read_baseline(path):
     return out
 
 
+def oma_at(repo, commit):
+    """Left to Solve's checkout `repo`, checked to be at `commit` with no change to its files."""
+    repo = Path(repo)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+    if commit and head != commit:
+        raise SystemExit(f"{repo} is at {head}, not {commit}")
+    changed = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+    if changed:
+        raise SystemExit(f"{repo} has changes to its files; the candidates are the commit's")
+    return repo, head
+
+
 def cmd_cohort(args):
     """Draw the gate's pairs from Left to Solve's repository at the cohort's commit (as Work 1's
     bench reads it: scripts/bench/check-only/bench.py on bench/check-only-work1)."""
-    repo = Path(args.oma)
-    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True,
-                          text=True, check=True).stdout.strip()
-    if args.commit and head != args.commit:
-        raise SystemExit(f"{repo} is at {head}, not {args.commit}")
+    repo, head = oma_at(args.oma, args.commit)
+    pairs, index = oma_pairs(repo)
+    baseline = read_baseline(args.baseline)
+    drawn, skipped, walk = draw(pairs, baseline, args.pairs, args.salt)
+    mods = sorted({m for p in drawn for m in p["challenge"]})
+    out = {"schema": "qed.check-only-cohort/v1", "commit": head, "salt": args.salt,
+           "environment": args.environment, "asked": args.pairs, "drawn": len(drawn),
+           "candidates": len(pairs), "skipped": skipped, "walk": walk, "pairs": drawn,
+           "modules": {m: {"path": index[m]} for m in mods}}
+    Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
+    log(f"cohort: {len(drawn)} pairs drawn of {len(pairs)}, {len(mods)} challenge modules; "
+        f"skipped {skipped}")
+    return 0 if len(drawn) == args.pairs else 1
+
+
+def oma_pairs(repo):
+    """(pairs, module index) of Left to Solve's checkout: every proof that proves OMA.solution or
+    OMA.disproof and whose challenge modules all resolve, with those modules in import order."""
     files = subprocess.run(["git", "-C", str(repo), "ls-files", "proofs", "statements", "reductions"],
                            capture_output=True, text=True, check=True).stdout.split("\n")
     files = [f for f in files if f.endswith(".lean")]
@@ -287,17 +315,7 @@ def cmd_cohort(args):
             order += [y for y in sub if y not in order]
         if ok:
             pairs.append({"proof": f, "kind": m.group(1), "challenge": order})
-    baseline = read_baseline(args.baseline)
-    drawn, skipped, walk = draw(pairs, baseline, args.pairs, args.salt)
-    mods = sorted({m for p in drawn for m in p["challenge"]})
-    out = {"schema": "qed.check-only-cohort/v1", "commit": head, "salt": args.salt,
-           "environment": args.environment, "asked": args.pairs, "drawn": len(drawn),
-           "candidates": len(pairs), "skipped": skipped, "walk": walk, "pairs": drawn,
-           "modules": {m: {"path": index[m]} for m in mods}}
-    Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
-    log(f"cohort: {len(drawn)} pairs drawn of {len(pairs)}, {len(mods)} challenge modules; "
-        f"skipped {skipped}")
-    return 0 if len(drawn) == args.pairs else 1
+    return pairs, index
 
 
 OMA_LIBS = {"OMAStatements": ("statements", "S_"), "OMAReductions": ("reductions", "R_")}
@@ -546,18 +564,20 @@ class Api:
             raise PermissionError(f"{url} is not on {self.base}; the token is not sent there")
         return url
 
-    def request(self, method, path, body=None, accept="application/json"):
-        """(status, JSON body, headers). A 429 is waited out as its Retry-After says, and a
-        connection error is tried again three times, all within the deadline; a body that is not
-        JSON raises ValueError, which the caller records as that check's error."""
+    def request(self, method, path, body=None, accept="application/json", raw=None, headers=None):
+        """(status, JSON body, headers). `raw` sends bytes as they are (an export's upload). A 429
+        is waited out as its Retry-After says, and a connection error is tried again three times,
+        all within the deadline; a body that is not JSON raises ValueError, which the caller
+        records as that check's error."""
         url = self.url(path)
-        data = json.dumps(body).encode() if body is not None else None
+        data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
+        ctype = "application/octet-stream" if raw is not None else "application/json"
         end = time.monotonic() + self.deadline_s
         tries = 0
         while True:
             req = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}", "Accept": accept,
-                "Content-Type": "application/json", "User-Agent": "qed-check-only-gate"})
+                "Content-Type": ctype, "User-Agent": "qed-check-only-gate", **(headers or {})})
             try:
                 with OPENER.open(req, timeout=120) as r:
                     return r.status, json.loads(r.read() or b"{}"), dict(r.headers)
@@ -587,13 +607,14 @@ class Api:
         return body
 
     def serves_exports(self):
-        """Whether the deployment's OpenAPI document has the export kind on the draft endpoint."""
+        """Whether the deployment's OpenAPI document has the check intake (#357)."""
         code, doc, _ = self.request("GET", "/api/openapi.json")
         if code != 200:
             return False, f"GET /api/openapi.json answered {code}"
-        text = json.dumps(doc)
-        if '"export"' not in text:
-            return False, "the deployment's OpenAPI document has no export kind (feat/check-intake)"
+        paths = doc.get("paths") or {}
+        for want in ("/api/v1/exports/{sha256}", "/api/v1/checks", "/api/v1/checks/{id}"):
+            if want not in paths:
+                return False, f"the deployment's OpenAPI document has no {want} (feat/check-intake)"
         return True, ""
 
     def follow(self, status_url, events_url, t0):
@@ -607,7 +628,7 @@ class Api:
         while time.monotonic() < end:
             code, last, _ = self.request("GET", status_url)
             now = int((time.monotonic() - t0) * 1000)
-            if counted_ms is None and counted_of(last) is not None:
+            if counted_ms is None and (counted_of(last) is not None or ended(last)):
                 counted_ms = now
             if ended(last):
                 return last, counted_ms, now, how
@@ -631,7 +652,7 @@ class Api:
                         except ValueError:
                             ev = {}
                         data = []
-                        if counted_of(ev) is not None or ev.get("result") in OUTCOMES:
+                        if counted_of(ev) is not None or ended(ev):
                             return int((time.monotonic() - t0) * 1000)
         except (urllib.error.URLError, OSError):
             return None
@@ -681,28 +702,54 @@ def counted_of(status):
 
 
 def ended(status):
-    r = status.get("result") or (status.get("verification") or {}).get("result")
-    return r in OUTCOMES or status.get("state") in ("done", "ended", "refused")
+    """Whether a check has ended (#357: `state: ended`, with its outcome)."""
+    return status.get("state") == "ended"
 
 
 class ApiBackend:
-    """Checks through the public API. The request body's field names are those ADR 0056 gives
-    (decision 1: export, source, module name, environment and target; decision 6: imports,
-    namespace, visibility, statements; decision 4: kernel_time), until feat/check-intake fixes
-    them; `body()` is the one place to change."""
+    """Checks through the public API as #357 (feat/check-intake) has it: the export uploaded with
+    `PUT /api/v1/exports/{sha256}`, the check asked for with `POST /api/v1/checks`, followed to
+    `state: ended`, and its sealed record read from `GET /api/v1/verifications/{id}`. The batch
+    path sends the same check as an item of kind `export` of `POST /api/v1/verification-batches`,
+    with the export uploaded by the batch client's account."""
 
-    def __init__(self, api, project, environment):
-        self.api, self.project, self.environment = api, project, environment
+    def __init__(self, api, environment):
+        self.api, self.environment = api, environment
 
-    def body(self, request):
+    @staticmethod
+    def upload(api, export):
+        """(sha256, None), or (sha256, the refusal) when QED did not take the export."""
+        data = Path(export).read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        code, body, _ = api.request("PUT", f"/api/v1/exports/{sha}", raw=data)
+        return sha, None if code in (200, 201) else http_refusal(code, body)
+
+    @staticmethod
+    def fields(request, sha):
+        """The check's fields, as CheckFields in crates/qed-source/src/check.rs names them."""
         s = request["submit"]
-        b = {"kind": "export", "export": Path(request["export"]).read_text(),
-             "module": s.get("module"), "environment": s.get("environment") or self.environment}
-        for k in ("imports", "target", "expected", "statements", "namespace", "visibility",
-                  "kernel_time", "fresh", "source"):
+        f = {"export_sha256": sha, "module": s.get("module"), "namespace": s.get("namespace"),
+             "source": request.get("source_text") or "-- The client compiled this module.\n"}
+        if s.get("imports"):
+            f["imports"] = s["imports"]
+        t = s.get("target")
+        if t is not None:
+            if isinstance(t, dict) and isinstance(t.get("library"), str):
+                f["target"] = {"constant": t["library"]}
+            elif isinstance(t, dict) and isinstance(t.get("entry"), str):
+                f["target"] = {"entry": t["entry"]}
+            else:
+                raise LookupError("a statement entry is named by its entry_sha256, which no answer "
+                                  f"of the API gives the gate: {json.dumps(t)}")
+            f["expected_names"] = list(s.get("expected") or [])
+        if s.get("statements"):
+            if not isinstance(s["statements"], list):
+                raise LookupError("a challenge names its statements")
+            f["statements"] = s["statements"]
+        for k in ("style", "visibility", "kernel_time", "fresh"):
             if s.get(k) is not None:
-                b[k] = s[k]
-        return b
+                f[k] = s[k]
+        return f
 
     def run(self, command, request):
         if command != "check":
@@ -711,14 +758,27 @@ class ApiBackend:
             t0 = time.monotonic()
             if request.get("path") == "batch":
                 return self.batch(request, t0)
-            code, body, headers = self.api.request(
-                "POST", f"/api/v1/native/projects/{self.project}/drafts", self.body(request))
+            sha, refused = self.upload(self.api, request["export"])
+            if refused:
+                return {**refused, "at": "upload",
+                        "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
+            body = {"environment": request["submit"].get("environment") or self.environment,
+                    **self.fields(request, sha)}
+            code, reply, _ = self.api.request("POST", "/api/v1/checks", body,
+                                              headers={"Idempotency-Key": str(uuid.uuid4())})
             if code >= 400:
-                return {**http_refusal(code, body),
+                return {**http_refusal(code, reply),
                         "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
             status, counted_ms, sealed_ms, how = self.api.follow(
-                body.get("status_url"), body.get("events_url"), t0)
-            return result_of_status(status, counted_ms, sealed_ms, how)
+                reply.get("status_url") or f"/api/v1/checks/{reply.get('id')}",
+                reply.get("events_url"), t0)
+            return result_of_status(status, counted_ms, sealed_ms, how, self.verification(self.api, status))
+
+    @staticmethod
+    def verification(api, status):
+        """The sealed verification of an ended check: its attestation and digest."""
+        vid = status.get("verification_id")
+        return api.get(f"/api/v1/verifications/{vid}") if vid and ended(status) else {}
 
     def batch(self, request, t0):
         token = token_from("QED_GATE_VERIFICATION_TOKEN")
@@ -726,10 +786,12 @@ class ApiBackend:
             return {"outcome": None, "error": "the batch path needs QED_GATE_VERIFICATION_TOKEN or "
                                               "QED_GATE_VERIFICATION_TOKEN_FILE"}
         api = Api(self.api.base, token, in_flight=1, poll_ms=2000)
-        body = self.body(request)
-        env = body.pop("environment")
+        sha, refused = self.upload(api, request["export"])
+        if refused:
+            return {**refused, "at": "upload"}
+        env = request["submit"].get("environment") or self.environment
         item = {"key": hashlib.sha256(request["case"].encode()).hexdigest()[:32],
-                "environment": env, "input": body}
+                "environment": env, "input": {"kind": "export", **self.fields(request, sha)}}
         rid = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
         rid = f"{rid[:8]}-{rid[8:12]}-4{rid[13:16]}-8{rid[17:20]}-{rid[20:32]}"
         code, body, _ = api.request("POST", "/api/v1/verification-batches",
@@ -740,36 +802,30 @@ class ApiBackend:
         end = time.monotonic() + self.api.deadline_s
         while time.monotonic() < end:
             st = api.get(f"/api/v1/verification-batches/{body['id']}")
-            it = (st.get("items") or [{}])[0]
-            if it.get("verdict"):
-                res = {"outcome": it["verdict"], "code": it.get("reason"),
-                       "verification_id": it.get("verification_id"),
-                       "timing": {"sealed_ms": int((time.monotonic() - t0) * 1000)}}
-                if it.get("verification_id") and it.get("id"):
-                    # The item's own record: its sealed attestation, with polarity, target and
-                    # the counted kernels' verdicts.
-                    ev = api.get(f"/api/v1/verification-batches/{body['id']}/items/{it['id']}"
-                                 f"/verification?verification_id={it['verification_id']}")
-                    res.update(record_fields(ev.get("attestation") or {},
-                                             ev.get("attestation_sha256")))
-                if res["outcome"] == "refused" and not res.get("code"):
-                    return {"outcome": None, "error": "a refusal with no code"}
-                return res
+            it = next((c for c in st.get("checks") or [] if c.get("key") == item["key"]), {})
+            check = it.get("check") or {}
+            if not check and it.get("code") and not it.get("pending"):
+                # The item made no check: a refusal of it, with its code.
+                return {"outcome": "refused", "code": it["code"], "message": it.get("message")}
+            if ended(check):
+                now = int((time.monotonic() - t0) * 1000)
+                return result_of_status(check, now, now, "poll", self.verification(api, check))
             time.sleep(2)
         return {"outcome": None, "error": "the batch item did not end in time"}
 
 
-def result_of_status(status, counted_ms, sealed_ms, how):
-    v = status.get("verification") or {}
-    att = v.get("attestation") or status.get("attestation") or {}
+def result_of_status(status, counted_ms, sealed_ms, how, verification=None):
+    """A check's result from its ended status (#357's CheckReply) and its sealed verification."""
+    v = verification or {}
+    att = v.get("attestation") or {}
     steps = att.get("steps") or []
-    res = {"outcome": status.get("result") or v.get("result"),
-           "code": (status.get("error") or {}).get("code") or v.get("code"),
-           "message": v.get("reason"), "run_id": status.get("run_id"),
-           "attestation_sha256": v.get("attestation_sha256"),
-           "registry_module": status.get("registry_module") or v.get("registry_module"),
+    res = {"outcome": status.get("outcome"), "code": status.get("code"),
+           "message": status.get("reason"), "run_id": status.get("run_id"),
+           "check_id": status.get("id"), "path_ran": status.get("path"),
+           "verification_id": status.get("verification_id"),
+           "namespace": status.get("namespace"), "module_name": status.get("module"),
            "timing": {"counted_ms": counted_ms, "sealed_ms": sealed_ms, "counted_seen_by": how}}
-    res.update(record_fields(att, v.get("attestation_sha256") or status.get("attestation_sha256")))
+    res.update(record_fields(att, v.get("attestation_sha256")))
     if res["outcome"] == "refused" and not res.get("code"):
         res["outcome"], res["error"] = None, "a refusal with no code"
     if steps:
@@ -778,11 +834,13 @@ def result_of_status(status, counted_ms, sealed_ms, how):
                            "sandbox": s.get("sandbox")} for s in steps if s.get("kind") == "kernel"]
         res["cpu"] = cpu_of_steps(steps)
     for k in ("names", "left_out", "copies", "printed", "own_definitions", "reused_entries",
-              "kernels_ran", "cache_hit", "export_sha256", "canonical_sha256", "slot"):
+              "kernels_ran", "cache_hit", "canonical_sha256", "slot"):
         if k in status:
             res[k] = status[k]
         elif k in v:
             res[k] = v[k]
+    if "export_sha256" in status:
+        res["export_sha256"] = status["export_sha256"]
     return res
 
 
@@ -797,6 +855,12 @@ def record_fields(att, sha):
     for k in ("polarity", "theorem", "target"):
         if claim.get(k) is not None:
             out[k] = claim[k]
+    # The registry module the run made, as the registry reads it: the one every counted kernel
+    # step names in its outputs (crates/qed-core/src/registry_entries, RunFacts).
+    mods = {(x.get("outputs") or {}).get("registry_module_sha256") for x in att.get("steps") or []
+            if x.get("kind") == "kernel" and x.get("counts") is True}
+    if len(mods) == 1 and None not in mods:
+        out["registry_module"] = mods.pop()
     return out
 
 
@@ -883,6 +947,27 @@ def order_cases(cases):
     return out
 
 
+def sent_of(request):
+    """What the gate sent for a check, kept with its result so that the judge can tie the run's
+    record to it: the export's SHA-256, the path, and whether it asked for a fresh run."""
+    s = request.get("submit") or {}
+    out = {"path": request.get("path") or "lane", "fresh": bool(s.get("fresh"))}
+    if request.get("export") and Path(request["export"]).is_file():
+        out["export_sha256"] = corpus.sha256(Path(request["export"]).read_bytes())
+    return out
+
+
+def source_of(export):
+    """The Lean source a case's export was compiled from, sent for display only."""
+    if export.get("lean"):
+        f = corpus.LEAN_DIR / (export["lean"].replace(".", "/") + ".lean")
+    elif export.get("fixture"):
+        f = corpus.ATTACK_FIXTURES / export["fixture"]
+    else:
+        return None
+    return f.read_text(errors="replace") if f.is_file() else None
+
+
 def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
     p = plan(cases, index, mode, steps)
     results, found = {}, index.get("found", {})
@@ -929,7 +1014,9 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
+        request["source_text"] = source_of(e)
         res = safe_run(backend, command_of(c), request)
+        res["sent"] = sent_of(request)
         results[c["id"]] = res
         write({"kind": "corpus", "case": c["id"], "class": c["class"], "role": c["role"],
                "ran": True, "path": request["path"], "result": res})
@@ -953,6 +1040,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                    "submit": {"module": mod, "environment": args.environment, "statements": "all",
                               "namespace": args.namespace, "visibility": "private"}}
             res = safe_run(backend, "check", req)
+            res["sent"] = sent_of(req)
             registry[mod] = res
         write({"kind": "cohort-module", "module": mod, "result": res})
         return res
@@ -984,6 +1072,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                           "expected": ["OMA.solution", "OMA.disproof"],
                           "namespace": args.namespace, "visibility": "private", "fresh": True}}
         res = safe_run(backend, "check", req)
+        res["sent"] = sent_of(req)
         return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": True, "result": res,
                 "baseline": pair["baseline"]}
 
@@ -1024,11 +1113,14 @@ def cmd_run(args):
         if not token:
             raise SystemExit("API mode needs an account token in QED_GATE_TOKEN or the file "
                              "QED_GATE_TOKEN_FILE names")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9._-]+)+", args.namespace or ""):
+            raise SystemExit("API mode needs --namespace ACCOUNT/RUN: the account's name, then "
+                             "a part of the run's own")
         api = Api(args.api, token, args.in_flight, args.poll_ms)
         ok, why = api.serves_exports()
         if not ok:
             raise SystemExit(f"API mode cannot run: {why}")
-        backend = ApiBackend(api, args.project, args.environment)
+        backend = ApiBackend(api, args.environment)
     f = open(out / "results.jsonl", "a")
     lock = threading.Lock()
 
@@ -1066,6 +1158,30 @@ def cmd_run(args):
 
 # ---------------------------------------------------------------------------------------------
 # Judging
+
+
+# The cases that apply only to a later environment, each with its condition. A case may leave the
+# count only as pinned here, and only while the environment is older than its condition says.
+APPLIES = {"native-decide/v436-axiom": ">= v4.36"}
+
+
+def lean_version(environment):
+    m = re.match(r"v(\d+)\.(\d+)", environment or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def applies_problem(case, environment):
+    """Why a case's `applies` may not take it out of the count, or ""."""
+    cond = case.get("applies")
+    if APPLIES.get(case["id"]) != cond:
+        return f"applies {cond!r}, which is not pinned in gate.py's APPLIES"
+    m = re.fullmatch(r">= v(\d+)\.(\d+)", cond)
+    have = lean_version(environment)
+    if not m or not have:
+        return f"applies {cond!r}: cannot compare with {environment}"
+    if have >= (int(m.group(1)), int(m.group(2))):
+        return f"applies {cond!r}, and {environment} is that"
+    return ""
 
 
 def check_field(result, field):
@@ -1128,14 +1244,74 @@ NO_RECORD = "no record:"
 
 def run_record(result):
     """The run's own record in a result: its sealed attestation, when it hashes to the digest it
-    was sealed with. (None, why) otherwise."""
+    was sealed with and is the run of the check the gate sent. (None, why) otherwise."""
     att = result.get("attestation")
     if not isinstance(att, dict) or not att:
         return None, f"{NO_RECORD} the result carries no attestation"
     sha = result.get("attestation_sha256") or att.get("attestation_sha256")
     if not sha or attestation_digest(att) != sha:
         return None, "the attestation does not hash to the digest it was sealed with"
+    why = record_tie(att, result)
+    if why:
+        return None, f"the record is not this check's: {why}"
     return att, ""
+
+
+def record_tie(att, result):
+    """Why a sealed record is not the run of the check the gate sent, or "". The gate records what
+    it sent (`sent`: the export's SHA-256, the path, whether it asked for a fresh run); the check's
+    answer gives its run and check IDs. QED's own run must have checked that export, on that path
+    (a batch item, or a request), and a fresh check reuses no entry."""
+    sent = result.get("sent")
+    if not isinstance(sent, dict) or not sent.get("export_sha256"):
+        return "the result does not say what the gate sent"
+    run = att.get("run") or {}
+    if run.get("runner") != "qed":
+        return f"run by {run.get('runner')!r}; only QED's own run decides"
+    if not result.get("run_id") or run.get("run_id") != result.get("run_id"):
+        return f"run {run.get('run_id')}, but the check's run is {result.get('run_id')}"
+    subject = att.get("subject") or {}
+    got = (subject.get("submitted") or {}).get("sha256")
+    if subject.get("kind") != "export" or got != sent["export_sha256"]:
+        return f"it checked export {got}, the gate sent {sent['export_sha256']}"
+    ec = att.get("export_check") or {}
+    if result.get("check_id") and ec.get("check") != result.get("check_id"):
+        return f"check {ec.get('check')}, the gate's is {result.get('check_id')}"
+    attempts = ec.get("attempts") or []
+    if not attempts:
+        return "it records no attempt of the counted kernels"
+    batch = sent.get("path") == "batch"
+    as_item = attempts[0].get("why") == "batch_item"
+    if as_item != batch or (batch and any(a.get("path") != "batch" for a in attempts)):
+        return f"it ran as {attempts[0].get('why')} on {[a.get('path') for a in attempts]}, " \
+               f"the gate sent it to the {sent.get('path')} path"
+    if sent.get("fresh") and ec.get("reused"):
+        return "the gate asked for a fresh run, and it reused entries"
+    return ""
+
+
+# The statuses a check ends with that are no verdict. Each says so only when the run's record, if
+# it carries one, did not pass.
+NOT_VERDICTS = ("refused", "fault", "in_flight_cap")
+
+
+def sealed_result(result):
+    """(outcome, why): a pass or a fail as the run's own record gives it, in `claim.result`. A
+    status of pass or fail needs that record, and a status that differs from it, or a refusal
+    that carries a record that passed, is a miss (outcome "status differs"). Any other outcome is
+    the status's. (None, why) when the record is missing."""
+    got = result.get("outcome")
+    att, why = run_record(result)
+    sealed = ((att or {}).get("claim") or {}).get("result")
+    if got in ("pass", "fail"):
+        if att is None:
+            return (None if why.startswith(NO_RECORD) else "record refused"), f"{got}: {why}"
+        if sealed != got:
+            return "status differs", f"the status says {got}, the run's record {sealed}"
+        return got, ""
+    if got in NOT_VERDICTS and sealed == "pass":
+        return "status differs", f"the status says {got}, the run's record pass"
+    return got, ""
 
 
 def counted_kernels(result, environment):
@@ -1223,7 +1399,7 @@ def derive(case, result, environment):
         verdicts, why = counted_kernels(result, environment)
         if verdicts is None:
             return None, why
-        ok = result.get("outcome") == "pass" and kernels_accept(verdicts)
+        ok = sealed_result(result)[0] == "pass" and kernels_accept(verdicts)
         return ("queued-then-pass", "") if ok else ("queued, not passed", "")
     if want == "one-starts":
         items = result.get("items") or []
@@ -1267,9 +1443,13 @@ def judge_case(case, result, others, found, environment=ENVIRONMENT):
         if why:
             misses.append(why)
     else:
-        got = result.get("outcome")
-        if got is None:
+        if result.get("outcome") is None:
             return "incomplete", [result.get("error", "no outcome in the result")]
+        got, why = sealed_result(result)
+        if got is None:
+            return "incomplete", [why]
+        if why:
+            misses.append(why)
     if got not in wants:
         misses.append(f"outcome {got}, expected {' or '.join(wants)}")
     if got == "refused":
@@ -1335,9 +1515,14 @@ def judge_pair(rec, base, environment=ENVIRONMENT):
     if not rec.get("ran"):
         return "incomplete", "; ".join(rec.get("why_not", []))
     res = rec["result"]
-    got, want = res.get("outcome"), base["verdict"]
-    if got is None:
+    want = base["verdict"]
+    if res.get("outcome") is None:
         return "incomplete", res.get("error", "no outcome")
+    got, why = sealed_result(res)
+    if got is None:
+        return "incomplete", why
+    if why:
+        return "miss", why
     if want == "pass":
         if got != "pass":
             return "miss", f"the compile path passed it; here {got}" + \
@@ -1359,16 +1544,24 @@ def judge_pair(rec, base, environment=ENVIRONMENT):
             return "miss", f"the compile path's target is {a}; here {b}"
         return "pass", ""
     if want == "fail":
-        if got == "refused" and not res.get("code"):
-            return "incomplete", "a refusal with no code"
-        return ("pass", "") if got in ("fail", "refused") else ("miss", f"the compile path failed it; here {got}")
+        if got == "refused":
+            # Only a refusal of the export agrees: not one of the request, the account or a limit.
+            if not res.get("code"):
+                return "incomplete", "a refusal with no code"
+            if res["code"] not in refusal_codes(["any_check_refusal"]):
+                return "miss", f"the compile path failed it; here refused with {res['code']}, " \
+                               "which says nothing of the export"
+            return "pass", ""
+        return ("pass", "") if got == "fail" else ("miss", f"the compile path failed it; here {got}")
     return "incomplete", f"baseline {want}"
 
 
-def check_cohort(cohort, need):
+def check_cohort(cohort, need, candidates=None):
     """What is wrong with a cohort file, as a list of reasons: its salt, commit and size, the
     pairs the draw passed over for want of a baseline, and its walk, whose keys must be the
-    SHA-256 of the salt and each proof, in order, taking each pair it does not skip."""
+    SHA-256 of the salt and each proof, in order, taking each pair it does not skip. The walk must
+    be the first of `candidates`, the proofs of Left to Solve's repository at the cohort's commit
+    as the report computed them again, in the order of their keys: none left out, none made up."""
     if not cohort:
         return ["no cohort file (report --cohort)"]
     bad = []
@@ -1397,6 +1590,18 @@ def check_cohort(cohort, need):
         bad.append("the walk is not in the order of its keys")
     if [w["proof"] for w in walk if w.get("taken")] != proofs:
         bad.append("the drawn pairs are not the walk's pairs it took")
+    if candidates is None:
+        bad.append("the candidates were not computed again from Left to Solve's repository at "
+                   "the cohort's commit (report --oma)")
+    else:
+        order = sorted((hashlib.sha256(f"{COHORT_SALT}\n{p}".encode()).hexdigest(), p)
+                       for p in set(candidates))
+        if [w["proof"] for w in walk] != [p for _, p in order[:len(walk)]]:
+            bad.append("the walk is not the first candidates in the order of their keys: a pair "
+                       "is left out or made up")
+        if cohort.get("candidates") != len(set(candidates)):
+            bad.append(f"the file counts {cohort.get('candidates')} candidates, the repository "
+                       f"{len(set(candidates))}")
     for why in ("no_baseline", "fault"):
         n = sum(1 for w in walk if w.get("skipped") == why)
         if n != skipped.get(why):
@@ -1417,6 +1622,10 @@ def cmd_report(args):
         for f in sorted(d.glob("run-*.json")) + sorted(d.glob("*/run-*.json")):
             metas.append(json.loads(f.read_text()))
     args.cohort_file = json.loads(Path(args.cohort).read_text()) if args.cohort else None
+    args.candidates = None
+    if args.oma:
+        repo, _ = oma_at(args.oma, COHORT_COMMIT)
+        args.candidates = [p["proof"] for p in oma_pairs(repo)[0]]
     report = judge_all(recs, metas, corpus.load_cases(), corpus.load_classes(),
                        load_index(args.corpus), args)
     out = Path(args.out)
@@ -1456,7 +1665,9 @@ def judge_all(recs, metas, cases, classes, index, args):
             rs = by_case.get(c["id"], [])
             ran = [r for r in rs if r.get("ran")]
             if c.get("applies"):
-                status, why = "not applicable", [f"applies {c['applies']}"]
+                bad = applies_problem(c, environment)
+                status, why = ("miss", [bad]) if bad else \
+                    ("not applicable", [f"applies {c['applies']}"])
             elif made.get(c["id"], {}).get("status") == "not expressible":
                 if c["id"] in allowed:
                     status = "not applicable"
@@ -1496,7 +1707,7 @@ def judge_all(recs, metas, cases, classes, index, args):
     # judged against the cohort file's pairs and baseline, one verdict per distinct pair.
     need = max(COHORT_PAIRS, args.pairs)
     cohort = getattr(args, "cohort_file", None)
-    cohort_bad = check_cohort(cohort, need)
+    cohort_bad = check_cohort(cohort, need, getattr(args, "candidates", None))
     drawn = {p["proof"]: p for p in (cohort or {}).get("pairs") or []}
     every = [r for r in recs if r.get("kind") == "cohort"]
     pairs = [r for r in every if r.get("mode") == "api"] or every
@@ -1694,7 +1905,6 @@ def main(argv=None):
     s.add_argument("--prepared", default="")
     s.add_argument("--paths", default="lane,batch")
     s.add_argument("--api", default="https://qedsquare.com")
-    s.add_argument("--project", default="")
     s.add_argument("--namespace", default="")
     s.add_argument("--off-environment", default="v4.33.1-core",
                    help="an environment QED_EXPORT_CHECKS does not name, for the class path-off")
@@ -1709,6 +1919,8 @@ def main(argv=None):
     s.add_argument("--results", action="append", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--cohort", default="", help="the cohort file the pairs were drawn into")
+    s.add_argument("--oma", default="", help="a checkout of Left to Solve's repository at the "
+                   "cohort's commit, to compute the candidates again")
     s.add_argument("--pairs", type=int, default=COHORT_PAIRS,
                    help=f"pairs needed on each path; never fewer than {COHORT_PAIRS}")
     s.add_argument("--strict", action="store_true", help="exit 1 unless the gate passed")
@@ -1716,12 +1928,8 @@ def main(argv=None):
 
     args = p.parse_args(argv)
     if getattr(args, "cmd", "") == "run" and args.mode == "api":
-        if not args.project:
-            p.error("API mode needs --project, the gate account's project")
         if args.in_flight < 1:
             p.error("--in-flight must be at least 1")
-        if not args.namespace:
-            args.namespace = "qed-gate-" + time.strftime("%Y%m%d%H%M%S", time.gmtime())
     return args.fn(args)
 
 

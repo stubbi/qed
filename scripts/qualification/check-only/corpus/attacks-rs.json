@@ -45,7 +45,9 @@
    ]
   },
   "a_prop_definition_is_shown_by_its_value": {
-   "not_applicable": "hypothesis states its target as a definition of a proposition, `def main : Prop`, which this path has no statement entry for."
+   "cases": [
+    "compile-path-attacks/plain_hypothesis"
+   ]
   },
   "a_disproof_names_the_solutions_module": {
    "cases": [
@@ -110,10 +112,14 @@
    "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
   },
   "a_challenge_kernel_rejection_decides_the_project": {
-   "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
+   "cases": [
+    "others/challenge-kernel-rejection"
+   ]
   },
   "a_comparison_must_name_a_theorem_of_the_challenge": {
-   "not_applicable": "A project run's comparison of named theorems. Export mode checks one module against a target or as a challenge, and runs no comparison."
+   "cases": [
+    "others/target-not-a-statement"
+   ]
   },
   "n16_comparison_weaker_statement": {
    "cases": [

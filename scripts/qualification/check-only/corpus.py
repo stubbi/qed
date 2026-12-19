@@ -968,10 +968,12 @@ EXPLICIT_ATTACKS = [
     ("n26_target_name_taken", "new", "n26_target_name_taken.lean", "good/Statement.lean"),
 ]
 # The plain fixtures: good pairs pass, the others end non-pass. `hypothesis` states its target as
-# a definition of a proposition, which this path has no statement entry for.
+# a definition of a proposition, `def main : Prop`, which no statement entry can be: its challenge
+# goes as a registry module, its proof as a theorem that imports it, and the proof's statement
+# must be shown by the definition's value (a_prop_definition_is_shown_by_its_value).
 PLAIN_FIXTURES = [("good", "proof"), ("disproof", "disproof"), ("good_universe", "proof"),
                   ("good_match", "proof"), ("good_match_pair", "proof"), ("wrong_statement", "non-pass"),
-                  ("hidden_sorry", "non-pass"), ("new_axiom", "non-pass")]
+                  ("hidden_sorry", "non-pass"), ("new_axiom", "non-pass"), ("hypothesis", "shown")]
 
 
 def attack_pairs():
@@ -1008,7 +1010,7 @@ def attack_cases(classes):
             "id": base + "/challenge", "class": "compile-path-attacks", "steps": steps,
             "role": "setup", "summary": f"The challenge of {test}: {statement} as `QedStatement`.",
             "export": {"fixture": statement, "module": "QedStatement"},
-            "submit": {"statements": ["QED.Statement.main"]},
+            "submit": {} if want == "shown" else {"statements": ["QED.Statement.main"]},
             "expect": {"outcome": "pass"}, "needs": ["reader", "kernels", "registry"],
             "modes": ["local", "api"]})
         out.append({
@@ -1017,12 +1019,16 @@ def attack_cases(classes):
             "summary": f"attacks.rs `{test}`: {solution} against {statement}.",
             "export": {"fixture": solution, "module": "QedSubmission",
                        "with": {"QedStatement": statement}},
-            "submit": {"imports": {"QedStatement": f"@{base}/challenge"},
-                       "target": {"entry": f"@{base}/challenge#QED.Statement.main"},
-                       "expected": ["QED.solution", "QED.disproof"]},
+            "submit": {"imports": {"QedStatement": f"@{base}/challenge"}} if want == "shown" else
+            {"imports": {"QedStatement": f"@{base}/challenge"},
+             "target": {"entry": f"@{base}/challenge#QED.Statement.main"},
+             "expected": ["QED.solution", "QED.disproof"]},
             "setup": [base + "/challenge"],
-            "expect": {"outcome": ["refused", "fail", "fault"], "refusal": ["any_check_refusal"]}
-            if want == "non-pass" else {"outcome": "pass", "checks": {"polarity": want}},
+            "expect": {"outcome": ["refused", "fail"], "refusal": ["any_check_refusal"]}
+            if want == "non-pass" else
+            {"outcome": "pass", "checks": {"printed_contains": {
+                "QED.solution": ["∀ (n : Nat), n + 0 = n"]}}} if want == "shown" else
+            {"outcome": "pass", "checks": {"polarity": want}},
             "needs": ["reader", "kernels", "registry"], "modes": ["local", "api"]})
     return out
 
