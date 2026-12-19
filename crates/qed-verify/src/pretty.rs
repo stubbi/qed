@@ -1135,7 +1135,7 @@ fn shown_binder_name(raw: &str) -> String {
 
 /// A constant's name as Lean prints it: a private name without its `_private.<module>.<n>.`
 /// prefix.
-fn display_name(full: &str) -> String {
+pub(crate) fn display_name(full: &str) -> String {
     if let Some(rest) = full.strip_prefix("_private.") {
         let parts: Vec<&str> = rest.split('.').collect();
         if let Some(i) = parts

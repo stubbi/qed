@@ -903,6 +903,13 @@ measurement stands for a minute; after that, and when no quota limits what a run
 not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
 more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
+`QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
+leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
+lets the quota grow for slots while the runs stay within what the cluster's node budget allows
+(stubbi/cloud#435). Slots are no runs: what they hold of the quota is left behind, which lowers the
+quotas' room but never the cap. Slots in turn leave room for that many runs, and need the cap
+(see "Slots").
+
 **Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
 none is refused. After each reading the room loop writes one row per cost class it takes to
 `room_readings`, and nothing else (`jobs::note_room`): since when the quotas have left room for no
@@ -1019,6 +1026,86 @@ whose dependencies and build outputs exceed the cap faults until its environment
 against in-memory staging with one method per URL. `docs/integration.md` records the admission
 policy checks in `stubbi/cloud`. ADR 0006 records the initial runsc measurements and links to the
 commands for repeating them with the current verifier image.
+
+### Slots
+
+A slot is a ready sandbox for one step, used once (ADR 0055, decisions 2 and 3, Work 4). The kernel
+roles come first: a counted or advisory export kernel of a run with one export may run in a slot
+instead of a Job. Slots are off unless `QED_SLOT_ENVIRONMENTS` names the run's environment and the
+run falls in `QED_SLOT_SHARE` (operations.md), and slots need `QED_MAX_RUNS` set too: the worker
+refuses to start with one and not the other. With them off every step runs as a Job, exactly as
+before.
+
+**The slot.** A slot pod runs `qed-verify slot --role <role>`, the verifier's trusted entrypoint,
+under `gvisor-qed`, with no volume, no Secret, no service account token and no network. Before any
+lease it loads its role's trusted state: the kernel role reads and hashes its kernel's binary. It
+then waits on standard input for one request: a header (the lease, its generation, the command, its
+environment, its limits, the digest of the import closure the pool loads, if any, and each input's
+name, size and SHA-256), a key for this lease alone, the inputs, and an end frame. A slot refuses a
+request whose closure is not the one it was started with (`--closure`); the one-shot kernels of
+today load none. Release images build without the `test` role, which tests and the CI round trip
+use (feature `test-role`). A frame out of order, longer than its role allows (kernel: 256 MiB of
+inputs, 1 MiB of outputs, 16 MiB of log), cut short, or followed by more bytes is a fault, and so is
+an input whose bytes do not match its hash. The slot runs the command once, in a cleared
+environment, with no standard input, under `RLIMIT_CPU` and a wall limit, its inputs as sealed
+memory files it reads through `/proc/self/fd/<n>`. A kernel role runs only its own kernel's binary.
+The answer on standard output is sealed frame by frame with ChaCha20-Poly1305 under the lease's key;
+each frame's number is its nonce, and the lease and generation are bound into every frame. So what
+the node's pod logs could keep is ciphertext, and a frame of another lease, or one moved, does not
+open. Standard error is the step's log. The slot process is not dumpable, so the command cannot read
+the key from it.
+
+**Leases.** The worker leases a ready slot to a step in a transaction that holds the job
+(`jobs::lock_running`), as a row of `slot_leases` with a generation that only grows. A pod's name is
+unique there, so no pod serves two leases. Once the answer checks out and the exit agrees, the lease
+is ended, again under the job's claim. `record_run` records a run only if every lease its steps name
+is this claim's, made for the step and pod the record names it with, and ended, in the transaction
+that writes the record, and marks them recorded. A lease of an earlier claim, of another
+generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
+deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
+once its steps ended, and the next worker process deletes every slot pod an earlier one left at
+its first refill (the worker runs one pod at a time, Recreate).
+
+**The worker's side.** It takes a ready slot before it reads any input, then hashes each file
+input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
+The input bytes all its slot steps hold at once are bounded (64 MiB); a step that cannot have its
+share within 10 s, or whose inputs weigh more than `QED_SLOT_INPUT_MIB` (64 MiB), or that asks for
+more memory than `QED_SLOT_MEMORY` (an advisory kernel's export memory), runs as a Job. It attaches
+through the API server (`pods/attach`), writes the request, keeps standard input open until the
+answer is read (the slot needs no end of input, and without the API server's stream close,
+`v5.channel.k8s.io`, closing it would end the attach), bounds and hashes what it reads, and takes
+the exit code from a watch of the pod; the answer's result has to agree with it. Each slot serves one step, and the pod is deleted. The worker attaches to
+a slot at most once. `stdinOnce` closes standard input only when the first attach ends, so a
+second attach, concurrent or after one that timed out, would write into the same standard input. A
+slot whose attach failed or did not open within 20 s is deleted, never attached again. A pod's
+lease is unique, and the worker also refuses to attach to a pod it attached to before. On any fault (no
+attach, a frame that does not check out, an exit that disagrees, a lost claim) the lease is void,
+the pod deleted, and the step runs as a Job. A command that reaches the slot's CPU, wall or memory
+limit also runs again as a Job, with the step's own limits. Only an accept is taken from a slot: a
+command that ends there with any other exit or a signal may have needed what a slot does not give
+(a writable scratch, an environment beyond the plan's, a working directory but `/`), so its step
+runs as a Job, whose verdict counts. Pools are keyed by role, environment,
+kernel, binary, import closure, images, RuntimeClass and size; each keeps a few ready slots while it
+is used, within the room the quotas leave for runs. A slot is made only where the last reading of
+the room (`room::room`, slots counted as left behind) still holds `QED_MAX_RUNS` runs, each at its
+full need, running ones included, with the slot and those made since. The quotas alone could not
+say what a running run will still ask for, so slots need the cap. A ready slot goes each round
+while a reading holds fewer, and none is made before the first reading. After slots in a row that
+did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes. A slot pod not running within `QED_SLOT_PENDING_SECS` (120 s) of
+its creation is deleted and made again: its `activeDeadlineSeconds` counts from its start, so it
+would never end a pod that is not scheduled. The slot container has no `restartPolicy` of its own:
+a restarted container would give a used slot a fresh standard input.
+
+**The record.** A step a slot served has `sandbox: "slot:gvisor-qed"` and `outputs.slot` with the
+pool, the pod, the lease and its generation, and the times to ready, of the round trip and from exit
+to watch. A step a slot faulted on and a Job then ran has `outputs.slot_fault`. Both are in the
+attestation.
+
+**Tests.** `crates/qed-verify/src/slot/` tests the frames and the slot. `crates/qed-worker/src/slots/`
+runs the allocator against slots in the test process and against a slot pod under the pinned runsc
+in CI. `crates/qed-core/src/db/slot_leases.rs` tests the fences against Postgres, and
+`crates/qed-worker/tests/lease_and_cache.rs` that a run naming a lease it does not hold is not
+recorded. No CI job attaches through a real API server: the production canary is the first.
 
 ### Pair groups
 
@@ -1277,6 +1364,12 @@ printed statement back: it must elaborate to the very term the export holds (`Ex
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
 
+`qed-export --delta MODULE` writes one module's declarations with an `extern` line for each
+constant outside it, and `qed-export --library` the delta export of every module of a library, from
+which `qed-verify name-table` builds the library name table. Those formats, the canonical form the
+kernels read and the reader's answer are in [export-format.md](export-format.md) (ADR 0056). QED
+takes such exports only in environments that `QED_EXPORT_CHECKS` names, and it names none by default.
+
 **Determinism, measured.** For the same input and import order the export is byte-identical across
 runs: a small file, a pair, and the full v4.36 `Init` export (SHA-256 equal on repeated runs). One
 quirk: the exporter shares expressions up to `Expr.eqv`, which ignores binder info, so binder info
@@ -1284,6 +1377,89 @@ quirk: the exporter shares expressions up to `Expr.eqv`, which ignores binder in
 different import orders. QED's hashes therefore leave binder info out. The sha256 of every export
 is in the attestation, and exports are stored (content-addressed) up to `QED_KEEP_EXPORTS_UP_TO`
 bytes.
+
+## Registry entries
+
+ADR 0056, decision 6 (`qed_core::registry_entries`, `qed_core::db::registry_entries`,
+`migrations/0450_registry_entries.sql`). Off by default: the worker records nothing unless
+`QED_EXPORT_CHECKS` names the environment (a comma-separated list of environment ids), and every
+lookup finds nothing while the tables are empty.
+
+**Formats.** An entry (`qed.entry/v1`) is one Lean declaration that every counted kernel of its run
+accepted: a definition, theorem or opaque, or an inductive block with its constructors and
+recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of everything stored of it: the
+schema, environment, kind, universe levels, each constant's name, kind and type, value and
+statement hashes, the canonical form, the SHA-256 of its canonical lines, the library constants it
+names (module, name, `closure_sha256`, sorted by name), the keys of the entries it refers to (a
+sorted set), its `closure_sha256`, its axioms (a sorted set) and its statement and copy flags. An
+entry rests only on `propext`, `Classical.choice` and `Quot.sound`; a statement entry (a
+challenge's statement, value `sorry`) also on `sorryAx`, and is a target, never a dependency. A
+registry module (`qed.registry-module/v1`) is a run's entries as one module: environment, library
+image, Lean module name, the header's imports in order (`{"library": ...}` or
+`{"registry": <module_sha256>}`), and each entry's key and lines hash in order. Later submissions
+import it by that hash. Loading a closure computes every entry's key and every module's hash again
+from the stored rows, and a difference refuses the submission (`registry_entry_damaged`).
+
+**Sealed runs.** What the registry records of a run is read from its sealed attestation, which must
+hash to the digest it was sealed with, be the one the transparency log holds for the run, and
+agree with the verification row: the environment, the
+library image (`environment.images["environment"]`), the verifier, and each counted kernel step
+(`kind: kernel`, `counts: true`), whose outputs name the registry module it checked
+(`registry_module_sha256`), its binary (`binary_sha256`), its build (`kernel_build_sha256`) and its
+export parser (`parser`). Every counted step names the same module. A module is recorded only from
+a run that passed, whose counted kernels all accepted it and named its hash; a re-check only from a
+run whose kernels named the module's hash, in the module's scope. A re-check is an acceptance only
+when its run passed, and a rejection only when a counted kernel rejected; a run that failed
+otherwise records nothing. A run is the check of one module. A run of a module the scope holds
+already (the same file in another namespace) is recorded against it, with its check, its imports
+and its namespace's names, and a retry of a recorded run gets what it recorded.
+
+**Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
+the submission's own Lean module. A namespace binds each name, and each display name (the name
+without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
+namespace print alike and a public binding never changes what a private one resolves to. A name
+lookup reads the name's one binding on its key and checks its scope.
+
+**Scopes.** A public run makes public entries; a private run makes entries private to its
+requester. The scope comes from the sealed verification, never from the caller. A public run
+imports public modules only. A module is recorded once per scope, and so is an entry: a later run
+of the same scope that repeats an entry lists the stored one again, so an entry may be in many
+modules. Another account's identical private declaration is its own entry. Every read takes a
+scope, and a module or entry lookup probes each scope it may see on its own index key, so another
+owner's private module answers as a missing one does: same query, same response. A namespace
+(`<account>/<rest>`) belongs to the account its first part names and binds each Lean module name
+and each declaration name once, for good.
+
+**Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
+registry modules, 256 imports) hold for the export and its whole transitive registry closure
+together. Each module stores its closure as rows and its closure's sums when it is recorded, so
+the limit is read from stored sizes and nothing recurses through imports. When the sum of the
+imports' closure sums is within the limits, so is their union; otherwise one aggregate over at most
+256 x 256 member rows decides. A refusal (`closure_too_large`) names the sizes and the limits.
+
+**Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
+made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it (a `may_reject`
+record excuses no rejection until a record's scope predicate is read, ADR 0052 Work 4), (3) some
+acceptance of it in the chain rests on
+no binary, kernel build, verifier, image or environment that an active `may_accept` record names,
+where an acceptance is a check in which every counted kernel of its environment took part and
+accepted, (4) one such acceptance was made with `L`'s library image, or else the acceptance of the
+run that made it still holds and every library constant its entries name has the same
+`closure_sha256` in `L`'s image, which declares none of its names (an acceptance made with a third
+image never stands in for either), and (5) the trusted checks of decisions 2 to 4 under the current
+verifier passed in `L` with `L`'s image, once per verifier and image, from stored data. An entry
+counts where its module and
+every module of its closure count. Counting is computed when asked, never stored: a `may_accept`
+record takes back the modules it touches and everything whose closure holds one at once, and a
+withdrawal gives back what no other active record holds. `touched_by` names, in keyset pages, every
+run a record touches: the runs that recorded such a module and the runs whose registry imports hold
+one, which `registry_run_imports` records; relist and the listing of a run of the export kind ask
+`run_counting` of each. Only a defect record starts it: the runs a rejecting re-check or a change
+of counted kernels touches are found by ADR 0052 Work 8's triggers, which are not built yet; until
+then counting at intake still reads them live. A refusal is `entry_not_counted`, naming each
+module and why. Until ADR
+0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a record's
+scope predicate is not read, so a record takes back everything its identities touch.
 
 ## Hashes
 

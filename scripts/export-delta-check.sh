@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Checks qed-export's delta export against QED's reader (docs/export-format.md), with qed-export
+# and qed-verify on PATH and Lean v4.33.1 the toolchain `lean` runs. It builds the library name
+# table of the toolchain's Init, then for a module of Init and for a small module of its own:
+# writes the delta export and the whole export, and has `qed-verify delta-check` compare every
+# declaration's closure and statement hashes between the two. Run by .github/workflows/export-delta.yaml.
+#
+#   scripts/export-delta-check.sh DIR
+set -euo pipefail
+[[ $# == 1 ]] || { echo "usage: scripts/export-delta-check.sh DIR" >&2; exit 2; }
+dir=$1
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$dir/lib"
+
+qed-export --library Init >"$dir/library.ndjson"
+echo "library stream: $(wc -l <"$dir/library.ndjson") lines, $(grep -c '^{"meta"' "$dir/library.ndjson") modules"
+/usr/bin/time -v qed-verify name-table --image "leanprover/lean4:v4.33.1" --environment "toolchain-v4.33.1" \
+  --out "$dir/init.table" <"$dir/library.ndjson" 2>"$dir/name-table.time"
+grep -E "Elapsed|Maximum resident" "$dir/name-table.time"
+head -c 600 "$dir/init.table"; echo
+
+# A module of its own, compiled here, with the constructs the reader treats apart.
+cp "$here/../crates/qed-verify/tests/fixtures/delta/Submission.lean" "$dir/lib/Submission.lean"
+(cd "$dir/lib" && LEAN_PATH="$dir/lib" lean -o Submission.olean Submission.lean)
+
+for module in Init.Data.List.Lemmas Submission; do
+  LEAN_PATH="$dir/lib" qed-export --delta "$module" >"$dir/$module.delta.ndjson"
+  LEAN_PATH="$dir/lib" qed-export "$module" >"$dir/$module.whole.ndjson"
+  echo "$module: delta $(wc -c <"$dir/$module.delta.ndjson") bytes, $(grep -c '^{"extern"' "$dir/$module.delta.ndjson") extern lines; whole $(wc -c <"$dir/$module.whole.ndjson") bytes"
+  head -1 "$dir/$module.delta.ndjson"
+  if ! qed-verify delta-check --table "$dir/init.table" --delta "$dir/$module.delta.ndjson" \
+    --whole "$dir/$module.whole.ndjson"; then
+    # Lean.Syntax, a nested inductive of Init.Prelude, as the library stream and the whole
+    # export each have it.
+    awk 'NR > 1 && /^\{"meta"/ { exit } { print }' "$dir/library.ndjson" >"$dir/prelude.ndjson"
+    echo "Lean.Syntax in the library stream:"
+    qed-verify export-block --export "$dir/prelude.ndjson" --name Lean.Syntax
+    echo "Lean.Syntax in the whole export:"
+    qed-verify export-block --export "$dir/$module.whole.ndjson" --name Lean.Syntax
+    exit 1
+  fi
+done
