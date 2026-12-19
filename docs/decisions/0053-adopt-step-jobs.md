@@ -197,8 +197,9 @@ finished step's result and outputs were.
     has the run.
 
     A claim is told from a later claim of the same job by its mark (`jobs.locked_at`, set by
-    each claim). A renewal, the lock a record takes, a completion, a failure, a wait for room and
-    an abandon of the run hold only under the claim's own mark, so a worker whose lease ran out,
+    each claim). A renewal, the lock a record takes, a completion (of a sweep and a publish job
+    too), a publish job's deferral, a failure, a wait for room and an abandon of the run hold only
+    under the claim's own mark, so a worker whose lease ran out,
     and was claimed again, even by itself, writes nothing of the job or its run. A run is taken up
     or made `running` only in a transaction that first locks the job under its claim, requires
     its lease to run on the database's clock and renews it (`jobs::hold_lease`,

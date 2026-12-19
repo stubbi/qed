@@ -210,7 +210,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         let sweep = format!("sweep-{}", job.id);
         let n = retry_faults_under(&app.pool, &sweep, 200, Some(&verifier)).await?;
         tracing::info!(reason, enqueued = n, "sweep");
-        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(());
     }
     let ids: Vec<uuid::Uuid> = match (reason, env) {
@@ -224,7 +224,8 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
                     environment = env,
                     "sweep: not for an environment whose runs take a library as given"
                 );
-                jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+                jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at)
+                    .await?;
                 return Ok(());
             };
             sqlx::query(
@@ -253,14 +254,14 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
                 n += enqueue_verify(&app.pool, &[c], &tag, 200, Some(&env)).await?;
             }
             tracing::info!(reason, enqueued = n, "sweep");
-            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
             return Ok(());
         }
     };
     let tag = format!("sweep-{}", job.id);
     let n = enqueue_verify(&app.pool, &ids, &tag, 200, env).await?;
     tracing::info!(reason, enqueued = n, "sweep");
-    jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+    jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
     Ok(())
 }
 
@@ -404,5 +405,41 @@ mod deploy_tests {
             deploy_key(Some("aaa"), "ghcr.io/stubbi/qed-verify@sha256:2")
         );
         assert!(a.starts_with("sweep:faults:deploy:") && a.len() == 36);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use std::sync::Arc;
+
+    use qed_verify::local::Sandbox;
+    use qed_verify::pipeline::LocalExecutor;
+
+    /// A sweep job whose claim's lease ran out, and that this worker claimed again since,
+    /// completes nothing: the job is the later claim's (ADR 0053, decision 10).
+    #[tokio::test]
+    async fn a_sweep_whose_lease_ran_out_completes_nothing() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(LocalExecutor::new(Sandbox::None)),
+            None,
+            "M=1",
+        );
+        let (stale, later) = crate::testing::claimed_twice(
+            &pool,
+            "sweep",
+            serde_json::json!({"reason": "sample", "size": 0}),
+        )
+        .await;
+        super::run(&app, &stale).await.unwrap();
+        assert_eq!(crate::testing::job_state(&pool, later.id).await, "running");
+        super::run(&app, &later).await.unwrap();
+        assert_eq!(crate::testing::job_state(&pool, later.id).await, "done");
     }
 }
