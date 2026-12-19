@@ -158,8 +158,9 @@ create table registry_bindings (
     check ((entry_id is null) = (position is null))
 );
 create unique index registry_bindings_key on registry_bindings (namespace_id, kind, name);
+-- Only for uniqueness: it leads with display_name, so a lookup by name never reads it.
 create unique index registry_bindings_display on registry_bindings
-    (namespace_id, kind, display_name);
+    (display_name, namespace_id, kind);
 
 -- Each run that checked a module: the runs that recorded it (`made`: the first, and any later run
 -- of the same module, in its environment and image, in another namespace), and re-checks in later

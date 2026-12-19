@@ -103,7 +103,8 @@ entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `regist
   entries in order, and a run that repeats an entry its scope holds lists the stored row again.
 - A namespace binds each name, and each display name (a name without its private prefix), once
   whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
-  `(namespace_id, kind, name)` and `(namespace_id, kind, display_name)`.
+  `(namespace_id, kind, name)` and `(display_name, namespace_id, kind)`, which leads with the
+  display name so that a lookup by name reads only the first.
 - A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
   module is found through its `made` check, so a later run of a module the scope holds is recorded
   against it. The module, the environment, the image and the kernels' results are read from the
