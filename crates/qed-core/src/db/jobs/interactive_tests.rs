@@ -260,3 +260,102 @@ async fn the_turn_and_the_checks_ahead_read_no_backlog() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Checks and drafts queued before they became interactive move ahead once. Batch work, a sweep's
+/// or a retry's job of a draft, and running and ended jobs keep their priority, and a second run of
+/// the migration changes nothing.
+#[tokio::test]
+async fn the_migration_moves_queued_checks_ahead_of_batch_work() {
+    let Some(pool) = crate::db::testdb::pool().await else {
+        return;
+    };
+    let add = |kind: &'static str, state: &'static str, priority: i32, payload: Value| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "insert into jobs (kind, state, priority, payload)
+                 values ($1, $2, $3, $4) returning id",
+            )
+            .bind(kind)
+            .bind(state)
+            .bind(priority)
+            .bind(payload)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let course = json!({"candidate": "c1", "via": "native", "course": true});
+    let cases = [
+        (add("verify", "queued", 300, course.clone()).await, -100),
+        (
+            add(
+                "verify",
+                "queued",
+                300,
+                json!({"candidate": "c2", "via": "native", "course": true, "refreshed": true}),
+            )
+            .await,
+            -100,
+        ),
+        (
+            add(
+                "verify",
+                "queued",
+                100,
+                json!({"candidate": "c3", "via": "native"}),
+            )
+            .await,
+            -100,
+        ),
+        (add("verify", "running", 300, course.clone()).await, 300),
+        (add("verify", "done", 300, course.clone()).await, 300),
+        (
+            add(
+                "verify",
+                "queued",
+                200,
+                json!({"candidate": "c3", "input_generation": 1, "environment": "e"}),
+            )
+            .await,
+            200,
+        ),
+        (
+            add(
+                "verify",
+                "queued",
+                150,
+                json!({"candidate": "c1", "input_generation": 0}),
+            )
+            .await,
+            150,
+        ),
+        (
+            add(
+                "verify",
+                "queued",
+                120,
+                json!({"candidate": "c4", "via": "verification-batch"}),
+            )
+            .await,
+            120,
+        ),
+        (
+            add("sweep", "queued", 300, json!({"reason": "faults"})).await,
+            300,
+        ),
+    ];
+    let migration = include_str!("../../../../../migrations/0438_interactive_jobs.sql");
+    let moved = sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    assert_eq!(moved.rows_affected(), 3);
+    for (id, want) in cases {
+        let priority: i32 = sqlx::query_scalar("select priority from jobs where id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(priority, want, "{id}");
+    }
+    let again = sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    assert_eq!(again.rows_affected(), 0, "the migration is idempotent");
+}

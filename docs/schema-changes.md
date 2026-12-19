@@ -3,6 +3,15 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0438_interactive_jobs.sql (engine, 19 Dec 2026)
+
+- No schema change. Queued verify jobs that a person waits for move to priority -100
+  (`jobs::INTERACTIVE_PRIORITY`): the jobs `native::enqueue` queued (`payload.via` `native`) and
+  course checks (`payload.course` true). Course checks were queued at 300 and drafts at 100.
+  Running and ended jobs, and a sweep's or a retry's job of a draft, keep their priority. A job
+  already below zero is left alone, so a second run changes nothing. Writer: worker and site. No
+  verdict, run or candidate changes.
+
 ## 0436_runs_finished.sql (engine, 19 Dec 2026)
 
 - New index `runs_finished` on `runs (finished_at) include (state, result, visibility)` where

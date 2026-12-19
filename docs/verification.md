@@ -1655,7 +1655,7 @@ queued. A priority below zero marks a job interactive. Batch work is queued at z
 50 for an operator's `submit-project` to 300 for a sweep job; the registry's at 100.
 `prioritize-batch` takes 0 to 1000. Course checks were queued at 300 until 19 Dec 2026, behind
 every ready registry job. With about three runs at once and 25 batch runs an hour, a learner
-waited 2,070 s and more.
+waited 2,070 s and more. Migration 0438 moved the ones still queued to -100.
 
 The elastic claim takes a ready interactive job before batch work of every class, and lends it an
 idle slot when a sweep or another small job holds the S reservation. A fixed loop takes it first
