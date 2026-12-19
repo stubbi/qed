@@ -1,14 +1,24 @@
 # 0055: An interactive tier for small checks
 
-Status: proposed, 19 Dec 2026. Builds on ADR 0018 (warm capacity, decisions 2 and 3), ADR 0023
-(module records), ADR 0024 (steps as a graph, "What the trust model keeps"), ADR 0025 (decision 3,
-reuse; decision 4, what a warm path must keep), ADR 0026 and ADR 0047 (module replay in one
-process), ADR 0038 (terminal status) and ADR 0048 (sealed library replays). Amends ADR 0025
-decision 4 (decision 3 here) and what the trusted side reads for a pair in this tier (decision 5).
-Touches verdict soundness and the trust boundary (decisions 2 to 7). The owner, GitHub user stubbi,
-reviews it, and a second reviewer accepts it. ADR 0053 (proposed, stubbi/qed#320) adopts a stopped
-worker's step Jobs. A leased ready sandbox of a stopped worker is not adopted: its lease is
-uncertain, so it is deleted (decision 2).
+Status: proposed, 19 Dec 2026, and revised the same day after review round 1. Builds on ADR 0018
+(warm capacity, decisions 2 and 3), ADR 0023 (module records), ADR 0024 (steps as a graph, "What
+the trust model keeps"), ADR 0025 (decision 3, reuse, which binds decision 7 here; decision 4, what
+a warm path must keep), ADR 0026 and ADR 0047 (module replay in one process), ADR 0038 (terminal
+status), ADR 0048 (sealed library replays) and ADR 0052 (re-checks). Amends ADR 0025 decision 4
+(decision 3 here), ADR 0003 decision 5 (decision 5, step 5) and what the trusted side reads for a
+pair in this tier (decision 5, step 4). Touches verdict soundness and the trust boundary (decisions 2
+to 7). The owner, GitHub user stubbi, reviews it, and a second reviewer accepts it. ADR 0053
+(proposed, stubbi/qed#320) adopts a stopped worker's step Jobs. A leased ready sandbox of a stopped
+worker is not adopted: its lease is uncertain, so it is deleted (decision 2). ADR 0053's adoption
+covers a run that has answered and is not sealed (decision 5, step 5).
+
+The owner's answers to the first draft's questions were relayed on 19 Dec 2026. They are recorded
+here as review round 1 amended them, and the owner reviews them in this record:
+
+- The attach stream is allowed. `pods/attach` amends ADR 0025 decision 4 (decision 3).
+- The delta export goes ahead, with the second reviewer (decision 5, step 4).
+- A pair is answered before its advisory kernels, while the run is unsealed (`sealed: false`), through
+  a counted result of its own (decision 5, step 5).
 
 ## Context
 
@@ -65,9 +75,9 @@ import `Mathlib` alone: the bench found no `FormalConjectures.Util.ProblemImport
 
 Lean's own work on this pair is the elaboration of the proof, 1.1 s natively and 1.25 s under gVisor,
 and each counted kernel's check of the run's declarations, 0.02 to 0.2 s. Everything else is import.
-A pair imports the same library in six to eight steps today, about 2 s each under gVisor with a warm page cache
-and 11 s with a cold one. A second import in a process that already has the library costs a full
-import or more.
+A pair imports the same library in six to eight steps today, about 2 s each under gVisor with a
+warm page cache and 11 s with a cold one. A second import in a process that already has the library
+costs a full import or more.
 
 For v4.36.0-core, a course file (task 1 of lesson `P.5` of `lean-4-from-scratch`) and a trivial
 theorem (runs 50480433815 and 50481606474):
@@ -162,7 +172,9 @@ Checks that fit the tier go to a lane of their own. A check fits when:
   in flight per account).
 
 A check that does not fit, or that reaches a tier limit (30 s of CPU in any step, an output over 64
-MiB), runs on the existing path from its first step. No partial result crosses between the two.
+MiB) or faults in the tier, runs on the existing path from its first step. No partial result crosses
+between the two. A check that falls back counts against the account's interactive allowance, its run
+on the existing path included.
 
 The lane has its own capacity, its own claim and its own room. Registry work cannot take its
 sandboxes, and it does not wait behind registry work. A new interactive job wakes the claim at once
@@ -172,23 +184,33 @@ page and API callers as server-sent events. The poll remains for clients without
 ### 2. Ready sandboxes, one per step, each used once
 
 A pool has the identity of ADR 0018 (decision 3): verifier image digest, environment descriptor and
-image digests, kernel profile, runtime class, resource class and step role. A pool of warm build
-sandboxes adds its exact library import set, and for a pair the challenge's module record (decision
-4).
+image digests, kernel profile, runtime class, resource class and step role. A pool whose sandboxes
+import before the lease adds the exact set of modules they import:
 
-A ready sandbox is a pod of its own under `gvisor-qed`. It is made from QED's pinned images. It has no
-volume, no secret and no service account token. NetworkPolicy denies all its traffic. Its entrypoint is
-trusted: `qed-verify slot --role <role>`, which loads the trusted state of decision 4 and then blocks
-on its standard input. Ready sandboxes count against the `qed-verify` quota, ready or busy (ADR 0018,
-decision 4).
+- a warm build sandbox: the exact imports of the source's header, which for a pair include the
+  challenge's module, from the challenge's image (decision 4);
+- a counted kernel sandbox for a pair: the exact import closure of the solution, which is every
+  library module it reaches and the challenge's module from its record (decision 5, step 3).
+
+A check uses such a pool only when its own modules give that set exactly. Any other check takes a
+ready sandbox that imports after the lease, or the existing path. No sandbox replays a module in an
+environment that holds more than that module's own closure. A union of the run modules' closures is
+the design ADR 0026 rejected: it accepts `QedO1 QedU3`, refuses `QedU2 QedL1`, and judges #176's
+`QedModules.toReplay` against imports the module does not have.
+
+A ready sandbox is a bare pod under `gvisor-qed`. It is made from QED's pinned images. It has no
+volume, no secret and no service account token. NetworkPolicy denies all its traffic. Its entrypoint
+is trusted: `qed-verify slot --role <role>`, which loads the trusted state of decision 4 and then
+blocks on its standard input. Ready sandboxes count against the `qed-verify` quota's pods, CPU and
+memory, ready or busy (ADR 0018, decision 4). They are not Jobs, so `count/jobs.batch` does not apply.
 
 A lease binds a ready sandbox to one step of one attempt, with a generation of its own, in the
 allocator of ADR 0018 (decision 3). The worker records a step's result only in the transaction that
 still holds the job (`jobs::lock_running`) and checks the lease there. The command runs once. Then the
 process exits, the container ends (`restartPolicy: Never`), and the worker deletes the pod and makes a
 new one. A sandbox whose command may have started is never leased again. One with an uncertain lease,
-such as a lease of a worker that stopped, is deleted. Counted kernels keep a pod each, never shared with another kernel or with the build (ADR
-0024).
+such as a lease of a worker that stopped, is deleted. Counted kernels keep a pod each, never shared
+with another kernel or with the build (ADR 0024).
 
 ### 3. Inputs and outputs travel as byte streams through the API server
 
@@ -200,12 +222,19 @@ holds. A malformed frame or an oversized output faults the step, and the check r
 existing path.
 
 This amends ADR 0025 decision 4, which says files move "in a sandbox of their own under gVisor, as
-`collect` Jobs do, never through a process on the node". The reasons for that rule still hold here.
-No credential or pre-signed URL enters the command's sandbox. Nothing in that sandbox moves files.
-Nothing on the node opens a path the step made, since a byte stream has no paths or links. The bytes
-cross kubelet and containerd as an opaque stream, as the step's log does today. The owner decides
-whether that is acceptable. If it is not, the alternative that keeps the rule's wording is a volume
-per slot with a ready collector pod per slot (Alternatives).
+`collect` Jobs do, never through a process on the node". The owner allowed the stream (relayed 19 Dec
+2026). The reasons for that rule still hold here. No credential or pre-signed URL enters the command's
+sandbox. Nothing in that sandbox moves files. Nothing on the node opens a path the step made, since a
+byte stream has no paths or links. The bytes cross kubelet and containerd as an opaque stream, as the
+step's log does today. The alternative that keeps the rule's wording is a volume per slot with a
+ready collector pod per slot (Alternatives).
+
+Containerd also writes a container's standard output to the pod's log under `/var/log/pods` on the
+node, whether or not anyone attaches. A private run's outputs therefore sit on the node's disk while
+its pod exists. The tier bounds them. A step writes at most 64 MiB of output (decision 1). Kubelet
+rotates the file at k3s's defaults, 10 MiB and 5 files. The worker deletes the pod once the step's
+result is recorded, and kubelet removes its log with it. No log collector in `stubbi/cloud` reads
+`/var/log/pods` (checked 19 Dec 2026). Adding one needs this decision revisited.
 
 The exit code comes from the container's status in the API server, as `outcome_of` reads it today,
 through a watch. Kubelet notices a container's exit at its next relist, once a second, unless
@@ -218,23 +247,31 @@ A ready sandbox may hold, before its lease:
 
 - QED's pinned binaries;
 - the admitted library delivery (ADR 0031), imported into the slot's Lean process;
-- for a build sandbox of a pair, the challenge's module record (ADR 0023), imported with the
-  library, when the pool is made for that challenge.
+- in a pool for one challenge, the challenge's module record (ADR 0023), imported with the library.
 
-It holds no run data and no credential. A challenge's module record is built once by QED from the
-statement's source and shared by every account's runs of that source (ADR 0023, ADR 0046), so a pool
-per hot challenge adds no data that a run of another account could not already read.
+It holds no run data and no credential. Pools use public records only. A challenge enters a pool only
+when its statement is public. Its module record is built once by QED from the statement's source and
+shared by every account's runs of that source (ADR 0023, ADR 0046), so its pool adds no data that a
+run of another account could not already read. A private challenge never enters a pool. Its checks
+import it after the lease.
+
+An image per challenge is the only way a challenge reaches a sandbox before its lease. QED's trusted
+image build adds the record's files to the library image and pins the result by digest, and the
+pool's identity names that digest. A ready sandbox has no volume, its standard input carries one
+request (`stdinOnce`), and the namespace allows two ConfigMaps, both in use. Without an image for its
+challenge, a pair's sandboxes import library and challenge after the lease (decision 9).
 
 The slot's process imports at pod start, before any lease, and maps the library's `.olean` files
 from the image so that their pages are shared through the node's page cache. It does not restore a
 snapshot in this decision. At lease time a restore is no faster than an import already done. Restore
 does refill a library sandbox 3.5 times faster than an import, and a waiting library process's image
-is 148 MB for the pair's imports and 452 MB for all of Mathlib. That makes it the way to refill pools and to keep images per challenge (Left open), after a
-restore path for runsc pods is qualified under ADR 0018.
+is 148 MB for the pair's imports and 452 MB for all of Mathlib. That makes it the way to refill pools,
+and a second way to bring a challenge into a sandbox before the lease (Left open), after a restore
+path for runsc pods is qualified under ADR 0018.
 
-A warm build sandbox serves a check only when the check's library imports equal the sandbox's import
-set exactly. Then the source elaborates in the environment that `importModules` of its own header
-would give. Any other check takes another pool or the existing path.
+A warm build sandbox serves a check only when the source's imports equal the sandbox's import set
+exactly. Then the source elaborates in the environment that `importModules` of its own header would
+give.
 
 ### 5. The steps of a small check in the tier
 
@@ -252,26 +289,54 @@ For a source in v4.36.0-core (a course file):
 For a pair in a library environment (`v4.33-module-replay+v4.36-advisory`):
 
 1. `build:challenge` is the module record (ADR 0023): no step. A challenge without a record builds
-   first, in a build sandbox that imports its library on demand (2.44 s measured).
-2. `build:solution`: a warm build sandbox for the environment, the import set and the challenge
-   receives the solution and elaborates it. Without such a pool, a ready build sandbox imports library
-   and challenge on demand (2.4 s), then elaborates.
-3. `check:modules`, then each counted kernel in a sandbox of its own. A counted kernel's sandbox has the
-   library imported. It receives the challenge's and the solution's compiled modules and adds their
-   declarations through its own kernel to that environment. This is module replay as ADR 0026 does it
-   (`finalizeImport` of the same closure, then the run's modules in order). Only the run's
-   declarations are checked. The slot mode of `qed-leanchecker` and `qed-lean4lean` is new code, and
-   `deploy/lean/replay/same-verdicts.sh` gains it before it is used.
-4. `export` for analysis, beside the kernels: the challenge's and the solution's own declarations,
-   read from their compiled modules without an import, with each library constant they refer to
-   named under the library image whose sealed replay covers it (ADR 0048). The library's axioms per
-   constant are computed once per image and kept with its replay. The trusted analysis resolves the
-   names against them instead of reading the closure (34 MB for the measured pair, 70 to 83 MB in ADR
-   0024). This changes what the trusted side reads, so it needs the second reviewer named above.
+   first, in a build sandbox that imports its library after the lease (2.44 s measured).
+2. `build:solution`: a warm build sandbox from the challenge's pool receives the solution and
+   elaborates it. Without such a pool, a ready build sandbox receives the challenge's module with the
+   solution, imports library and challenge (2.4 s), then elaborates.
+3. `check:modules`, then each counted kernel in a sandbox of its own. A kernel sandbox of the
+   challenge's pool has read the modules of the solution's exact import closure, as ADR 0026's shared
+   import does, and holds two environments, each `finalizeImport` of one exact closure: the
+   challenge's imports, and the solution's imports. At the lease it receives the challenge's and the
+   solution's compiled modules. It replays the challenge in the first environment and the solution in
+   the second, through its own kernel, as a process per module would (ADR 0026, "Why each module's
+   replay is the one a process of its own gives"). Only the run's declarations are checked. The worker
+   leases these sandboxes only when `check:modules` lists for the solution exactly the pool's closure
+   and the challenge's module is its record's. Any other run takes the existing path. Without a pool
+   for the challenge, a ready kernel sandbox receives the challenge's module and the imports of the
+   solution's header when the build starts, and imports while the build runs. A closure that
+   `check:modules` does not confirm faults its lease, and the check runs on the existing path. The
+   slot mode of `qed-leanchecker` and `qed-lean4lean` is new code. Before it is used, it passes all 19
+   cases of `deploy/lean/replay/same-verdicts.sh` with its `QedDup*` fixtures, in both orders where
+   the script runs both, with the exit codes and replayed modules of the upstream programs.
+4. `export` for analysis, beside the kernels: a delta export. It reads the challenge's and the
+   solution's compiled modules without an import and writes their own declarations. Each name a
+   module refers to resolves in this order: first the declarations of that module and of the run
+   modules it imports; then the library modules that `check:modules` lists in its closure, by module
+   and name, through the library name table. A name that the library image has outside the module's
+   closure does not resolve. A name that does not resolve faults the run. The library name table maps
+   each name of a library image to its module, its `closure_sha256` and its axioms. Trusted code
+   builds it once per image, under the key of the image's sealed replay (ADR 0048). It is
+   content-addressed, and the attestation names its SHA-256. `statement_sha256` and the pair check
+   take each library constant's `closure_sha256` from the table. The trusted analysis reads the delta
+   and the table instead of the closure (34 MB for the measured pair, 70 to 83 MB in ADR 0024). The
+   attack corpus gains the shadowing cases: a run module that declares a name the image has outside
+   the module's closure, as in `QedU2 QedL1`, and one that refers to such a name. This changes what the
+   trusted side reads. The owner said yes with the second reviewer named above (relayed 19 Dec 2026).
 5. The advisory kernels (the v4.36 export kernels and `lake comparator`) do not count. They run after
-   the counted verdict. The tier answers when the counted kernels and the analysis are done, with
-   `sealed: false`. The attestation is sealed when the advisory results arrive or their time limit
-   passes, as today's attestation records them.
+   the counted kernels. The tier answers when the counted kernels and the analysis are done, and the
+   owner said yes to that answer first, while the run is unsealed (relayed 19 Dec 2026). Until the
+   seal the run reads as an unsealed run does today: `result` is `running` and `sealed` is false
+   (`crates/qed-web/src/api.rs`, and `get_verification` in `crates/qed-web/src/mcp.rs`). A new field,
+   `counted_result`, carries `pass` or `fail` from the counted kernels and the analysis. The worker
+   records it durably, with the counted kernels' verdicts and the hashes the analysis read, in the
+   transaction that sends the answer. The seal carries it unchanged into `result`. Nothing is listed,
+   indexed or badged before the seal, and no reuse answers from an unsealed run (decision 7). This
+   amends ADR 0003 decision 5, under which no verdict is shown before its attestation is in the log.
+   A worker can stop after answering. ADR 0053's adoption then finds the run by its `counted_result`
+   and seals it from the recorded counted results and the advisory results it can adopt or run. If it
+   cannot, the check runs again from its first step, and a result that differs, or a fault, clears
+   `counted_result` and goes out on the event stream. No run is left with a `counted_result` of
+   `pass` and no attestation once that rerun ends.
 
 ### 6. Counted kernels stay independent
 
@@ -280,53 +345,83 @@ or puts a preliminary check in place of a counted verdict (ADR 0018, decision 2)
 submitted code, never shares a sandbox with a kernel. The verdict rule does not change: every counted
 kernel of the profile accepts, and the analysis passes.
 
-### 7. A cache for identical inputs
+### 7. Reuse of a sealed result
 
-The key is the environment, the kernel profile, the verifier image digest and the input's digest: the
-revision for a source, the challenge's and the solution's digests for a pair. A hit gives the caller a
-record of their own that points to the existing attestation. It costs one indexed read. Acceptances and
-rejections are cached; faults are not. A hit tells the caller nothing about who sent the input
-before. The course reference file, checked once per lesson, is the first hit of every later learner.
+ADR 0025 decision 3 binds the tier. A repeat is answered from an earlier run only through that
+decision's resolved verification key. For the tier the key holds at least:
+
+- the normalized spec: for a source its revision digest, for a pair its configuration (`target`,
+  `target_module`, `candidates`, `style`, `theorem_names`) and the challenge's and the solution's
+  digests;
+- the environment, closure and image digests, as ADR 0025 lists them;
+- the worker's verifier binary and the step image, by digest, `kernels_sha256`, and the axiom,
+  comparator and replay policies;
+- `evidence.reference_sha256`, the sealed replay record the run names (ADR 0048) and the library name
+  table of decision 5;
+- the re-checks of ADR 0052: a run that an active `may_accept` record affects answers no new request.
+
+The answer is the latest sealed QED run with that key whose result is `pass` or `fail`. A fault never
+answers, and an unsealed run never does. The response names it as `reused_from`, with the original
+verification, its attestation and its date. Within one owner, a run of any visibility can answer.
+Across owners, only public verifications and the public course can. A lookup never consults another
+owner's private runs. Requests with `fresh: true` and sweeps never hit. A hit costs one indexed read.
+The course reference file, checked once per lesson, is the first hit of every later learner.
 
 ### 8. Capacity
 
-CPU per check under runsc, measured (user and system time), for the work and for refilling the
-sandboxes the check used:
+The bench ran on GitHub-hosted 4-vCPU runners: AMD EPYC 9V74 for the library rows, Intel Xeon for the
+core rows. A cpx52 thread is about 1.7 times slower (ADR 0008: Geekbench single-core 1,893 against
+3,000 to 3,400). ADR 0046 measured 18.4 s of CPU for `import Mathlib` under runsc (#173), against
+8.6 s here. Every figure in this decision and every target in decision 9 is provisional until Work 3
+measures it on a Lean node.
 
-| Check | Counted path | Advisory | Sandboxes |
+CPU per check on the runners, as user and system time from `records.jsonl` in each bench run's
+artifact (the log lines print `user_s` only):
+
+| Check | Counted path and analysis | Advisory | Pods |
 | --- | ---: | ---: | ---: |
 | Course file, v4.36.0-core | build 0.57 s, export 0.62 s, six kernels 0.20 s, six kernel starts about 0.5 s: 1.9 s | none | 8 |
-| Measured pair, library | build 3.4 s, two kernels 2 × 2.1 s, module check 0.26 s, delta export about 0.1 s: 8 s | closure export 4.9 s and five export kernels at the measured 4.2 s each: about 26 s, comparator not measured | 5, and 6 advisory |
+| Measured pair, library | build 3.4 s, two kernels 2 × 2.1 s, module check 0.26 s, delta export about 0.1 s, analysis 0.56 s: 8.5 s | closure export 4.9 s and five export kernels at the measured 4.2 s each: about 26 s, comparator not measured | 5, and 6 advisory |
 
-A pair whose challenge imports all of Mathlib costs about 8.6 s of CPU per library import instead
-of 2.2 s, about 27 s on its counted path. Pod creation and deletion cost CPU in kubelet, containerd
-and the API server. It is not measured;
-the model takes 0.3 s per pod until Work step 3 measures it. Refilling a library sandbox is mostly its
-import, so a warm pool moves that CPU off the critical path without removing it.
+A pair whose challenge imports all of Mathlib costs about 8.6 s of CPU per library import instead of
+2.2 s, about 27 s on its counted path. Pod creation and deletion cost CPU in kubelet, containerd and
+the API server. It is not measured; the model takes 0.3 s per pod. Refilling a library sandbox is
+mostly its import, so a warm pool moves that CPU off the critical path without removing it.
 
-The pool's ceiling is the qed-lean pool's CPU divided by CPU per check. At its authorised maximum of 16
-cpx52 nodes (192 vCPU, about 180 allocatable):
+On cpx52 the model takes 1.7 times the runners' CPU plus 0.3 s per pod. The ceiling is the qed-lean
+pool's CPU divided by that. At its authorised maximum of 16 cpx52 nodes (192 vCPU, about 180
+allocatable):
 
-| Check | CPU per check | Ceiling, 16 nodes | Ceiling, today's `requests.cpu: 24` |
-| --- | ---: | ---: | ---: |
-| Course file | 4.3 s | 42 per second, 150,000 an hour | 5.6 per second |
-| Pair, counted path and analysis | 10 s | 18 per second, 65,000 an hour | 2.4 per second |
-| Pair, with advisory kernels | 38 s | 4.7 per second, 17,000 an hour | 0.6 per second |
+| Check | Runners | Pods | cpx52 model | Ceiling, 16 nodes |
+| --- | ---: | ---: | ---: | ---: |
+| Course file | 1.9 s | 8 | 5.6 s | 32 a second, 115,000 an hour |
+| Pair, counted path and analysis | 8.5 s | 5 | 16 s | 11 a second, 40,000 an hour |
+| Pair, with advisory kernels | 34.5 s | 11 | 62 s | 2.9 a second, 10,000 an hour |
 
-Today QED finishes about 25 to 30 verify jobs an hour. Three other limits come first:
+Today QED finishes about 25 to 30 verify jobs an hour. The `qed-verify` quota in `stubbi/cloud`
+(`deploy/apps/qed/namespaces.yaml`) binds long before the CPU ceiling. Its limits, in the order they
+bind, and what lifts each:
 
-- **The pod quota.** `qed-verify` allows 50 pods. A check uses 8 to 11, each for its refill time
-  (4 to 7 s per pod, ADR 0024) plus its work, so 50 pods carry about one course check a second, or
-  half a pair. The quota grows with the pools, in `stubbi/cloud`.
-- **Memory requests.** Each step requests `QED_STEP_MEMORY` (10 GiB) today, which fits two pods on a
-  node. A ready sandbox requests its measured need instead: a waiting library process takes 0.13 GB
-  of host memory (0.31 GB with all of Mathlib) beside the library's pages in the page cache, and an export kernel needs about
-  512 MiB, the measured need an advisory export kernel requests today (`docs/verification.md`). A
-  busy library build may grow to the 2.5 GB its process maps (7.9 GB with all of Mathlib), most of it
-  the shared pages.
-- **Pod churn.** A course check makes 8 pods and a pair 11. The rate at which kubelet, k3s and the
-  scheduler make and delete pods on 16 nodes is not measured. At 5 a second per node, 80 a second
-  caps course checks at 10 a second and pairs at 7.
+- **Pods: about 18.** `pods: 50` holds three runs of six pods and the two image-holder DaemonSets on
+  each of up to 16 nodes, 32 pods. About 18 are left for sandboxes, shared with the existing path. A
+  course check holds 8 pods, each for its refill (4 to 7 s, ADR 0024) and its work, so 18 pods carry
+  about 0.35 course checks a second, and fewer pairs. Raising `pods` lifts it. The quota's comment
+  ties more pods to more new series a day in the shared VictoriaMetrics store (job
+  `kubelet-cadvisor-qed-verify`), so the raise needs a larger volume there or a `series_limit` on that
+  job. One course check a second makes about 700,000 pods a day, so the scrape drops or aggregates the
+  per-pod series of ready sandboxes before the raise.
+- **CPU requests: about 23 sandboxes.** `requests.cpu: 24` with `QED_STEP_CPU=1` per step and 32
+  holders at 10m. Requests per role from Work 3 lift it, with the quota raised toward the pool's
+  allocatable CPU.
+- **Memory: 81 GiB.** `requests.memory` and `limits.memory` are 81Gi. Each step requests
+  `QED_STEP_MEMORY`, 10Gi, today, so 7 steps fit beside the holders' 2Gi. A busy library sandbox,
+  build or counted kernel, peaks at about 2.5 GB RSS for the measured pair (7.9 GB with all of
+  Mathlib), most of it the shared `.olean` pages. At requests that follow those peaks, 81 GiB holds
+  about 30 busy library sandboxes or about 160 course-file sandboxes at 0.5 GB. Requests per role from
+  Work 3 lift it, with the quota raised as nodes are added: 16 cpx52 offer 357 GiB a pod can request.
+- **Pod churn.** The rate at which kubelet, k3s and the scheduler make and delete pods is not
+  measured. At 5 a second per node, 80 a second on 16 nodes caps course checks at 10 a second and
+  pairs with advisory kernels at 7. Work 3 measures it. The zygote of Alternatives lifts it.
 
 Pool sizes follow demand: ready sandboxes per role at least the arrival rate times the refill time,
 plus a margin, within the quota. Above the ceiling, checks queue.
@@ -334,7 +429,9 @@ plus a margin, within the quota. Above the ceiling, checks queue.
 ### 9. Targets
 
 Measured from the request's arrival at the API to the result on its event stream, for a check that
-fits the tier and finds a ready sandbox:
+fits the tier and finds a ready sandbox. The rows use the runners' times. All targets are provisional
+until Work 3 measures on a Lean node. On a cpx52 thread the work rows take about 1.7 times as long,
+about 1.7 s for the course file and 3.4 s for the pair at p50.
 
 Course file, v4.36.0-core:
 
@@ -351,7 +448,7 @@ Course file, v4.36.0-core:
 
 With a warm exporter the total is 0.45 s at p50 and 1.3 s at p95.
 
-The measured pair, its challenge in a warm pool:
+The measured pair, with an image and a pool for its challenge:
 
 | Phase | Basis | p50 | p95 |
 | --- | --- | ---: | ---: |
@@ -359,21 +456,25 @@ The measured pair, its challenge in a warm pool:
 | Elaboration | 1.25 s measured | 1.3 s | 2.5 s |
 | Module check | 0.26 s measured | 0.3 s | 0.5 s |
 | Two counted kernels at once, slot mode | 0.04 to 0.2 s measured beyond import | 0.3 s | 0.6 s |
-| Delta export and analysis, beside the kernels | not measured | 0.2 s | 0.4 s |
+| Delta export and analysis, beside the kernels (not added) | not measured | 0.2 s | 0.4 s |
 | Three exits seen by the worker | with `EventedPLEG` | 150 ms | 600 ms |
-| **Total** | | **2.1 s** | **4 s** |
+| **Total** | | **2.1 s** | **4.3 s** |
 
-A challenge outside the pools adds its import, 2.4 s at p50, or 8.8 s if it imports all of Mathlib. Without slot modes and the delta export
-(pre-started pods running today's commands), the pair takes about 9 s: build 3.35 s, then the closure
-export 4.7 s and analysis 0.56 s beside the module check and the kernels. A repeat answered from the
-cache (decision 7) takes 10 ms at p50 and 50 ms at p95 of server time.
+The 2.1 s depends on an image per challenge (decision 4). Without one, the build sandbox and the
+kernel sandboxes import library and challenge after the lease, the kernels while the build runs, and
+the pair takes about 4.5 s at p50. A challenge that imports all of Mathlib makes that import 8.8 s
+instead of 2.4 s. Without slot modes and the delta export (pre-started pods running today's commands),
+the pair takes about 9 s: build 3.35 s, then the closure export 4.7 s and analysis 0.56 s beside the
+module check and the kernels. A repeat answered from a sealed run (decision 7) takes 10 ms at p50 and
+50 ms at p95 of server time.
 
 A miss (no ready sandbox in the pool) waits for one. The tier reports the miss rate per pool, and the
 reserved minimum follows it (ADR 0018, "Measurements and qualification").
 
 ## The floor
 
-Under the trust rules a check cannot finish faster than the sum of these, measured under gVisor:
+Under the trust rules a check cannot finish faster than the sum of these, measured under gVisor on
+the runners:
 
 - Lean's elaboration of the submission, in a sandbox of its own: 50 ms for the course file, 1.25 s
   for the pair (1.1 s natively).
@@ -392,10 +493,10 @@ Under the trust rules a check cannot finish faster than the sum of these, measur
 That is about 0.9 s for the course file with today's exporter and 0.3 s with a warm one, and about
 1.9 s for the pair with its challenge warm and 4.3 s without. Lean itself, natively and outside any
 sandbox, takes 0.19 s for `lean -o` of the course file and 2.0 s for the solution (1.1 s of it
-import).
+import). On a cpx52 thread the work in these sums takes about 1.7 times as long (decision 8).
 
 Under load the floor holds only while every step finds a ready sandbox. Each check uses its
-sandboxes up, and making new ones costs CPU, so past the ceilings of decision 8 checks queue. No
+sandboxes up, and making new ones costs CPU, so past the limits of decision 8 checks queue. No
 design under these rules avoids that.
 
 ## Qualification
@@ -406,10 +507,18 @@ attestation. In addition:
 
 - the attach channel: a frame longer than announced, a truncated frame, output after the end frame, a
   closed stream before the end frame, and stdin data after the request;
+- a step's output in the node's `/var/log/pods`, gone once the pod is deleted;
 - a lease taken by a later attempt while the first still runs;
 - `EventedPLEG` off and on, with the exit-to-watch time per pod;
-- the slot mode of both counted kernels against `same-verdicts.sh`, and the delta export against the
-  closure export on the attack corpus.
+- the slot mode of both counted kernels: all 19 cases of `same-verdicts.sh` and its `QedDup*`
+  fixtures, and a solution whose closure differs from its pool's by one module, which takes the
+  existing path;
+- the delta export against the closure export on the attack corpus, with the shadowing cases of
+  decision 5 and a name that does not resolve;
+- reuse: ADR 0025 decision 3's acceptance tests, another owner's identical request that does not find
+  a private run, and `fresh: true` and a sweep that do not hit;
+- the counted result: a worker stopped after answering, with and without advisory steps to adopt, and
+  a rerun whose result differs.
 
 ## Alternatives considered
 
@@ -433,24 +542,32 @@ attestation. In addition:
 
 ## Left open
 
-- Pools for import sets other than the library's most common one, and for challenges outside the hot
-  set: a check with a cold import set takes the existing path.
+- Pools for import sets other than the library's most common one, and for public challenges outside
+  the hot set: a check with a cold import set takes the existing path.
 - A warm exporter for v4.36.0-core (decision 5, step 2).
-- Restore as a refill mechanism and for images per challenge (148 MB each for the measured pair's
-  imports), after a restore path for runsc pods and a measurement on a Lean node.
+- Restore as a refill mechanism and as a second way to bring a public challenge into a sandbox before
+  the lease (148 MB per image for the measured pair's imports), after a restore path for runsc pods
+  and a measurement on a Lean node.
 - Whether the interactive allowance is paid.
 
 ## Work
 
-Each step is one pull request:
+Each step is one pull request. Steps 1, 2 and 3 can ship before this record is accepted. Step 4 waits
+on the quota change in `stubbi/cloud` (decision 8) and on `EventedPLEG`. Step 5 waits on the second
+reviewer's acceptance of decision 5, steps 3 and 4. Step 6 waits on the counted result of decision 5,
+step 5, and on the images per challenge of decision 4.
 
 1. The interactive lane: its own claim woken by `NOTIFY`, its room, course checks moved to it, and
    server-sent events for the learner page (decision 1). This alone removes the queue.
-2. The cache for identical inputs (decision 7).
+2. Reuse of sealed results under ADR 0025 decision 3, with the key and scopes of decision 7 and
+   `reused_from`.
 3. Measure on one Lean node: ready pod start, attach round trip, exit-to-watch with and without
-   `EventedPLEG`, memory of a ready sandbox per role, pods created per second.
+   `EventedPLEG`, CPU and memory of a ready sandbox per role, the CPU of each phase against the
+   runners', and pods created per second.
 4. `qed-verify slot`, the allocator and the attach channel, for v4.36.0-core, behind a setting that is
-   off (decisions 2 and 3). Qualification above.
-5. Slot modes of the counted kernels and the delta export for library pairs (decision 5), with the
-   second reviewer.
-6. Pools per hot challenge (decision 4) and the advisory kernels after the verdict (decision 5).
+   off (decisions 2 and 3), with the worker's access to `pods` and `pods/attach` in `stubbi/cloud`.
+   Qualification above.
+5. Slot modes of the counted kernels, the delta export and the library name table for library pairs
+   (decision 5), with the second reviewer.
+6. Images and pools per hot public challenge (decision 4), and the counted result before the advisory
+   kernels (decision 5).
