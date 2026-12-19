@@ -700,6 +700,8 @@ async fn answers_match_the_generated_schemas() {
         ("get_log_entries", json!({"after": 0, "limit": 3})),
         ("push_native_draft", json!({})),
         ("get_native_draft", json!({})),
+        ("check_export", json!({})),
+        ("get_check", json!({})),
         ("get_native_run", json!({})),
         ("publish_native_draft", json!({})),
         (
@@ -735,6 +737,8 @@ async fn answers_match_the_generated_schemas() {
         match *tool {
             "push_native_draft"
             | "get_native_draft"
+            | "check_export"
+            | "get_check"
             | "get_native_run"
             | "publish_native_draft"
             | "publish_collection" => {
