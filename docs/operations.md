@@ -437,7 +437,9 @@ limit, and starts with reason `killed`, mean the limit is too low.
 - **A release or restart and its runs.** With `QED_ADOPT_SECS` above 0, the runs a stopping
   worker held are `suspended` and keep their step Jobs and volumes (ADR 0053):
   `kubectl -n qed-verify get jobs -l qed.so/run=<run>` lists them, with their identity in the
-  `qed.so/identity` annotation. The next claim of the job takes the run up;
+  `qed.so/identity` annotation. The next worker follows a Job only when the identity it computes
+  from the Job's own spec equals that annotation, so a Job changed by hand is deleted and its step
+  runs again. The next claim of the job takes the run up;
   `qed_runs_taken_up_total` says how many went on, and `qed_step_attempts_adopted_total` how many
   attempts it did not run again. A run taken up starts its steps from the first, so its run page
   starts again too. Runs that are still `suspended` after `QED_ADOPT_SECS` are abandoned by

@@ -62,11 +62,16 @@ finished step's result and outputs were.
    back as before: queued at once, no attempt used, one interruption counted
    (`jobs::release_held`, `jobs::release_expired`). The job also names the run
    (`jobs.resume_run`), and the job loops claim such jobs before any other ready job of their
-   classes, so that the room the suspended run holds goes back to it. A job that resumes a run
-   never leads or joins a pair group. The reaper and the room count a suspended run as running.
-   With `QED_ADOPT_SECS=0` nothing changes from today.
+   classes, so that the room the suspended run holds goes back to it: before interactive checks
+   (stubbi/qed#319) and on batch work's turn too, but only within the verify budget or the room
+   budget, as any verify job. A job that resumes a run never leads or joins a pair group. The
+   reaper and the room count a suspended run as running. An expiry that uses an attempt (the job
+   has used its interruptions) abandons the run instead: each attempt is a run of its own (ADR
+   0025, decision 4). With `QED_ADOPT_SECS=0` nothing changes from today.
 
-2. **The worker that claims the job takes the run up.** Right after the claim, one transaction
+2. **The worker that claims the job takes the run up.** The job's lease is renewed, and the run
+   fenced by it (decision 10), from the claim on, before the run is taken up: taking it up may
+   wait for Jobs to go. Then one transaction
    (`runs::take_up`) clears `jobs.resume_run` and makes the run `running` again under the same id
    when it is the job's, suspended less than `QED_ADOPT_SECS` (1800 s by default) ago, and under
    the environment the job chooses now. It counts the resume (`runs.resumes`) and clears the run's
@@ -78,55 +83,73 @@ finished step's result and outputs were.
    that starts empty.
 
 3. **Finding the run's Jobs.** Before the pipeline starts, the executor lists the Jobs labelled
-   `qed.so/run=<run id>` in `qed-verify` with their pods. It deletes, and waits until they are
-   gone, every `collect` Job and every step Job without an identity (decision 4) or whose pod has
-   no node: a copy and a pod that never started are cheap to make again, and a half-done copy must
-   not run beside a new one. The other step Jobs, running or ended, are the run's orphans. A
+   `qed.so/run=<run id>` in `qed-verify` with their pods. A pod counts as a Job's only when the
+   Job owns it by UID (its controller `ownerReference`), and the Job is followed later only under
+   that UID. It deletes, and waits until they are gone, every `collect` Job and every step Job
+   without an identity that checks (decision 4) or whose pod has no node: a copy and a pod that
+   never started are cheap to make again, and a half-done copy must not run beside a new one. The
+   other step Jobs, running or ended, are the run's orphans. What an orphan reads and writes on the
+   volume comes from its spec's mounts, and it holds those paths from then on (decision 8). A
    running orphan holds its share of the run's memory (`qed.so/reservation`) and counts as a live
    pod of the run, so the run's new Jobs go to its node, where the volume is attached. An orphan
    the run's memory has no room for, or on another node than the others, is deleted. A step that
    waits for memory an orphan holds asks every 10 seconds whether the orphan ended.
 
 4. **A Job says what it ran on.** Each step Job carries annotations written by the worker that
-   made it: `qed.so/identity`, `qed.so/inputs-sha256`, `qed.so/seq`, `qed.so/paths` (what its step
-   mounts and writes) and `qed.so/reservation`.
+   made it: `qed.so/identity`, `qed.so/inputs-sha256` and `qed.so/reservation`. Its step's number
+   is in its name.
 
    - The inputs digest is the SHA-256 of the canonical JSON (RFC 8785) of every item under each
      path the step mounts, as the run directory holds it while the step holds its paths, which is
      what the worker copies onto the volume: for each relative path, a directory, a file with its
      size, its executable bit and the SHA-256 of its bytes, or a link with its target
      (`transfer::Item`).
-   - The identity is the SHA-256 of the canonical JSON of `qed.step-job/v1`: the Job's spec as
-     `spec::step_job` makes it for the attempt under a fixed name, with the step's own directory
-     (`.qed/steps/<n>`) numbered 0 and before placement, and the inputs digest. The spec names the
-     run in its labels and volume, the verifier image and the environment image by digest, the
-     command, its environment, its working directory, every mount and whether it is read-only, the
-     memory and CPU it requests and may use, the runtime class and the pod's deadline.
+   - The identity is the SHA-256 of the canonical JSON of `qed.step-job/v2`: the Job's spec as
+     the API server stores it, and the inputs digest. What the server adds and what is not the
+     step's is taken out first, as strict dependency readback does (`normalize_job`): the defaults
+     the server fills in, the selector and the labels it generates from the Job's name and UID,
+     the placement (a node affinity by node name only), the time to live, and the step's own
+     directory (`.qed/steps/<n>`), numbered 0. The spec names the run in its labels and volume, the
+     verifier image and the environment image by digest, the command, its environment, its working
+     directory, every mount and whether it is read-only, the memory and CPU it requests and may
+     use, the runtime class and the pod's deadline.
 
-   The adopting worker computes the identity of each attempt its own pipeline asks for, from its
-   own run directory, and takes an earlier result for that attempt only when the identities are
-   equal. A step whose command, image, limits, memory or input bytes differ in any way gets no
-   earlier result. Step pods and `collect` pods have no service account token, and the worker's
-   Role is the only one that makes Jobs in `qed-verify`, so no pod can write these annotations.
+   A worker that takes a run up computes each listed Job's identity again from the Job's own spec
+   and its inputs annotation, and treats the Job as an orphan only when that equals its identity
+   annotation: an annotation that names another spec than the Job's makes it a Job to delete. It
+   then computes the identity of each attempt its own pipeline asks for, from its own run
+   directory, and takes an earlier result for that attempt only when the identities are equal. A
+   step whose command, image, limits, memory or input bytes differ in any way gets no earlier
+   result. The inputs digest and the reservation stay annotations, as nothing in the spec gives
+   them: step pods and `collect` pods have no service account token, and the worker's Role is the
+   only one that makes or changes Jobs in `qed-verify`, so no pod can write them. The worker reads
+   the spec with the Kubernetes model of the cluster's version (1.33), so the listing keeps every
+   field the server stores.
 
 5. **An ended attempt is journaled before its Job goes.** When a step attempt's Job has ended
    without a sandbox error, its outputs, if it writes any, are copied back and checked, and its log
    is at most 16 MiB, the worker records the attempt in `run_step_journal`: the run, the identity,
-   how the container ended as the API server reported it (exit code, signal, time limit, memory
-   kill), the attempt's timing, the SHA-256 and length of its log, and the name, paths and checked
+   how its pod ended as the API server reported it (the pod's reason and its container's state,
+   as given), what the worker measured (its wall time, whether the log stream ended and whether it
+   took the log for whole), the attempt's timing, the SHA-256 and length of its log, and the name, paths and checked
    index of its copy back. The log's bytes go to the staging bucket at
    `tmp/runs/<run>/journal/<identity>.log`; the archive is already there. Then the worker deletes the step's
    Job, and the run goes on past the step only once the deletion succeeded. A worker that meets the
    same identity takes the attempt from the journal: it reads the log and the archive from the
    bucket and checks each against what the journal names before it changes anything, then unpacks
-   the archive into its run directory, as the copy back did, and sends the log to the step. No Job
-   runs. When either does not check out, the attempt runs again. An attempt that is not journaled
-   runs again.
+   the archive into its run directory, as the copy back did, and sends the log to the step. It
+   reads how the pod ended with its own code, as it reads a pod of its own (`outcome_of`), so a
+   change in that reading between the two workers' builds applies to the journaled attempt too.
+   No Job runs. When either does not check out, the attempt runs again. An attempt that is not
+   journaled runs again, and so does one journaled in an earlier format
+   (`qed.step-journal/v1`).
 
 6. **A result that ended while no worker ran** is read from its Job. Step Jobs stay until their
    attempt is journaled, and an ended step Job lives `QED_ADOPT_SECS` plus 10 minutes
    (`ttlSecondsAfterFinished`, 600 s before). For an orphan whose identity matches, the worker
    follows its pod as it follows a Job of its own, and the exit code comes from the pod's status.
+   It follows the Job of the UID it listed, and only a pod that Job owns: one made since under the
+   same name is another Job.
    The API serves a log from its latest retained file, so a Job followed late may have lost the
    start of its log, and three kinds of steps read their log to tell a fault from a rejection
    when they fail. A followed attempt is therefore used only when it exited 0. The worker then
@@ -146,9 +169,14 @@ finished step's result and outputs were.
    base of its own (the resume count times 1,000,000), so no new name meets an old one.
 
 8. **Orphans in the way go.** Before a step that takes no earlier result copies onto the volume or
-   makes its Job, the worker deletes, and waits until they are gone, the orphans that mount or
-   write a path the step mounts or writes. A step's inputs come from the steps before it, so an
-   orphan in its way could only be adopted by a step whose inputs that step is about to change.
+   makes its Job, the worker deletes, and waits until they are gone, the orphans whose paths
+   conflict with the step's: an orphan that writes a path the step reads or writes, or reads a
+   path the step writes. A step's inputs come from the steps before it, so such an orphan could
+   only be adopted by a step whose inputs that step is about to change. An orphan that only reads
+   what the step reads stays, and may still be followed by its own step. It holds what it reads
+   (`places::Steps`) from the take-up until a step follows it to its end or it is deleted, so the
+   step's copy onto those paths, which clears them first, waits until the orphan's pod ended,
+   asking every 10 seconds.
    At the run's end the executor deletes the orphans no step took up, then the run's volume and
    staged files; housekeeping deletes the journal of runs that no longer run.
 
@@ -159,12 +187,20 @@ finished step's result and outputs were.
    `MAX_INTERRUPTIONS` and its attempts (stubbi/qed#310).
 
 10. **A worker that may have lost its lease touches nothing.** The executor makes no Job, copy or
-    deletion for a run once the run's lease may have run out: three quarters of
-    `QED_LEASE_SECS` after the send time of its last successful renewal, on the worker's own
-    clock, or at once when the renewal was refused or the worker puts its jobs back. The next
-    worker takes a run up only after its lease ran out on the database's clock, so a worker that
-    lost contact with the database stops before the next one lists the run's Jobs. Its run's end
-    then leaves the volume and Jobs to whoever has the run.
+    deletion for a run once the run's lease may have run out: `QED_LEASE_SECS` less a margin of
+    a quarter of it, at most 10 seconds, after the send time of its last successful renewal, or
+    of the claim before the first, on the worker's own clock; at once when the renewal was
+    refused or the worker puts its jobs back. The next worker takes a run up only after its lease
+    ran out on the database's clock, so a worker that lost contact with the database stops before
+    the next one lists the run's Jobs. Its run's end then leaves the volume and Jobs to whoever
+    has the run.
+
+    A claim is told from a later claim of the same job by its mark (`jobs.locked_at`, set by
+    each claim). A renewal, the lock a record takes, a failure and an abandon of the run hold only
+    under the claim's own mark, so a worker whose lease ran out, and was claimed again, even by
+    itself, writes nothing of the job or its run. On one worker each fence belongs to one claim's
+    task: a later claim of the same run waits for the task before it to let go of the run, and
+    the end of one task removes nothing another made.
 
 11. **Library replay roots** are taken up the same way. A root put back by a stop keeps its run id
     and objects until `QED_ADOPT_SECS` later (`library_replays.adopt_until`), and so does a root
@@ -187,8 +223,10 @@ finished step's result and outputs were.
 ## What the trust model keeps
 
 - The trusted side reads the same three things (`docs/verification.md`, "The trust boundary").
-  Exit codes still come from the API server: read by the adopting worker from the pod, or read by
-  the earlier worker and journaled.
+  Exit codes still come from the API server: read by the adopting worker from the pod, or from
+  the pod status the earlier worker read and journaled, which the adopting worker reads itself.
+  An identity is computed from the Job as the API server stores it, so an annotation alone never
+  makes a Job one to follow.
 - The journal is a new place the trusted side reads exit codes and output digests from. Only the
   worker writes it, as it writes the run's live record and its verdict; under
   `0401_access_roles.sql` it is an ordinary table, which the site may read. No pod reaches the
@@ -228,6 +266,13 @@ finished step's result and outputs were.
   worker ends with the record of a run nobody stopped, step for step, and that no step Job was made
   twice. `kube/tests/adopt.rs` checks that changed inputs, another image or command, a changed log
   or archive in the bucket, and a followed Job that failed are not adopted, that orphans in the way
-  are deleted, and that a worker past its lease makes no Job and deletes nothing. The database
-  tests check suspension, claims that take such jobs first, taking up, abandoning, expiry and the
-  journal.
+  are deleted, and that a worker past its lease makes no Job and deletes nothing. It also checks
+  that a Job whose spec or annotation was changed is not followed, that a copy waits for an orphan
+  that reads the same paths, that a lease that runs out while a run is taken up fails the
+  take-up, that a journaled attempt is read with the adopting worker's own reading, and, against
+  Postgres, the verify path end to end: a worker stops mid-run (`app::release_held`), and the next
+  one records the run once under its id with a fresh run's verdict and step Jobs. The database
+  tests check suspension, claims that take such jobs first (before interactive checks, within the
+  budget), taking up, abandoning, expiry, an expiry that uses an attempt, the claim's mark and the
+  journal. `kube/cluster.rs` checks against a mock API server that only a pod a Job owns by UID
+  counts, and that a Job of the same name with another UID is not followed.
