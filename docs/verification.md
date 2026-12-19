@@ -977,7 +977,7 @@ deleted before the step copies anything onto its paths. One that only reads what
 stays, and the step's copy waits until its pod ended. Until a step copies its paths, what the
 volume holds there counts as unknown: its first copy clears them. A counted replay retry (whose deadline is set when it is submitted), a strict
 dependency readback, a step of a pair group and the local executor have no identity, so they always
-run again. A worker that may have lost a lease makes no Job, copy or deletion for its run once the lease,
+run again. A worker that may have lost a lease makes no Job, copy, deletion or live record write for its run once the lease,
 less a margin of a quarter of it and at most 10 seconds, passed since its last renewal or its
 claim, so two workers never work on one volume. Each claim of a job has its own mark
 (`jobs.locked_at`): a renewal, a record, a completion, a failure, a wait for room and an abandon

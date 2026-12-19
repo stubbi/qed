@@ -197,7 +197,11 @@ finished step's result and outputs were.
     refused or the worker puts its jobs back. The next worker takes a run up only after its lease
     ran out on the database's clock, so a worker that lost contact with the database stops before
     the next one lists the run's Jobs. Its run's end then leaves the volume and Jobs to whoever
-    has the run.
+    has the run. It writes nothing of the run's live record (`run_steps`, `run_log_chunks`) either
+    (`verify::DbObserver`): taking the run up clears that record, and the next worker writes it
+    again from its own steps. A write sent before the fence ended but held back by the network
+    until after the run was taken up can still land; the margin covers such a delay as it does a
+    deletion's. The verdict and attestation do not depend on the live record.
 
     A claim is told from a later claim of the same job by its mark (`jobs.locked_at`, set by
     each claim). A renewal, the lock a record takes, a completion (of a sweep and a publish job
