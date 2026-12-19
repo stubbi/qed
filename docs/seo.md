@@ -66,13 +66,31 @@ pages answer `Accept: text/markdown` and `.md`.
 
 ## IndexNow
 
-The key is `QED_INDEXNOW_KEY` and its file is served at `/{key}.txt`. The worker calls
+The key is `QED_INDEXNOW_KEY`, or 32 hex digits derived from `QED_SECRET`, and its file is served at
+`/{key}.txt`. With `QED_INDEXNOW_ENABLED=1`, qed-web tells IndexNow once a minute about theorem
+pages whose status, statement or visibility changed (`seo::send_changed_pages`, migration 0444):
+
+- Triggers on `theorems` (status, statement, visibility) and `projects` (visibility) queue the
+  theorem in `indexnow_queue`. A row appears when its change commits, however long the
+  transaction ran.
+- A round claims up to 10,000 rows for five minutes, sends the pages whose theorem and project are
+  public and that were listed once, and deletes the rows it claimed. A private theorem's address is
+  never sent.
+- When IndexNow refuses, the rows stay; the next round after the claim runs out sends them, after
+  `Retry-After` on a 429 and ten minutes otherwise. A change during a round queues its row again
+  with a newer time, and the round leaves it.
+- A re-check that changes only the date queues nothing. Pages listed before the migration were not
+  queued; the sitemaps carry them.
+- `/metrics` shows `qed_indexnow_queued` (counted up to 100,000) and `qed_indexnow_oldest_seconds`.
+  A lasting refusal other than 429 (a key file IndexNow cannot read, a host it does not accept)
+  holds the oldest rows and everything behind them, so an alert on `qed_indexnow_oldest_seconds`
+  above a day belongs with `QED_INDEXNOW_ENABLED` in the deployment.
+
 `POST /internal/indexnow` with `Authorization: Bearer $QED_INTERNAL_TOKEN` and
-`{"theorems": ["mathlib/Nat.Prime.two_le"]}` or `{"urls": ["/p/mathlib"]}` when a page is listed,
-changes verdict or is withdrawn. The web server sends the URLs to `api.indexnow.org` in batches of
-10,000 when `QED_INDEXNOW_ENABLED=1`, and answers 429 with `Retry-After` when IndexNow asks it to slow
-down, so the worker backs off. Without that variable it logs what it would send and answers
-`{"sent": 0, …}`.
+`{"theorems": ["mathlib/Nat.Prime.two_le"]}` or `{"urls": ["/p/mathlib"]}` sends pages by hand.
+Without `QED_INDEXNOW_ENABLED` it logs what it would send and answers `{"sent": 0, …}`.
+
+The deployment must let qed-web reach `api.indexnow.org` on port 443.
 
 ## Robots and AI crawlers
 

@@ -92,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(qed_web::live::listen(st.db.clone(), st.changes.clone()));
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
+    tokio::spawn(qed_web::seo::send_changed_pages(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
