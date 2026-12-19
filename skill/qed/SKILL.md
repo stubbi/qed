@@ -146,9 +146,9 @@ when it changes, so there is no need to poll; it ends when the draft has its ver
 follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
 `GET /api/v1/native/drafts/{id}`.
 
-Each client address can send 300 MCP requests a minute; a request with a QED access token counts
-against its account instead, 300 a minute by default. `GET /api/v1/account/limits` shows the
-account's limits. A refused call returns `isError` with code `rate_limited`.
+Each client address can send 300 MCP requests a minute; a request with a QED access token also
+counts against its account, 300 a minute by default. `get_account_limits` (or
+`GET /api/v1/account/limits`) shows the account's limits and what it used. A refused call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 
@@ -244,6 +244,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `get_native_proof_graph` | Read connections among released theorems |
+| `get_account_limits` | Your account's limits and what it used |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

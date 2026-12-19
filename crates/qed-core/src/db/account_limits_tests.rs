@@ -328,6 +328,19 @@ async fn accounts_and_plans_are_found_by_id_or_handle() {
         panic!("an account");
     };
     assert_eq!(id, gh);
+    // Handles are unique only as written: two that differ only in case need the exact one.
+    let upper = identity(&pool, "github:Twin").await;
+    let lower = identity(&pool, "github:twin").await;
+    for (text, id) in [("github:Twin", upper), ("github:twin", lower)] {
+        assert!(
+            matches!(resolve(&pool, text).await, Ok(Target::Account { id: found, .. }) if found == id),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        resolve(&pool, "github:TWIN").await,
+        Err(Error::Ambiguous(_))
+    ));
     assert_eq!(
         resolve(&pool, "plan:default").await.unwrap(),
         Target::Plan("default".into())
@@ -458,7 +471,21 @@ async fn existing_verification_clients_keep_their_limits() {
             .await
             .unwrap();
     assert_eq!(enabled, [false, true]);
-    // Past the old cap, in the account's limits and in the grant's unread columns.
+    // Past the old cap, in the account's limits, and copied into the grant's columns for a
+    // replica on older code: on a change to the account, a reset, or a change to its plan.
+    let columns = |owner: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (i32, i32, i64)>(
+                "select items_per_hour, in_flight, bytes_per_hour from verification_clients
+                 where owner_id = $1",
+            )
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
     set(
         &pool,
         &account(bench),
@@ -467,9 +494,17 @@ async fn existing_verification_clients_keep_their_limits() {
     )
     .await
     .unwrap();
-    sqlx::query("update verification_clients set items_per_hour = 100000 where owner_id = $1")
-        .bind(bench)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_eq!(columns(bench).await, (100_000, 64, 1_073_741_824));
+    reset(&pool, pilot, None, "operator").await.unwrap();
+    assert_eq!(columns(pilot).await, (100, 10, 104_857_600));
+    set(
+        &pool,
+        &Target::Plan(DEFAULT_PLAN.into()),
+        &change(&[(Limit::BatchItemsPerHour, 0)]),
+        "operator",
+    )
+    .await
+    .unwrap();
+    assert_eq!(columns(pilot).await, (0, 10, 104_857_600));
+    assert_eq!(columns(bench).await, (100_000, 64, 1_073_741_824));
 }

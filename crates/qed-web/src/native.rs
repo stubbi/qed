@@ -123,28 +123,42 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
-/// The account of a request's QED access token. Failed authentications are limited per address,
-/// so that tokens cannot be guessed. A request whose token is current counts against its
-/// account's limits instead (`crate::account_limits`), never against its address.
+/// The account of a request's QED access token. Authentications are limited per address, so that
+/// tokens cannot be guessed, as before limits per account; only an account the operator raised
+/// past the default API limit counts against its own limits alone (`crate::account_limits`).
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: Option<&HeaderMap>,
     ip: &str,
 ) -> Result<native::Account, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
+    // Looked up for this request's limits a moment ago, found to be no one's, and counted then.
+    if state.callers.refused(token) {
+        return Err(unauthenticated());
+    }
     if !crate::account_limits::failures_allowed(&state.limiter, ip) {
         return Err(ApiError::limited(
             &crate::account_limits::failures_decision(&state.limiter, ip),
-            "failed authentications a minute",
+            "authentication requests a minute",
         ));
     }
     let found = native::authenticate(&state.db, token)
         .await
         .map_err(api_error)?;
-    found.ok_or_else(|| {
+    let Some(account) = found else {
         crate::account_limits::count_failure(&state.limiter, ip);
-        unauthenticated()
-    })
+        return Err(unauthenticated());
+    };
+    if crate::account_limits::counts_per_address(
+        state,
+        account.id,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+    )
+    .await
+    {
+        crate::account_limits::count_failure(&state.limiter, ip);
+    }
+    Ok(account)
 }
 
 /// The token of an `Authorization: Bearer` header.
