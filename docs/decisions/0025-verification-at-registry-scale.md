@@ -1,9 +1,9 @@
 # 0025: Verification at registry scale
 
 Status: proposed, 7 Dec 2026. Builds on ADR 0018 (warm capacity), ADR 0021 (library environments
-replay the run's modules), ADR 0023 (module records reused by pair runs, branch
-`feat/reusable-modules`, #168) and ADR 0024 (a run's steps as a graph, branch `perf/parallel-steps`,
-#169). Sets targets for the time and cost of a verification, and the order of the work that
+replay the run's modules), [ADR 0023](0023-reusable-modules.md) (module records reused by pair
+runs, merged in #168) and [ADR 0024](0024-steps-as-a-graph.md) (a run's steps as a graph, merged
+in #169). Sets targets for the time and cost of a verification, and the order of the work that
 follows #167, #168 and #169. ADRs 0028, 0030 and 0031 (#172, #179 and #180) define package identity,
 checks, bounded resolution and delivery. #175 orders that work.
 
@@ -14,12 +14,13 @@ pairs of its pull requests in verification batches (ADR 0017), and needs each an
 its CI gives one. QED has to plan for many such clients, and for people and agents who submit
 single files.
 
-**Today.** In production on 7 Dec 2026, 13 finished pairs of a 92-pair batch in
-`v4.33.1-fc-9097e2f9` took a median of 35.6 minutes (ADR 0024, Context). The client's CI took 120
-to 134 s for the same pull requests. #164 changed the two counted kernels, which took 580 s and
-568 s of a pair; ADR 0022 measured seconds per module under runsc on a VM, and production has not
-been measured since. ADR 0024 models a whole pair at 552 s with one step at a time, 266 s as a
-graph, and about 142 s after its follow-ups.
+**On 7 Dec 2026 (historical).** This section keeps the measurements the proposal started from.
+They predate #167, #168, #169 and #188, and production has changed since. That day, 13 finished
+pairs of a 92-pair batch in `v4.33.1-fc-9097e2f9` took a median of 35.6 minutes in production
+(ADR 0024, Context). The client's CI took 120 to 134 s for the same pull requests. #164 changed
+the two counted kernels, which took 580 s and 568 s of a pair; ADR 0022 measured seconds per
+module under runsc on a VM, and production had not been measured since. ADR 0024 models a whole
+pair at 552 s with one step at a time, 266 s as a graph, and about 142 s after its follow-ups.
 
 Five steps of a pair, medians of that batch (ADR 0024):
 
@@ -58,10 +59,12 @@ kernels peaked at 156 to 369 MiB natively on a 96 MB export. With ADR 0024's set
 **A model for planning.** Take 100 million accounts, and 1% of them submitting one proof a day:
 1 million proofs a day, 11.6 a second on average. Plan for ten times that at peak, 116 a second. At
 552 s of one reserved CPU a proof, the average alone needs about 6,400 CPUs. At 30 CPU seconds a
-proof it needs about 350, and 3,500 at peak. The cost of a proof has to come down by an order of
-magnitude before more nodes make sense. These numbers are assumptions to plan with. They do not
-authorize more nodes. Stay within the approved cluster and cost ceiling; the budgets below are
-what QED measures.
+proof it needs about 350, and 3,500 at peak. A fresh pair is about 143 s of native work and a
+standalone file about 46 s (decision 1), so 30 s assumes that most requests are answered from an
+earlier run (decision 3): about four in five, if every request were a pair. The cost of a proof
+has to come down by an order of magnitude before more nodes make sense. These numbers are
+assumptions to plan with. They do not authorize more nodes. Stay within the approved cluster and
+cost ceiling; the budgets below are what QED measures.
 
 ## Decision
 
@@ -69,15 +72,38 @@ what QED measures.
 
 The executor records, for every step, the time until its pod ran, the time of each copy, and the
 command's own wall time. It reads them from the pod's status and its own clock, and they go into
-the step's record in the attestation. This changes `kube/cluster.rs`, which #167 and #169 also
-change, so it follows them.
+the step's record in the attestation. #188 added them: each attempt's `KubernetesAttemptTiming`
+(`crates/qed-verify/src/telemetry.rs`) and the metric `qed_kubernetes_phase_seconds`
+(`docs/operations.md`).
 
-Where a trusted sample exists, a step's CPU time and peak memory come from the cluster's container
-metrics, which VictoriaMetrics already scrapes. Match the sample to the exact Pod UID and its
-attempt, not just a name. Leave an unavailable sample null. They never come from the step. A
-stats file the measuring shim (`qed-verify measure`) wrote inside the pod would be the step's
-own claim, since the step can create the file first. The worker exports the wait for a log entry
-(decision 5) as a metric of its own, since it happens after the attestation is sealed.
+No source QED trusts gives a step's CPU time or peak memory today. The Kubernetes API reports no
+usage. What the worker knows of a step pod comes from the Job it made and from the pod's status in
+the API server: its requests, the container's start and end, its exit code or signal, and an
+`OOMKilled` reason. Each attempt records its memory request (`memory_limit_bytes`), and this
+decision adds its CPU request (`QED_STEP_CPU`) beside it. The step's `cpu_ms` and
+`peak_memory_bytes` stay null (`KubernetesStepTiming`; `docs/verification.md`, "Kubernetes
+(production)"). They never come from the step. A stats file the measuring shim
+(`qed-verify measure`) wrote inside the pod would be the step's own claim, since the step can
+create the file first.
+
+The cluster only samples CPU and memory. Since stubbi/cloud#428, VictoriaMetrics keeps three
+cadvisor series for each pod cgroup in `qed-verify` on the Lean nodes:
+`container_cpu_usage_seconds_total`, `container_memory_max_usage_bytes` and
+`container_memory_working_set_bytes`. It scrapes them every 15 s from values the kubelet refreshes
+every 10 to 15 s. The last sample can come about 30 s before a pod ends, and a short step pod may
+have one sample or none. So the series give a lower bound on a long pod's CPU time and peak
+memory, never a step's total. The production check may report them as lower bounds, each matched
+to the exact Pod UID of its attempt through the cgroup's `id`. They stay out of the attestation,
+and no budget uses them.
+
+A source that sees a pod's whole life is proposed here and not built: the pod cgroup's own CPU and
+peak memory totals, read on the node when the pod ends and before the kubelet removes the cgroup.
+Such a reader runs outside gVisor, so it reads only those counters and never a step's files. It is
+a new component on the Lean nodes in stubbi/cloud and needs its own decision (#185). Until it
+exists, the budgets below cover time and reserved resources only.
+
+The worker exports the wait for a log entry (decision 5) as a metric of its own, since it happens
+after the attestation is sealed.
 
 A scheduled production check then reads the last day's attestations and metrics and reports these
 budgets, first as reports and as failures once a week of runs meets them:
@@ -95,16 +121,21 @@ new dependency is still waiting for an answer. Do not count a pending receipt as
 
 In ADR 0024's graph the native critical path of a pair is about 96 s, so the pair's p50 leaves
 about 24 s for everything outside the commands. A standalone file's native work is about 46 s:
-build 18 s, export 8 s and kernels about 20 s. The CPU budget of a pair follows its first
-measurement. The five steps above took 73 s natively, and the advisory export kernels about 70 s
-more. A pair cannot cost less than that without reuse (decision 3).
+build 18 s, export 8 s and kernels about 20 s. The production check also reports what a pair
+reserves: each step's requests times its container's wall time, in CPU seconds and GiB seconds.
+That budget follows the first week of reports. The five steps above took 73 s natively, and the
+advisory export kernels about 70 s more. A pair cannot cost less than that without reuse
+(decision 3).
 
 ### 2. Measure the library's reads before changing the nodes
 
-Decision 1 shows whether a step waits for reads: its wall time far above its CPU time. If build
-and export steps do, measure reuse of the admitted closure on the existing Lean nodes before
-changing capacity. ADR 0031 delivers reusable package layers, so measure actual pulls, unpacked
-bytes and warm paths across closures as well as page cache. Do not warm every closure.
+Decision 1's timings show how far a build or export step's container wall time lies above the
+same command's native time. Without a CPU total for the whole pod, that gap does not say whether
+the step waits for reads or runs slower under gVisor. So measure the reads directly on one Lean
+node: the same step with a cold and with a warm page cache. If build and export steps wait for
+reads, measure reuse of the admitted closure on the existing Lean nodes before changing capacity.
+ADR 0031 delivers reusable package layers, so measure actual pulls, unpacked bytes and warm paths
+across closures as well as page cache. Do not warm every closure.
 Two facts bound that change. Page cache is charged to the memory cgroup of the process that reads
 it. So `qed-library-warm` at its 64Mi limit keeps about 64 MiB cached. A limit large enough for
 5 GB counts against the `qed-verify` quota, which the steps fill. On the other hand, pages a
@@ -273,9 +304,24 @@ gVisor, where a link the step made can point at a node file.
 Whatever adapter is proposed has its own ADR and keeps these rules:
 
 - one sandbox per step, used once, as ADR 0024's "What the trust model keeps" requires;
+- a command's exit code or signal comes from outside its sandbox, never from the step or its log.
+  For a step pod it comes from the container's status in the API server (`outcome_of`,
+  `crates/qed-worker/src/kube/cluster.rs`); for a member of a pair group, from a supervisor the
+  member cannot reach (ADR 0046). An adapter reports it through such a supervisor (ADR 0018,
+  decision 2; ADR 0024, "What the trust model keeps");
 - the same network, runtime and admission constraints as a step pod, and the `qed-verify` quota
   for every sandbox, ready or busy (ADR 0018, decisions 2 and 4);
-- files move in and out under gVisor, as `collect` Jobs do, never through a process on the node;
+- no transfer runs in the command's sandbox. Files move in and out in a sandbox of their own under
+  gVisor, as `collect` Jobs do, never through a process on the node. A copy's pre-signed URLs are
+  credentials for the staging bucket, so they never enter the command's sandbox
+  (`crates/qed-worker/src/kube/mod.rs`, header);
+- a sandbox is leased to one step of one attempt, fenced by a generation of its own. Each attempt
+  is a new run with its own id (`crates/qed-worker/src/verify.rs`). The worker records a result
+  only in a transaction that still holds the job (`jobs::lock_running`,
+  `crates/qed-core/src/db/jobs.rs`), and it checks the sandbox's lease against that attempt and
+  step in the same transaction. A late result from an expired or abandoned attempt records
+  nothing, and a sandbox whose command may have started is never leased again (ADR 0018,
+  decision 3);
 - a sandbox holds only QED's pinned images and the exact admitted library delivery before its
   step, with no run data and no credential. ADR 0031 defines the package-layer delivery's
   qualification. A warm sandbox is a separate decision.
@@ -357,8 +403,7 @@ so they get short lifetimes. A private object or association never enters public
 manifests, indexes, logs or caches. An approved private delivery path uses
 `Cache-Control: private, no-store`. Keep the existing approved Lean pool ceiling. Measure the
 costs and queue states before a separate reviewed capacity decision.
-The production check reports the cost of a pair in CPU seconds and GiB seconds where trusted
-samples exist.
+The production check reports what a pair reserves in CPU seconds and GiB seconds (decision 1).
 
 ## What the trust model keeps
 
@@ -377,11 +422,11 @@ samples exist.
 | --- | --- | --- | --- | --- |
 | 1 | #164, module replay without a scan | counted kernels from about 1,000 s a pair | stubbi/qed | merged |
 | 2 | stubbi/cloud#294, eight runs at once | throughput | stubbi/cloud | merged |
-| 3 | #167, wait for room | no fault when the quota is full | stubbi/qed | in review |
-| 4 | #169, steps as a graph | 552 s to 266 s a pair, modeled | stubbi/qed | in review |
-| 5 | #168, challenge module records | up to 158 of 366 builds in the batch | stubbi/qed | in review |
+| 3 | #167, wait for room | no fault when the quota is full | stubbi/qed | merged |
+| 4 | #169, steps as a graph | 552 s to 266 s a pair, modeled | stubbi/qed | merged |
+| 5 | #168, challenge module records | up to 158 of 366 builds in the batch | stubbi/qed | merged |
 | 6 | #175, exact package records, resolution, checks and admitted delivery (ADRs 0028, 0030, 0031; replaces #158) | reuse checked packages across closures without substituting dependencies | stubbi/qed, stubbi/cloud | proposed; includes pending states and artifact endpoints |
-| 7 | Decision 1, step timings and budgets | shows each miss and its cause | stubbi/qed | after #167 and #169 |
+| 7 | Decision 1, step timings and budgets | shows each miss and its cause | stubbi/qed | timings merged in #188; CPU request, budgets and their check open |
 | 8 | Decision 2, the library's reads | build and export steps, if they wait for reads | stubbi/cloud | after 7 |
 | 9 | Decision 3, receipt and resolved verification keys | target: a fully resolved, authorized hit in under 1 s | stubbi/qed | receipt and pending states with 6; whole-result reuse after 6 and its required records |
 | 10 | Decision 5, log appends outside the recording | recordings no longer wait for each other | stubbi/qed | after the worker's metric shows the wait |
@@ -391,7 +436,7 @@ samples exist.
 ## Consequences
 
 - The production check adds one scheduled job, one query over the last day's attestations and one
-  over its container metrics.
+  over the cadvisor series of decision 1, whose figures are lower bounds.
 - Receipt idempotency and authorized exact verification keys need separate indexes. Package and
   closure identities support bounded dependency lookups. A resolved-key lookup is index-backed
   after checking current scope, checks and admission. Unresolved work also needs resolution,
