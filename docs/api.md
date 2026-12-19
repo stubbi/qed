@@ -217,21 +217,35 @@ here is off unless QED takes checks in the environment: until then every request
 `qed push --check FILE.lean` does all of it from your Lake project.
 
 These endpoints take a QED access token (`qed_…`) or a verification client credential
-(`qedv_…`).
+(`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
+not list `check_export` and `get_check`.
+
+Limits per account, the same for every account until QED raises one account's:
+
+| Limit | Value |
+| --- | --- |
+| Check requests (`POST /api/v1/checks`, `check_export`) | 600 a minute |
+| Reads (a check, the list, events, an upload) | 3,000 a minute, counted apart from check requests |
+| Uploads | 600 a minute, one at a time, each within 120 s; 1 GiB a day (`upload_budget`) |
+| Requests with a token QED does not know | 60 a minute per address; a known token is not counted against its address |
+
+A busy upload slot answers `429` `uploads_busy` with `Retry-After`; send it again then
+(`qed push --check` does). An upload that no check used is forgotten after 7 days.
 
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
 | `GET /api/v1/exports/{sha256}` | Whether this account uploaded the export, and what QED found in it. |
-| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap; one more is `queued` for at most 60 s, then ends with `in_flight_cap`. |
+| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The namespace's first part is your account's name, and no other account may hold it (`namespace_not_owned`). Send an `Idempotency-Key` header (1 to 128 visible characters, kept 7 days) to send a request again safely: the same key and request answer the check it made with `200`; another request with the key answers `idempotency_key_reused`, and one still being made `409` `check_in_progress`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap; one more is `queued` for at most 60 s, then ends with `in_flight_cap`. |
 | `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
 | `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. |
 | `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
 
 Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
-refused whole if any item is over a limit or names an export the client did not upload; the batch
-status lists each check under `checks`.
+refused whole if any item is over a limit, binds names in another account's namespace, or names
+an export the client did not upload; the batch status lists each check under `checks`. Sending the
+same batch request again, even twice at once, makes each item's check once.
 
 ## Search and read
 

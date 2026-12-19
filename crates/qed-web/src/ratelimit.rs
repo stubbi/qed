@@ -75,6 +75,32 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
+    /// Whether `client` has requests left under `limit`, without counting one.
+    pub fn peek(&self, limit: Limit, client: &str) -> Decision {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let start = now - now % limit.window;
+        let reset = start + limit.window - now;
+        let used = self
+            .windows
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(limit.name, client.to_string()))
+                    .filter(|(s, _)| *s == start)
+                    .map(|(_, n)| *n)
+            })
+            .unwrap_or(0);
+        Decision {
+            allowed: used < limit.limit,
+            limit: limit.limit,
+            remaining: limit.limit.saturating_sub(used),
+            reset,
+        }
+    }
+
     /// Count one request from `client` against `limit`.
     pub fn hit(&self, limit: Limit, client: &str) -> Decision {
         let now = SystemTime::now()
@@ -137,5 +163,11 @@ mod tests {
         assert_eq!(d.remaining, 0);
         assert!(r.hit(l, "b").allowed);
         assert!(d.headers().iter().any(|(k, _)| *k == "retry-after"));
+        // Peeking counts nothing.
+        assert!(!r.peek(l, "a").allowed);
+        for _ in 0..5 {
+            assert!(r.peek(l, "c").allowed);
+        }
+        assert_eq!(r.hit(l, "c").remaining, 1);
     }
 }

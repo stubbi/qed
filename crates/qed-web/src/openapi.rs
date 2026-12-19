@@ -494,7 +494,7 @@ pub fn document(origin: &str) -> Value {
             "put": {
                 "tags": ["checks"], "operationId": "uploadExport",
                 "summary": "Upload a delta export you compiled, to be checked",
-                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off).",
+                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends one upload at a time, within 120 s, and up to its bytes a day (1 GiB unless QED raised it, upload_budget). QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
                 "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
                 "parameters": [path_param("sha256", "SHA-256 of the export's bytes, 64 lowercase hexadecimal digits")],
                 "requestBody": {"required": true, "content": {"application/x-ndjson": {"schema": {"type": "string"}}}},
@@ -502,10 +502,11 @@ pub fn document(origin: &str) -> Value {
                                           "200": json_body("Already uploaded by this account", export_reply.clone()),
                                           "401": err("A current QED access token or verification client credential is required"),
                                           "403": err("QED takes no checks of submitted exports (export_checks_off)"),
-                                          "408": err("The upload sent nothing for 30 s (upload_timeout)"),
+                                          "408": err("The upload sent nothing for 30 s, or took longer than 120 s (upload_timeout)"),
                                           "413": err("Over a limit while it streamed (export_too_large, export_line_too_long)"),
                                           "422": err("Not an export QED takes: export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
-                                          "503": err("QED reads as many uploads as it can at once (uploads_busy); Retry-After says when to send again")}))
+                                          "429": err("This account is sending another upload, or QED reads as many as it can (uploads_busy, with Retry-After); the account's uploads a minute or bytes a day are used (rate_limited, upload_budget)"),
+                                          "503": err("QED could not store the upload")}))
             },
             "get": {
                 "tags": ["checks"], "operationId": "getExport",
@@ -514,21 +515,26 @@ pub fn document(origin: &str) -> Value {
                 "parameters": [path_param("sha256", "SHA-256 of the export's bytes")],
                 "responses": with(json!({"200": json_body("The upload", export_reply),
                                           "401": err("A current QED access token or verification client credential is required"),
-                                          "404": err("This account uploaded no export with this SHA-256")}))
+                                          "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                          "404": err("This account uploaded no export with this SHA-256"),
+                                          "429": err("The account used its reads for this window")}))
             }
         },
         "/api/v1/checks": {
             "post": {
                 "tags": ["checks"], "operationId": "submitCheck",
                 "summary": "Check an export you uploaded: QED's kernels check, QED compiles nothing",
-                "description": "Names an export this account uploaded, the Lean module it is of, its registry imports by hash, the source (shown only, at most 256 KiB), a pair's target and expected names or a challenge's statements, the namespace its names bind in, and visibility (private by default). Every limit is checked before any work: the export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (closure_too_large). Each counted kernel gets 30 s of CPU unless kernel_time is batch, which is charged to the account's budget. An account has 4 checks in flight unless QED's owner set another cap; one more waits as queued for at most 60 s, then ends with in_flight_cap. Many checks go as items of kind export of a verification batch, which wait their turn instead. Off unless QED takes checks in the environment (export_checks_off).",
+                "description": "Names an export this account uploaded, the Lean module it is of, its registry imports by hash, the source (shown only, at most 256 KiB), a pair's target and expected names or a challenge's statements, the namespace its names bind in, and visibility (private by default). Every limit is checked before any work: the export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (closure_too_large). Each counted kernel gets 30 s of CPU unless kernel_time is batch, which is charged to the account's budget. An account has 4 checks in flight unless QED's owner set another cap; one more waits as queued for at most 60 s, then ends with in_flight_cap. Many checks go as items of kind export of a verification batch, which wait their turn instead. The namespace's first part is the account's name (namespace_not_owned). With an Idempotency-Key, sending the same request again answers the check the key made (200) and makes none. Off unless QED takes checks in the environment (export_checks_off).",
                 "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+                "parameters": [{"name": "Idempotency-Key", "in": "header", "required": false, "description": "1 to 128 visible ASCII characters, one for each new check request, kept 7 days", "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
                 "requestBody": request(check_request),
                 "responses": with(json!({"202": json_body("The check: started, or queued over the account's cap", check_reply.clone()),
+                                          "200": json_body("The check this Idempotency-Key made", check_reply.clone()),
                                           "401": err("A current QED access token or verification client credential is required"),
-                                          "403": err("QED takes no checks of submitted exports in this environment (export_checks_off)"),
+                                          "403": err("QED takes no checks of submitted exports in this environment (export_checks_off), or the namespace belongs to another account (namespace_not_owned)"),
+                                          "409": err("A request with this Idempotency-Key is making its check now (check_in_progress)"),
                                           "413": err("The source is over 256 KiB (source_too_large)"),
-                                          "422": err("export_not_uploaded, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, or a refusal of the run kind"),
+                                          "422": err("export_not_uploaded, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
                                           "429": err("The account used its check requests for this window, or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
                                           "503": err("An active defect record affects the environment (environment_defect), or the database did not answer")}))
             },
@@ -541,7 +547,9 @@ pub fn document(origin: &str) -> Value {
                     query("cursor", "next_cursor of the previous page", json!({"type": "string", "format": "uuid"})),
                     query("limit", "Checks per page", json!({"type": "integer", "minimum": 1, "maximum": 200, "default": 50}))],
                 "responses": with(json!({"200": json_body("A page of checks", check_list),
-                                          "401": err("A current QED access token or verification client credential is required")}))
+                                          "401": err("A current QED access token or verification client credential is required"),
+                                          "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                          "429": err("The account used its reads for this window")}))
             }
         },
         "/api/v1/checks/{id}": {"get": {
@@ -551,7 +559,9 @@ pub fn document(origin: &str) -> Value {
             "parameters": [path_param("id", "Check id")],
             "responses": with(json!({"200": json_body("The check", check_reply.clone()),
                                       "401": err("A current QED access token or verification client credential is required"),
-                                      "404": err("No such check of this account")}))
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                      "404": err("No such check of this account"),
+                                      "429": err("The account used its reads for this window")}))
         }},
         "/api/v1/checks/{id}/events": {"get": {
             "tags": ["checks"], "operationId": "followCheck",
@@ -562,8 +572,9 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": {"description": "Server-sent events, each a check as JSON",
                                              "content": {"text/event-stream": {"schema": {"type": "string"}}}},
                                       "401": err("A current QED access token or verification client credential is required"),
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                       "404": err("No such check of this account"),
-                                      "429": err("This account follows 4 streams already (too_many_streams)")}))
+                                      "429": err("This account follows 4 streams already (too_many_streams), or used its reads for this window")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",

@@ -67,9 +67,12 @@ not its export's header, not the types its `extern` lines give, not its source.
 What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-web/src/checks.rs`):
 
 - it reads the body as it arrives, through `qed_source::check::Scanner`, and holds at most one line
-  (1 MiB) and four bytes per expression; it stops at the first limit of decision 1 the bytes pass
-  (16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports, expressions nested deeper than
-  16,384 levels, JSON nested deeper than 32 levels), before it reads further;
+  (1 MiB, at most 65,536 JSON values, counted before the line is parsed) and four bytes per
+  expression; it stops at the first limit of decision 1 the bytes pass (16 MiB, 1 MiB a line,
+  20,000 new declarations, 256 imports, expressions nested deeper than 16,384 levels, JSON nested
+  deeper than 32 levels), before it reads further;
+- an account streams one upload at a time, within 120 s, and two at most stream in one site
+  process, the MCP tool's inline export included; an account uploads at most its bytes a day;
 - it refuses a body that starts like a compiled module (`olean`), and a request with any field it
   does not know, so no compiled file reaches QED by this path;
 - it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
@@ -79,8 +82,10 @@ What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-w
 A check (`POST /api/v1/checks`, a batch item of `kind: "export"`, the MCP tool `check_export`)
 names an export its own account uploaded, and every limit of decision 1 is applied before any work:
 the export with the registry closure of its imports, summed from the sizes each registry module
-recorded (`db::registry_entries::closure`). The source is stored for display and never compiled or
-read by any step. The worker then reads the stored export again with QED's reader, resolves every
+recorded (`db::registry_entries::closure`). Its namespace must be its account's: the first part is
+the account's name, and no other account holds the namespace in the registry
+(`namespace_not_owned`), so a check cannot bind names where another account's do. The source is
+stored for display once the check is made, and never compiled or read by any step. The worker then reads the stored export again with QED's reader, resolves every
 name against the library's name table and the registry, and has the counted kernels check the
 declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
 submitted and say that QED checked the export, never that it compiled the source.

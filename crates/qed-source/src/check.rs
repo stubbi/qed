@@ -31,6 +31,11 @@ pub const MAX_SOURCE_BYTES: usize = 256 << 10;
 /// How deep one line of an export may nest JSON arrays and objects. A line of the export format
 /// nests at most four deep; the bound keeps a crafted line from reaching a recursive parser.
 pub const MAX_JSON_DEPTH: usize = 32;
+/// How many JSON values one line of an export may hold. A line is parsed whole, and each value
+/// costs a few dozen bytes once parsed, so 1 MiB of `[0,0,…]` would cost more than 16 MiB; this
+/// bound keeps a parsed line under a few MiB. An inductive type's line holds about ten values a
+/// constructor, so the bound allows thousands of constructors.
+pub const MAX_LINE_VALUES: usize = 65_536;
 /// How deep an expression may nest through the expressions it refers to. Chosen here: the
 /// kernels and the printer walk terms recursively, and Work 1 measures the cohort's depths.
 pub const MAX_EXPRESSION_DEPTH: u32 = 16_384;
@@ -583,11 +588,19 @@ impl Scanner {
         if raw.is_empty() {
             return Err(malformed(n, "an empty line"));
         }
-        if json_depth(raw) > MAX_JSON_DEPTH {
+        let shape = json_shape(raw);
+        if shape.depth > MAX_JSON_DEPTH {
             return Err(refuse(
                 "export_too_deep",
                 format!("Line {n} of the export nests more than {MAX_JSON_DEPTH} levels of JSON."),
                 "Write the export with qed-export --delta; its lines nest a few levels at most.",
+            ));
+        }
+        if shape.values > MAX_LINE_VALUES {
+            return Err(refuse(
+                "export_line_too_long",
+                format!("Line {n} of the export holds more than {MAX_LINE_VALUES} JSON values."),
+                "Split the declaration on that line into smaller ones, or check it on the compile path.",
             ));
         }
         let value: Value =
@@ -741,9 +754,17 @@ impl Scanner {
     }
 }
 
-/// How deep a line nests JSON arrays and objects, outside strings. Read before the line is parsed.
-fn json_depth(line: &[u8]) -> usize {
+/// How deep a line nests JSON arrays and objects, and how many values it holds, outside strings.
+struct Shape {
+    depth: usize,
+    /// One more than its commas and its arrays and objects: at least the number of values.
+    values: usize,
+}
+
+/// A line's [`Shape`], read before the line is parsed.
+fn json_shape(line: &[u8]) -> Shape {
     let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    let mut values = 1usize;
     for &b in line {
         if in_string {
             match (escaped, b) {
@@ -759,12 +780,17 @@ fn json_depth(line: &[u8]) -> usize {
             b'{' | b'[' => {
                 depth += 1;
                 deepest = deepest.max(depth);
+                values += 1;
             }
             b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' => values += 1,
             _ => {}
         }
     }
-    deepest
+    Shape {
+        depth: deepest,
+        values,
+    }
 }
 
 /// The format of an export QED takes (docs/export-format.md).
@@ -990,6 +1016,22 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_too_many_values_is_refused_before_it_is_parsed() {
+        let line = |n: usize| format!("{{\"in\":[{}0]}}\n", "0,".repeat(n - 1));
+        // The object, its array and the array's values.
+        let over = line(MAX_LINE_VALUES - 1);
+        assert!(over.len() < MAX_LINE_BYTES);
+        let err = scan(export(&over).as_bytes(), 4096).unwrap_err();
+        assert_eq!(err.code, "export_line_too_long");
+        assert!(err.message.contains("JSON values"), "{}", err.message);
+        // At the limit the line is read.
+        scan(export(&line(MAX_LINE_VALUES - 2)).as_bytes(), 4096).unwrap();
+        // Commas inside strings do not count.
+        let quoted = format!("{{\"in\":[\"{}\"]}}\n", ",".repeat(MAX_LINE_VALUES));
+        scan(export(&quoted).as_bytes(), 4096).unwrap();
+    }
+
+    #[test]
     fn deep_lines_and_deep_expressions_are_refused() {
         let nested = format!(
             "{}{}\n",
@@ -1012,11 +1054,11 @@ mod tests {
         );
         // Brackets inside strings do not count.
         assert_eq!(
-            json_depth(br#"{"a":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#),
+            json_shape(br#"{"a":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#).depth,
             1
         );
         assert_eq!(
-            json_depth(br#"{"a":"\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#),
+            json_shape(br#"{"a":"\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#).depth,
             1
         );
 

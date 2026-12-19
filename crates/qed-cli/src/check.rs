@@ -22,6 +22,9 @@ use crate::hosted::{endpoint, token_with_prefix};
 /// How long `qed push --check` waits for a verdict before it prints the check and stops.
 const WAIT: Duration = Duration::from_secs(30 * 60);
 const POLL: Duration = Duration::from_secs(2);
+/// How often a request QED answered as busy is sent again, waiting 1, 2, 4, … s (or what QED's
+/// `Retry-After` says, at most 30 s) in between.
+const BUSY_TRIES: u32 = 7;
 
 #[derive(Args, Debug, Default)]
 pub(crate) struct CheckArgs {
@@ -131,15 +134,15 @@ pub(crate) async fn push(
         .context("contact QED")?;
     if known.status() == StatusCode::NOT_FOUND {
         eprintln!("Uploading the export ({} bytes)", summary.bytes);
-        let response = client
-            .put(export_url)
-            .bearer_auth(&token)
-            .header("content-type", "application/x-ndjson")
-            .body(export)
-            .send()
-            .await
-            .context("upload the export")?;
-        answer(response).await?;
+        retry_busy(|| {
+            client
+                .put(export_url.clone())
+                .bearer_auth(&token)
+                .header("content-type", "application/x-ndjson")
+                .body(export.clone())
+        })
+        .await
+        .context("upload the export")?;
     } else {
         answer(known).await?;
     }
@@ -152,15 +155,16 @@ pub(crate) async fn push(
     request
         .validate()
         .map_err(|r| anyhow::anyhow!("{} {}", r.message, r.next))?;
-    let made = answer(
+    // One key for this check request: sent again, it answers the check it made and makes none.
+    let key = uuid::Uuid::new_v4().to_string();
+    let checks_url = endpoint(server, &["checks"])?;
+    let made = retry_busy(|| {
         client
-            .request(Method::POST, endpoint(server, &["checks"])?)
+            .request(Method::POST, checks_url.clone())
             .bearer_auth(&token)
+            .header("idempotency-key", &key)
             .json(&request)
-            .send()
-            .await
-            .context("contact QED")?,
-    )
+    })
     .await?;
     let id = made["id"]
         .as_str()
@@ -228,12 +232,53 @@ fn print(server: &str, check: &Value) -> Result<()> {
 }
 
 /// The JSON of a successful answer, or QED's error with its next step.
+/// Send the request `build` makes, and again while QED answers that it is busy: `429` with
+/// `uploads_busy`, or `409` with `check_in_progress`. Returns the answer as [`answer`] reads it.
+async fn retry_busy(build: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> {
+    let mut wait = Duration::from_secs(1);
+    for tries in 1.. {
+        let response = build().send().await.context("contact QED")?;
+        let status = response.status();
+        if status.is_success() || tries >= BUSY_TRIES {
+            return answer(response).await;
+        }
+        let after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let error: Value = response.json().await.unwrap_or(Value::Null);
+        let code = error["error"]["code"].as_str().unwrap_or_default();
+        let busy = matches!(
+            (status, code),
+            (StatusCode::TOO_MANY_REQUESTS, "uploads_busy")
+                | (StatusCode::CONFLICT, "check_in_progress")
+        );
+        if !busy {
+            return refusal(status, &error);
+        }
+        let pause = after.unwrap_or(wait).min(Duration::from_secs(30));
+        eprintln!(
+            "QED is busy ({code}); trying again in {} s",
+            pause.as_secs()
+        );
+        tokio::time::sleep(pause).await;
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+    unreachable!("the loop returns by its last try")
+}
+
 async fn answer(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
     if status.is_success() {
         return response.json().await.context("read QED response");
     }
     let error: Value = response.json().await.unwrap_or(Value::Null);
+    refusal(status, &error)
+}
+
+fn refusal(status: StatusCode, error: &Value) -> Result<Value> {
     let message = error["error"]["message"]
         .as_str()
         .unwrap_or("QED refused the request.");
@@ -423,5 +468,58 @@ mod tests {
             ..CheckArgs::default()
         };
         assert!(fields(&bad, "M".into(), "alice/x".into(), "s".into()).is_err());
+    }
+
+    /// A server that answers each request with the next of `answers`, and counts the requests.
+    async fn serve(
+        answers: Vec<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) = answer.split_once('|').unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nretry-after: 0\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn a_busy_answer_is_sent_again_and_a_refusal_is_not() {
+        let busy = r#"429 Too Many Requests|{"error":{"code":"uploads_busy","message":"busy","next":"later"}}"#;
+        let in_progress = r#"409 Conflict|{"error":{"code":"check_in_progress","message":"wait","next":"again"}}"#;
+        let ok = r#"200 OK|{"id":"x"}"#;
+        let (url, seen) = serve(vec![busy, in_progress, ok]).await;
+        let client = Client::new();
+        let made = retry_busy(|| client.get(&url)).await.unwrap();
+        assert_eq!(made["id"], "x");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Another limit is no reason to send again.
+        let limited = r#"429 Too Many Requests|{"error":{"code":"rate_limited","message":"slow down","next":"later"}}"#;
+        let (url, seen) = serve(vec![limited, ok]).await;
+        let err = retry_busy(|| client.get(&url)).await.unwrap_err();
+        assert!(err.to_string().contains("slow down"), "{err}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

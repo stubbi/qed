@@ -32,7 +32,7 @@ use crate::proof_graph;
 use crate::ratelimit;
 use crate::responses as r;
 use crate::schema_check;
-use crate::state::Shared;
+use crate::state::{AppState, Shared};
 use crate::util;
 
 /// The server, one value per request.
@@ -275,6 +275,19 @@ pub struct FeedArgs {
 pub struct NoArgs {}
 
 /// The tools, in the order clients show them.
+/// The tools to list: every tool, but the check tools only while QED takes checks somewhere
+/// (`QED_EXPORT_CHECKS`).
+pub fn tools_for(st: &AppState) -> Vec<Tool> {
+    let on = st.checks.any();
+    tools()
+        .into_iter()
+        .filter(|t| on || !CHECK_TOOLS.contains(&t.name.as_ref()))
+        .collect()
+}
+
+/// The tools of checks of submitted exports, listed only while they are on.
+pub const CHECK_TOOLS: [&str; 2] = ["check_export", "get_check"];
+
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -843,11 +856,11 @@ impl ServerHandler for QedMcp {
         _r: Option<PaginatedRequestParams>,
         _c: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(tools_for(&self.st)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|t| t.name == name)
+        tools_for(&self.st).into_iter().find(|t| t.name == name)
     }
 
     async fn call_tool(

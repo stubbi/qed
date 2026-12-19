@@ -5,12 +5,14 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
+use qed_core::blob::BlobStore;
 use qed_core::db::native;
 use qed_core::export_check::Serving;
+use qed_web::checks::Checks;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -53,19 +55,37 @@ fn check(sha256: &str, namespace: &str) -> Value {
 
 struct Site {
     app: App,
-    _blobs: tempfile::TempDir,
+    blobs: tempfile::TempDir,
+}
+
+impl Site {
+    fn store(&self) -> qed_core::blob::LocalBlobStore {
+        qed_core::blob::LocalBlobStore::new(self.blobs.path())
+    }
+
+    /// Checks on, over the same blobs, for calling intake's functions directly.
+    fn checks(&self) -> Checks {
+        Checks::on(Serving::only([ENV]), Arc::new(self.store()))
+    }
 }
 
 async fn site(pool: &sqlx::PgPool, on: bool) -> Site {
+    site_with(pool, on, |_| {}).await
+}
+
+/// The site with checks on (or off), their settings changed by `f`.
+async fn site_with(pool: &sqlx::PgPool, on: bool, f: impl FnOnce(&mut Checks)) -> Site {
     let blobs = tempfile::tempdir().expect("a blob directory");
     let store = Arc::new(qed_core::blob::LocalBlobStore::new(blobs.path()));
     let app = app_with(pool, |st| {
         if on {
-            st.checks = qed_web::checks::Checks::on(Serving::only([ENV]), store);
+            let mut checks = Checks::on(Serving::only([ENV]), store);
+            f(&mut checks);
+            st.checks = checks;
         }
     })
     .await;
-    Site { app, _blobs: blobs }
+    Site { app, blobs }
 }
 
 async fn token(pool: &sqlx::PgPool, name: &str, fill: &str) -> (String, Uuid) {
@@ -220,8 +240,49 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     assert_eq!(code(&r), "export_checks_off");
+
+    // Reads say so too, and the MCP server does not list the check tools.
+    for path in [
+        "/api/v1/checks".to_string(),
+        format!("/api/v1/checks/{}", Uuid::new_v4()),
+        format!("/api/v1/checks/{}/events", Uuid::new_v4()),
+        format!("/api/v1/exports/{}", sha(&bytes)),
+    ] {
+        let r = site
+            .app
+            .req("GET", &path, &[("authorization", &auth)], None)
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.body);
+        assert_eq!(code(&r), "export_checks_off", "{path}");
+    }
+    let listed = mcp(
+        &site.app,
+        &auth,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"push_native_draft"), "{names:?}");
+    assert!(
+        !names.contains(&"check_export") && !names.contains(&"get_check"),
+        "{names:?}"
+    );
+    let got = mcp_call(&site.app, &auth, "get_check", json!({"id": Uuid::new_v4()})).await;
+    assert_eq!(
+        got["result"]["structuredContent"]["error"]["code"],
+        "export_checks_off"
+    );
+    let connect = site.app.get("/connect.md").await.body;
+    assert!(connect.contains("Not on yet"), "{connect}");
+
     for table in [
         "check_exports",
+        "check_requests",
         "export_checks",
         "verification_batches",
         "verification_batch_checks",
@@ -229,6 +290,32 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         assert_eq!(count(&db.pool, table).await, 0, "{table}");
     }
     db.drop().await;
+}
+
+async fn mcp(app: &App, auth: &str, message: Value) -> Value {
+    let r = app
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("authorization", auth),
+            ],
+            Some(&message.to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    body(&r)
+}
+
+async fn mcp_call(app: &App, auth: &str, name: &str, arguments: Value) -> Value {
+    mcp(
+        app,
+        auth,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+    )
+    .await
 }
 
 /// A body that yields `chunks` chunks of `chunk`, counting how many the site read.
@@ -554,6 +641,43 @@ async fn over_the_cap_a_check_waits_and_ends_at_its_deadline() {
     assert_eq!(ended["outcome"], "in_flight_cap");
     assert_eq!(ended["code"], "in_flight_cap");
     assert!(ended["verification_id"].is_null());
+
+    // Its events: the ended check, then the stream closes.
+    let events = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{}/events", second["id"].as_str().unwrap()),
+            &[("authorization", &auth), ("accept", "text/event-stream")],
+            None,
+        )
+        .await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+    assert!(
+        events.headers[axum::http::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert!(events.body.contains("event: check"), "{}", events.body);
+    assert!(
+        events.body.contains(second["id"].as_str().unwrap()),
+        "{}",
+        events.body
+    );
+    assert!(events.body.contains("\"in_flight_cap\""), "{}", events.body);
+    // Another account reads nothing of it.
+    let (other, _) = token(&db.pool, "bob", "b").await;
+    let r = site
+        .app
+        .req(
+            "GET",
+            &format!("/api/v1/checks/{}/events", second["id"].as_str().unwrap()),
+            &[("authorization", &other)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     db.drop().await;
 }
 
@@ -762,5 +886,620 @@ async fn intake_throughput() {
             let _ = writeln!(f, "{report}");
         }
     }
+    db.drop().await;
+}
+
+/// Wait for the next minute if this one ends soon, so that a test of a limit a minute counts
+/// within one window.
+async fn early_in_a_minute() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    if now % 60 > 45 {
+        tokio::time::sleep(Duration::from_secs(61 - now % 60)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_check_binds_names_only_in_its_own_accounts_namespaces() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    let (bob, _) = token(&db.pool, "bob", "b").await;
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &bob, &bytes).await.status,
+        StatusCode::CREATED
+    );
+
+    // Another account's name as the first part.
+    let r = post(&site.app, &bob, &check(&sha(&bytes), "alice/pr-1")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(code(&r), "namespace_not_owned");
+    // A namespace another account holds in the registry, though it starts with bob's name.
+    sqlx::query("insert into registry_namespaces(name, owner_id) values ('bob/held', $1)")
+        .bind(alice_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let r = post(&site.app, &bob, &check(&sha(&bytes), "bob/held")).await;
+    assert_eq!(code(&r), "namespace_not_owned", "{}", r.body);
+    // Over MCP too.
+    let mut arguments = check(&sha(&bytes), "alice/mcp-1");
+    arguments["export"] = json!(export("t"));
+    arguments.as_object_mut().unwrap().remove("export_sha256");
+    let r = mcp_call(&site.app, &bob, "check_export", arguments).await;
+    assert_eq!(
+        r["result"]["structuredContent"]["error"]["code"], "namespace_not_owned",
+        "{r}"
+    );
+    assert_eq!(count(&db.pool, "export_checks").await, 0);
+
+    // Its own.
+    let r = post(&site.app, &bob, &check(&sha(&bytes), "bob/pr-1")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let r = post(&site.app, &alice, &check(&sha(&bytes), "alice/pr-1")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+
+    // A batch item in another account's namespace refuses the batch.
+    let (client_auth, _) = client(&db.pool, "c").await;
+    assert_eq!(
+        put(&site.app, &client_auth, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let mut stray = item("k", &sha(&bytes));
+    stray["input"]["namespace"] = json!("alice/batch");
+    let r = send(&site.app, &client_auth, &batch(vec![stray])).await;
+    assert_eq!(code(&r), "namespace_not_owned", "{}", r.body);
+    assert!(
+        body(&r)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Item k")
+    );
+    assert_eq!(count(&db.pool, "verification_batches").await, 0);
+    db.drop().await;
+}
+
+/// An upload body that yields `first`, says so on `started`, and ends when `release` is notified.
+fn held(
+    first: Bytes,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+) -> Body {
+    Body::from_stream(futures::stream::unfold(0u8, move |step| {
+        let (first, started, release) = (first.clone(), started.clone(), release.clone());
+        async move {
+            match step {
+                0 => {
+                    started.notify_one();
+                    Some((Ok::<_, std::io::Error>(first), 1))
+                }
+                1 => {
+                    release.notified().await;
+                    None
+                }
+                _ => None,
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn an_account_uploads_one_export_at_a_time_and_a_slow_one_ends_at_its_deadline() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site_with(&db.pool, true, |c| {
+        c.uploads = Arc::new(tokio::sync::Semaphore::new(1));
+        c.upload_wait = Duration::from_millis(200);
+    })
+    .await;
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let (bob, _) = token(&db.pool, "bob", "b").await;
+    let slow = export("slow").into_bytes();
+    let (started, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let holder = {
+        let app = App {
+            router: site.app.router.clone(),
+        };
+        let (sha256, alice) = (sha(&slow), alice.clone());
+        let body = held(Bytes::from(slow.clone()), started.clone(), release.clone());
+        tokio::spawn(async move { put_stream(&app, &alice, &sha256, body).await })
+    };
+    started.notified().await;
+
+    // The same account again, by upload and by MCP: busy at once.
+    let other = export("other").into_bytes();
+    let r = put(&site.app, &alice, &other).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_eq!(code(&r), "uploads_busy");
+    assert!(r.headers.contains_key("retry-after"));
+    let mut arguments = check(&sha(&other), "alice/mcp-1");
+    arguments["export"] = json!(export("other"));
+    arguments.as_object_mut().unwrap().remove("export_sha256");
+    let r = mcp_call(&site.app, &alice, "check_export", arguments).await;
+    assert_eq!(
+        r["result"]["structuredContent"]["error"]["code"], "uploads_busy",
+        "{r}"
+    );
+    // Another account waits for the process's one slot, then is told to come back.
+    let t = Instant::now();
+    let r = put(&site.app, &bob, &other).await;
+    assert_eq!(code(&r), "uploads_busy", "{}", r.body);
+    assert!(
+        t.elapsed() >= Duration::from_millis(150),
+        "{:?}",
+        t.elapsed()
+    );
+
+    release.notify_one();
+    let done = holder.await.unwrap();
+    assert_eq!(done.status, StatusCode::CREATED, "{}", done.body);
+    assert_eq!(
+        put(&site.app, &bob, &other).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&site.app, &alice, &other).await.status,
+        StatusCode::CREATED
+    );
+
+    // A sender that stops sending loses its slot at the deadline, long before the idle timeout.
+    let site = site_with(&db.pool, true, |c| {
+        c.upload_deadline = Duration::from_millis(300)
+    })
+    .await;
+    let stuck = export("stuck").into_bytes();
+    let (started, never) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let t = Instant::now();
+    let r = put_stream(
+        &site.app,
+        &alice,
+        &sha(&stuck),
+        held(Bytes::from(stuck.clone()), started, never),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.body);
+    assert_eq!(code(&r), "upload_timeout");
+    assert!(r.body.contains("took longer"), "{}", r.body);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(
+        put(&site.app, &alice, &stuck).await.status,
+        StatusCode::CREATED
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn uploads_count_against_the_accounts_bytes_a_day() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = export("a").into_bytes();
+    let b = export("b").into_bytes();
+    let budget = (a.len() + b.len() - 1) as u64;
+    let site = site_with(&db.pool, true, |c| c.limits.upload_bytes_per_day = budget).await;
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let (bob, _) = token(&db.pool, "bob", "b").await;
+    assert_eq!(put(&site.app, &alice, &a).await.status, StatusCode::CREATED);
+    // b would pass the budget: by its length, while it streams, and inline.
+    let declared = site
+        .app
+        .req_bytes(
+            "PUT",
+            &format!("/api/v1/exports/{}", sha(&b)),
+            &[
+                ("authorization", &alice),
+                ("content-length", &b.len().to_string()),
+            ],
+            b.clone(),
+        )
+        .await;
+    assert_eq!(
+        declared.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        declared.body
+    );
+    assert_eq!(code(&declared), "upload_budget");
+    let read = Arc::new(AtomicUsize::new(0));
+    let streamed = put_stream(
+        &site.app,
+        &alice,
+        &sha(&b),
+        stream(Bytes::from(b.clone()), 1, read),
+    )
+    .await;
+    assert_eq!(code(&streamed), "upload_budget", "{}", streamed.body);
+    let mut arguments = check(&sha(&b), "alice/mcp-1");
+    arguments["export"] = json!(export("b"));
+    arguments.as_object_mut().unwrap().remove("export_sha256");
+    let r = mcp_call(&site.app, &alice, "check_export", arguments).await;
+    assert_eq!(
+        r["result"]["structuredContent"]["error"]["code"], "upload_budget",
+        "{r}"
+    );
+    // What the account uploaded already reads nothing again, and another account has its own.
+    assert_eq!(put(&site.app, &alice, &a).await.status, StatusCode::OK);
+    assert_eq!(put(&site.app, &bob, &b).await.status, StatusCode::CREATED);
+    assert_eq!(count(&db.pool, "check_exports").await, 2);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_source_is_stored_only_for_a_check_made() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (client_auth, client_id) = client(&db.pool, "c").await;
+    qed_core::db::export_checks::set_limits(&db.pool, client_id, None, Some(0))
+        .await
+        .unwrap();
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &client_auth, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let refused = "theorem refused : True := trivial";
+    let made = "theorem made : True := trivial";
+    let mut over = item("over", &sha(&bytes));
+    over["input"]["source"] = json!(refused);
+    over["input"]["kernel_time"] = json!("batch");
+    let mut fine = item("fine", &sha(&bytes));
+    fine["input"]["source"] = json!(made);
+    let r = send(&site.app, &client_auth, &batch(vec![over, fine])).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let checks = body(&r)["checks"].clone();
+    assert_eq!(checks[0]["code"], "kernel_budget", "{checks}");
+    assert!(checks[1]["check"]["id"].is_string(), "{checks}");
+    let store = site.store();
+    assert!(!store.exists(&sha(refused.as_bytes())).await.unwrap());
+    assert!(store.exists(&sha(made.as_bytes())).await.unwrap());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_sweep_removes_unused_uploads_and_old_keys() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let (used, unused, fresh) = (
+        export("used").into_bytes(),
+        export("unused").into_bytes(),
+        export("fresh").into_bytes(),
+    );
+    for e in [&used, &unused, &fresh] {
+        assert_eq!(put(&site.app, &alice, e).await.status, StatusCode::CREATED);
+    }
+    let r = post_keyed(
+        &site.app,
+        &alice,
+        "old-key",
+        &check(&sha(&used), "alice/pr-1"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    sqlx::query(
+        "update check_exports set uploaded_at = now() - interval '8 days' where sha256 = any($1)",
+    )
+    .bind(vec![sha(&used), sha(&unused)])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("update check_requests set created_at = now() - interval '8 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // As the site runs it, with the site's privileges.
+    let web = common::web_pool(&db.pool).await;
+    let swept = qed_core::db::checks::sweep(&web).await.unwrap();
+    assert_eq!(
+        swept,
+        qed_core::db::checks::Swept {
+            exports: 1,
+            requests: 1
+        }
+    );
+    let left: Vec<String> = sqlx::query_scalar("select sha256 from check_exports order by sha256")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    let mut want = vec![sha(&used), sha(&fresh)];
+    want.sort();
+    assert_eq!(left, want);
+    // The swept export is gone for the account: it uploads it again to check it.
+    let r = post(&site.app, &alice, &check(&sha(&unused), "alice/pr-2")).await;
+    assert_eq!(code(&r), "export_not_uploaded", "{}", r.body);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn two_sends_of_one_batch_make_one_check_per_item() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (auth, owner) = client(&db.pool, "c").await;
+    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(100), None)
+        .await
+        .unwrap();
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &auth, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let items: Vec<Value> = (0..10)
+        .map(|i| item(&format!("k{i}"), &sha(&bytes)))
+        .collect();
+    let r = send(&site.app, &auth, &batch(items)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let id = Uuid::parse_str(body(&r)["id"].as_str().unwrap()).unwrap();
+    assert_eq!(count(&db.pool, "export_checks").await, 10);
+
+    // As after a lost process: every item pending, its claim long gone. Two sends at once.
+    sqlx::query(
+        "update verification_batch_checks set check_id = null, settled_at = null,
+         claimed_at = now() - interval '1 hour' where batch_id = $1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut st = qed_web::state::AppState::new(
+        common::web_pool(&db.pool).await,
+        qed_web::config::Config::for_tests("unused"),
+    );
+    st.checks = site.checks();
+    let (a, b) = tokio::join!(
+        qed_web::checks::make_batch_checks(&st, owner, id),
+        qed_web::checks::make_batch_checks(&st, owner, id),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(count(&db.pool, "export_checks").await, 20);
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from verification_batch_checks where batch_id = $1 and settled_at is null",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+
+    // A claim another process holds now is left to it.
+    sqlx::query(
+        "update verification_batch_checks set check_id = null, settled_at = null,
+         claimed_at = now() where batch_id = $1 and ordinal = 0",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    qed_web::checks::make_batch_checks(&st, owner, id)
+        .await
+        .unwrap();
+    assert_eq!(count(&db.pool, "export_checks").await, 20);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn reads_and_check_requests_count_per_account_not_per_address() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site_with(&db.pool, true, |c| {
+        c.limits.checks_per_minute = 2;
+        c.limits.auth_failures_per_minute = 3;
+    })
+    .await;
+    let (alice, owner) = token(&db.pool, "alice", "a").await;
+    qed_core::db::export_checks::set_limits(&db.pool, owner, Some(100), None)
+        .await
+        .unwrap();
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    early_in_a_minute().await;
+    let first = post(&site.app, &alice, &check(&sha(&bytes), "alice/pr-1")).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    let id = body(&first)["id"].as_str().unwrap().to_string();
+    // More polls than an address may send of other reads: none counts against the next check.
+    for _ in 0..=qed_web::ratelimit::READ.limit {
+        let r = site
+            .app
+            .req(
+                "GET",
+                &format!("/api/v1/checks/{id}"),
+                &[("authorization", &alice)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let second = post(&site.app, &alice, &check(&sha(&bytes), "alice/pr-2")).await;
+    assert_eq!(second.status, StatusCode::ACCEPTED, "{}", second.body);
+    let third = post(&site.app, &alice, &check(&sha(&bytes), "alice/pr-3")).await;
+    assert_eq!(
+        third.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        third.body
+    );
+    assert!(third.body.contains("check requests"), "{}", third.body);
+    // Unknown tokens count against their address.
+    let unknown = format!("Bearer qed_{}", "z".repeat(64));
+    for _ in 0..3 {
+        let r = site
+            .app
+            .req(
+                "GET",
+                "/api/v1/checks",
+                &[("authorization", &unknown)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    }
+    let r = site
+        .app
+        .req(
+            "GET",
+            "/api/v1/checks",
+            &[("authorization", &unknown)],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    db.drop().await;
+}
+
+async fn post_keyed(app: &App, auth: &str, key: &str, body: &Value) -> common::Resp {
+    app.req(
+        "POST",
+        "/api/v1/checks",
+        &[
+            ("authorization", auth),
+            ("content-type", "application/json"),
+            ("idempotency-key", key),
+        ],
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_idempotency_key_answers_the_check_it_made() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, owner) = token(&db.pool, "alice", "a").await;
+    let bytes = export("t").into_bytes();
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    let request = check(&sha(&bytes), "alice/pr-1");
+    let made = post_keyed(&site.app, &alice, "k-1", &request).await;
+    assert_eq!(made.status, StatusCode::ACCEPTED, "{}", made.body);
+    let again = post_keyed(&site.app, &alice, "k-1", &request).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    fits(&site.app, "post", "/api/v1/checks", &again).await;
+    assert_eq!(body(&again)["id"], body(&made)["id"]);
+    assert!(again.headers.contains_key("location"));
+    assert_eq!(count(&db.pool, "export_checks").await, 1);
+
+    let other = post_keyed(&site.app, &alice, "k-1", &check(&sha(&bytes), "alice/pr-2")).await;
+    assert_eq!(
+        other.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        other.body
+    );
+    assert_eq!(code(&other), "idempotency_key_reused");
+    for bad in ["", &"k".repeat(129), "a key"] {
+        let r = post_keyed(&site.app, &alice, bad, &request).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad:?}: {}", r.body);
+    }
+    // A refused request frees its key.
+    let refused = post_keyed(
+        &site.app,
+        &alice,
+        "k-2",
+        &check(&"9".repeat(64), "alice/pr-3"),
+    )
+    .await;
+    assert_eq!(code(&refused), "export_not_uploaded");
+    assert_eq!(count(&db.pool, "check_requests").await, 1);
+
+    // A key in use answers check_in_progress, until a lost request's minute has passed.
+    use qed_core::db::checks::{Keyed, keyed};
+    let web = common::web_pool(&db.pool).await;
+    let digest = "d".repeat(64);
+    assert_eq!(
+        keyed(&web, owner, "k-3", &digest).await.unwrap(),
+        Keyed::Make
+    );
+    assert_eq!(
+        keyed(&web, owner, "k-3", &digest).await.unwrap(),
+        Keyed::InProgress
+    );
+    assert_eq!(
+        keyed(&web, owner, "k-3", &"e".repeat(64)).await.unwrap(),
+        Keyed::Conflict
+    );
+    sqlx::query(
+        "update check_requests set created_at = now() - interval '2 minutes' where key = 'k-3'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        keyed(&web, owner, "k-3", &digest).await.unwrap(),
+        Keyed::Make
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_accounts_checks_are_read_by_an_index() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let def: Option<String> = sqlx::query_scalar(
+        "select indexdef from pg_indexes where indexname = 'export_checks_owner_created'",
+    )
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap();
+    let def = def.expect("the index on an account's checks");
+    assert!(
+        def.contains("(owner_id, created_at DESC, id DESC)"),
+        "{def}"
+    );
+    let mut conn = db.pool.acquire().await.unwrap();
+    sqlx::query("set enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "explain select id from export_checks where owner_id = $1 order by created_at desc, id desc limit 51",
+    )
+    .bind(Uuid::new_v4())
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        plan.join("\n").contains("export_checks_owner_created"),
+        "{plan:?}"
+    );
     db.drop().await;
 }

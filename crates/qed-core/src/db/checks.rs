@@ -254,16 +254,24 @@ pub struct Pending {
     pub request: CheckRequest,
 }
 
-/// The account's batch check items that have no check and no refusal yet, in item order.
-pub async fn pending(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pending>, sqlx::Error> {
+/// How long a site process's claim on a batch check item holds. A claim older than this is a lost
+/// process's, and the next send of the batch takes the item over.
+pub const CLAIM_SECS: i64 = 120;
+
+/// Claim the account's batch check items that have no check and no refusal yet, and that no other
+/// process claimed in the last [`CLAIM_SECS`], in item order. Two sends of one batch request at
+/// once claim each item once, so each item gets one check.
+pub async fn claim(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pending>, sqlx::Error> {
     let rows = sqlx::query(
-        "select c.ordinal, c.client_key, c.environment_id, c.request
-         from verification_batch_checks c join verification_batches b on b.id = c.batch_id
-         where c.batch_id = $1 and b.owner_id = $2 and c.settled_at is null
-         order by c.ordinal",
+        "update verification_batch_checks c set claimed_at = now()
+         from verification_batches b
+         where b.id = c.batch_id and c.batch_id = $1 and b.owner_id = $2 and c.settled_at is null
+           and (c.claimed_at is null or c.claimed_at < now() - make_interval(secs => $3))
+         returning c.ordinal, c.client_key, c.environment_id, c.request",
     )
     .bind(batch)
     .bind(owner)
+    .bind(CLAIM_SECS as f64)
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -276,7 +284,177 @@ pub async fn pending(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pend
             request: spec.0.request(&environment),
         });
     }
+    out.sort_by_key(|p| p.ordinal);
     Ok(out)
+}
+
+/// Whether a check of `owner` may bind names in `namespace` (ADR 0056, decision 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Namespace {
+    Owned,
+    /// The namespace names another account, or another account holds it.
+    NotOwned,
+    /// Not a namespace, with why.
+    Invalid(String),
+}
+
+/// A namespace belongs to the account its first part names, as the registry records it
+/// (`db::registry_entries`): the owner's handle must be that account, and no other account may hold
+/// the namespace already.
+pub async fn namespace(
+    pool: &PgPool,
+    owner: Uuid,
+    namespace: &str,
+) -> Result<Namespace, sqlx::Error> {
+    let account = match crate::registry_entries::namespace_account(namespace) {
+        Ok(a) => a,
+        Err(why) => return Ok(Namespace::Invalid(why)),
+    };
+    let owned: bool = sqlx::query_scalar(
+        "select exists (select 1 from identities where id = $1 and handle = 'qed:' || $2)
+            and not exists (select 1 from registry_namespaces where name = $3 and owner_id <> $1)",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(namespace)
+    .fetch_one(pool)
+    .await?;
+    Ok(if owned {
+        Namespace::Owned
+    } else {
+        Namespace::NotOwned
+    })
+}
+
+/// The bytes of the exports the account uploaded in the last day.
+pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
+    let bytes: i64 = sqlx::query_scalar(
+        "select coalesce(sum(bytes), 0)::bigint from check_exports
+         where owner_id = $1 and uploaded_at > now() - interval '1 day'",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    Ok(bytes.max(0) as u64)
+}
+
+/// How long an upload no check used, and a check request's idempotency key, are kept.
+pub const RETENTION_DAYS: i32 = 7;
+
+/// What the retention sweep removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    pub exports: u64,
+    pub requests: u64,
+}
+
+/// Remove uploads older than [`RETENTION_DAYS`] that no check and no pending batch item names, and
+/// idempotency keys older than that. The bytes stay in the blob store, which is addressed by
+/// content and shared with the rest of QED; the account must upload an export again to check it.
+pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
+    let exports = sqlx::query(
+        "delete from check_exports e
+         where e.uploaded_at < now() - make_interval(days => $1)
+           and not exists (select 1 from export_checks c
+                           where c.owner_id = e.owner_id and c.export_sha256 = e.sha256)
+           and not exists (select 1 from verification_batch_checks p
+                           join verification_batches b on b.id = p.batch_id
+                           where b.owner_id = e.owner_id and p.settled_at is null
+                             and p.request->>'export_sha256' = e.sha256)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let requests = sqlx::query(
+        "delete from check_requests where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(Swept { exports, requests })
+}
+
+/// What an `Idempotency-Key` on `POST /api/v1/checks` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keyed {
+    /// The key is new, or a lost request's: make the check, then [`keyed_made`] or
+    /// [`keyed_failed`].
+    Make,
+    /// The key made this check already.
+    Made(Uuid),
+    /// Another request with the key is making its check now.
+    InProgress,
+    /// The key was sent with another request.
+    Conflict,
+}
+
+/// How long a key with no check yet belongs to the request that sent it.
+pub const KEY_HELD_SECS: i64 = 60;
+
+/// Take `key` for a request whose body hashes to `request_sha256`.
+pub async fn keyed(
+    pool: &PgPool,
+    owner: Uuid,
+    key: &str,
+    request_sha256: &str,
+) -> Result<Keyed, sqlx::Error> {
+    let taken = sqlx::query(
+        "insert into check_requests(owner_id, key, request_sha256) values ($1, $2, $3)
+         on conflict (owner_id, key) do update set created_at = now()
+           where check_requests.check_id is null
+             and check_requests.request_sha256 = excluded.request_sha256
+             and check_requests.created_at < now() - make_interval(secs => $4)",
+    )
+    .bind(owner)
+    .bind(key)
+    .bind(request_sha256)
+    .bind(KEY_HELD_SECS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if taken == 1 {
+        return Ok(Keyed::Make);
+    }
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "select request_sha256, check_id from check_requests where owner_id = $1 and key = $2",
+    )
+    .bind(owner)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((sha, _)) if sha != request_sha256 => Keyed::Conflict,
+        Some((_, Some(id))) => Keyed::Made(id),
+        _ => Keyed::InProgress,
+    })
+}
+
+/// The check `key` made.
+pub async fn keyed_made(
+    pool: &PgPool,
+    owner: Uuid,
+    key: &str,
+    check: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update check_requests set check_id = $3 where owner_id = $1 and key = $2")
+        .bind(owner)
+        .bind(key)
+        .bind(check)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The request with `key` made no check: the key is free again.
+pub async fn keyed_failed(pool: &PgPool, owner: Uuid, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from check_requests where owner_id = $1 and key = $2 and check_id is null")
+        .bind(owner)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Record the check made for a pending batch item, or why none was made.

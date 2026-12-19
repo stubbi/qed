@@ -6,14 +6,23 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 ## 0456_check_intake.sql (engine, 19 Dec 2026)
 
 Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
-compiled"). Two new tables: `check_exports`, one row per export an account uploaded, as the intake
-scan found it (the bytes are in the blob store), and `verification_batch_checks`, the check items of
-a verification batch with the check made for each, or the refusal that made none. Writer: site
-(insert on both, update on `verification_batch_checks`). Readers: the site's check endpoints and the
-batch status. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
-environment.
+compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing is written while
+`QED_EXPORT_CHECKS` names no environment.
 
-No verdict, run, candidate or attestation changes. The previous binary reads neither table.
+- `check_exports`: one row per export an account uploaded, as the intake scan found it (the bytes
+  are in the blob store). The site inserts, and its hourly sweep deletes rows no check used for 7
+  days; the bytes stay in the store. Index `check_exports_owner_uploaded` sums an account's bytes
+  of the last day.
+- `verification_batch_checks`: the check items of a verification batch with the check made for
+  each, or the refusal that made none. The site inserts, and updates `claimed_at` (a process's
+  claim, two minutes) and the settlement.
+- `check_requests`: the check an `Idempotency-Key` made. The site inserts, updates and deletes; the
+  sweep removes rows older than 7 days.
+- Index `export_checks_owner_created` on `export_checks (owner_id, created_at desc, id desc)`, for
+  an account's list and its batch checks in flight. `export_checks` is new and empty in 0452, so it
+  builds at once.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
 
 ## 0452_export_checks.sql (engine, 19 Dec 2026)
 

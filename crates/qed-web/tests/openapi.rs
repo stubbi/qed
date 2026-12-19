@@ -709,8 +709,6 @@ async fn answers_match_the_generated_schemas() {
         ("get_log_entries", json!({"after": 0, "limit": 3})),
         ("push_native_draft", json!({})),
         ("get_native_draft", json!({})),
-        ("check_export", json!({})),
-        ("get_check", json!({})),
         ("get_native_run", json!({})),
         ("publish_native_draft", json!({})),
         (
@@ -722,6 +720,14 @@ async fn answers_match_the_generated_schemas() {
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
     ];
+    // Checks of submitted exports are off here (QED_EXPORT_CHECKS names no environment), so their
+    // tools are not listed; tests/check_intake.rs lists and calls them while on.
+    for name in qed_web::mcp::CHECK_TOOLS {
+        assert!(
+            tools.iter().all(|t| t["name"] != name),
+            "{name} is listed while checks are off"
+        );
+    }
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
         let n = t["name"].as_str().unwrap_or("");
@@ -746,8 +752,6 @@ async fn answers_match_the_generated_schemas() {
         match *tool {
             "push_native_draft"
             | "get_native_draft"
-            | "check_export"
-            | "get_check"
             | "get_native_run"
             | "publish_native_draft"
             | "publish_collection" => {

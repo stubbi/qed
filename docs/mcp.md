@@ -77,7 +77,9 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 
 Search first: a theorem QED lists needs no new check. To check what you compiled, send its export
 with `check_export` and read the answer with `get_check`; to have QED compile it, send the source
-with `push_native_draft`.
+with `push_native_draft`. The two check tools are listed only while QED takes checks in some
+environment (`QED_EXPORT_CHECKS`); until then `tools/list` leaves them out and a call answers
+`export_checks_off`.
 
 Every tool has `destructiveHint: false`. Authenticate draft, check and publish tools with
 `Authorization: Bearer <QED access token>` in the client's HTTP configuration.
