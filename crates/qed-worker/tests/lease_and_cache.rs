@@ -916,8 +916,11 @@ async fn a_public_run_recorded_without_a_basis_runs_once_more() {
         0,
         "the same sweep again queues nothing"
     );
-    // The rest of the test follows the public candidate's job alone.
-    sqlx::query("delete from jobs where kind = 'verify' and payload->>'candidate' = $1")
+    // The rest of the test follows the public candidate's job alone; the job of the run before
+    // the change stays, since its run refers to it.
+    sqlx::query(
+        "delete from jobs where kind = 'verify' and state = 'queued' and payload->>'candidate' = $1",
+    )
         .bind(second.to_string())
         .execute(&h.pool)
         .await
