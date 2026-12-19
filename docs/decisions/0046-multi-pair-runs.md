@@ -424,8 +424,9 @@ What follows from it:
   runs at a time. 6 GiB holds the closure an import maps (#173: a limit below what an import reads
   makes it read again). #195 measured the counted kernels on one ordinary pair
   ([run 48000618986](https://github.com/stubbi/qed/actions/runs/48000618986)): all ten attempts
-  passed at 5, 8 and 10 GiB, with cgroup peaks of 606 to 790 MB (ADR 0026, "Proposed memory tier
-  for the exact canary"). That sets no limit for other imports, so the batch pod keeps 10 GiB.
+  passed at 5, 8 and 10 GiB, with cgroup peaks of 606 to 790 MB. ADR 0026 ("Proposed memory
+  tier for the exact canary") takes this as evidence on that workload only. It sets no limit for
+  other imports, so the batch pod keeps 10 GiB.
 - The owner's 7 to 10 times needs several members at once in a pod (case C, 4.7 to 7.2 times),
   sharing the library's page cache and the node's CPUs, and then reuse and one import per pod.
 
@@ -465,10 +466,12 @@ nodes full and queues short, which is what the lower bound needs.
    later comes before step 4.
    Qualify under the pinned runsc: the namespaces,
    `--unshare-net`, the attack tests, then the same 100 pairs alone and in groups of 10 in
-   production, and record that runsc reports `f_favail` for the volume. Saves case A, then case
-   B: #195 found 5 GiB enough for one pair's counted kernels (run 48000618986, peaks 606 to
-   790 MB), which ADR 0026 does not take as a limit for other imports. Before any executor
-   shares a sandbox, step 3 needed these (review of
+   production, and record that runsc reports `f_favail` for the volume. Saves case A. Case B
+   waits for a memory measurement beyond one pair: #195 found 5 GiB enough for one pair's
+   counted kernels (run 48000618986, peaks 606 to 790 MB), which ADR 0026 does not take as a
+   limit for other imports. #195's review adds that the result does not clear #184's
+   requirements for independent closures and benchmarks. Before any executor shares a
+   sandbox, step 3 needed these (review of
    #274, round 2). #278 does both:
    - **Mark a member alone when the group sends it alone.** The worker writes `alone_only` and
      puts the member back as soon as `PairGroup` marks it, while the other members go on. A room

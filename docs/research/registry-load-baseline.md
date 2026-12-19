@@ -2,8 +2,8 @@
 
 Measured on 9 December 2026, UTC, for #234. This note gives aggregate numbers only. The
 scripts it names, `scripts/bench/registry-load` with its `prepare.py` and `measure.py`, are not
-on main. They are on the branch of stubbi/qed#237 (`bench/registry-diverse-load-codex`, head
-`1a8bad37`), a measurement pull request that was not merged.
+on main. They are in stubbi/qed#237, a measurement pull request that was not merged, at
+[`scripts/bench/registry-load` in 1a8bad37](https://github.com/stubbi/qed/tree/1a8bad3780de6a906e43d667ae35a1f66f7e0a99/scripts/bench/registry-load).
 
 ## Workload and deployment
 
@@ -38,9 +38,10 @@ No job faulted, retried or was refused. All 24 exact owner-scoped seals were che
 
 `measure.py` (#237) calculates fresh throughput as six divided by elapsed wall time from the
 first fresh acceptance to the last fresh finish. Job and queue durations come from
-individual server timestamps. The accepted-to-finish median is computed over individual
-sums; it is not the sum of the two medians. With six fresh jobs per wave, the descriptive
-nearest-rank p95 is the maximum, not a population percentile.
+individual server timestamps. The accepted-to-finish median is the median of each job's own
+sum of queue and job time. Adding the two medians gives a different number. With six fresh
+jobs per wave, the descriptive nearest-rank p95 is the maximum. It does not estimate a
+population percentile.
 
 Across 18 fresh passes, p50 execution was 117.818 s, p50 queue 285.420 s and p50
 accepted-to-finish 412.710 s. Rerun job durations were 123.206, 122.366 and 113.131 s.
@@ -53,7 +54,8 @@ The first arithmetic proof illustrates the process overhead. Its build step used
 Export used 30.439 s (10.172 s stage in, 8.191 s stage out, 12.075 s job); its container
 also ran about 2 s. Kernel execution was about 40.75 s on the critical path, including
 memory-admission waits around 30.6 s. Trusted preparation, analysis and sealing together
-took about 0.23 s. These are measurements of one proof, not additive p50 statistics.
+took about 0.23 s. These are measurements of one proof. They do not add up to the p50
+figures above.
 
 The near-identical service times and observed overlap of one explain why adding clients
 never materially increased throughput. The class scheduler reserved a single slot for
@@ -73,5 +75,6 @@ was published.
 Signed inclusion is separate from execution. The median first validated signed observation
 after job completion was 1,684 s, 2,048 s and 2,778 s across the three waves. These are
 observation delays under the ordinary hourly checkpoint cadence, including the wave-level
-polling schedule, not exact signing time. None of those delays is included in the job or
-queue medians. Faster publication and faster verification need distinct budgets.
+polling schedule. They do not measure the exact signing time. None of those delays is
+included in the job or queue medians. Faster publication and faster verification need distinct
+budgets.

@@ -89,9 +89,11 @@ research only and may be closed, so the numbers are kept here.
 - #210 at `4ed11ecc`
   ([run 48091249204](https://github.com/stubbi/qed/actions/runs/48091249204), 8 Dec 2026) ran
   QED's complete project and source pipelines over a checked base. The base A → B passed the
-  full policy in 121.5 s. For two fresh revisions of C, run in reversed order, the complete
-  pipeline took 120.9 and 119.4 s with full replay, against 4.96 and 4.89 s with module replay:
-  24.4 times less. All 69 steps and all 35 kernel outcomes across the 5 runs passed, with no
-  nonstandard axioms. The time runs from pipeline entry to the local seal and includes the
-  fresh runsc sandboxes. It excludes dependency preparation and admission, the API, the queue,
-  Kubernetes volumes and the published signature.
+  full policy in 121.5 s by the harness's clock (121.2 s from its first to its last step line in
+  the run's log). For two fresh revisions of C, run in reversed order, the complete pipeline
+  took 120.9 and 119.4 s with full replay, against 4.96 and 4.89 s with module replay: 24.4
+  times faster. The run's log has all 69 step lines and their times. All 69 steps and all 35
+  kernel outcomes across the 5 runs passed, with no nonstandard axioms. The time runs from
+  pipeline entry to the local seal and includes the fresh runsc sandboxes. It excludes
+  dependency preparation and admission, the API, the queue, Kubernetes volumes and the
+  published signature.
