@@ -1793,6 +1793,13 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let c = st.counts().await?;
     let head = qlog::latest_head(&st.db).await?;
     let replays = library_replay::status(&st.db).await?;
+    let indexnow = st.cfg.indexnow_enabled && st.cfg.indexnow_key.is_some();
+    // The queue is read only while pages are sent, as in /metrics: switched off, it only grows.
+    let (queued, oldest) = if indexnow {
+        qed_core::db::indexnow::backlog(&st.db).await?
+    } else {
+        (0, 0.0)
+    };
     let mut resp = Json(r::Status {
         database: "ok",
         counts: c,
@@ -1847,6 +1854,11 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         log_head: head.as_ref().map(|h| head_json(&st, h)),
         fixtures: st.has_fixtures(),
         library_replays: replays.iter().map(library_replay_json).collect(),
+        indexnow: r::IndexNow {
+            enabled: indexnow,
+            queued,
+            oldest_queued_seconds: oldest as i64,
+        },
     })
     .into_response();
     resp.headers_mut()
