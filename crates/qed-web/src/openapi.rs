@@ -503,7 +503,7 @@ pub fn document(origin: &str) -> Value {
             "put": {
                 "tags": ["checks"], "operationId": "uploadExport",
                 "summary": "Upload a delta export you compiled, to be checked",
-                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends one upload at a time, within 120 s, and up to its bytes a day (1 GiB unless QED raised it, upload_budget). QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
+                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends one upload at a time, within 120 s, and up to its upload_bytes_per_day (1 GiB by default, upload_budget; GET /api/v1/account/limits). QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
                 "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
                 "parameters": [path_param("sha256", "SHA-256 of the export's bytes, 64 lowercase hexadecimal digits")],
                 "requestBody": {"required": true, "content": {"application/x-ndjson": {"schema": {"type": "string"}}}},
@@ -514,7 +514,7 @@ pub fn document(origin: &str) -> Value {
                                           "408": err("The upload sent nothing for 30 s, or took longer than 120 s (upload_timeout)"),
                                           "413": err("Over a limit while it streamed (export_too_large, export_line_too_long)"),
                                           "422": err("Not an export QED takes: export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
-                                          "429": err("This account is sending another upload, or QED reads as many as it can (uploads_busy, with Retry-After); the account's uploads a minute or bytes a day are used (rate_limited, upload_budget)"),
+                                          "429": err("This account is sending another upload, or QED reads as many as it can (uploads_busy, with Retry-After); the account's API requests a minute or upload bytes a day are used (rate_limited, upload_budget)"),
                                           "503": err("QED could not store the upload")}))
             },
             "get": {
@@ -526,7 +526,7 @@ pub fn document(origin: &str) -> Value {
                                           "401": err("A current QED access token or verification client credential is required"),
                                           "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                           "404": err("This account uploaded no export with this SHA-256"),
-                                          "429": err("The account used its reads for this window")}))
+                                          "429": err("The account used its API requests for this window")}))
             }
         },
         "/api/v1/checks": {
@@ -558,7 +558,7 @@ pub fn document(origin: &str) -> Value {
                 "responses": with(json!({"200": json_body("A page of checks", check_list),
                                           "401": err("A current QED access token or verification client credential is required"),
                                           "403": err("QED takes no checks of submitted exports (export_checks_off)"),
-                                          "429": err("The account used its reads for this window")}))
+                                          "429": err("The account used its API requests for this window")}))
             }
         },
         "/api/v1/checks/{id}": {"get": {
@@ -570,7 +570,7 @@ pub fn document(origin: &str) -> Value {
                                       "401": err("A current QED access token or verification client credential is required"),
                                       "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                       "404": err("No such check of this account"),
-                                      "429": err("The account used its reads for this window")}))
+                                      "429": err("The account used its API requests for this window")}))
         }},
         "/api/v1/checks/{id}/events": {"get": {
             "tags": ["checks"], "operationId": "followCheck",
@@ -583,7 +583,7 @@ pub fn document(origin: &str) -> Value {
                                       "401": err("A current QED access token or verification client credential is required"),
                                       "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                       "404": err("No such check of this account"),
-                                      "429": err("This account follows 4 streams already (too_many_streams), or used its reads for this window")}))
+                                      "429": err("This account follows 4 streams already (too_many_streams), or used its API requests for this window")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",

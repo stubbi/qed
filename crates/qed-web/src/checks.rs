@@ -44,6 +44,7 @@ use crate::api::{ApiError, ApiQuery};
 use crate::native::{body_error, no_store};
 use crate::ratelimit::Limit;
 use crate::state::{AppState, Shared};
+use qed_core::db::account_limits::{Limit as AccountLimit, Limits as AccountLimits};
 
 /// Uploads one process streams at once. Each holds at most one line of the export (1 MiB) and its
 /// parsed values (`MAX_LINE_VALUES`, a few MiB), the depth of each expression (4 bytes each), and
@@ -61,35 +62,6 @@ pub const UPLOAD_WAIT: Duration = Duration::from_secs(5);
 pub const MAX_REQUEST_BYTES: usize = 2 << 20;
 /// Sources of one batch stored at once.
 const SOURCE_PUTS: usize = 8;
-
-/// What one account may do on these routes. Every account has the same, until the limits move to
-/// the database (`account_limits`), where they can be raised for one account.
-#[derive(Debug, Clone, Copy)]
-pub struct Limits {
-    /// Check requests a minute (`POST /api/v1/checks`, the MCP tool). Reads do not count.
-    pub checks_per_minute: u32,
-    /// Export uploads a minute.
-    pub uploads_per_minute: u32,
-    /// Reads a minute: a check, the list, events, an upload's summary.
-    pub reads_per_minute: u32,
-    /// Bytes of exports uploaded in the last day.
-    pub upload_bytes_per_day: u64,
-    /// Requests with a token QED does not know, per address a minute. A known token is not
-    /// counted against its address.
-    pub auth_failures_per_minute: u32,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Limits {
-            checks_per_minute: 600,
-            uploads_per_minute: 600,
-            reads_per_minute: 3000,
-            upload_bytes_per_day: 1 << 30,
-            auth_failures_per_minute: 60,
-        }
-    }
-}
 
 fn per_minute(name: &'static str, limit: u32) -> Limit {
     Limit {
@@ -114,7 +86,6 @@ pub struct Checks {
     /// [`UPLOAD_WAIT`] and [`UPLOAD_DEADLINE`]; tests shorten them.
     pub upload_wait: Duration,
     pub upload_deadline: Duration,
-    pub limits: Limits,
 }
 
 impl Default for Checks {
@@ -134,7 +105,6 @@ impl Checks {
             uploading: Arc::new(Mutex::new(HashSet::new())),
             upload_wait: UPLOAD_WAIT,
             upload_deadline: UPLOAD_DEADLINE,
-            limits: Limits::default(),
         }
     }
 
@@ -252,24 +222,18 @@ pub async fn authenticate(
     ip: &str,
 ) -> Result<Owner, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
-    // Only unknown tokens count against an address, so one address may send many accounts'
-    // requests; each account's requests count against the account.
-    let failures = per_minute(
-        "check-auth-failures",
-        state.checks.limits.auth_failures_per_minute,
-    );
-    let address = format!("check-auth:{ip}");
-    let seen = state.limiter.peek(failures, &address);
-    if !seen.allowed {
+    // Only unknown tokens count against an address, as for drafts; a known token's requests count
+    // against its account (`crate::account_limits`).
+    if !crate::account_limits::failures_allowed(&state.limiter, ip) {
         return Err(ApiError::limited(
-            &seen,
-            "requests with an unknown token a minute",
+            &crate::account_limits::failures_decision(&state.limiter, ip),
+            "failed authentications a minute",
         ));
     }
     match owner_of(&state.db, token).await? {
         Some(owner) => Ok(owner),
         None => {
-            state.limiter.hit(failures, &address);
+            crate::account_limits::count_failure(&state.limiter, ip);
             Err(unauthenticated())
         }
     }
@@ -318,28 +282,36 @@ fn unauthenticated() -> ApiError {
     error
 }
 
-fn per_account(state: &AppState, limit: Limit, owner: Uuid, what: &str) -> Result<(), ApiError> {
-    let d = state.limiter.hit(limit, &format!("account:{owner}"));
+/// The account's limits (`account_limits`): the same for every account until QED's owner raises
+/// one account's.
+async fn limits_of(state: &AppState, owner: Uuid) -> AccountLimits {
+    qed_core::db::account_limits::effective_or_default(&state.db, owner).await
+}
+
+/// Count one check request of `owner` against its check requests a minute. Reads and uploads count
+/// against the account's API requests a minute instead (`api::read_limits`), so polling a check
+/// never uses up the requests that make checks.
+async fn check_request(state: &AppState, owner: Uuid) -> Result<(), ApiError> {
+    let limits = limits_of(state, owner).await;
+    let limit = per_minute(
+        "check-requests",
+        limits.per_window(AccountLimit::CheckRequestsPerMinute),
+    );
+    let d = state.limiter.hit(limit, &owner.to_string());
     if d.allowed {
         Ok(())
     } else {
-        let mut e = ApiError::limited(&d, what);
-        e.message = format!(
-            "This account has used its {} {what} for this window.",
-            d.limit
-        );
-        Err(e)
+        Err(ApiError::account_limited(&d, "check requests a minute"))
     }
 }
 
-/// A read of this account's checks or uploads: off answers `export_checks_off`, and reads count
-/// against the account's reads, not its check requests.
-pub fn read(state: &AppState, owner: &Owner) -> Result<(), ApiError> {
-    if !state.checks.any() {
-        return Err(off(None));
+/// A read of this account's checks or uploads: off answers `export_checks_off`.
+pub fn read(state: &AppState) -> Result<(), ApiError> {
+    if state.checks.any() {
+        Ok(())
+    } else {
+        Err(off(None))
     }
-    let limit = per_minute("check-reads", state.checks.limits.reads_per_minute);
-    per_account(state, limit, owner.id, "reads of checks")
 }
 
 /// One of the process's upload slots, and the account's one upload at a time, until dropped.
@@ -406,9 +378,13 @@ pub async fn slot(st: &AppState, owner: Uuid) -> Result<Slot, ApiError> {
     })
 }
 
-/// The bytes `owner` may still upload today. None left answers `upload_budget`.
+/// The bytes `owner` may still upload today (`upload_bytes_per_day`). None left answers
+/// `upload_budget`.
 async fn budget(st: &AppState, owner: Uuid, wanted: u64) -> Result<u64, ApiError> {
-    let limit = st.checks.limits.upload_bytes_per_day;
+    let limit = limits_of(st, owner)
+        .await
+        .get(AccountLimit::UploadBytesPerDay)
+        .max(0) as u64;
     let used = db::uploaded_today(&st.db, owner).await?;
     let left = limit.saturating_sub(used);
     if left == 0 || wanted > left {
@@ -467,7 +443,7 @@ pub async fn get_export(
     owner: Owner,
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
-    read(&st, &owner)?;
+    read(&st)?;
     sha_param(&sha256)?;
     match db::export(&st.db, owner.id, &sha256).await? {
         Some(e) => Ok(no_store(StatusCode::OK, export_reply(e))),
@@ -489,7 +465,6 @@ pub async fn put_export(
         return Err(off(None));
     }
     sha_param(&sha256)?;
-    uploads(&st, owner.id)?;
     // The same bytes again: nothing to read.
     if let Some(e) = db::export(&st.db, owner.id, &sha256).await? {
         return Ok(no_store(StatusCode::OK, export_reply(e)));
@@ -567,7 +542,6 @@ pub async fn upload_inline(
     export: &str,
 ) -> Result<ExportSummary, ApiError> {
     gate(st, owner, environment)?;
-    uploads(st, owner.id)?;
     if export.len() > MCP_EXPORT_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -605,15 +579,9 @@ pub async fn upload_inline(
 
 /// The account's check `id`, with where to read it.
 pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<CheckReply, ApiError> {
-    read(st, owner)?;
+    read(st)?;
     let check = db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
     Ok(reply(check))
-}
-
-/// Export uploads count against the account's uploads a minute.
-fn uploads(st: &AppState, owner: Uuid) -> Result<(), ApiError> {
-    let limit = per_minute("export-uploads", st.checks.limits.uploads_per_minute);
-    per_account(st, limit, owner, "export uploads")
 }
 
 /// Read an upload into a staging file through the scanner, which refuses it at the first limit,
@@ -843,8 +811,7 @@ pub async fn submit(
     request: &CheckRequest,
     via: Via,
 ) -> Result<CheckReply, ApiError> {
-    let limit = per_minute("check-requests", st.checks.limits.checks_per_minute);
-    per_account(st, limit, owner.id, "check requests")?;
+    check_request(st, owner.id).await?;
     let export = admissible(st, owner, request).await?;
     let made = db::request(
         owner.id,
@@ -1053,7 +1020,7 @@ pub async fn list(
     owner: Owner,
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> Result<Response, ApiError> {
-    read(&st, &owner)?;
+    read(&st)?;
     if let Some(state) = &q.state
         && !matches!(state.as_str(), "queued" | "started" | "ended")
     {
@@ -1089,7 +1056,7 @@ pub async fn events(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    read(&st, &owner)?;
+    read(&st)?;
     db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
     let slot = st
         .changes

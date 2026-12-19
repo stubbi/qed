@@ -160,7 +160,7 @@ cohort's delta exports sets them again:
 | Counted kernel, every run of this kind | 30 s of CPU per kernel, in the lane and on the batch path, ADR 0055's tier limit (decision 4) |
 | Counted kernel, with `kernel_time: "batch"` | the step limit, 1,800 s, on the batch path, charged past 30 s to the account's kernel-CPU budget (decisions 4 and 12) |
 | Checks in flight | a setting per account, 4 by default as ADR 0055 allows (decision 10); a check over it waits as `queued` for at most 60 s (chosen here) |
-| Requests | per account, the same for every account until QED's owner raises one: 600 check requests a minute, 1 GiB of uploads a day, one upload at a time; a token is required |
+| Requests | per account, in `account_limits`, the same for every account until QED's owner raises one: 600 check requests a minute, 1 GiB of uploads a day, one upload at a time; a token is required |
 
 Three surfaces take it, with the same rules and errors that give a code, a message and a next step:
 

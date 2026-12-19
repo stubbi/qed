@@ -226,14 +226,15 @@ These endpoints take a QED access token (`qed_…`) or a verification client cre
 (`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
 not list `check_export` and `get_check`.
 
-Limits per account, the same for every account until QED raises one account's:
+Limits per account, in the database (`account_limits`), the same for every account until QED's
+owner raises one account's; `GET /api/v1/account/limits` shows yours:
 
-| Limit | Value |
+| Limit | Default |
 | --- | --- |
-| Check requests (`POST /api/v1/checks`, `check_export`) | 600 a minute |
-| Reads (a check, the list, events, an upload) | 3,000 a minute, counted apart from check requests |
-| Uploads | 600 a minute, one at a time, each within 120 s; 1 GiB a day (`upload_budget`) |
-| Requests with a token QED does not know | 60 a minute per address; a known token is not counted against its address |
+| Check requests (`POST /api/v1/checks`, `check_export`): `check_requests_per_minute` | 600 a minute |
+| Every request with a token, reads and uploads included: `api_requests_per_minute` | 600 a minute, counted apart from check requests |
+| Upload bytes: `upload_bytes_per_day` | 1 GiB a day (`upload_budget`) |
+| Uploads at once | one per account, each within 120 s |
 
 A busy upload slot answers `429` `uploads_busy` with `Retry-After`; send it again then
 (`qed push --check` does). An upload that no check used is forgotten after 7 days.

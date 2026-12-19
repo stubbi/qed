@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use qed_core::blob::BlobStore;
+use qed_core::db::account_limits::Limit;
 use qed_core::db::native;
 use qed_core::export_check::Serving;
 use qed_web::checks::Checks;
@@ -1112,9 +1113,15 @@ async fn uploads_count_against_the_accounts_bytes_a_day() {
     let a = export("a").into_bytes();
     let b = export("b").into_bytes();
     let budget = (a.len() + b.len() - 1) as u64;
-    let site = site_with(&db.pool, true, |c| c.limits.upload_bytes_per_day = budget).await;
-    let (alice, _) = token(&db.pool, "alice", "a").await;
+    let site = site(&db.pool, true).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
     let (bob, _) = token(&db.pool, "bob", "b").await;
+    set_limits(
+        &db.pool,
+        alice_id,
+        &[(Limit::UploadBytesPerDay, budget as i64)],
+    )
+    .await;
     assert_eq!(put(&site.app, &alice, &a).await.status, StatusCode::CREATED);
     // b would pass the budget: by its length, while it streams, and inline.
     let declared = site
@@ -1323,17 +1330,22 @@ async fn two_sends_of_one_batch_make_one_check_per_item() {
 }
 
 #[tokio::test]
-async fn reads_and_check_requests_count_per_account_not_per_address() {
+async fn polls_count_against_the_account_and_never_against_its_check_requests() {
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
-    let site = site_with(&db.pool, true, |c| {
-        c.limits.checks_per_minute = 2;
-        c.limits.auth_failures_per_minute = 3;
-    })
-    .await;
+    let site = site(&db.pool, true).await;
     let (alice, owner) = token(&db.pool, "alice", "a").await;
+    set_limits(
+        &db.pool,
+        owner,
+        &[
+            (Limit::CheckRequestsPerMinute, 2),
+            (Limit::ApiRequestsPerMinute, 10_000),
+        ],
+    )
+    .await;
     qed_core::db::export_checks::set_limits(&db.pool, owner, Some(100), None)
         .await
         .unwrap();
@@ -1346,7 +1358,8 @@ async fn reads_and_check_requests_count_per_account_not_per_address() {
     let first = post(&site.app, &alice, &check(&sha(&bytes), "alice/pr-1")).await;
     assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
     let id = body(&first)["id"].as_str().unwrap().to_string();
-    // More polls than an address may send of other reads: none counts against the next check.
+    // More polls than an address may send reads: they count against the account, at its limit,
+    // and none against its check requests.
     for _ in 0..=qed_web::ratelimit::READ.limit {
         let r = site
             .app
@@ -1368,32 +1381,26 @@ async fn reads_and_check_requests_count_per_account_not_per_address() {
         "{}",
         third.body
     );
-    assert!(third.body.contains("check requests"), "{}", third.body);
-    // Unknown tokens count against their address.
-    let unknown = format!("Bearer qed_{}", "z".repeat(64));
-    for _ in 0..3 {
-        let r = site
-            .app
-            .req(
-                "GET",
-                "/api/v1/checks",
-                &[("authorization", &unknown)],
-                None,
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
-    }
-    let r = site
-        .app
-        .req(
-            "GET",
-            "/api/v1/checks",
-            &[("authorization", &unknown)],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(third.body.contains("2 check requests"), "{}", third.body);
     db.drop().await;
+}
+
+/// Set limits of `account` in the database, as QED's owner does.
+async fn set_limits(pool: &sqlx::PgPool, account: Uuid, values: &[(Limit, i64)]) {
+    qed_core::db::account_limits::set(
+        pool,
+        &qed_core::db::account_limits::Target::Account {
+            id: account,
+            handle: None,
+        },
+        &qed_core::db::account_limits::Change {
+            values: values.to_vec(),
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .expect("set the account's limits");
 }
 
 async fn post_keyed(app: &App, auth: &str, key: &str, body: &Value) -> common::Resp {
