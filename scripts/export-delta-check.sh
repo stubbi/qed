@@ -61,7 +61,7 @@ read_delta() { # MODULE TABLE ENVIRONMENT [--expect CODE]
     tail -3 "$dir/$module.reading.txt"
     return 1
   fi
-  local last outcome field
+  local last outcome
   last=$(tail -1 "$dir/$module.reading.txt")
   outcome=$(grep -m1 '"outcome"' "$dir/$module.reading.txt" | tr -d ' ",' | cut -d: -f2)
   grep -m1 '"code"' "$dir/$module.reading.txt" || true
