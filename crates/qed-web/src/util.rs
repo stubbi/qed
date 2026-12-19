@@ -149,8 +149,8 @@ pub fn short(h: &str, n: usize) -> String {
 }
 
 /// A docstring line as plain text, for places that show it as one line: line breaks become spaces
-/// and Markdown's `**` and backticks go, so `**Alias** of `f`` reads "Alias of f". Single `*` and
-/// `_` stay, since Lean names and formulas use them.
+/// and Markdown's double asterisks and backticks go, so a bold "Alias" and a code span read as
+/// plain words. Single `*` and `_` stay, since Lean names and formulas use them.
 pub fn doc_plain(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -257,6 +257,8 @@ pub fn canonical_json(v: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
 
+    use super::*;
+
     #[test]
     fn doc_plain_drops_strong_and_code_marks() {
         assert_eq!(
@@ -265,8 +267,6 @@ mod tests {
         );
         assert_eq!(doc_plain("a * b\n  = b_1 * a"), "a * b = b_1 * a");
     }
-
-    use super::*;
 
     #[test]
     fn theorem_paths_encode_names() {
