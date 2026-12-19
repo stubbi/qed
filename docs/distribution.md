@@ -47,9 +47,9 @@ QED keeps its DNS at Namecheap BasicDNS. Records are reviewed first in
 `stubbi/cloud:deploy/apps/qed/dns.yaml`, then applied in the owner's browser.
 The DNS check detects drift ([ADR 0003 in stubbi/cloud](https://github.com/stubbi/cloud/blob/main/docs/decisions/0003-qed-dns-at-the-registrar.md)).
 
-Search Console and IndexNow use `qedsquare.com`. The MCP Registry identity
-remains `so.qed/qed`, so its DNS ownership proof remains at the apex of
-`qed.so`. Glama's optional legacy claim record stays at `_glama-claim.qed.so`.
+Search Console, IndexNow and the MCP Registry (`com.qedsquare/qed`, published
+6 Dec 2026) use `qedsquare.com`; the registry's DNS proof is the `v=MCPv1`
+record at its apex. Glama's optional legacy claim record stays at `_glama-claim.qed.so`.
 
 ### IndexNow
 
@@ -184,7 +184,7 @@ Sitemap: https://qedsquare.com/sitemap.xml
 | Item | Value | Source |
 | --- | --- | --- |
 | Status | "currently in preview. Breaking changes or data resets may occur" | [About](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/about.mdx) |
-| Name | Domain auth requires `com.example.*/*` style names from the reverse domain: **`so.qed/qed`**. `io.qed` would need `qed.io`. Pattern `^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`, 3–200 characters. | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx), `docs/reference/server-json/draft/server.schema.json` |
+| Name | Domain auth requires `com.example.*/*` style names from the reverse domain: **`com.qedsquare/qed`** (published 6 Dec 2026; `so.qed/qed` was planned for qed.so and never published). Pattern `^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`, 3–200 characters. | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx), `docs/reference/server-json/draft/server.schema.json` |
 | Required fields | `name`, `description` (≤ 100 characters), `version`; `title` ≤ 100 | same schema |
 | Remote only | A `remotes` entry with `streamable-http`; no `packages` needed, so no package ownership check. The URL "MUST be publicly accessible". The registry does not verify that the URL is on the domain. | [Remote servers](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/remote-servers.mdx) |
 | DNS proof | `openssl genpkey -algorithm Ed25519 -out key.pem`; TXT at the apex `v=MCPv1; k=ed25519; p=<base64 public key>`; then `MCP_PRIVATE_KEY=<hex> mcp-publisher login dns --domain qed.so` | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx) |
@@ -198,9 +198,9 @@ needs no DNS change.
 ```json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "so.qed/qed",
+  "name": "com.qedsquare/qed",
   "title": "QED",
-  "description": "Lean 4 theorems that QED built and re-checked in six kernels, with exact statements and axioms.",
+  "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
   "version": "1.0.0",
   "websiteUrl": "https://qedsquare.com",
   "remotes": [{ "type": "streamable-http", "url": "https://qedsquare.com/mcp" }]

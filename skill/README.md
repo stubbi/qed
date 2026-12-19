@@ -2,7 +2,7 @@
 
 `qed/` is the skill that tells an agent when and how to use QED: search before proving, submit
 after proving, read a record, cite it. It needs the MCP server at `https://qedsquare.com/mcp`, which the
-skill does not replace. The server's own record in the MCP Registry, `so.qed/qed`, is published
+skill does not replace. The server's own record in the MCP Registry, `com.qedsquare/qed`, is published
 from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds no second one.
 
 | File | What |
@@ -29,7 +29,7 @@ from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds n
    "planned" until the site serves it; none is planned today.
 3. Release the directory as a zip with the site's version, and list it in the skill directories
    the owner chooses. Each listing links `https://qedsquare.com` and the MCP server's registry name
-   `so.qed/qed`.
+   `com.qedsquare/qed`.
 4. Record every listing in the distribution plan with its URL and the version it serves.
 
 ## Rules for changes

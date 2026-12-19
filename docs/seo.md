@@ -97,8 +97,9 @@ The application owns these redirects (`QED_REDIRECT_HOSTS`); the ingress routes
 all names to it after the canonical-origin cutover.
 
 Existing clients keep direct access to `/api`, `/api/*` and `/mcp` on `qed.so`.
-The MCP Registry proof at `/.well-known/mcp-registry-auth` also stays on that
-host because the registry identity remains `so.qed/qed`.
+The MCP Registry lists QED as `com.qedsquare/qed`, proven by the `v=MCPv1` TXT
+record on qedsquare.com. `/.well-known/mcp-registry-auth` on `qed.so` is kept for
+old links and proves nothing the registry still uses.
 
 ## Speed
 
