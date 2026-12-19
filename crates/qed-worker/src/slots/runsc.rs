@@ -27,6 +27,8 @@ use crate::kube::Quota;
 /// A slot pod's sandbox.
 struct Sandbox {
     child: Option<tokio::process::Child>,
+    /// The slot's standard error, past its "ready" line.
+    stderr: Option<tokio::io::BufReader<tokio::process::ChildStderr>>,
     started: Instant,
     _bundle: tempfile::TempDir,
 }
@@ -35,8 +37,9 @@ struct RunscSlots {
     runsc: PathBuf,
     state: tempfile::TempDir,
     pods: Mutex<HashMap<String, Sandbox>>,
-    /// Milliseconds from each pod's create to its sandbox's start.
-    started_ms: Mutex<Vec<u64>>,
+    /// Milliseconds from each pod's create to its slot's "ready" line: the sandbox's boot and
+    /// the role's trusted state.
+    ready_ms: Mutex<Vec<u64>>,
 }
 
 /// The OCI bundle of a slot pod: its command, user and security as the pod says, on the host's
@@ -93,14 +96,11 @@ impl SlotCluster for RunscSlots {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        self.started_ms
-            .lock()
-            .unwrap()
-            .push(created.elapsed().as_millis() as u64);
         self.pods.lock().unwrap().insert(
             name,
             Sandbox {
                 child: Some(child),
+                stderr: None,
                 started: created,
                 _bundle: dir,
             },
@@ -108,20 +108,59 @@ impl SlotCluster for RunscSlots {
         Ok(())
     }
 
-    async fn running(&self, _: &str, _: Duration) -> anyhow::Result<()> {
+    /// Ready once the slot logs that it is: what the worker's watch of a pod's container stands
+    /// for here.
+    async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
+        use tokio::io::AsyncBufReadExt;
+        let (stderr, started) = {
+            let mut pods = self.pods.lock().unwrap();
+            let s = pods
+                .get_mut(name)
+                .ok_or_else(|| anyhow::anyhow!("no sandbox {name}"))?;
+            let stderr = s.child.as_mut().and_then(|c| c.stderr.take());
+            (stderr, s.started)
+        };
+        let mut stderr = tokio::io::BufReader::new(
+            stderr.ok_or_else(|| anyhow::anyhow!("sandbox {name} has no standard error"))?,
+        );
+        let mut seen = String::new();
+        tokio::time::timeout(within, async {
+            loop {
+                let mut line = String::new();
+                if stderr.read_line(&mut line).await? == 0 {
+                    anyhow::bail!("sandbox {name} ended before it was ready: {seen}");
+                }
+                if line.contains("qed-slot: ready") {
+                    return Ok(());
+                }
+                seen.push_str(&line);
+            }
+        })
+        .await??;
+        self.ready_ms
+            .lock()
+            .unwrap()
+            .push(started.elapsed().as_millis() as u64);
+        if let Some(s) = self.pods.lock().unwrap().get_mut(name) {
+            s.stderr = Some(stderr);
+        }
         Ok(())
     }
 
     async fn attach(&self, name: &str) -> anyhow::Result<Attached> {
         let mut pods = self.pods.lock().unwrap();
-        let child = pods
+        let sandbox = pods
             .get_mut(name)
-            .and_then(|s| s.child.as_mut())
             .ok_or_else(|| anyhow::anyhow!("no sandbox {name}"))?;
+        let stderr = sandbox.stderr.take();
+        let child = sandbox
+            .child
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("sandbox {name} ended"))?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+            (child.stdin.take(), child.stdout.take(), stderr)
         else {
-            anyhow::bail!("sandbox {name} was attached before");
+            anyhow::bail!("sandbox {name} was attached before, or never ready");
         };
         Ok(Attached {
             stdin: Box::new(stdin),
@@ -200,9 +239,6 @@ async fn round_trips(slots: &Arc<Slots>, plan: &Plan, n: usize, expect: &[u8]) -
         let warmed = Instant::now();
         super::tests::warm(slots, plan).await;
         let ready_ms = warmed.elapsed().as_millis();
-        // The slot loads its role's state before it reads a request: give it the time a ready
-        // slot has in production.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         let started = Instant::now();
         let s = slots
             .run(
@@ -227,7 +263,7 @@ async fn round_trips(slots: &Arc<Slots>, plan: &Plan, n: usize, expect: &[u8]) -
             String::from_utf8_lossy(&seen)
         );
         println!(
-            "slot {} round trip: create to ready {ready_ms} ms, lease to result {step_ms} ms, \
+            "slot {} round trip: create to ready {ready_ms} ms (boot and trusted state), lease to result {step_ms} ms, \
              attach round trip {} ms, exit to watch {} ms, command {} ms wall {} ms CPU",
             plan.role.as_str(),
             s.placement.attach_ms,
@@ -250,7 +286,7 @@ async fn slots_serve_steps_under_runsc() {
         runsc: runsc.into(),
         state: tempfile::tempdir().unwrap(),
         pods: Mutex::default(),
-        started_ms: Mutex::default(),
+        ready_ms: Mutex::default(),
     });
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
@@ -292,14 +328,16 @@ async fn slots_serve_steps_under_runsc() {
     all.extend(round_trips(&slots, &kernel, 3, b"an export").await);
     let attach: Vec<u64> = all.iter().map(|s| s.placement.attach_ms).collect();
     let watch: Vec<u64> = all.iter().map(|s| s.placement.exit_to_watch_ms).collect();
+    let ready = cluster.ready_ms.lock().unwrap().clone();
     println!(
-        "slot summary: {} steps, attach round trip p50 {} ms max {} ms, exit to watch p50 {} ms \
-         max {} ms, sandbox start p50 {} ms",
+        "slot summary: {} steps, create to ready p50 {} ms max {} ms, attach round trip p50 {} ms \
+         max {} ms, exit to watch p50 {} ms max {} ms",
         all.len(),
+        percentile(ready.clone(), 50),
+        percentile(ready, 100),
         percentile(attach.clone(), 50),
         percentile(attach, 100),
         percentile(watch.clone(), 50),
         percentile(watch, 100),
-        percentile(cluster.started_ms.lock().unwrap().clone(), 50),
     );
 }

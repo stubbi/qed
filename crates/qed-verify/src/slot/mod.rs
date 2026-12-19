@@ -141,6 +141,7 @@ pub fn serve_streams(
         role.kind().as_str(),
         started.elapsed().as_millis()
     );
+    let _ = log.flush();
     let mut input = Deadlined::of(input, Duration::from_secs(REQUEST_SECS));
     serve(role.as_mut(), &mut input, output, log)
 }
