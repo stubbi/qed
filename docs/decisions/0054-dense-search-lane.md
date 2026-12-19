@@ -105,8 +105,11 @@ to measure against: the benchmark can load its descriptions to see what QED's ow
   `find_statement`, which compares shapes and needs no vectors.
 - `read::search::Lanes` gains a dense weight, 0 by default until the gate passes.
 - The gate: on the test split of `qed-search-eval`, R@10 of the fused lanes beats full text and
-  constants by more than the report's 95% margin, without lowering the statement lookup, and the
-  p95 search time stays under 300 ms on the benchmark's runner.
+  constants by more than the report's 95% margin, without lowering the statement lookup. In the
+  same run, the fused lanes' p95 on MathlibQR is at most 1.5 times that of full text and
+  constants, including embedding the query, and so are its times on the long queries. The gate
+  compares times within one run, since the runner's speed varies: two runs of the same code
+  measured full text alone at p95 148 and 266 ms, and full text and constants at 254 and 463 ms.
 
 ## Consequences
 

@@ -88,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
     let index = sets::Index::new(&read.theorems, &read.renamed);
     let mut items = sets::mathlib_qr(&qr_text, &index)?;
     let statements = sets::statements(&read.theorems, "Mathlib", args.statements);
+    let long = sets::long_queries(&read.theorems);
     let mut records = Vec::new();
     // A lookup uses the lane's candidates, not its weight: once without it, once with it.
     let mut lookup_weights: Vec<f64> = Vec::new();
@@ -111,9 +112,13 @@ async fn main() -> anyhow::Result<()> {
                 records.extend(run::run(&pool, config, &items).await?);
             }
             records.extend(run::run(&pool, config, &statements).await?);
+            if engine == Engine::Search {
+                records.extend(run::run(&pool, config, &long).await?);
+            }
         }
     }
     items.extend(statements);
+    items.extend(long);
     let ctx = run::Context {
         commit: args.commit,
         declarations: read.declarations,

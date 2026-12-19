@@ -199,6 +199,33 @@ fn row(out: &mut String, label: &str, style: &str, m: &Metrics) {
 const HEADER: &str = "| Config | Queries of | Queries | R@1 | R@5 | R@10 | R@50 | MRR | nDCG@10 |\n\
                       | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
 
+/// The time each configuration takes on each style of a set without answers.
+fn timings(out: &mut String, set: &str, queries: usize, records: &[Record]) {
+    out.push_str(&format!(
+        "{queries} queries without an answer, timed only.\n\n| Config | Queries | Median ms | p95 ms | Max ms |\n| --- | --- | ---: | ---: | ---: |\n"
+    ));
+    let mut keys: Vec<(&str, &str)> = Vec::new();
+    for r in records.iter().filter(|r| r.set == set) {
+        if !keys.contains(&(r.config.as_str(), r.style.as_str())) {
+            keys.push((&r.config, &r.style));
+        }
+    }
+    for (config, style) in keys {
+        let mut ms: Vec<f64> = records
+            .iter()
+            .filter(|r| r.set == set && r.config == config && r.style == style)
+            .map(|r| r.millis)
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        out.push_str(&format!(
+            "| {config} | {style} | {:.0} | {:.0} | {:.0} |\n",
+            percentile(&ms, 0.5),
+            percentile(&ms, 0.95),
+            ms.last().copied().unwrap_or(0.0)
+        ));
+    }
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -233,6 +260,10 @@ pub fn report(ctx: &Context, items: &[Item], records: &[Record]) -> String {
         let of_set: Vec<&Item> = items.iter().filter(|i| i.set == set).collect();
         let answered = of_set.iter().filter(|i| !i.answers.is_empty()).count();
         out.push_str(&format!("\n## {set}\n\n"));
+        if answered == 0 {
+            timings(&mut out, set, of_set.len(), records);
+            continue;
+        }
         out.push_str(&format!(
             "{answered} of {} queries ask for a theorem QED lists from this corpus.",
             of_set.len()

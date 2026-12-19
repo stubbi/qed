@@ -3,7 +3,8 @@
 //!
 //! A stored statement's constants are the names its printed type (`declarations.type_text`)
 //! writes, and the constants behind the notation it writes (`≤` is `LE.le`), each kept only when
-//! the declaration's exported `uses` has it, so a bound variable never counts. They are computed
+//! the declaration's exported `uses` has it. That drops most bound variables, though one named
+//! like a constant the proof uses (`uses` lists the value's constants too) still counts. They are computed
 //! with the shapes ([`super::shapes`]) into `statement_shapes.constants`, under a GIN index, and
 //! `web_search_constants` counts how many listed theorems name each one.
 //!
@@ -315,6 +316,13 @@ fn tokens(text: &str) -> Vec<Tok> {
     out
 }
 
+/// A name as the environment has it: without `@`, which only makes arguments explicit, and
+/// without `_root_.`, which only says the name is not in the current namespace.
+fn plain(n: &str) -> &str {
+    let n = n.trim_start_matches('@');
+    n.strip_prefix("_root_.").unwrap_or(n)
+}
+
 /// The constants a stored statement names: the names in its printed type and the constants behind
 /// its notation that `uses`, the constants its declaration refers to, has. Sorted, each once.
 pub fn of_statement(type_text: &str, uses: &[String]) -> Vec<String> {
@@ -323,7 +331,7 @@ pub fn of_statement(type_text: &str, uses: &[String]) -> Vec<String> {
     for t in tokens(type_text) {
         match t {
             Tok::Name(n) => {
-                let n = n.trim_start_matches('@');
+                let n = plain(&n);
                 if uses.contains(n) {
                     out.insert(n.to_string());
                 }
@@ -378,7 +386,7 @@ pub fn mentions(q: &str) -> Vec<Mention> {
                 }
             }
             Tok::Name(n) => {
-                let n = n.trim_start_matches('@').to_string();
+                let n = plain(&n).to_string();
                 let last = n.rsplit('.').next().unwrap_or(&n).to_lowercase();
                 let lean = n.contains(['.', '_']) || n.chars().any(char::is_uppercase);
                 if n.contains('.') {
@@ -441,6 +449,9 @@ impl Resolved {
 
 /// The most constants one mention may stand for; a word that ends more names says little.
 const PER_MENTION: usize = 64;
+/// The most constants a query resolves to, over all its mentions, which bounds the arrays search
+/// binds.
+const MAX_NAMES: usize = 256;
 
 /// Resolve `mentions` against `web_search_constants`. A failure resolves nothing: the lane is a
 /// ranking signal and never fails a search.
@@ -488,9 +499,15 @@ pub async fn resolve(pool: &PgPool, mentions: &[Mention]) -> Resolved {
             return Resolved::default();
         }
     };
+    group(&rows, listed, mentions)
+}
+
+/// The groups of `mentions`, given the rows of `web_search_constants` they may stand for (name,
+/// last part, count) and the count `listed` the weights divide.
+fn group(rows: &[(String, String, i64)], listed: f64, mentions: &[Mention]) -> Resolved {
     let by_name: HashMap<&str, i64> = rows.iter().map(|(n, _, c)| (n.as_str(), *c)).collect();
     let mut by_last: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
-    for (n, l, c) in &rows {
+    for (n, l, c) in rows {
         by_last
             .entry(l.as_str())
             .or_default()
@@ -529,7 +546,11 @@ pub async fn resolve(pool: &PgPool, mentions: &[Mention]) -> Resolved {
         };
         found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         found.dedup();
-        found.truncate(PER_MENTION);
+        let left = MAX_NAMES - groups.iter().map(|g| g.0.len()).sum::<usize>();
+        if left == 0 {
+            break;
+        }
+        found.truncate(PER_MENTION.min(left));
         if found.is_empty() {
             continue;
         }
@@ -629,6 +650,40 @@ mod tests {
         // A LaTeX command whose brace never closes is dropped, in linear time.
         let long = "\\text{".repeat(20_000);
         assert!(mentions(&long).is_empty());
+    }
+
+    #[test]
+    fn root_and_explicit_names_are_the_constant() {
+        let u = uses(&["Nat", "Nat.Prime"]);
+        assert_eq!(
+            of_statement("∀ (p : ℕ), _root_.Nat.Prime p → @Nat.Prime p", &u),
+            ["Nat", "Nat.Prime"]
+        );
+        assert_eq!(
+            mentions("@_root_.Nat.Prime"),
+            vec![Mention::Exact(vec!["Nat.Prime".into()])]
+        );
+    }
+
+    #[test]
+    fn a_query_resolves_to_at_most_max_names_constants() {
+        // 64 words, each the last part of 64 constants.
+        let letters: Vec<char> = ('a'..='z').collect();
+        let mut rows = Vec::new();
+        let mut words = Vec::new();
+        for w in 0..64 {
+            let word = format!("zq{}{}", letters[w / 26], letters[w % 26]);
+            for c in 0..64 {
+                rows.push((format!("N{c}.{word}"), word.clone(), 10 + c));
+            }
+            words.push(word);
+        }
+        let m = mentions(&words.join(" "));
+        assert_eq!(m.len(), 64);
+        let r = group(&rows, 1000.0, &m);
+        let names: usize = r.groups.iter().map(|g| g.0.len()).sum();
+        assert_eq!(names, MAX_NAMES);
+        assert_eq!(r.groups.len(), MAX_NAMES / PER_MENTION);
     }
 
     #[test]

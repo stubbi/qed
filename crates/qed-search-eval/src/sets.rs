@@ -9,6 +9,9 @@
 //!   libraries' notation (`{p : ℕ} : Nat.Prime p → 2 ≤ p`), the way a person or an agent asks
 //!   whether something has been proved. Chosen by the SHA-256 of their names, so every run asks
 //!   the same ones.
+//! - Long queries: no answer, timed only. As long as a search box takes and as long as the
+//!   structural lane reads, of words that end many names, of names, of LaTeX commands whose
+//!   braces never close, and of notation, so that the lanes' limits are measured.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -186,9 +189,118 @@ pub fn statements(theorems: &[Theorem], library: &str, n: usize) -> Vec<Item> {
         .collect()
 }
 
+/// The set of [`long_queries`].
+pub const LONG: &str = "long queries";
+/// The longest `q` the API documents (`openapi.rs`), and the most the structural lane reads
+/// (`constants::mentions`).
+pub const LONG_LENGTHS: [usize; 2] = [300, 4000];
+const LONG_VARIANTS: usize = 4;
+
+/// Queries without an answer, to time: each kind at each of [`LONG_LENGTHS`], in
+/// [`LONG_VARIANTS`] variants that start at different places.
+pub fn long_queries(theorems: &[Theorem]) -> Vec<Item> {
+    let mut ends: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in theorems {
+        let last = t.name.rsplit('.').next().unwrap_or(&t.name);
+        for w in last.split('_') {
+            if w.len() >= 3 && w.chars().all(|c| c.is_ascii_lowercase()) {
+                *ends.entry(w).or_default() += 1;
+            }
+        }
+    }
+    let mut words: Vec<(usize, &str)> = ends.into_iter().map(|(w, n)| (n, w)).collect();
+    words.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    let words: Vec<&str> = words.into_iter().map(|x| x.1).collect();
+    let mut names: Vec<(Vec<u8>, &str)> = theorems
+        .iter()
+        .map(|t| {
+            (
+                Sha256::digest(format!("long\n{}", t.name)).to_vec(),
+                t.name.as_str(),
+            )
+        })
+        .collect();
+    names.sort();
+    let names: Vec<&str> = names.into_iter().map(|x| x.1).collect();
+    let latex = ["\\text{", "\\mathbb{", "\\operatorname{", "\\mathrm{"];
+    let notation = ["≤", "∣", "⁻¹'", "∑", "⨆", "⊔", "√", "=", "→", "↔", "∈", "⊆"];
+    let kinds: [(&str, &[&str], &str); 4] = [
+        ("words", &words, " "),
+        ("names", &names, " "),
+        ("unclosed LaTeX", &latex, ""),
+        ("notation", &notation, " "),
+    ];
+    let mut out = Vec::new();
+    for (kind, parts, sep) in kinds {
+        for len in LONG_LENGTHS {
+            for v in 0..LONG_VARIANTS {
+                out.push(Item {
+                    set: LONG,
+                    id: format!("{kind}#{len}#{v}"),
+                    style: format!("{kind}, {len} characters"),
+                    split: Split::Test,
+                    query: fill(parts, v * 64, sep, len),
+                    target: String::new(),
+                    kind: None,
+                    answers: vec![],
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `parts` from `start` on, around again when they run out, joined by `sep` and cut at `len`
+/// characters.
+fn fill(parts: &[&str], start: usize, sep: &str, len: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    for (i, part) in parts
+        .iter()
+        .cycle()
+        .skip(start % parts.len().max(1))
+        .enumerate()
+    {
+        if chars >= len || parts.is_empty() {
+            break;
+        }
+        for c in if i == 0 { "" } else { sep }.chars().chain(part.chars()) {
+            if chars == len {
+                break;
+            }
+            out.push(c);
+            chars += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_queries_have_their_length_and_no_answer() {
+        let theorems = vec![
+            theorem("Nat.add_comm", "", None),
+            theorem("Nat.mul_comm", "", None),
+            theorem("Real.sqrt_nonneg", "", None),
+        ];
+        let long = long_queries(&theorems);
+        assert_eq!(long.len(), 4 * LONG_LENGTHS.len() * LONG_VARIANTS);
+        for item in &long {
+            assert!(item.answers.is_empty());
+            let len: usize = item.id.split('#').nth(1).unwrap().parse().unwrap();
+            assert_eq!(item.query.chars().count(), len, "{}", item.id);
+        }
+        let words = long.iter().find(|i| i.id == "words#300#0").unwrap();
+        assert!(
+            words.query.starts_with("comm add mul nonneg sqrt comm"),
+            "{}",
+            words.query
+        );
+        assert!(long.iter().any(|i| i.query.starts_with("\\text{\\mathbb{")));
+    }
 
     fn theorem(name: &str, ty: &str, written: Option<&str>) -> Theorem {
         Theorem {

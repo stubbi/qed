@@ -23,15 +23,18 @@ differ by less than it are the same.
 
 ### Query sets
 
-**MathlibQR.** 946 questions about 200 Mathlib declarations, in six styles: an informal question,
-a precise question, an informal statement, a formal statement in Lean, an informal description
-of a definition and a precise one. It comes from LeanSearch v2 (`frenzymath/LeanSearch-v2`,
-`benchmark/MathlibQR.json` at commit `94f4888c`, Apache-2.0). The tool refuses any other file.
+**MathlibQR.** 946 questions about 200 Mathlib declarations, in six styles: `q1a_lean`, the
+statement in Lean; `q1b_latex`, the statement in LaTeX; `q1c_natural`, the statement in words;
+`q2_slogan`, a short slogan; `q3_nickname`, the result's common name; and `q4_special_case`, a
+special case of it. Not every target has every style. It comes from LeanSearch v2
+(`frenzymath/LeanSearch-v2`, `benchmark/MathlibQR.json` at commit `94f4888c`, Apache-2.0). The tool
+refuses any other file.
 
-QED lists theorems only. 80 of the 200 targets are structures, classes, definitions, instances
-or inductive types, which search can never return. The report therefore has two rows: *a listed
-theorem*, the queries whose answer QED could list, and *every query*, for comparison with
-numbers measured over the whole set.
+QED lists theorems only. 112 of the 200 targets are structures, classes, definitions, instances
+or inductive types, which search can never return, and 2 are theorems the corpus lacks. The
+report therefore has two rows: *a listed theorem*, the 388 queries about the other 86 targets,
+whose answer QED could list, and *every query*, for comparison with numbers measured over the
+whole set.
 
 **Statements.** 1000 Mathlib theorems picked by a hash of their names, each asked as the statement
 someone would paste: the Lean signature after the name, as Mathlib writes it, with its notation
@@ -137,7 +140,14 @@ Median and p95 milliseconds on the workflow's runner, against a Postgres on the 
 | `find_statement` | 791 / 1017 | 908 / 1222 |
 
 A first version that unnested the query's constants for every row took 185 / 397 ms on MathlibQR;
-one array overlap per mention brought it to the times above.
+one array overlap per mention brought it to the times above. The runner's speed varies between
+runs: on the next run of the same code (50482372336) full text took 147 / 266 ms and constants
+232 / 463 ms on MathlibQR. Compare times within one run.
+
+The set *long queries* has no answers and is timed only: queries of 300 characters, the longest
+`q` the API documents, and of 4,000, the most the lane reads, made of words that end many names,
+of names, of LaTeX commands whose braces never close, and of notation. The lane reads at most 64
+mentions and resolves them to at most 256 constants. Full text reads the whole query.
 
 ### What limits full text
 

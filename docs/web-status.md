@@ -37,13 +37,15 @@ Built for millions of declaration pages:
 - Counts come from summary views (`migrations/0103_web_scale.sql`) that qed-web refreshes
   concurrently every five minutes under an advisory lock. Pages show when they were counted.
 - Search ranks at most 2,000 matches found by the GIN index on `theorems.search` and a byte-order
-  index on names. It first asks for every word, each as a word start, then for any word when
+  index on names, and up to 1,000 more found by the GIN index on `statement_shapes.constants`,
+  which name the query's rarest constants. It first asks for every word, each as a word start, then for any word when
   nothing matches all of them, and says which.
 - A project page lists by name, by namespace (60 largest shown, with a jump to any name), by
   module (one level at a time, a single root skipped), and by status.
 - Sitemap shards are id ranges of 45,000, cut from a partial index and cached ten minutes.
 - "Used by" counts to 1,000. Statement lookup uses an index on the normalised statement text and
-  ranks close statements among at most 2,000 that share its words.
+  ranks close statements among at most 2,000 that share its words and 250 that name its rarest
+  constants.
 - `tests/site.rs` checks that each of these query shapes can be served by its index.
 
 Measured with 600,600 listed theorems in one project (1.9 GB of Postgres 16, debug build, warm):
