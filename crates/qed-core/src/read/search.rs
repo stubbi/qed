@@ -108,6 +108,15 @@ pub fn name_text(name: &str) -> String {
     format!("{} {name}", words(name))
 }
 
+/// A theorem's title: its docstring's first paragraph, shown as the author's words.
+pub fn title_of(docstring: Option<&str>) -> Option<&str> {
+    docstring
+        .map(str::trim)
+        .and_then(|d| d.split("\n\n").next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
 #[derive(FromRow)]
 struct Scored {
     id: Option<Uuid>,
@@ -408,6 +417,16 @@ mod tests {
     }
 
     use super::words;
+
+    #[test]
+    fn a_title_is_the_first_paragraph() {
+        assert_eq!(
+            super::title_of(Some("  Euclid's theorem.\nIn this form.\n\nMore.")),
+            Some("Euclid's theorem.\nIn this form.")
+        );
+        assert_eq!(super::title_of(Some(" \n ")), None);
+        assert_eq!(super::title_of(None), None);
+    }
 
     #[test]
     fn search_keys_round_trip() {
