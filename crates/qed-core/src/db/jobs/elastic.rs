@@ -113,6 +113,13 @@ const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_gro
         count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
      from jobs where state = 'running' group by cost_class";
 
+/// [`RUNNING_COUNTS`] of batch work only: with the interactive lane on, its runs hold the lane's
+/// room and no class reservation (`super::lane`).
+const RUNNING_BATCH_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
+        count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
+     from jobs where state = 'running' and (kind <> 'verify' or priority >= 0)
+     group by cost_class";
+
 /// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
 /// batch work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +179,32 @@ pub async fn claim_elastic(
     lease_secs: i64,
     room_budget: Option<i64>,
 ) -> anyhow::Result<Option<ElasticClaim>> {
+    claim_elastic_in(pool, worker, kinds, classes, lease_secs, room_budget, false).await
+}
+
+/// [`claim_elastic`] with the interactive lane on (`super::lane`): batch work only. Only batch
+/// runs hold the reservations and `room_budget`, which is what the room leaves after the lane, and
+/// an interactive job is never taken here, so there is no batch turn.
+pub async fn claim_elastic_batch(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &ElasticClasses,
+    lease_secs: i64,
+    room_budget: Option<i64>,
+) -> anyhow::Result<Option<ElasticClaim>> {
+    claim_elastic_in(pool, worker, kinds, classes, lease_secs, room_budget, true).await
+}
+
+async fn claim_elastic_in(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &ElasticClasses,
+    lease_secs: i64,
+    room_budget: Option<i64>,
+    lane: bool,
+) -> anyhow::Result<Option<ElasticClaim>> {
     ensure!(
         kinds.len() <= 4
             && kinds
@@ -189,8 +222,12 @@ pub async fn claim_elastic(
     }
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
-    let active: Vec<(String, i64, i64)> =
-        sqlx::query_as(RUNNING_COUNTS).fetch_all(&mut *tx).await?;
+    let counts = if lane {
+        RUNNING_BATCH_COUNTS
+    } else {
+        RUNNING_COUNTS
+    };
+    let active: Vec<(String, i64, i64)> = sqlx::query_as(counts).fetch_all(&mut *tx).await?;
     let verify_count: i64 = active.iter().map(|(_, _, verify)| *verify).sum();
     let verify_budget = classes.total.min(room_budget.unwrap_or(classes.total));
     let within_room = verify_count < verify_budget;
@@ -213,14 +250,16 @@ pub async fn claim_elastic(
         .collect();
     let verify = within_room && kinds.iter().any(|k| k == "verify");
     let borrow = verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
-    let bands = if verify && batch_turn(&mut tx).await? {
-        [Band::Batch, Band::Interactive]
+    let bands: &[Band] = if lane {
+        &[Band::Batch]
+    } else if verify && batch_turn(&mut tx).await? {
+        &[Band::Batch, Band::Interactive]
     } else {
-        [Band::Interactive, Band::Batch]
+        &[Band::Interactive, Band::Batch]
     };
     let only_verify = ["verify".to_string()];
     let mut claim = None;
-    for band in bands {
+    for &band in bands {
         // Only verify jobs are interactive.
         let wanted: &[String] = match band {
             Band::Interactive if verify => &only_verify,
@@ -348,16 +387,17 @@ mod tests {
             );
             tx.rollback().await?;
         }
-        let plan: Value = sqlx::query_scalar(&format!(
-            "explain (analyze, buffers, format json) {RUNNING_COUNTS}"
-        ))
-        .fetch_one(&pool)
-        .await?;
-        let root = &plan[0]["Plan"];
-        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
-            + root["Shared Read Blocks"].as_u64().unwrap();
-        eprintln!("elastic active count: {buffers} shared blocks");
-        assert!(buffers < 100, "{plan}");
+        for counts in [RUNNING_COUNTS, RUNNING_BATCH_COUNTS] {
+            let plan: Value =
+                sqlx::query_scalar(&format!("explain (analyze, buffers, format json) {counts}"))
+                    .fetch_one(&pool)
+                    .await?;
+            let root = &plan[0]["Plan"];
+            let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+                + root["Shared Read Blocks"].as_u64().unwrap();
+            eprintln!("elastic active count: {buffers} shared blocks");
+            assert!(buffers < 100, "{plan}");
+        }
         Ok(())
     }
 }
