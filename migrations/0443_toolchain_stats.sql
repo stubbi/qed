@@ -1,7 +1,12 @@
 -- Per Lean toolchain: the public theorems listed as verified or conditional, and the newest
 -- finished QED run. The toolchains page reads this instead of counting every theorem on each
 -- request (ADR 0052). A verification belongs to the environment it names, else its build's, as
--- on the theorem page. Fixture runs count in neither column. Derived from the registry; it holds no verdict and can be rebuilt.
+-- on the theorem page. Derived from the registry; it holds no verdict and can be rebuilt.
+--
+-- Neither column reads an attestation: production refuses a database with fixture runs
+-- (read/registry.rs), so there is nothing to filter out. `last_run` is one grouped max over the
+-- narrow columns of verifications, as `web_project_checks` is, folded by environment before the
+-- join to toolchains.
 create materialized view web_toolchain_stats as
 select e.toolchain,
        coalesce(l.listed, 0) as listed,
@@ -15,15 +20,19 @@ left join (
     join builds b on b.id = v.build_id
     join environments e2 on e2.id = coalesce(v.environment_id, b.environment_id)
     where t.status in ('verified', 'conditional') and t.visibility = 'public'
-      and coalesce(v.attestation->>'fixture', 'false') <> 'true'
     group by e2.toolchain
 ) l on l.toolchain = e.toolchain
 left join (
-    select e3.toolchain, max(v.finished_at) as last_run
-    from verifications v
-    left join builds b3 on b3.id = v.build_id
-    join environments e3 on e3.id = coalesce(v.environment_id, b3.environment_id)
-    where v.runner = 'qed' and coalesce(v.attestation->>'fixture', 'false') <> 'true'
+    select e3.toolchain, max(per_env.last_run) as last_run
+    from (
+        select coalesce(v.environment_id, b3.environment_id) as environment_id,
+               max(v.finished_at) as last_run
+        from verifications v
+        left join builds b3 on b3.id = v.build_id
+        where v.runner = 'qed'
+        group by 1
+    ) per_env
+    join environments e3 on e3.id = per_env.environment_id
     group by e3.toolchain
 ) r on r.toolchain = e.toolchain;
 create unique index web_toolchain_stats_key on web_toolchain_stats (toolchain);
