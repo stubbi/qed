@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# syntax=ghcr.io/stubbi/qed-mirror/docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # qed-verify: what every step pod runs (docs/verification.md, "Kubernetes"). It holds the Lean
 # toolchains, the kernels, qed-export and qed-modcheck per toolchain, and qed-verify. Build this
@@ -11,10 +11,12 @@
 # steps run `/bin/sh` and `git`, and step pods run as 65534
 # (docs/decisions/0007-verify-image-runtime.md). The Images workflow publishes it only when one of
 # its own inputs changed (VERIFY_PATHS in .github/workflows/images.yaml). Base images are pinned by
-# the digest of their multi-platform index; move a pin in a commit of its own.
+# the digest of their multi-platform index and pulled from their byte-for-byte copies in
+# ghcr.io/stubbi/qed-mirror; move a pin in a commit of its own, here and in
+# scripts/ci/mirrored-images.txt.
 
 # Bookworm, as the runtime below, so the binary needs no newer glibc than the image has.
-FROM public.ecr.aws/docker/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS verify
+FROM ghcr.io/stubbi/qed-mirror/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS verify
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -31,7 +33,7 @@ RUN [[ "${QED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "set QED_COMMIT to the ful
     cargo build --locked --release -p qed-verify; \
     install -D -m 0555 target/release/qed-verify /out/qed-verify
 
-FROM public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS debian
+FROM ghcr.io/stubbi/qed-mirror/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS debian
 # The snapshot.debian.org time the Debian base was built from, as its
 # /etc/apt/sources.list.d/debian.sources names it. Packages come from that snapshot, so their
 # pinned versions stay available; the build stops when the two disagree. Move the base, the

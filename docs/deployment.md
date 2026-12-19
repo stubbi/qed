@@ -70,6 +70,33 @@ Measure a later web change from PR push, main merge, signed image and receiving 
 to `/api/v1/version` on qed.so. Report those intervals separately. Five minutes is a
 target until an observed release meets it.
 
+## Third-party images
+
+CI and Images pull no image anonymously. Docker Hub, ECR Public and gcr.io refuse anonymous
+pulls past a limit. On 19 December 2026 ECR Public's "Data limit exceeded" stopped main's CI
+before any test ran. Each third-party image a job pulls has a byte-for-byte copy in
+`ghcr.io/stubbi/qed-mirror` with the digest of its upstream index: the Postgres service of CI,
+BuildKit, the Dockerfile frontend and the base images. `scripts/ci/mirrored-images.txt` lists
+them. The jobs log in to ghcr.io with their own token before they pull.
+
+To move a pin, change its line in the list and every reference in the same pull request. The
+Mirror images workflow copies the new digest on that pull request and checks it, and copies again
+on main. The pull request's CI may start before the copy exists and fail in set-up; rerun its
+failed jobs once the mirror run passed. `scripts/tests/test_mirror_images.py` fails when a job
+names a third-party registry, or a copy without its digest.
+
+## When CI on main fails before its tests run
+
+A job can fail in GitHub's set-up, before any step of its own: a runner, an action or a service
+container image could not be had. The Images gate tells this from a failed test by the job's
+steps (`setup_failures` in `scripts/check-merged-pr.sh`). After a first attempt that failed this
+way, the job `rerun-ci` reruns the failed jobs once and waits for them
+(`scripts/rerun-ci.sh`). When they passed and the commit is still the tip of main, it starts
+Images on main. It starts Images itself because a rerun made with the workflow's token may start
+no `workflow_run`. After a later attempt the gate fails and names the command,
+`gh run rerun <run> --failed -R stubbi/qed`. Either way a commit is published only after CI
+passed on it.
+
 ## Migrations
 
 Only `qed-worker migrate` changes the schema. The deployment repository runs it as a Job with the
