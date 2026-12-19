@@ -118,7 +118,7 @@ pub struct SearchArgs {
 #[serde(deny_unknown_fields)]
 pub struct FindArgs {
     /// A Lean statement, such as "theorem t (n : ℕ) : n + 0 = n", or just its type.
-    #[schemars(length(max = 20000))]
+    #[schemars(length(max = qed_core::read::statement::MAX_STATEMENT_BYTES))]
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as get_theorem gives it.
     pub type_sha256: Option<String>,

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::constants::{self, Resolved};
 use super::query::{self, Parsed};
+use super::statement::MAX_STATEMENT_BYTES;
 use super::theorems::{ROW_SELECT, TheoremRow};
 use super::{LISTED, LISTED_SQL, like_escape};
 
@@ -64,6 +65,11 @@ impl Structural<'_> {
 /// The most theorems a statement lookup compares by their constants, those that name the most of
 /// the statement's rare constants first.
 const STATEMENT_CANDIDATES: i64 = 250;
+
+/// [`MAX_STATEMENT_BYTES`] as statement lookups bind it. Each query that reads stored statements
+/// to compare them reads only those up to this length, so that statements listed at any length
+/// cannot make one lookup read more than this per candidate.
+const MAX_BYTES: i64 = MAX_STATEMENT_BYTES as i64;
 
 /// Filters for a search.
 #[derive(Debug, Clone, Default)]
@@ -729,6 +735,9 @@ pub fn is_sha256(s: &str) -> bool {
 ///
 /// The structural lane adds the theorems that name the statement's rare constants
 /// ([`super::constants`]), those naming the most of them first, compared like the others.
+///
+/// The text lanes read only stored statements up to [`MAX_STATEMENT_BYTES`]. A theorem with a
+/// longer statement is found by its hashes only.
 pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
@@ -810,11 +819,13 @@ pub async fn find_statement_lanes(
     let same_text: Vec<Uuid> = sqlx::query_scalar(&format!(
         "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
          where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
+           and octet_length(d.type_text) <= $3
            and t.status in {LISTED_SQL} and t.visibility = 'public'
          limit $2"
     ))
     .bind(&bare)
     .bind(limit)
+    .bind(MAX_BYTES)
     .fetch_all(pool)
     .await?;
     for id in same_text {
@@ -856,8 +867,9 @@ pub async fn find_statement_lanes(
                 "select t.id, coalesce(d.type_text, '') from statement_shapes sh
                  join theorems t on t.latest_declaration_id = sh.declaration_id
                  join declarations d on d.id = sh.declaration_id
-                 where sh.constants && ",
+                 where octet_length(d.type_text) <= ",
             );
+            b.push_bind(MAX_BYTES).push(" and sh.constants && ");
             b.push_bind(rare).push(format!(
                 "::text[] and t.status in {LISTED_SQL} and t.visibility = 'public' order by "
             ));
@@ -893,9 +905,11 @@ pub async fn find_statement_lanes(
             "select t.id, coalesce(d.type_text, '') from theorems t
              join declarations d on d.id = t.latest_declaration_id
              where t.status in {LISTED_SQL} and t.visibility = 'public' and t.search @@ to_tsquery('simple', $1)
+               and octet_length(d.type_text) <= $2
              limit {MATCH_CAP}"
         ))
         .bind(&tsq)
+        .bind(MAX_BYTES)
         .fetch_all(pool)
         .await?;
         for (id, ty) in rows {
@@ -984,11 +998,13 @@ async fn by_shape(
         "select t.id, coalesce(d.type_text, '') from statement_shapes s
          join theorems t on t.latest_declaration_id = s.declaration_id
          join declarations d on d.id = s.declaration_id
-         where s.{column} = md5($1) and t.status in {LISTED_SQL} and t.visibility = 'public'
+         where s.{column} = md5($1) and octet_length(d.type_text) <= $3
+           and t.status in {LISTED_SQL} and t.visibility = 'public'
          order by t.first_verified_at desc nulls last, t.id limit $2"
     ))
     .bind(shape)
     .bind(limit)
+    .bind(MAX_BYTES)
     .fetch_all(pool)
     .await
 }

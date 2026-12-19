@@ -316,7 +316,7 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/statements/find": {
             "get": {
                 "tags": ["theorems"], "operationId": "findStatementGet", "summary": "Has this been proved already? (query form)",
-                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": 20000})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
+                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": qed_core::read::statement::MAX_STATEMENT_BYTES})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches.clone())}))
             },
             "post": {
