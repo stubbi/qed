@@ -119,6 +119,7 @@ fn base_attestation(run: Uuid, sha: &str, b_sha: &str) -> Attestation {
             verifier: "qed-verify test".into(),
             verifier_sha256: String::new(),
             kernel_profile: "fixture".into(),
+            library: None,
         },
         evidence: Evidence {
             exports: vec![],

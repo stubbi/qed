@@ -165,6 +165,26 @@ fn resolve(word: &str, links: &HashMap<String, String>, uses: &[String]) -> Opti
     None
 }
 
+/// `text` in a Markdown code block for `lang`, fenced with one more backtick than its longest run,
+/// so a statement that holds backticks cannot close the block early.
+pub fn md_fence(lang: &str, text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}{lang}\n{text}\n{fence}")
+}
+
+/// `name` as the text of a Markdown link: brackets and backslashes are escaped.
+pub fn md_link_text(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A docstring as HTML: paragraphs, headings, lists, code blocks, inline code, bold and links.
 /// Raw HTML and markup outside that are shown as text. Headings become bold lines, so that an
 /// author's `#` never adds to the page's outline.
@@ -403,6 +423,13 @@ pub fn badge_svg(status: &str, polarity: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_fences_and_links_hold_their_text() {
+        assert_eq!(md_fence("lean", "True"), "```lean\nTrue\n```");
+        assert_eq!(md_fence("lean", "a ```` b"), "`````lean\na ```` b\n`````");
+        assert_eq!(md_link_text("Foo.«a]b»"), "Foo.«a\\]b»");
+    }
 
     /// A disproof is named and stated as what Lean checked: the negation, under the solution's
     /// name, never "verified" beside the refuted statement's name.

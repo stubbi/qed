@@ -1,3 +1,4 @@
+import Lean.Data.Json
 import Lean.Environment
 import Lean.Util.Path
 import Lean.Util.ReplaceExpr
@@ -18,13 +19,16 @@ writes them with code of its own.
 
     qed-canonical-dump SUBMISSION [ENTRY...] [--copy NAME]... [--leave-out NAME]...
                        [--leave-out-unsafe-rec] [--forge-rec NAME] [--forge-ctor NAME] [--split]
+                       [--entries-from FILE]
     qed-canonical-dump --mutants SEED COUNT DIR < INPUT
 
 The first form writes one kernel input to standard output. The submission is the module
 `SUBMISSION`'s constants; each `ENTRY` module is one `entries` unit before it, in the order given.
 Each unit's declarations come in the canonical form's order (`canonicalOrder`). With `--split`
 the submission is one `submission` unit for each of its declarations, in that order, as the
-registry stores a submission's entries.
+registry stores a submission's entries. With `--entries-from FILE` the submission's units are instead
+the `lines` of each entry of `FILE`, the reader's entries (`qed-verify read-delta --entries-out`),
+copied as they are: `reader-parity.sh` compares that input with the `--split` one.
 The input's imports are the imports of those modules that are not entries, in order, each once.
 Every expression loses its metadata and every `let` is written as dependent, as `lean4export`
 writes them. `--copy` marks a theorem of an entry unit as a copy; `--leave-out` leaves a constant
@@ -66,6 +70,7 @@ structure DumpOptions where
   forgeCtor : Option Name := none
   leaveOutUnsafeRec : Bool := false
   split : Bool := false
+  entriesFrom : Option System.FilePath := none
 
 def declsOf (o : DumpOptions) (consts : Array ConstantInfo) : Except String (Array Decl × Array Nat) := do
   let mut map : Std.HashMap Name ConstantInfo := {}
@@ -153,6 +158,13 @@ def dump (sub : Name) (entries : Array Name) (o : DumpOptions) : IO UInt32 := do
     let (imps, consts) ← moduleConstants m
     for i in imps do
       unless entries.contains i.module || imports.contains i.module do imports := imports.push i.module
+    if let (true, some f) := (m == sub, o.entriesFrom) then
+      for l in (← IO.FS.lines f) do
+        if l.isEmpty then continue
+        let text ← IO.ofExcept <| (Json.parse l) >>= fun j => (j.getObjValD "entry").getObjValAs? String "lines"
+        let ls := (text.splitOn "\n").toArray
+        units := units.push ("submission", #[], if ls.back? == some "" then ls.pop else ls)
+      continue
     let (decls, _) ← IO.ofExcept (declsOf o consts)
     let decls := canonicalOrder decls
     let copies := (List.range decls.size).toArray.filter fun i => match decls[i]! with
@@ -237,6 +249,7 @@ def parseArgs : List String → DumpOptions → Array Name → IO (DumpOptions �
   | "--forge-ctor" :: n :: rest, o, ms => parseArgs rest { o with forgeCtor := some n.toName } ms
   | "--leave-out-unsafe-rec" :: rest, o, ms => parseArgs rest { o with leaveOutUnsafeRec := true } ms
   | "--split" :: rest, o, ms => parseArgs rest { o with split := true } ms
+  | "--entries-from" :: f :: rest, o, ms => parseArgs rest { o with entriesFrom := some f } ms
   | m :: rest, o, ms =>
     if m.startsWith "-" then throw <| IO.userError s!"unknown option {m}"
     else parseArgs rest o (ms.push m.toName)

@@ -122,6 +122,13 @@ RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh
 FROM lean AS environments
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
+# QED's reader against the module and both export inputs: the build stops unless the reader writes,
+# byte for byte, the canonical export and the entries that compiled fixture modules hold, and both
+# export inputs accept what it writes and write it back as it is
+# (deploy/lean/export-input/reader-parity.sh).
+RUN PATH="/opt/lean/v4.33.1/bin:/opt/qed-export/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/reader-parity.sh \
+      /opt/qed-export-input/v4.33.1/bin/qed-canonical-dump /opt/qed-export-input/v4.33.1/bin/qed-leanchecker-export \
+      /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 COPY deploy/verify/environments /opt/qed/environments
 RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \

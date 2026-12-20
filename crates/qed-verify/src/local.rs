@@ -72,6 +72,9 @@ pub struct Command {
     /// own paths: a batch pod's other members and its report (ADR 0046). Set only by the trusted
     /// batch plan; the other sandboxes and the Kubernetes executor ignore it.
     pub hide: Vec<PathBuf>,
+    /// How a slot may run the step instead (ADR 0055), set only by the trusted pipeline. An
+    /// executor without slots runs the command as it is.
+    pub slot: Option<crate::slot::Plan>,
 }
 
 /// Fixed sets of files the trusted pipeline can prepare together before independent steps.
@@ -144,6 +147,11 @@ pub struct Outcome {
     /// The step ran to its end, and the executor could not copy back what it wrote. Set with
     /// `sandbox_error`, which then says why the copy failed.
     pub copy_back_failed: bool,
+    /// A slot served the step (ADR 0055), recorded as `outputs.slot`.
+    pub slot: Option<crate::slot::Placement>,
+    /// A slot was to serve the step and could not; the step ran as it does without slots. Recorded
+    /// as `outputs.slot_fault`.
+    pub slot_fault: Option<String>,
 }
 
 impl Outcome {
@@ -683,7 +691,7 @@ fn proxy_through_host(env: &mut [(String, String)]) -> bool {
 /// A pipe whose ends are moved to fds from 100 up, so that a child can put them at 3 and 4.
 fn high_pipe() -> anyhow::Result<(libc::c_int, libc::c_int)> {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         anyhow::bail!("pipe: {}", std::io::Error::last_os_error());
     }
     let mut out = [0; 2];
@@ -1110,6 +1118,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         batch: None,
         // A local step writes its outputs in place.
         copy_back_failed: false,
+        slot: None,
+        slot_fault: None,
     })
 }
 

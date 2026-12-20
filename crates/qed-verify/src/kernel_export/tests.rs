@@ -30,25 +30,20 @@ fn module(name: &str, imports: Vec<Import>, entries: Vec<Entry>) -> RegistryModu
         hash: String::new(),
         module: name.into(),
         environment: pool().environment,
+        image_digest: pool().image_digest,
         imports,
         entries,
     };
-    m.hash = registry_module_sha256(&m).unwrap();
+    m.hash = registry_module_sha256(&m);
     m
 }
 
 fn lib(name: &str) -> Import {
-    Import {
-        module: name.into(),
-        registry: None,
-    }
+    Import::Library(name.into())
 }
 
 fn reg(m: &RegistryModule) -> Import {
-    Import {
-        module: m.module.clone(),
-        registry: Some(m.hash.clone()),
-    }
+    Import::Registry(m.hash.clone())
 }
 
 /// A submission that imports `Mathlib.Data.Nat` and registry module `Lt.B`, which imports
@@ -67,7 +62,6 @@ fn request() -> KernelRequest {
         vec![reg(&a), lib("Init")],
         vec![entry("B.y", &["{\"b\":1}"], false)],
     );
-    let export = lines(&["{\"s\":1}", "{\"s\":2}"]);
     KernelRequest {
         schema: REQUEST_SCHEMA.into(),
         environment: pool().environment,
@@ -75,10 +69,12 @@ fn request() -> KernelRequest {
             image_digest: pool().image_digest,
             name_table_sha256: pool().name_table_sha256,
         },
-        export: CanonicalExport {
-            form: CANONICAL_FORM.into(),
-            sha256: lines_sha256(&export),
-            lines: export,
+        submission: Submission {
+            module: "Lt.S".into(),
+            entries: vec![
+                entry("S.d", &["{\"s\":1}", "{\"s\":2}"], false),
+                entry("S.t", &["{\"s\":3}"], false),
+            ],
         },
         imports: vec![lib("Mathlib.Data.Nat"), reg(&b)],
         registry_modules: vec![b, a],
@@ -91,11 +87,12 @@ fn a_request_becomes_the_kernel_input_of_its_closure_in_import_order() {
     let text = String::from_utf8(input.bytes.clone()).unwrap();
     assert_eq!(
         text,
-        "{\"format\":\"qed.kernel-input/v1\",\"imports\":[[\"Mathlib\",\"Data\",\"Nat\"],[\"Init\"]],\"units\":4}\n\
+        "{\"format\":\"qed.kernel-input/v1\",\"imports\":[[\"Mathlib\",\"Data\",\"Nat\"],[\"Init\"]],\"units\":5}\n\
          {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"a\":1}\n\
          {\"copies\":[0],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"t\":1}\n\
          {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"b\":1}\n\
-         {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"submission\",\"lines\":2}\n{\"s\":1}\n{\"s\":2}\n"
+         {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"submission\",\"lines\":2}\n{\"s\":1}\n{\"s\":2}\n\
+         {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"submission\",\"lines\":1}\n{\"s\":3}\n"
     );
     assert_eq!(input.library_imports, vec!["Mathlib.Data.Nat", "Init"]);
     let r = request();
@@ -107,6 +104,94 @@ fn a_request_becomes_the_kernel_input_of_its_closure_in_import_order() {
         ]
     );
     assert_eq!(input.sha256, hex::encode(Sha256::digest(&input.bytes)));
+}
+
+#[test]
+fn the_outcome_names_the_registry_module_the_checked_units_make() {
+    let r = request();
+    let input = r.kernel_input(&pool()).unwrap();
+    // Each entry's lines hash as the registry's stored string does.
+    assert_eq!(
+        input.entry_lines_sha256,
+        vec![
+            qed_core::sha256_hex(b"{\"s\":1}\n{\"s\":2}\n"),
+            qed_core::sha256_hex(b"{\"s\":3}\n"),
+        ]
+    );
+    assert_eq!(
+        input.export_sha256,
+        qed_core::sha256_hex(b"{\"s\":1}\n{\"s\":2}\n{\"s\":3}\n")
+    );
+    // The module the run gives the registry, imported later, hashes as the one checked.
+    let given = module(
+        &r.submission.module,
+        r.imports.clone(),
+        r.submission.entries.clone(),
+    );
+    assert_eq!(input.registry_module_sha256, given.hash);
+    // Other lines for one entry, or another order, make another module.
+    let mut other = request();
+    other.submission.entries[1] = entry("S.t", &["{\"s\":4}"], false);
+    assert_ne!(
+        other.kernel_input(&pool()).unwrap().registry_module_sha256,
+        input.registry_module_sha256
+    );
+    let mut swapped = request();
+    swapped.submission.entries.reverse();
+    assert_ne!(
+        swapped
+            .kernel_input(&pool())
+            .unwrap()
+            .registry_module_sha256,
+        input.registry_module_sha256
+    );
+}
+
+#[test]
+fn a_long_chain_of_registry_modules_is_walked_without_recursion() {
+    // Each module imports the one before it. A recursive walk of 30,000 takes more stack than a
+    // test thread has.
+    let mut modules: Vec<RegistryModule> = Vec::new();
+    for i in 0..30_000 {
+        let imports = match modules.last() {
+            Some(m) => vec![reg(m)],
+            None => vec![lib("Init")],
+        };
+        modules.push(module(&format!("Lt.M{i}"), imports, vec![]));
+    }
+    let mut r = request();
+    r.imports = vec![reg(modules.last().unwrap())];
+    r.registry_modules = modules;
+    let input = r.kernel_input(&pool()).unwrap();
+    assert_eq!(input.registry_modules.len(), 30_000);
+    assert_eq!(input.library_imports, vec!["Init"]);
+}
+
+#[test]
+fn the_exit_codes_of_export_check_are_one_for_each_verdict_and_none_a_process_ends_with_otherwise()
+{
+    let verdicts = [
+        Verdict::Accepted,
+        Verdict::Rejected,
+        Verdict::Malformed,
+        Verdict::KernelTimeLimit,
+        Verdict::Crashed,
+        Verdict::Refused,
+    ];
+    let mut codes: Vec<i32> = verdicts.iter().map(|v| v.exit_code()).collect();
+    codes.extend([exit::OFF, exit::ERROR]);
+    let mut distinct = codes.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), codes.len(), "{codes:?}");
+    assert_eq!(Verdict::Accepted.exit_code(), 0);
+    assert_eq!(Verdict::Rejected.exit_code(), EXIT_REJECTED);
+    // 1: an anyhow error or an uncaught Lean exception; 2: clap; 64: the old error code; 101: a
+    // Rust panic; 128 and over: a signal.
+    for c in &codes[1..] {
+        assert!(![1, 2, 64, 101].contains(c) && *c < 128, "{c}");
+    }
+    assert_eq!(EXIT_REJECTED, 40);
 }
 
 #[test]
@@ -126,7 +211,7 @@ fn refusal(f: impl FnOnce(&mut KernelRequest)) -> RequestError {
 
 /// Re-hash a registry module after a change, as a forger who controls the request would.
 fn rehash(m: &mut RegistryModule) {
-    m.hash = registry_module_sha256(m).unwrap();
+    m.hash = registry_module_sha256(m);
 }
 
 #[test]
@@ -151,7 +236,7 @@ fn a_slot_refuses_requests_for_another_pool() {
 
 #[test]
 fn a_slot_refuses_lines_that_do_not_hash_to_what_the_request_names() {
-    let e = refusal(|r| r.export.lines[1] = "{\"s\":3}".into());
+    let e = refusal(|r| r.submission.entries[0].lines[1] = "{\"s\":3}".into());
     assert!(matches!(e, RequestError::LinesHash { .. }), "{e}");
     assert_eq!(e.code(), "request_hash");
     // An entry's lines changed, its hash left: the lines no longer hash to it.
@@ -164,6 +249,9 @@ fn a_slot_refuses_lines_that_do_not_hash_to_what_the_request_names() {
         en.lines_sha256 = lines_sha256(&en.lines);
     });
     assert!(matches!(e, RequestError::ModuleHash { .. }), "{e}");
+    // A module checked with another library image is under another hash.
+    let e = refusal(|r| r.registry_modules[1].image_digest = "sha256:other".into());
+    assert!(matches!(e, RequestError::ModuleHash { .. }), "{e}");
 }
 
 #[test]
@@ -175,31 +263,18 @@ fn a_slot_refuses_a_registry_module_whose_imports_differ_from_its_hash() {
 }
 
 #[test]
-fn a_slot_refuses_an_import_under_another_name_than_its_module_records() {
-    // The header imports Lt.B's hash as Lt.C.
-    let e = refusal(|r| r.imports[1].module = "Lt.C".into());
-    assert!(matches!(e, RequestError::ModuleName { .. }), "{e}");
-    // A registry module recorded under another name, re-hashed: the importer's name differs.
-    let e = refusal(|r| {
-        r.registry_modules[1].module = "Lt.Other".into();
-        rehash(&mut r.registry_modules[1]);
-    });
-    assert!(
-        matches!(
-            e,
-            RequestError::MissingModule { .. } | RequestError::ModuleName { .. }
-        ),
-        "{e}"
-    );
-}
-
-#[test]
 fn a_slot_refuses_a_registry_module_of_another_environment() {
     let e = refusal(|r| {
         r.registry_modules[1].environment = "v4.33.1-core".into();
         rehash(&mut r.registry_modules[1]);
     });
     assert!(matches!(e, RequestError::ModuleEnvironment { .. }), "{e}");
+    // Re-hashed under another name, the header's import of the old hash finds nothing.
+    let e = refusal(|r| {
+        r.registry_modules[1].module = "Lt.Other".into();
+        rehash(&mut r.registry_modules[1]);
+    });
+    assert!(matches!(e, RequestError::MissingModule { .. }), "{e}");
 }
 
 #[test]
@@ -239,31 +314,28 @@ fn a_slot_refuses_a_module_outside_the_closure_and_one_name_twice() {
 
 #[test]
 fn a_slot_refuses_lines_past_the_limits_and_other_forms() {
-    let e = refusal(|r| {
-        r.export.lines = vec!["x".repeat(MAX_LINE_BYTES + 1)];
-        r.export.sha256 = lines_sha256(&r.export.lines);
-    });
+    fn set(r: &mut KernelRequest, ls: Vec<String>) {
+        let e = &mut r.submission.entries[0];
+        e.lines = ls;
+        e.lines_sha256 = lines_sha256(&e.lines);
+    }
+    let e = refusal(|r| set(r, vec!["x".repeat(MAX_LINE_BYTES + 1)]));
     assert!(matches!(e, RequestError::LineTooLong { .. }), "{e}");
-    let e = refusal(|r| {
-        r.export.lines = vec!["{}\n{}".into()];
-        r.export.sha256 = lines_sha256(&r.export.lines);
-    });
+    let e = refusal(|r| set(r, vec!["{}\n{}".into()]));
     assert!(matches!(e, RequestError::LineBreak { .. }), "{e}");
-    let e = refusal(|r| {
-        r.export.lines = vec!["y".repeat(MAX_LINE_BYTES - 1); 17];
-        r.export.sha256 = lines_sha256(&r.export.lines);
-    });
+    let e = refusal(|r| set(r, vec!["y".repeat(MAX_LINE_BYTES - 1); 17]));
     assert!(matches!(e, RequestError::ExportTooLarge(_)), "{e}");
-    let e = refusal(|r| {
-        r.export.lines.clear();
-        r.export.sha256 = lines_sha256(&r.export.lines);
-    });
-    assert_eq!(e, RequestError::EmptyExport);
-    let e = refusal(|r| r.export.form = "qed.canonical-export/v2".into());
+    let e = refusal(|r| set(r, vec![]));
+    assert!(matches!(e, RequestError::EmptyEntry(_)), "{e}");
+    let e = refusal(|r| r.submission.entries.clear());
+    assert_eq!(e, RequestError::EmptySubmission);
+    let e = refusal(|r| r.submission.entries[1].form = "qed.canonical-export/v2".into());
     assert!(matches!(e, RequestError::Form { .. }), "{e}");
-    let e = refusal(|r| r.imports[0].module = "Mathlib..Nat".into());
+    let e = refusal(|r| r.imports[0] = lib("Mathlib..Nat"));
     assert!(matches!(e, RequestError::ModuleNameSyntax(_)), "{e}");
-    let e = refusal(|r| r.imports[0].module = "Mathlib.«Nat»".into());
+    let e = refusal(|r| r.imports[0] = lib("Mathlib.«Nat»"));
+    assert!(matches!(e, RequestError::ModuleNameSyntax(_)), "{e}");
+    let e = refusal(|r| r.submission.module = "Lt..S".into());
     assert!(matches!(e, RequestError::ModuleNameSyntax(_)), "{e}");
 }
 
@@ -323,12 +395,18 @@ fn a_kernel_that_does_not_get_ready_is_not_prepared() {
 mod process {
     use super::*;
 
+    fn envs(dir: &std::path::Path) -> Vec<(String, String)> {
+        vec![
+            ("QED_TEST_DIR".to_string(), dir.display().to_string()),
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+        ]
+    }
+
     fn run(script: &str, mode: SlotMode, limits: Limits) -> (Outcome, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let k = fake_kernel(dir.path(), script);
-        let envs = vec![("QED_TEST_DIR".to_string(), dir.path().display().to_string())];
         let input = request().kernel_input(&pool()).unwrap();
-        let prepared = prepare(&k, &mode, &envs, 60).unwrap();
+        let prepared = prepare(&k, &mode, &envs(dir.path()), 60).unwrap();
         (prepared.check(&input, limits), dir)
     }
 
@@ -353,21 +431,114 @@ mod process {
         );
         assert_eq!(o.input_sha256.as_deref(), Some(input.sha256.as_str()));
         assert_eq!(
+            o.export_sha256.as_deref(),
+            Some(input.export_sha256.as_str())
+        );
+        assert_eq!(o.entry_lines_sha256, input.entry_lines_sha256);
+        assert_eq!(
+            o.registry_module_sha256.as_deref(),
+            Some(input.registry_module_sha256.as_str())
+        );
+        assert_eq!(
             std::fs::read_to_string(dir.path().join("args")).unwrap(),
             "--pool Mathlib\n"
         );
-        for (code, verdict) in [
-            (1, Verdict::Rejected),
-            (2, Verdict::Malformed),
-            (3, Verdict::Crashed),
+        let report = "echo 'qed-fake-export found a problem in unit 2:' >&2;";
+        for (code, reports, verdict) in [
+            (40, true, Verdict::Rejected),
+            // Exit 40 without the kernel's report, and Lean's exit 1 for an exception nothing
+            // caught even after a report, are faults.
+            (40, false, Verdict::Crashed),
+            (1, true, Verdict::Crashed),
+            (1, false, Verdict::Crashed),
+            (41, false, Verdict::Malformed),
+            (43, false, Verdict::Crashed),
+            (2, false, Verdict::Crashed),
         ] {
             let (o, _d) = run(
-                &format!("echo ready; cat > /dev/null; exit {code}\n"),
+                &format!(
+                    "echo ready; cat > /dev/null; {} exit {code}\n",
+                    if reports { report } else { "" }
+                ),
                 SlotMode::Cold,
                 Limits::default(),
             );
-            assert_eq!(o.verdict, verdict, "{o:?}");
+            assert_eq!(o.verdict, verdict, "exit {code}, report {reports}: {o:?}");
         }
+    }
+
+    #[test]
+    fn exit_0_after_the_input_could_not_be_written_is_no_acceptance() {
+        // The kernel closes its standard input before `ready`, so the input cannot be written.
+        let (o, _d) = run(
+            "exec 0<&-; echo ready; sleep 1; echo 'checked 3 declarations'; exit 0\n",
+            SlotMode::Cold,
+            Limits::default(),
+        );
+        assert_eq!(o.verdict, Verdict::Crashed, "{o:?}");
+        assert!(o.message.contains("could not write the input"), "{o:?}");
+    }
+
+    #[test]
+    fn a_kernel_killed_below_its_cpu_limit_crashed() {
+        let (o, _d) = run(
+            "echo ready; cat > /dev/null; kill -9 $$\n",
+            SlotMode::Cold,
+            Limits::default(),
+        );
+        assert_eq!(o.verdict, Verdict::Crashed, "{o:?}");
+        assert_eq!(o.signal, Some(libc::SIGKILL));
+        assert!(o.code.is_none(), "{o:?}");
+    }
+
+    #[test]
+    fn the_kernel_gets_only_its_own_environment() {
+        let (o, dir) = run(
+            "echo ready; cat > /dev/null; env > \"$QED_TEST_DIR/env\"; exit 0\n",
+            SlotMode::Cold,
+            Limits::default(),
+        );
+        assert_eq!(o.verdict, Verdict::Accepted, "{o:?}");
+        let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
+        let lines: Vec<&str> = env.lines().collect();
+        assert!(lines.contains(&"LEAN_ABORT_ON_PANIC=1"), "{env}");
+        // cargo gives the test process HOME and CARGO_*; the kernel gets none of them.
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("HOME=") || l.starts_with("CARGO")),
+            "{env}"
+        );
+    }
+
+    #[test]
+    fn the_wall_limit_kills_what_the_kernel_started() {
+        // A process the kernel started holds its output open; only a kill of the whole group
+        // ends the check before that process does.
+        let limits = Limits {
+            cpu_seconds: 30,
+            wall_seconds: 1,
+        };
+        let started = Instant::now();
+        let (o, _d) = run(
+            "echo ready; cat > /dev/null; sleep 30 & sleep 30\n",
+            SlotMode::Cold,
+            limits,
+        );
+        assert_eq!(o.code.as_deref(), Some("kernel_wall_limit"), "{o:?}");
+        assert!(started.elapsed() < Duration::from_secs(15), "{o:?}");
+    }
+
+    #[test]
+    fn a_kernel_that_is_not_ready_in_time_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = fake_kernel(dir.path(), "sleep 30 & sleep 30; echo ready\n");
+        let started = Instant::now();
+        let e = prepare(&k, &SlotMode::Cold, &envs(dir.path()), 1)
+            .err()
+            .expect("not ready in time");
+        assert!(e.to_string().contains("no ready within 4 s"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

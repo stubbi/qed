@@ -154,10 +154,6 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Response, ApiError>;
 
-/// The note of an `unchecked` theorem whose run took a library's compiled modules as given
-/// (ADR 0021): its counted kernels accepted it, so the generic note would contradict them.
-const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. The run names no replay of that library by the same kernels, so QED counts none of its kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md, docs/decisions/0048-library-environment-replay.md). A later run that names a sealed replay of the library by its kernels can list it. kernel_verdicts shows what each kernel of this run did.";
-
 fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();
     r.headers_mut().insert(
@@ -1008,21 +1004,29 @@ async fn record_json(
         ),
         _ => (None, vec![]),
     };
-    let library_as_given = match t.verification_id {
-        Some(v) if t.status == "unchecked" => {
-            read::verifications::took_library_as_given(&st.db, v).await?
-        }
-        _ => false,
-    };
+    let library = crate::library::of_run(
+        &st.db,
+        t.packages.as_ref(),
+        t.verification_id,
+        t.status == "unchecked",
+    )
+    .await?;
+    let environment_id = t.environment_id.as_deref().unwrap_or_default();
+    // What QED took as given under a listed theorem's run, said where the verdict is.
+    let library_note = crate::library::listed_note(environment_id, &library)
+        .map(|n| format!(" {n}"))
+        .unwrap_or_default();
     let note = match t.status.as_str() {
-        "unchecked" if library_as_given => UNCHECKED_LIBRARY.to_string(),
+        "unchecked" if library == read::verifications::RunLibrary::WithoutBasis => {
+            crate::library::UNCHECKED_API.to_string()
+        }
         "verified" | "conditional" if disproof => format!(
-            "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.",
+            "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.{library_note}",
             t.name, t.name
         ),
-        "verified" | "conditional" => {
-            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.".to_string()
-        }
+        "verified" | "conditional" => format!(
+            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.{library_note}"
+        ),
         "failed" => match (&t.last_verified_at, &t.finished_at) {
             (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
                 "QED verified this theorem on {}. A re-check of the same source in the same environment on {} did not pass, so QED no longer lists it. The run says which step failed.",
@@ -1148,6 +1152,7 @@ async fn record_json(
             packages: t.packages.clone(),
             image_digest: t.image_digest.clone(),
             verifier: t.verifier_version.clone(),
+            library: crate::library::json(environment_id, &library),
         },
         commit: t.commit(),
         pair_files: t.candidate_upstream.as_ref().map(|up| r::PairFiles {
@@ -1296,6 +1301,10 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
             record,
             record_sha256,
         });
+    let library = match sealed {
+        true => crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
+        false => read::verifications::RunLibrary::None,
+    };
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
     let ks = if sealed {
         kernels::from_json(&v.kernels)
@@ -1329,6 +1338,10 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
             packages: v.packages.clone(),
             image_digest: v.image_digest.clone(),
             verifier: None,
+            library: crate::library::json(
+                v.environment_id.as_deref().unwrap_or_default(),
+                &library,
+            ),
         },
         kernels: ks.iter().map(r::KernelVerdict::of).collect(),
         steps: steps
@@ -2098,9 +2111,23 @@ fn replay_evidence(e: &qed_core::library_replay::RootEvidence) -> r::LibraryRepl
 
 fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
     let c = &i.current;
+    let basis = qed_core::library_basis::basis_of_digest(&i.environment, &i.image_sha256);
+    let note = match basis {
+        qed_core::library_basis::Basis::Given => format!(
+            "QED takes this image of {} as given. {} Its runs count their kernels without a replay. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md); this is the record of the replay that ran before, and a run that names its sealed set says so.",
+            i.environment,
+            qed_core::library_basis::GUARANTEE
+        ),
+        qed_core::library_basis::Basis::Replayed => format!(
+            "QED does not take this image of {} as given. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md), so only a run recorded with a sealed set of this replay counts its kernels; this is the record of the replay that ran before.",
+            i.environment
+        ),
+    };
     r::LibraryReplay {
         environment: i.environment.clone(),
         image_sha256: i.image_sha256.clone(),
+        basis: basis.as_str(),
+        note,
         current: r::LibraryReplayCurrent {
             kernels_sha256: c.counts.kernels_sha256.clone(),
             roots: replay_roots(&c.counts.roots),

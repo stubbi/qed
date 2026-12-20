@@ -3,6 +3,42 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0450_registry_entries.sql (engine, 19 Dec 2026)
+
+Registry entries and registry modules of ADR 0056, decision 6 (docs/verification.md, "Registry
+entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `registry_module_closure`,
+`registry_entries`, `registry_module_entries`, `registry_constants`, `registry_library_refs`,
+`registry_bindings`, `registry_checks`, `registry_check_kernels`, `registry_trusted_checks` and
+`registry_run_imports`. Nothing else changes, and nothing is backfilled.
+
+- Lock behaviour: the tables are new and empty, so their indexes build at once. The foreign keys
+  take a SHARE ROW EXCLUSIVE lock on `environments`, `identities` and `verifications` until the
+  migration commits, which is milliseconds. `set local lock_timeout = '2s'` makes the migration
+  fail and be retried rather than queue writes to those tables behind a long transaction.
+- Writer: the worker, which appends and never updates or deletes (both are revoked from
+  `qed_worker_access`). The site reads. The signer has no access.
+- No row is written while `QED_EXPORT_CHECKS` names no environment, and it names none until ADR
+  0056's qualification gate passes. The previous binary reads none of these tables.
+- A module and an entry are once per scope: `(module_sha256, scope_owner)` and
+  `(entry_sha256, scope_owner)` are unique, with `nulls not distinct` for the public scope. A
+  lookup probes each scope on its own key, so another owner's private row is never read.
+- An entry may be in many modules of its scope: `registry_module_entries` lists each module's
+  entries in order, and a run that repeats an entry its scope holds lists the stored row again.
+- A namespace binds each name, and each display name (a name without its private prefix), once
+  whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
+  `(namespace_id, kind, name)` and `(display_name, namespace_id, kind)`, which leads with the
+  display name so that a lookup by name reads only the first.
+- A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
+  module is found through its `made` check, so a later run of a module the scope holds is recorded
+  against it. The module, the environment, the image and the kernels' results are read from the
+  run's sealed attestation, which must be the one `log_entries` holds for the run.
+- `registry_trusted_checks` is keyed by module, verifier, environment and library image.
+- `registry_run_imports` holds the registry modules each run of the export kind imported, so a
+  defect record finds a run that made no module.
+- Whether a module counts is computed when asked, from `registry_checks`, its kernels' verdicts,
+  `registry_trusted_checks` and the active defect records. Nothing is updated when a record
+  arrives or is withdrawn.
+
 ## 0448_web_project_pages.sql (site, 19 Dec 2026)
 
 New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on

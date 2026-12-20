@@ -34,7 +34,7 @@ done
 # A kernel input that names the dump's arguments, with one line of each spelling the script edits.
 FAKE_DUMP = r"""#!/bin/sh
 cat <<EOF
-{"format":"qed.kernel-input/v1","imports":[],"units":1}
+{"format":"qed.kernel-input/v1","imports":[["Init"]],"units":1}
 {"copies":[],"form":"qed.canonical-export/v1","kind":"submission","lines":9}
 {"meta":{"lean":{"githash":"abc0","version":"4.33.1"}}}
 {"in":1,"str":{"pre":0,"str":"QedC1"}}
@@ -44,6 +44,7 @@ cat <<EOF
 {"ie":3,"natVal":"12345678901234567890123"}
 {"ie":4,"strVal":"\u0009"}
 {"thm":{"name":1}}
+{"copies":[],"form":"qed.canonical-export/v1","kind":"submission","lines":1}
 {"case":"$*"}
 EOF
 """
@@ -59,17 +60,23 @@ input=$(cat)
 args="$*"
 case "$LEAN_PATH" in */lib-s:*) library=lib-s ;; */lib-e:*) library=lib-e ;; *) library=lib ;; esac
 case=$(printf '%s\n' "$input" | sed -n 's/^{"case":"\(.*\)"}$/\1/p')
+# One unit for each entry: the same verdicts as one unit for the submission.
+case "$case" in *" --split") case=${case% --split} ;; esac
 forged=no
 for m in $case; do
   for dir in $(printf '%s' "$LEAN_PATH" | tr : ' '); do
     [ -e "$dir/$m.olean" ] && grep -q forged "$dir/$m.olean" && forged=yes
   done
 done
-fail() { echo "qed-export-input found a problem in unit 1: $1" >&2; exit 1; }
-refuse() { echo "while adding declaration '$1': (kernel) constant has already been declared '$1'" >&2; exit 1; }
-malformed() { echo "the input is malformed" >&2; exit 2; }
+fail() { echo "qed-stand-in-export found a problem in unit 1: $1" >&2; exit 40; }
+refuse() { echo "qed-stand-in-export found a problem in unit 1:" >&2; echo "while adding declaration '$1': (kernel) constant has already been declared '$1'" >&2; exit 40; }
+malformed() { echo "the input is malformed" >&2; exit 41; }
 has() { printf '%s\n' "$input" | grep -qF -- "$1"; }
 @HOOK@
+has QedNowhere && { echo "could not load the input's imports: QedNowhere" >&2; exit 43; }
+has '"kind":"entries"' && malformed
+[ "$case" = QedP0 ] && malformed
+[ "$case" = "QedC2 QedC1 --leave-out QedC1.n" ] && fail "QedC1.t uses QedC1.n, which the environment does not hold"
 has '{"axiom":{' && malformed
 has '"mdata"' && malformed
 has '"githash":"0000' && malformed
@@ -93,7 +100,7 @@ if [ "$forged" = yes ]; then
     QedBad) fail QedBad.t ;;
     QedT1) fail QedTwice.same ;;
     QedO1) fail QedO1.w ;;
-    QedR) fail QedDup.x ;;
+    QedR) echo "could not finalize the import: environment already contains 'QedDup.x' from QedX" >&2; exit 43 ;;
     "QedR QedX QedY") refuse QedDup.x ;;
     QedDupT | "QedDupT QedT2" | "QedOnT2 QedDupT --copy QedTwice.same") refuse QedTwice.same ;;
     QedDupS) refuse QedSorry.t ;;
@@ -110,8 +117,8 @@ def kernel(hook: str = "", ready: str = "echo ready", rewrite: str = "cat") -> s
 
 
 AGREEING = kernel()
-# Reads every edited or unreadable input as a rejection, exit 1, where the kernels exit 2.
-MALFORMED_AS_REJECTED = kernel(hook="malformed() { echo malformed >&2; exit 1; }")
+# Reads every edited or unreadable input as a rejection, exit 40, where the kernels exit 41.
+MALFORMED_AS_REJECTED = kernel(hook="malformed() { echo malformed >&2; exit 40; }")
 # Passes everything.
 PASSES_EVERYTHING = kernel(hook='echo "checked 1 declarations"; exit 0')
 # Passes a recursor line that differs from the one the kernel generates (rule 3).
@@ -135,9 +142,11 @@ ADDS_A_NAME_THE_ENVIRONMENT_HOLDS = kernel(
 # Refuses the entry marked as a copy of a library theorem.
 REFUSES_A_COPY = kernel(hook='[ "$case" = "QedOnT2 QedDupI --copy QedTwice.same" ] && refuse QedTwice.same')
 # Refuses a name the environment holds without the kernel's error.
-REFUSES_WITHOUT_THE_KERNELS_ERROR = kernel(hook='refuse() { echo "refused $1" >&2; exit 1; }')
+REFUSES_WITHOUT_THE_KERNELS_ERROR = kernel(hook='refuse() { echo "qed-stand-in-export found a problem in unit 1: refused $1" >&2; exit 40; }')
+# Fails naming the constant, without the export input's report.
+FAILS_WITHOUT_A_REPORT = kernel(hook='fail() { echo "$1" >&2; exit 40; }')
 # Fails without naming the constant.
-FAILS_WITHOUT_A_NAME = kernel(hook='fail() { echo "failed" >&2; exit 1; }')
+FAILS_WITHOUT_A_NAME = kernel(hook='fail() { echo "qed-stand-in-export found a problem in unit 1: failed" >&2; exit 40; }')
 # Accepts an unsafe declaration.
 ACCEPTS_UNSAFE = kernel(hook='[ "$case" = QedTree ] && { echo "checked 1 declarations"; exit 0; }')
 # Passes a non-canonical spelling (rule 1).
@@ -148,13 +157,30 @@ ACCEPTS_ANOTHER_POOL = kernel(hook='[ "$args" = "--pool QedD1" ] && { echo "chec
 NOT_READY = kernel(ready=":")
 # Writes an input back otherwise.
 REWRITES_OTHERWISE = kernel(rewrite="cat; echo extra")
+# Ends with an exception nothing catches, exit 1, where it cannot load an import: a fault taken
+# for a verdict.
+UNCAUGHT_ON_A_FAULT = kernel(hook="has QedNowhere && { echo 'uncaught exception: no such file' >&2; exit 1; }")
+# Reports a fault as a problem with the input.
+REJECTS_ON_A_FAULT = kernel(hook="has QedNowhere && fail 'no such file'")
+# Accepts an input whose closure lacks Init.Prelude.
+ACCEPTS_AN_EMPTY_CLOSURE = kernel(hook='[ "$case" = QedP0 ] && { echo "checked 1 declarations"; exit 0; }')
+# Reads an entries unit after a submission unit.
+READS_ENTRIES_AFTER_THE_SUBMISSION = kernel(
+    hook='has \'"kind":"entries"\' && has \'"kind":"submission"\' && { echo "checked 1 declarations"; exit 0; }'
+)
+# Adds an entry that uses a constant the environment does not hold, and fails only later.
+ADDS_AN_ENTRY_THAT_USES_WHAT_IS_MISSING = kernel(
+    hook='[ "$case" = "QedC2 QedC1 --leave-out QedC1.n" ] && fail "unknown constant QedC1.n"'
+)
+# Refuses a submission given as one unit for each entry.
+REFUSES_A_SPLIT_SUBMISSION = kernel(hook="has ' --split\"' && malformed")
 # Counts nothing.
 SILENT = kernel(hook='echo() { [ "$1" = ready ] && printf "ready\\n"; :; }')
 
 # The export inputs exit with another code on a case they both fail, where the script needs them
-# to agree; on a `rejected` case they may differ.
-EXITS_TWO_ON_A_FAILURE = kernel(hook='fail() { echo "found a problem: $1" >&2; exit 2; }')
-EXITS_TWO_ON_A_REJECTION = kernel(hook='has \'"natVal":"0\' && { echo "unreadable" >&2; exit 2; }')
+# to agree; on a `rejected` case they may differ (40 or 41).
+EXITS_ONE_ON_A_FAILURE = kernel(hook='fail() { echo "qed-stand-in-export found a problem in unit 1: $1" >&2; exit 1; }')
+EXITS_MALFORMED_ON_A_REJECTION = kernel(hook='has \'"natVal":"0\' && { echo "unreadable" >&2; exit 41; }')
 
 
 def run(*kernels: str) -> subprocess.CompletedProcess:
@@ -203,8 +229,13 @@ class ExportVerdicts(unittest.TestCase):
             "QedD3 [--pool QedD1 QedD2] in lib: ok",
             "QedD3 [--pool QedD1] in lib: malformed",
             "QedD3 [--generic QedD1 QedD2 QedU3] in lib: ok",
+            "QedP0 in lib: malformed",
+            "QedC6 QedC1 QedC2 QedC3 QedC4 QedC5 --split in lib: ok",
+            "QedC2 QedC1 --leave-out QedC1.n in lib: fails",
         ]:
             self.assertIn(f"export-verdicts: {case}", lines)
+        self.assertTrue(any(line.startswith("export-verdicts: QedC1 [1s/") and line.endswith("in lib: crashed") for line in lines))
+        self.assertTrue(any(line.startswith("export-verdicts: QedForms --split [/") and line.endswith("in lib: malformed") for line in lines))
 
     def test_one_that_judges_a_case_otherwise_stops_it(self):
         for name, variant in [
@@ -218,12 +249,19 @@ class ExportVerdicts(unittest.TestCase):
             ("refuses a copy", REFUSES_A_COPY),
             ("without the kernel's error", REFUSES_WITHOUT_THE_KERNELS_ERROR),
             ("without a name", FAILS_WITHOUT_A_NAME),
+            ("without a report", FAILS_WITHOUT_A_REPORT),
             ("unsafe", ACCEPTS_UNSAFE),
             ("another spelling", PASSES_ANOTHER_SPELLING),
             ("another pool", ACCEPTS_ANOTHER_POOL),
             ("not ready", NOT_READY),
             ("rewrites otherwise", REWRITES_OTHERWISE),
             ("silent", SILENT),
+            ("an uncaught exception on a fault", UNCAUGHT_ON_A_FAULT),
+            ("a fault reported as a problem", REJECTS_ON_A_FAULT),
+            ("a closure without Init.Prelude", ACCEPTS_AN_EMPTY_CLOSURE),
+            ("entries after the submission", READS_ENTRIES_AFTER_THE_SUBMISSION),
+            ("an entry that uses what is missing", ADDS_AN_ENTRY_THAT_USES_WHAT_IS_MISSING),
+            ("a submission of one unit for each entry", REFUSES_A_SPLIT_SUBMISSION),
         ]:
             with self.subTest(name):
                 self.assertNotEqual(run(AGREEING, variant).returncode, 0, name)
@@ -232,15 +270,16 @@ class ExportVerdicts(unittest.TestCase):
         # The exit code of a failure and of a malformed input is checked on its own, not only
         # against the other export input's.
         for name, variant in [
-            ("exit 2 on a failure", EXITS_TWO_ON_A_FAILURE),
+            ("exit 1 on a failure", EXITS_ONE_ON_A_FAILURE),
+            ("an uncaught exception on a fault", UNCAUGHT_ON_A_FAULT),
             ("malformed as rejected", MALFORMED_AS_REJECTED),
         ]:
             with self.subTest(name):
                 self.assertNotEqual(run(variant, variant).returncode, 0, name)
 
     def test_export_inputs_may_differ_only_on_a_rejection(self):
-        self.assertNotEqual(run(AGREEING, EXITS_TWO_ON_A_FAILURE).returncode, 0)
-        result = run(AGREEING, EXITS_TWO_ON_A_REJECTION)
+        self.assertNotEqual(run(AGREEING, EXITS_ONE_ON_A_FAILURE).returncode, 0)
+        result = run(AGREEING, EXITS_MALFORMED_ON_A_REJECTION)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

@@ -3,13 +3,18 @@
 //! A counted kernel of this kind is one process, used once. Before the lease it may import the
 //! library modules of a pool ([`prepare`]); at the lease it gets one request, a
 //! [`KernelRequest`]. The request names the library image and its name table, carries the
-//! submission's canonical export (`qed.canonical-export/v1`), the header's imports, and every
-//! registry module of the closure with its entries' canonical lines. [`KernelRequest::kernel_input`]
+//! submission as the registry module its run would give (each entry's canonical lines,
+//! `qed.canonical-export/v1`, exactly as the registry would store them), the header's imports, and
+//! every registry module of the closure with its entries' lines. [`KernelRequest::kernel_input`]
 //! checks the request against the slot's [`Pool`] (the slot checks of decision 5: digests, hashes,
 //! names, the closure) and writes the kernel input (`qed.kernel-input/v1`), which
 //! [`PreparedKernel::check`] gives to the kernel under its CPU limit (decision 4). The kernel reads
-//! it with a parser of its own and exits 0 only when it accepted every new declaration and every
-//! rule held. The formats are specified in `deploy/lean/export-input/README.md`.
+//! it with a parser of its own and accepts only when it accepted every new declaration and every
+//! rule held. Each entry of the submission is a unit of its own that the kernel checks, so the
+//! lines a later import adds without a check are lines both counted kernels read; the outcome
+//! names the registry module those lines make ([`Outcome::registry_module_sha256`]), which is the
+//! module the run may give the registry (`qed_core::registry_entries::RunFacts`). The formats and
+//! the exit codes are specified in `deploy/lean/export-input/README.md`.
 //!
 //! The same code runs in a slot after its lease (`qed-verify slot`) and as the one-shot step
 //! command of the batch path (`qed-verify export-check`, decision 12).
@@ -21,6 +26,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use qed_core::canonical;
+pub use qed_core::registry_entries::Import;
+use qed_core::registry_entries::ModuleKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -32,8 +39,6 @@ pub const REQUEST_SCHEMA: &str = "qed.kernel-request/v1";
 pub const INPUT_FORMAT: &str = "qed.kernel-input/v1";
 /// The one canonical form the export inputs read (decision 2).
 pub const CANONICAL_FORM: &str = "qed.canonical-export/v1";
-/// The schema of the record a registry module's hash is taken over.
-pub const REGISTRY_MODULE_SCHEMA: &str = "qed.registry-module/v1";
 /// The schema of an outcome.
 pub const OUTCOME_SCHEMA: &str = "qed.kernel-outcome/v1";
 /// The environment variable that names, comma separated, the environments whose runs may use the
@@ -68,27 +73,9 @@ pub struct Library {
     pub name_table_sha256: String,
 }
 
-/// The submission's canonical export, as the reader wrote it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CanonicalExport {
-    pub form: String,
-    /// SHA-256 of the lines, each followed by a line feed.
-    pub sha256: String,
-    pub lines: Vec<String>,
-}
-
-/// One import of a header or of a registry module: a library module by its Lean name, or a
-/// registry module by its hash, under the Lean name the importer gives it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Import {
-    pub module: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<String>,
-}
-
-/// One registry entry of a request: its canonical lines and their hash.
+/// One registry entry of a request: its canonical lines and their hash. `lines` are the entry's
+/// stored `lines` split at their line feeds, so [`lines_sha256`] of them is the SHA-256 of the
+/// stored string (`qed_core::registry_entries::Entry::lines_sha256`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -113,7 +100,20 @@ pub struct RegistryModule {
     /// The Lean module name the module records.
     pub module: String,
     pub environment: String,
+    /// The library image the run that gave it checked it with (ADR 0058).
+    pub image_digest: String,
     pub imports: Vec<Import>,
+    pub entries: Vec<Entry>,
+}
+
+/// The submission, as the registry module its run would give if every counted kernel accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    /// The Lean module name the client compiled it as.
+    pub module: String,
+    /// Its entries in the reader's order, each before the entries that use it, with the lines the
+    /// registry would store. The kernel checks each as a `submission` unit of its own.
     pub entries: Vec<Entry>,
 }
 
@@ -124,7 +124,7 @@ pub struct KernelRequest {
     pub schema: String,
     pub environment: String,
     pub library: Library,
-    pub export: CanonicalExport,
+    pub submission: Submission,
     /// The header's imports, in its order.
     pub imports: Vec<Import>,
     /// Every registry module of the header's closure, each once, in any order.
@@ -132,45 +132,22 @@ pub struct KernelRequest {
     pub registry_modules: Vec<RegistryModule>,
 }
 
-#[derive(Serialize)]
-struct EntryIdentity<'a> {
-    name: &'a str,
-    entry_sha256: &'a str,
-    form: &'a str,
-    lines_sha256: &'a str,
-    copy: bool,
-}
-
-#[derive(Serialize)]
-struct RegistryModuleIdentity<'a> {
-    schema: &'a str,
-    environment: &'a str,
-    module: &'a str,
-    imports: &'a [Import],
-    entries: Vec<EntryIdentity<'a>>,
-}
-
-/// The hash of a registry module: SHA-256 of the canonical JSON of its environment, Lean module
-/// name, imports, and each entry's name, key, form, lines hash and copy mark, in order
-/// (`qed.registry-module/v1`).
-pub fn registry_module_sha256(m: &RegistryModule) -> Result<String, canonical::CanonicalError> {
-    canonical::sha256_of_serializable(&RegistryModuleIdentity {
-        schema: REGISTRY_MODULE_SCHEMA,
+/// The hash of a registry module as the registry takes it (`qed.registry-module/v1`,
+/// `qed_core::registry_entries::ModuleKey`): its environment, library image, Lean module name,
+/// imports, and each entry's key and lines hash, in order.
+pub fn registry_module_sha256(m: &RegistryModule) -> String {
+    ModuleKey {
         environment: &m.environment,
-        module: &m.module,
+        image_digest: &m.image_digest,
+        lean_module: &m.module,
         imports: &m.imports,
         entries: m
             .entries
             .iter()
-            .map(|e| EntryIdentity {
-                name: &e.name,
-                entry_sha256: &e.entry_sha256,
-                form: &e.form,
-                lines_sha256: &e.lines_sha256,
-                copy: e.copy,
-            })
+            .map(|e| (e.entry_sha256.clone(), e.lines_sha256.clone()))
             .collect(),
-    })
+    }
+    .sha256()
 }
 
 /// SHA-256 of `lines`, each followed by a line feed: the bytes of a canonical export.
@@ -203,12 +180,14 @@ pub enum RequestError {
     LineTooLong { what: String, bytes: usize },
     #[error("{what}: a line holds a line break")]
     LineBreak { what: String },
-    #[error("the export has {0} bytes, more than {MAX_EXPORT_BYTES}")]
+    #[error("the submission's entries have {0} bytes, more than {MAX_EXPORT_BYTES}")]
     ExportTooLarge(usize),
     #[error("the registry entries of the closure have {0} bytes, more than {MAX_CLOSURE_BYTES}")]
     ClosureTooLarge(usize),
-    #[error("the export has no lines")]
-    EmptyExport,
+    #[error("the submission has no entries")]
+    EmptySubmission,
+    #[error("{0} has no lines")]
+    EmptyEntry(String),
     #[error("registry module {hash}: its fields hash to {computed}")]
     ModuleHash { hash: String, computed: String },
     #[error("registry module {0} is in the request twice")]
@@ -221,15 +200,6 @@ pub enum RequestError {
     },
     #[error("{importer} imports registry module {hash}, which the request does not carry")]
     MissingModule { importer: String, hash: String },
-    #[error(
-        "{importer} imports registry module {hash} as {named}, which the module records as {recorded}"
-    )]
-    ModuleName {
-        importer: String,
-        hash: String,
-        named: String,
-        recorded: String,
-    },
     #[error("registry module {0} is not in the header's closure")]
     ExtraModule(String),
     #[error("registry module {0} imports itself through its imports")]
@@ -255,7 +225,8 @@ impl RequestError {
             | RequestError::LineBreak { .. }
             | RequestError::ExportTooLarge(_)
             | RequestError::ClosureTooLarge(_)
-            | RequestError::EmptyExport => "request_size",
+            | RequestError::EmptySubmission
+            | RequestError::EmptyEntry(_) => "request_size",
             _ => "request_closure",
         }
     }
@@ -271,6 +242,34 @@ pub struct KernelInput {
     /// The registry modules of the closure, in import order.
     pub registry_modules: Vec<String>,
     pub sha256: String,
+    /// SHA-256 of the submission's lines the kernel reads: each entry's lines in order.
+    pub export_sha256: String,
+    /// SHA-256 of each submission unit's lines, in order: the lines hash each entry the registry
+    /// stores must have.
+    pub entry_lines_sha256: Vec<String>,
+    /// The registry module those units make, by hash (`qed.registry-module/v1`).
+    pub registry_module_sha256: String,
+}
+
+/// Check an entry's form, its lines and their hash; the bytes of its lines.
+fn check_entry(what: &str, e: &Entry) -> Result<usize, RequestError> {
+    if e.form != CANONICAL_FORM {
+        return Err(RequestError::Form {
+            what: what.into(),
+            form: e.form.clone(),
+        });
+    }
+    if e.lines.is_empty() {
+        return Err(RequestError::EmptyEntry(what.into()));
+    }
+    let bytes = check_lines(what, &e.lines)?;
+    if lines_sha256(&e.lines) != e.lines_sha256 {
+        return Err(RequestError::LinesHash {
+            what: what.into(),
+            named: e.lines_sha256.clone(),
+        });
+    }
+    Ok(bytes)
 }
 
 fn check_lines(what: &str, lines: &[String]) -> Result<usize, RequestError> {
@@ -333,24 +332,16 @@ impl KernelRequest {
                 pool: pool.name_table_sha256.clone(),
             });
         }
-        if self.export.form != CANONICAL_FORM {
-            return Err(RequestError::Form {
-                what: "the export".into(),
-                form: self.export.form.clone(),
-            });
+        module_components(&self.submission.module)?;
+        if self.submission.entries.is_empty() {
+            return Err(RequestError::EmptySubmission);
         }
-        if self.export.lines.is_empty() {
-            return Err(RequestError::EmptyExport);
+        let mut export_bytes = 0;
+        for e in &self.submission.entries {
+            export_bytes += check_entry(&format!("entry {} of the submission", e.name), e)?;
         }
-        let export_bytes = check_lines("the export", &self.export.lines)?;
         if export_bytes > MAX_EXPORT_BYTES {
             return Err(RequestError::ExportTooLarge(export_bytes));
-        }
-        if lines_sha256(&self.export.lines) != self.export.sha256 {
-            return Err(RequestError::LinesHash {
-                what: "the export".into(),
-                named: self.export.sha256.clone(),
-            });
         }
         let mut by_hash: BTreeMap<&str, &RegistryModule> = BTreeMap::new();
         let mut by_name: BTreeMap<&str, &str> = BTreeMap::new();
@@ -369,8 +360,7 @@ impl KernelRequest {
                     request: self.environment.clone(),
                 });
             }
-            let computed =
-                registry_module_sha256(m).map_err(|e| RequestError::Canonical(e.to_string()))?;
+            let computed = registry_module_sha256(m);
             if computed != m.hash {
                 return Err(RequestError::ModuleHash {
                     hash: m.hash.clone(),
@@ -379,20 +369,10 @@ impl KernelRequest {
             }
             module_components(&m.module)?;
             for e in &m.entries {
-                let what = format!("entry {} of registry module {}", e.name, m.hash);
-                if e.form != CANONICAL_FORM {
-                    return Err(RequestError::Form {
-                        what,
-                        form: e.form.clone(),
-                    });
-                }
-                closure_bytes += check_lines(&what, &e.lines)?;
-                if lines_sha256(&e.lines) != e.lines_sha256 {
-                    return Err(RequestError::LinesHash {
-                        what,
-                        named: e.lines_sha256.clone(),
-                    });
-                }
+                closure_bytes += check_entry(
+                    &format!("entry {} of registry module {}", e.name, m.hash),
+                    e,
+                )?;
             }
         }
         if closure_bytes > MAX_CLOSURE_BYTES {
@@ -403,16 +383,7 @@ impl KernelRequest {
         let mut library: Vec<String> = Vec::new();
         let mut order: Vec<&RegistryModule> = Vec::new();
         let mut done: BTreeSet<&str> = BTreeSet::new();
-        let mut visiting: BTreeSet<&str> = BTreeSet::new();
-        visit(
-            "the header",
-            &self.imports,
-            &by_hash,
-            &mut library,
-            &mut order,
-            &mut done,
-            &mut visiting,
-        )?;
+        visit(&self.imports, &by_hash, &mut library, &mut order, &mut done)?;
         if let Some(extra) = by_hash.keys().find(|h| !done.contains(**h)) {
             return Err(RequestError::ExtraModule((*extra).into()));
         }
@@ -422,7 +393,12 @@ impl KernelRequest {
                 units.push(("entries", if e.copy { vec![0] } else { vec![] }, &e.lines));
             }
         }
-        units.push(("submission", vec![], &self.export.lines));
+        // Each entry of the submission a unit of its own, in the bytes the registry would store.
+        // A copy the closure holds is not among them (the reader leaves it out); a copy it does
+        // not hold is a new declaration, so no submission unit marks a copy.
+        for e in &self.submission.entries {
+            units.push(("submission", vec![], &e.lines));
+        }
         let mut out = Vec::with_capacity(export_bytes + closure_bytes + 4096);
         let imports: Vec<Vec<&str>> = library
             .iter()
@@ -450,65 +426,96 @@ impl KernelRequest {
             }
         }
         let sha256 = hex::encode(Sha256::digest(&out));
+        let mut export = Sha256::new();
+        for e in &self.submission.entries {
+            for l in &e.lines {
+                export.update(l.as_bytes());
+                export.update(b"\n");
+            }
+        }
+        let entry_lines_sha256: Vec<String> = self
+            .submission
+            .entries
+            .iter()
+            .map(|e| lines_sha256(&e.lines))
+            .collect();
+        let registry_module_sha256 = ModuleKey {
+            environment: &self.environment,
+            image_digest: &self.library.image_digest,
+            lean_module: &self.submission.module,
+            imports: &self.imports,
+            entries: self
+                .submission
+                .entries
+                .iter()
+                .zip(&entry_lines_sha256)
+                .map(|(e, l)| (e.entry_sha256.clone(), l.clone()))
+                .collect(),
+        }
+        .sha256();
         Ok(KernelInput {
             bytes: out,
             library_imports: library,
             registry_modules: order.iter().map(|m| m.hash.clone()).collect(),
             sha256,
+            export_sha256: hex::encode(export.finalize()),
+            entry_lines_sha256,
+            registry_module_sha256,
         })
     }
 }
 
+/// The import closure of `imports`, depth first in the order of each import list, each registry
+/// module after the modules it imports, as Lean orders an import closure. It walks with a stack of
+/// its own, so that a long chain of registry modules cannot exhaust the thread's stack.
 fn visit<'a>(
-    importer: &str,
     imports: &'a [Import],
     by_hash: &BTreeMap<&str, &'a RegistryModule>,
     library: &mut Vec<String>,
     order: &mut Vec<&'a RegistryModule>,
     done: &mut BTreeSet<&'a str>,
-    visiting: &mut BTreeSet<&'a str>,
 ) -> Result<(), RequestError> {
-    for i in imports {
-        match &i.registry {
-            None => {
-                module_components(&i.module)?;
-                if !library.contains(&i.module) {
-                    library.push(i.module.clone());
+    // Each frame: the module whose imports are walked (none for the header), its imports, and
+    // the next import to look at.
+    let mut stack: Vec<(Option<&'a RegistryModule>, &'a [Import], usize)> =
+        vec![(None, imports, 0)];
+    let mut visiting: BTreeSet<&'a str> = BTreeSet::new();
+    while let Some(frame) = stack.last_mut() {
+        let (owner, list, next) = *frame;
+        let Some(i) = list.get(next) else {
+            stack.pop();
+            if let Some(m) = owner {
+                visiting.remove(m.hash.as_str());
+                done.insert(m.hash.as_str());
+                order.push(m);
+            }
+            continue;
+        };
+        frame.2 += 1;
+        match i {
+            Import::Library(name) => {
+                module_components(name)?;
+                if !library.contains(name) {
+                    library.push(name.clone());
                 }
             }
-            Some(hash) => {
-                let Some(m) = by_hash.get(hash.as_str()) else {
+            Import::Registry(hash) => {
+                let Some(&m) = by_hash.get(hash.as_str()) else {
                     return Err(RequestError::MissingModule {
-                        importer: importer.into(),
+                        importer: match owner {
+                            None => "the header".to_string(),
+                            Some(m) => format!("registry module {}", m.hash),
+                        },
                         hash: hash.clone(),
                     });
                 };
-                if m.module != i.module {
-                    return Err(RequestError::ModuleName {
-                        importer: importer.into(),
-                        hash: hash.clone(),
-                        named: i.module.clone(),
-                        recorded: m.module.clone(),
-                    });
-                }
                 if done.contains(m.hash.as_str()) {
                     continue;
                 }
-                if !visiting.insert(&m.hash) {
+                if !visiting.insert(m.hash.as_str()) {
                     return Err(RequestError::Cycle(m.hash.clone()));
                 }
-                visit(
-                    &format!("registry module {}", m.hash),
-                    &m.imports,
-                    by_hash,
-                    library,
-                    order,
-                    done,
-                    visiting,
-                )?;
-                visiting.remove(m.hash.as_str());
-                done.insert(&m.hash);
-                order.push(m);
+                stack.push((Some(m), m.imports.as_slice(), 0));
             }
         }
     }
@@ -539,22 +546,80 @@ impl SlotMode {
     }
 }
 
+/// What an export input exits with when it rejected the input (the kernel or a rule did), after it
+/// printed `qed-…-export found a problem in` and where. Lean never exits with it on its own: an
+/// exception nothing catches exits with 1, a panic (with `LEAN_ABORT_ON_PANIC=1`), a stack
+/// overflow or the CPU limit with a signal.
+pub const KERNEL_EXIT_REJECTED: i32 = 40;
+/// What an export input exits with when it could not read the input, or the input names another
+/// closure than a pool's or one without `Init.Prelude`.
+pub const KERNEL_EXIT_MALFORMED: i32 = 41;
+/// What an export input exits with on a fault after `ready`: the input unread, an import not on
+/// `LEAN_PATH`, a broken module file. No verdict.
+pub const KERNEL_EXIT_FAULT: i32 = 43;
+/// The start of the line an export input prints on standard error when it rejects the input,
+/// after its program name (`qed-leanchecker-export`, `qed-lean4lean-export`).
+pub const REJECTION_MARK: &str = "-export found a problem in ";
+
+/// The exit codes of `qed-verify export-check`, the one-shot step command (decision 12): one for
+/// each [`Verdict`], and two for no outcome. A worker that runs it reads a kernel as rejecting
+/// only on [`EXIT_REJECTED`]; every other code but 0 is another verdict or a fault. None of them
+/// is a code the process could end with otherwise: clap's usage error is 2, a Rust panic 101, a
+/// signal 128 and over.
+pub mod exit {
+    /// [`super::Verdict::Accepted`].
+    pub const ACCEPTED: i32 = 0;
+    /// [`super::Verdict::Rejected`]: the kernel or a rule rejected the submission.
+    pub const REJECTED: i32 = 40;
+    /// [`super::Verdict::Malformed`].
+    pub const MALFORMED: i32 = 41;
+    /// [`super::Verdict::KernelTimeLimit`].
+    pub const KERNEL_TIME_LIMIT: i32 = 42;
+    /// [`super::Verdict::Crashed`]: a fault of the kernel's run, no verdict.
+    pub const CRASHED: i32 = 43;
+    /// [`super::Verdict::Refused`]: the request was refused before the kernel read it.
+    pub const REFUSED: i32 = 44;
+    /// `QED_EXPORT_CHECKS` does not name the environment: nothing was checked.
+    pub const OFF: i32 = 45;
+    /// An error before any outcome: the environment file, the request or the kernel's start.
+    pub const ERROR: i32 = 46;
+}
+pub use exit::REJECTED as EXIT_REJECTED;
+
 /// How a check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Exit 0: every declaration accepted, every rule held.
+    /// Exit 0 and nothing went wrong giving the kernel its input: every declaration accepted,
+    /// every rule held.
     Accepted,
-    /// Exit 1: the kernel or a rule rejected the input.
+    /// Exit [`KERNEL_EXIT_REJECTED`] with the kernel's report ([`REJECTION_MARK`]): the kernel or a
+    /// rule rejected the input.
     Rejected,
-    /// Exit 2: the kernel could not read the input, or it names another closure than the pool's.
+    /// Exit [`KERNEL_EXIT_MALFORMED`]: the kernel could not read the input, or it names another
+    /// closure than the pool's or one without `Init.Prelude`.
     Malformed,
     /// The kernel reached its CPU limit and was killed (`kernel_time_limit`, decision 4).
     KernelTimeLimit,
-    /// The kernel ended otherwise: another exit code, a signal, or no answer within the wall limit.
+    /// The kernel ended otherwise: [`KERNEL_EXIT_FAULT`], an exception nothing caught (exit 1),
+    /// another code, a signal, no answer within the wall limit, or input it could not be given.
     Crashed,
     /// The slot refused the request before the kernel read it ([`RequestError`]).
     Refused,
+}
+
+impl Verdict {
+    /// The exit code of `qed-verify export-check` for this verdict ([`exit`]).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Verdict::Accepted => exit::ACCEPTED,
+            Verdict::Rejected => exit::REJECTED,
+            Verdict::Malformed => exit::MALFORMED,
+            Verdict::KernelTimeLimit => exit::KERNEL_TIME_LIMIT,
+            Verdict::Crashed => exit::CRASHED,
+            Verdict::Refused => exit::REFUSED,
+        }
+    }
 }
 
 /// What one check of one kernel came to.
@@ -582,6 +647,19 @@ pub struct Outcome {
     pub wall_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_sha256: Option<String>,
+    /// SHA-256 of the submission's lines the kernel read, each entry's in order: what the reading
+    /// must have recorded (`KernelInput::export_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_sha256: Option<String>,
+    /// SHA-256 of each submission unit's lines, in order. The run gives the registry an entry only
+    /// with these lines hashes, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_lines_sha256: Vec<String>,
+    /// The registry module the checked units make (`qed.registry-module/v1`): what a counted
+    /// kernel step names as `registry_module_sha256` (`qed_core::registry_entries::RunFacts`), and
+    /// the only module the run may give the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_module_sha256: Option<String>,
     /// The end of what the kernel wrote, or the refusal.
     pub message: String,
 }
@@ -649,15 +727,28 @@ pub fn command_of(kernel: &KernelSpec) -> anyhow::Result<&ExportInputSpec> {
     })
 }
 
-/// Start the export input of `kernel` in `mode` and wait until it prints `ready`. `envs` are set
-/// on the process (`LEAN_PATH`, `LEAN_SYSROOT`); everything else is inherited. Until the lease
-/// the process has `prepare_cpu_seconds` of CPU for its import.
+/// Kill the kernel and everything it started: it runs in a process group of its own.
+fn kill_group(child: &mut Child) {
+    // SAFETY: killpg sends a signal to the group the child leads; it touches no memory.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+/// Start the export input of `kernel` in `mode` and wait until it prints `ready`. The process's
+/// environment is `envs` (`LEAN_PATH`, `LEAN_SYSROOT`) and `LEAN_ABORT_ON_PANIC=1`, nothing
+/// inherited: a panic aborts the kernel (a signal, so [`Verdict::Crashed`]) where Lean would
+/// otherwise go on with a default value. Until the lease the process has `prepare_cpu_seconds`
+/// of CPU for its import, and four times as many wall seconds to print `ready`; past them, or on
+/// any error, the process and its group are killed.
 pub fn prepare(
     kernel: &KernelSpec,
     mode: &SlotMode,
     envs: &[(String, String)],
     prepare_cpu_seconds: u64,
 ) -> anyhow::Result<PreparedKernel> {
+    use std::os::unix::process::CommandExt;
     let spec = command_of(kernel)?;
     let (program, rest) = spec.argv.split_first().ok_or_else(|| {
         anyhow::anyhow!("kernel {}: the export input has no command", kernel.name)
@@ -665,39 +756,60 @@ pub fn prepare(
     let mut c = Command::new(program);
     c.args(rest)
         .args(mode.args())
+        .env_clear()
         .envs(envs.iter().map(|(k, v)| (k, v)))
+        .env("LEAN_ABORT_ON_PANIC", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     set_cpu_limit_at_start(&mut c, prepare_cpu_seconds);
     let started = Instant::now();
     let mut child = c
         .spawn()
         .map_err(|e| anyhow::anyhow!("start {}: {e}", program))?;
-    let stdin = child.stdin.take();
-    let mut stdout = BufReader::new(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("no stdout"))?,
-    );
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("no stderr"))?;
-    let stderr = std::thread::spawn(move || tail_of(stderr, TAIL_BYTES));
-    let mut line = String::new();
-    stdout.read_line(&mut line)?;
-    if line != "ready\n" {
-        let _ = child.kill();
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        kill_group(&mut child);
         let _ = child.wait();
-        let err = stderr.join().unwrap_or_default();
-        anyhow::bail!(
-            "kernel {} did not get ready ({:?}): {}",
-            kernel.name,
-            line,
-            String::from_utf8_lossy(&err)
-        );
+        anyhow::bail!("kernel {}: no pipes to the process", kernel.name);
+    };
+    let stderr = std::thread::spawn(move || tail_of(stderr, TAIL_BYTES));
+    // The first line, read on a thread of its own so that the wait for it has a limit.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = stdout.read_line(&mut line);
+        let _ = tx.send(());
+        (read.map(|_| line), stdout)
+    });
+    let wall = Duration::from_secs(4 * prepare_cpu_seconds.max(1));
+    let answered = rx.recv_timeout(wall).is_ok();
+    if !answered {
+        kill_group(&mut child);
+    }
+    let (line, stdout) = first
+        .join()
+        .map_err(|_| anyhow::anyhow!("kernel {}: the reader of its output failed", kernel.name))?;
+    match (answered, line) {
+        (true, Ok(line)) if line == "ready\n" => {}
+        (answered, line) => {
+            kill_group(&mut child);
+            let _ = child.wait();
+            let err = stderr.join().unwrap_or_default();
+            let what = match (answered, line) {
+                (false, _) => format!("no ready within {} s", wall.as_secs()),
+                (true, Ok(line)) => format!("{line:?}"),
+                (true, Err(e)) => format!("reading its output: {e}"),
+            };
+            anyhow::bail!(
+                "kernel {} did not get ready ({what}): {}",
+                kernel.name,
+                String::from_utf8_lossy(&err)
+            );
+        }
     }
     let ready_after = started.elapsed();
     let stdout = std::thread::spawn(move || tail_of(stdout, TAIL_BYTES));
@@ -705,7 +817,7 @@ pub fn prepare(
         name: kernel.name.clone(),
         parser: spec.parser.id(),
         child,
-        stdin,
+        stdin: Some(stdin),
         stdout,
         stderr,
         ready_after,
@@ -727,7 +839,7 @@ impl PreparedKernel {
         let limit_set = set_cpu_limit_from_now(pid, before, limits.cpu_seconds);
         let mut message = String::new();
         if let Err(e) = limit_set {
-            let _ = self.child.kill();
+            kill_group(&mut self.child);
             message = format!("could not set the kernel's CPU limit: {e}");
         } else if let Some(mut stdin) = self.stdin.take() {
             // The kernel reads its whole input before it prints anything, so writing all of it
@@ -750,11 +862,20 @@ impl PreparedKernel {
         });
         let cpu_ms_total = usage.cpu_ms;
         let cpu_ms = cpu_ms_total.saturating_sub(before);
+        // A rejection is the kernel's own: its exit code and its report. Any other end, Lean's
+        // exit 1 for an exception nothing caught included, is a fault of the run.
+        let reported = err
+            .lines()
+            .any(|l| l.starts_with("qed-") && l.contains(REJECTION_MARK));
         let (verdict, code) = match (status, timed_out) {
             (_, true) => (Verdict::Crashed, Some("kernel_wall_limit".to_string())),
             (ExitStatus::Code(0), _) if message.is_empty() => (Verdict::Accepted, None),
-            (ExitStatus::Code(1), _) => (Verdict::Rejected, None),
-            (ExitStatus::Code(2), _) => (Verdict::Malformed, None),
+            (ExitStatus::Code(KERNEL_EXIT_REJECTED), _) if message.is_empty() && reported => {
+                (Verdict::Rejected, None)
+            }
+            (ExitStatus::Code(KERNEL_EXIT_MALFORMED), _) if message.is_empty() => {
+                (Verdict::Malformed, None)
+            }
             (ExitStatus::Signal(s), _)
                 if (s == libc::SIGXCPU || s == libc::SIGKILL)
                     && cpu_ms + 1000 >= limits.cpu_seconds * 1000 =>
@@ -789,6 +910,9 @@ impl PreparedKernel {
             peak_memory_bytes: usage.peak_memory_bytes,
             wall_ms,
             input_sha256: Some(input.sha256.clone()),
+            export_sha256: Some(input.export_sha256.clone()),
+            entry_lines_sha256: input.entry_lines_sha256.clone(),
+            registry_module_sha256: Some(input.registry_module_sha256.clone()),
             message,
         }
     }
@@ -814,6 +938,9 @@ pub fn refused(kernel: &KernelSpec, e: &RequestError) -> Outcome {
         peak_memory_bytes: 0,
         wall_ms: 0,
         input_sha256: None,
+        export_sha256: None,
+        entry_lines_sha256: Vec::new(),
+        registry_module_sha256: None,
         message: e.to_string(),
     }
 }
@@ -861,7 +988,7 @@ fn wait_with_usage(
         }
         if !timed_out && started.elapsed() > Duration::from_secs(limits.wall_seconds) {
             timed_out = true;
-            let _ = child.kill();
+            kill_group(child);
         }
         std::thread::sleep(Duration::from_millis(5));
     }

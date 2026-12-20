@@ -39,6 +39,7 @@ fn attestation() -> Attestation {
             verifier: "qed-verify 0.1.0".into(),
             verifier_sha256: "00".into(),
             kernel_profile: "v4.36-six".into(),
+            library: None,
         },
         steps: vec![],
         evidence: Evidence {

@@ -56,7 +56,7 @@ pub struct FindModuleBody {
 }
 
 const NOTE_ACCEPTED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it and accepted it, as many kernels as QED's listing rule needs. The status says what the kernels did, and nothing of what the module proves: it may declare axioms or contain sorry, as a statement module does. Later checks use the reused module if they run. That run shows their results.";
-const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose replay by the same kernels the run does not name, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
+const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose record names neither QED's decision to take it as given nor a replay of it by the same kernels, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md, docs/decisions/0058-library-images-taken-as-given.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
 
 /// The identity a request reads modules as. A verification client's credential
 /// (`Authorization: Bearer qedv_…`) adds its own private modules; without one, or with any other

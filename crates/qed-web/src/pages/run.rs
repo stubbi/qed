@@ -126,6 +126,9 @@ pub struct RunPage {
     pub subject_href: Option<String>,
     pub subject_detail: String,
     pub environment: String,
+    /// What the compiled library under the run's own modules rests on, when the run took one as
+    /// given (ADR 0021, ADR 0048, ADR 0058).
+    pub library: Option<String>,
     pub toolchain: String,
     pub started: String,
     pub started_iso: String,
@@ -622,6 +625,13 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
             .collect()
     };
     let attestation_json = serde_json::to_string_pretty(&v.attestation).unwrap_or_default();
+    let library = match v.attestation_sha256.is_empty() {
+        true => None,
+        false => crate::library::rail(
+            v.environment_id.as_deref().unwrap_or_default(),
+            &crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
+        ),
+    };
     let reproduce = reproduce(st, v);
     let mut meta = Meta::new(
         st,
@@ -688,6 +698,7 @@ pub async fn build(st: &AppState, v: &Verification, path: &str) -> Result<RunPag
         subject_href,
         subject_detail: v.commit.clone().unwrap_or_default(),
         environment: v.environment_id.clone().unwrap_or_default(),
+        library,
         toolchain: v.toolchain.clone().unwrap_or_default(),
         started: util::when(&v.started_at),
         started_iso: util::rfc3339(&v.started_at),
