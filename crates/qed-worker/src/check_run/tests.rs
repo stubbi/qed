@@ -1491,7 +1491,7 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
     use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind, Scope};
     let s = setup_or_skip!(
         FakeKernels::new(false, vec![]),
-        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]])
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
     );
     sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
         .bind(s.owner)
@@ -1511,7 +1511,7 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
                 value_sha256: Some("43".repeat(32)),
                 statement_sha256: Some(c.statement_sha256.clone()),
             }],
-            lines: "{}\n".into(),
+            lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
             form: r.form.clone(),
             library: vec![],
             entries: vec![],
@@ -1540,4 +1540,19 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
                 .unwrap();
         assert_eq!(found.is_some(), visible);
     }
+
+    let conflict = s.check(&s.request().await).await;
+    let end = s.ended(conflict).await;
+    assert_eq!(end.outcome.as_deref(), Some("refused"));
+    assert_eq!(end.code.as_deref(), Some("name_taken"));
+    assert_eq!(s.steps.limits().len(), 1);
+    assert!(end.verification_id.is_none());
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        1
+    );
+    assert_eq!(
+        count(&s.pool, "select count(*) from registry_modules").await,
+        1
+    );
 }

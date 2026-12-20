@@ -92,6 +92,76 @@ fn imports(read: &Read) -> Vec<Import> {
         .collect()
 }
 
+fn module_key(req: &Request, read: &Read) -> String {
+    let entries = read
+        .entries
+        .iter()
+        .map(|e| (e.key(), e.lines_sha256()))
+        .collect();
+    ModuleKey {
+        environment: &req.environment,
+        image_digest: &read.image,
+        lean_module: &req.module,
+        imports: &imports(read),
+        entries,
+    }
+    .sha256()
+}
+
+/// Probe only names this private check owns. Insertion checks them again under
+/// the transaction to cover collisions between this query and the seal.
+pub(super) async fn preflight(
+    pool: &sqlx::PgPool,
+    req: &Request,
+    read: &Read,
+) -> anyhow::Result<Option<qed_core::db::export_checks::End>> {
+    use qed_core::db::registry_entries::RecordError as E;
+    use qed_core::registry_entries::{display_name, namespace_account};
+    let unavailable = || refusal(&E::NamespaceNotOwned(req.namespace.clone()));
+    let Ok(handle) = namespace_account(&req.namespace) else {
+        return Ok(unavailable());
+    };
+    let owns: bool = sqlx::query_scalar(
+        "select exists(select 1 from identities i
+        where i.id=$1 and i.handle='qed:' || $2 and not exists
+        (select 1 from registry_namespaces n where n.name=$3 and n.owner_id<>i.id))",
+    )
+    .bind(req.owner)
+    .bind(handle)
+    .bind(&req.namespace)
+    .fetch_one(pool)
+    .await?;
+    if !owns {
+        return Ok(unavailable());
+    }
+    let mut constants = Vec::new();
+    for entry in &read.entries {
+        let hash = entry.key();
+        for (position, c) in entry.constants.iter().enumerate() {
+            constants.push(serde_json::json!({"n":c.name,"printed":display_name(&c.name),"pos":position,"sha":hash}));
+        }
+    }
+    let conflict:bool = sqlx::query_scalar(
+        "select exists(select 1 from registry_namespaces ns
+            join registry_bindings b on b.namespace_id=ns.id and b.kind='module' and b.name=$3
+            join registry_modules m on m.id=b.module_id
+            where ns.name=$1 and ns.owner_id=$2 and (m.module_sha256<>$4 or b.scope_owner is distinct from $2))
+         or exists(select 1 from registry_namespaces ns
+            join registry_bindings b on b.namespace_id=ns.id and b.kind='constant'
+            join registry_entries e on e.id=b.entry_id
+            join jsonb_to_recordset($5) as x(n text, printed text, pos int, sha text)
+              on b.name=x.n or b.display_name=x.printed
+            where ns.name=$1 and ns.owner_id=$2 and
+              (b.name<>x.n or b.position<>x.pos or e.entry_sha256<>x.sha or b.scope_owner is distinct from $2))")
+        .bind(&req.namespace).bind(req.owner).bind(&req.module).bind(module_key(req,read))
+        .bind(serde_json::Value::Array(constants)).fetch_one(pool).await?;
+    Ok(if conflict {
+        refusal(&E::NameBound(req.module.clone()))
+    } else {
+        None
+    })
+}
+
 pub(super) fn bind(
     req: &Request,
     read: &Read,
@@ -113,19 +183,7 @@ pub(super) fn bind(
             && kernels.len() == 2,
         "unexpected registry scope or profile"
     );
-    let entries = read
-        .entries
-        .iter()
-        .map(|e| (e.key(), e.lines_sha256()))
-        .collect();
-    let module = ModuleKey {
-        environment: &req.environment,
-        image_digest: &read.image,
-        lean_module: &req.module,
-        imports: &imports(read),
-        entries,
-    }
-    .sha256();
+    let module = module_key(req, read);
     ensure!(is_sha256(&module), "invalid module identity");
     for k in kernels {
         let step = &mut k.step;
@@ -162,4 +220,50 @@ pub(super) fn bind(
             .insert("kernel_build_sha256".into(), build.into());
     }
     Ok(())
+}
+
+pub(super) fn refusal(
+    error: &qed_core::db::registry_entries::RecordError,
+) -> Option<qed_core::db::export_checks::End> {
+    use qed_core::db::export_checks::End;
+    use qed_core::db::registry_entries::RecordError as E;
+    use qed_core::registry_entries::OverLimit;
+    let (code, message, next) = match error {
+        E::Database(_) | E::Verification(_) | E::ExportChecksOff(_) => return None,
+        E::NamespaceNotOwned(_) => (
+            "namespace_not_owned",
+            "The namespace is not available.",
+            "Use your own account namespace.",
+        ),
+        E::NameBound(_) | E::ModuleNameBound(_) => (
+            "name_taken",
+            "A name is already bound in this namespace.",
+            "Use another namespace or change the submitted name.",
+        ),
+        E::OverLimit(e) => (
+            OverLimit::CODE,
+            "The registry closure exceeds the limit.",
+            e.next_step(),
+        ),
+        E::UnknownImport(_) => (
+            "registry_module_unknown",
+            "The import is unavailable.",
+            "Check the imported module hash.",
+        ),
+        E::Invalid(_) => (
+            "invalid_registry_module",
+            "The module cannot be registered.",
+            "Check its names and export format.",
+        ),
+    };
+    Some(End {
+        outcome: super::Outcome::Refused,
+        code: Some(super::Code::Refused),
+        reader_code: Some(code.into()),
+        reason: Some(message.into()),
+        next_step: Some(next.into()),
+        run_id: None,
+        verification_id: None,
+        detail: None,
+    })
 }

@@ -1596,7 +1596,7 @@ fn module_problem(m: &NewModule, limits: &Limits, environment: &str) -> Option<S
     let mut seen = HashSet::new();
     for i in &m.imports {
         let ok = match i {
-            Import::Library(name) => is_lean_module(name),
+            Import::Library(name) => crate::registry_entries::is_library_module(name),
             Import::Registry(sha) => is_sha256(sha),
         };
         if !ok || !seen.insert(i) {
