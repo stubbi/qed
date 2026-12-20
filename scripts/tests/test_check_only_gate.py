@@ -1897,6 +1897,22 @@ class ParserAdapter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 roundtrip.frame(obj, raw, source)
 
+    def test_failed_adapter_cannot_leave_success_evidence(self):
+        backend = gate.LocalBackend({"commands": {"roundtrip": {"argv": ["test"]}}}, 60)
+        with patch.object(gate.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=1, stderr=b"timeout",
+                                                       stdout=b'{"roundtrip":{"fake":1}}')):
+            result = backend.run("roundtrip", {})
+        self.assertNotIn("roundtrip", result)
+        self.assertIn("timeout", result["error"])
+
+    def test_respell_modifies_one_line_without_changing_json(self):
+        base = b'{}\n{}\n{}\n{"ie":1,"sort":2}\n'
+        changed = roundtrip.respell(base)
+        self.assertNotEqual(base, changed)
+        self.assertEqual(list(map(json.loads, base.splitlines())),
+                         list(map(json.loads, changed.splitlines())))
+
     def test_timeout_removes_only_the_named_checker(self):
         with patch.object(roundtrip.subprocess, "run",
                           side_effect=[roundtrip.subprocess.TimeoutExpired("docker", 1), None]) as run:

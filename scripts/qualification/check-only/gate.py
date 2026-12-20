@@ -159,7 +159,7 @@ def plan(cases, index, mode, steps, env=os.environ):
                 w = steps["commands"].get(cmd, {}).get("waits_for", [])
                 out.append(f"local command {cmd}: " + ("waits for " + ", ".join(w) if w else "not set"))
         for name in (c.get("fuzz") or {}).get("from", []):
-            if index["cases"].get(name, {}).get("status") != "made":
+            if index.get("cases", {}).get(name, {}).get("status") != "made":
                 out.append(f"missing parser fixture {name}")
         e = c.get("export", {})
         src = by_id.get(e["same_as"], {}).get("id") if "same_as" in e else cid
@@ -558,6 +558,9 @@ class LocalBackend:
         except subprocess.TimeoutExpired:
             return {"outcome": None, "error": f"no result in {self.timeout} s"}
         wall = int((time.monotonic() - t0) * 1000)
+        if p.returncode:
+            return {"outcome": None, "error": f"exit {p.returncode}: "
+                    + p.stderr.decode(errors="replace")[-600:]}
         try:
             res = json.loads(p.stdout.decode())
         except ValueError:
