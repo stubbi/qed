@@ -94,6 +94,12 @@ pub async fn owner(pool: &PgPool, token: &str) -> Result<Uuid, Error> {
         .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
 }
 
+/// The client a current credential belongs to, and the environments its grant names.
+pub async fn client(pool: &PgPool, token: &str) -> Result<(Uuid, Vec<String>), Error> {
+    sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
+        .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
+}
+
 /// Map the public contract to the verifier's existing input protocol. No
 /// observer assertion of an external contributor goes into the attestation.
 fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Error> {
@@ -247,6 +253,14 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     client_lock(&mut tx, owner).await?;
     let client: Client = sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.owner_id = $2 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
         .bind(&token_sha256).bind(owner).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
+    // A replay must not disclose an earlier batch outside the current grant.
+    if batch
+        .items
+        .iter()
+        .any(|item| !client.environments.contains(&item.environment))
+    {
+        return Err(Error::UnsupportedEnvironment);
+    }
     if let Some(row) = sqlx::query("select id, request_sha256 from verification_batches where owner_id = $1 and request_id = $2")
         .bind(client.owner_id).bind(request_id).fetch_optional(&mut *tx).await? {
         let saved: String = row.try_get("request_sha256")?;
@@ -277,9 +291,6 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     // Resolve qualified, operator-allowed environment IDs. Source revisions
     // must match their exact toolchain. The worker still checks its own image.
     for item in &batch.items {
-        if !client.environments.contains(&item.environment) {
-            return Err(Error::UnsupportedEnvironment);
-        }
         let pin: Option<String> =
             sqlx::query_scalar("select toolchain from environments where id = $1")
                 .bind(&item.environment)
@@ -366,7 +377,7 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
 }
 
 pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus, Error> {
-    let owner = owner(pool, token).await?;
+    let (owner, environments) = client(pool, token).await?;
     use crate::db::jobs::{room_hold_why, room_reading, room_wait_since};
     let items: Vec<ItemStatus> = sqlx::query_as(concat!("select i.client_key as key, c.id, c.payload->>'environment' as environment,
         case when j.state in ('done','failed') then 'finished' else j.state end as state,
@@ -387,8 +398,8 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         left join lateral (select min(started_at) as started_at, max(started_at) as latest_started_at from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private') first on true
         left join lateral (select started_at, result, verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
-        where b.id = $1 and b.owner_id = $2 order by i.ordinal"))
-        .bind(id).bind(owner).fetch_all(pool).await?;
+        where b.id = $1 and b.owner_id = $2 and c.payload->>'environment' = any($3) order by i.ordinal"))
+        .bind(id).bind(owner).bind(&environments).fetch_all(pool).await?;
     if items.is_empty() {
         return Err(Error::Missing);
     }
@@ -405,6 +416,58 @@ pub struct Evidence {
     pub verification_id: Uuid,
     pub attestation_sha256: String,
     pub attestation: Value,
+    /// The public log link committing to this private attempt. A client must still check
+    /// the chain to a signed head under its pinned key.
+    pub log_seq: i64,
+    pub entry_sha256: String,
+    pub prev: String,
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct SealedAttempt {
+    #[sqlx(flatten)]
+    evidence: Evidence,
+    run_id: Uuid,
+    environment_id: String,
+    logged_sha256: String,
+    previous_entry: Option<String>,
+}
+
+impl SealedAttempt {
+    pub(super) fn validate(self) -> anyhow::Result<Evidence> {
+        use crate::{attestation, log, module};
+        use anyhow::{Context, ensure};
+        use serde::Deserialize;
+
+        let e = self.evidence;
+        let a = attestation::Attestation::deserialize(&e.attestation)?;
+        // Deserializing ignores extra fields. Never send unsealed JSON with a valid digest.
+        ensure!(
+            a.check_seal()
+                && a.attestation_sha256 == e.attestation_sha256
+                && serde_json::to_value(&a)? == e.attestation
+                && a.run.run_id == self.run_id.to_string()
+                && a.environment.id == self.environment_id,
+            "stored verification evidence has an invalid seal or attempt"
+        );
+        let seq = u64::try_from(e.log_seq)?;
+        let prev = if seq == 1 {
+            log::GENESIS
+        } else {
+            self.previous_entry
+                .as_deref()
+                .context("missing previous log entry")?
+        };
+        ensure!(
+            seq > 0
+                && module::is_sha256(prev)
+                && prev == e.prev
+                && self.logged_sha256 == e.attestation_sha256
+                && log::entry_sha256(seq, prev, &e.attestation_sha256) == e.entry_sha256,
+            "invalid private verification log entry"
+        );
+        Ok(e)
+    }
 }
 
 pub async fn evidence(
@@ -425,22 +488,26 @@ pub async fn evidence_for_attempt(
     item: Uuid,
     verification: Option<Uuid>,
 ) -> Result<Evidence, Error> {
-    let owner = owner(pool, token).await?;
-    let result: Evidence = sqlx::query_as("select v.id as verification_id, v.attestation_sha256, v.attestation
+    let (owner, environments) = client(pool, token).await?;
+    let result: SealedAttempt = sqlx::query_as("select v.id as verification_id, v.attestation_sha256, v.attestation,
+            v.run_id, v.environment_id, l.seq as log_seq, l.prev, l.entry_sha256,
+            l.attestation_sha256 as logged_sha256, p.entry_sha256 as previous_entry
         from verification_batches b join verification_batch_items i on i.batch_id = b.id
         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
         join jobs j on j.id = i.job_id and (j.state in ('done','failed') or $4::uuid is not null)
-        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null
+        join lateral (select id, verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null
             and ($4::uuid is null or verification_id = $4) order by finished_at desc, id desc limit 1) r on true
         join verifications v on v.id = r.verification_id and v.candidate_id = c.id and v.visibility = 'private'
-        where b.id = $1 and b.owner_id = $2 and i.candidate_id = $3")
-        .bind(batch).bind(owner).bind(item).bind(verification).fetch_optional(pool).await?.ok_or(Error::Missing)?;
-    let att: crate::attestation::Attestation =
-        serde_json::from_value(result.attestation.clone()).map_err(anyhow::Error::from)?;
-    if !att.check_seal() || att.attestation_sha256 != result.attestation_sha256 {
-        return Err(anyhow::anyhow!("stored verification evidence has an invalid seal").into());
-    }
-    Ok(result)
+            and v.run_id = r.id and v.environment_id = c.payload->>'environment'
+        join log_entries l on l.verification_id = v.id
+        left join log_entries p on p.seq = l.seq - 1
+        where b.id = $1 and b.owner_id = $2 and i.candidate_id = $3 and v.environment_id = any($5)")
+        .bind(batch).bind(owner).bind(item).bind(verification).bind(&environments).fetch_optional(pool).await?.ok_or(Error::Missing)?;
+    result.validate().map_err(|_| {
+        // Never reflect untrusted stored fields in an API error or a diagnostic.
+        tracing::error!("private batch evidence failed its integrity check");
+        Error::Missing
+    })
 }
 
 /// Operator-only grant. The environment names are explicitly selected by the operator;
@@ -995,6 +1062,78 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+        assert_eq!(
+            sealed.entry_sha256,
+            crate::log::entry_sha256(sealed.log_seq as u64, &sealed.prev, &att.attestation_sha256)
+        );
+        sqlx::query(
+            "update verification_clients set environments = array['other'] where owner_id = $1",
+        )
+        .bind(super::owner(&pool, &tokens[0]).await.unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            super::status(&pool, &tokens[0], a.0).await,
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            evidence(&pool, &tokens[0], a.0, candidate).await,
+            Err(Error::Missing)
+        ));
+    }
+
+    #[test]
+    fn only_a_sealed_attempt_and_its_own_intact_link_are_returned() {
+        let run_id = Uuid::new_v4();
+        let mut a = crate::attestation::tests::sample();
+        a.run.run_id = run_id.to_string();
+        let a = a.seal().unwrap();
+        let link = |seq: i64| {
+            let prev = if seq == 1 {
+                crate::log::GENESIS.to_owned()
+            } else {
+                "a".repeat(64)
+            };
+            SealedAttempt {
+                run_id,
+                environment_id: a.environment.id.clone(),
+                logged_sha256: a.attestation_sha256.clone(),
+                previous_entry: (seq > 1).then(|| prev.clone()),
+                evidence: Evidence {
+                    verification_id: Uuid::new_v4(),
+                    attestation_sha256: a.attestation_sha256.clone(),
+                    attestation: serde_json::to_value(&a).unwrap(),
+                    log_seq: seq,
+                    entry_sha256: crate::log::entry_sha256(
+                        seq as u64,
+                        &prev,
+                        &a.attestation_sha256,
+                    ),
+                    prev,
+                },
+            }
+        };
+        assert!(link(1).validate().is_ok());
+        assert!(link(2).validate().is_ok());
+        let mut row = link(1);
+        row.evidence.attestation["extra"] = json!(true);
+        assert!(row.validate().is_err());
+        let mut row = link(2);
+        row.previous_entry = None;
+        assert!(row.validate().is_err());
+        let mut row = link(2);
+        row.previous_entry = Some("b".repeat(64));
+        assert!(row.validate().is_err());
+        let mut row = link(2);
+        row.logged_sha256 = "c".repeat(64);
+        assert!(row.validate().is_err());
+        let mut row = link(2);
+        row.evidence.entry_sha256 = "d".repeat(64);
+        assert!(row.validate().is_err());
+        let mut row = link(2);
+        row.run_id = Uuid::new_v4();
+        assert!(row.validate().is_err());
     }
 
     /// The batch quota is the account's (`account_limits`), not the grant's old columns, and a
