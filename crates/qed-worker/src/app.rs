@@ -671,9 +671,7 @@ async fn measure_room(
                     "reading the quotas failed; verification waits for the first successful read, then keeps the last reading for a minute");
             }
             // None after a failed first read is not a successful reading of an empty quota list.
-            if reading.last_good().is_none() {
-                return None;
-            }
+            reading.last_good()?;
             last
         }
     };
