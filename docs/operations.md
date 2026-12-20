@@ -284,7 +284,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
 | `QED_SLOT_MAX_AGE_SECS` | `600` | A ready slot older than this, at least 60, is deleted and replaced |
 | `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot |
-| `QED_SLOT_PENDING_SECS` | `120` | A slot pod not running this long after its creation, 10 to 600, is deleted and the refill makes another; also one another worker process left. `activeDeadlineSeconds` counts from the pod's start only, so it never ends a pod that stays unscheduled |
+| `QED_SLOT_PENDING_SECS` | `120` | Seconds the worker waits for its own slot pod to start, 10 to 600. It deletes the pod on timeout and makes another. A different worker waits the full 600 s before deleting a pending pod, since the pod's `activeDeadlineSeconds` only counts from its start |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
 | `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY`, `QED_LIBRARY_REPLAY_RUNS` | unset | Retired with the library replay (ADR 0058): QED no longer replays library images, so they change nothing. A worker that finds one set to anything but empty or `off` logs a warning naming it and starts as usual. Remove them from the deployment. |
 | `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay in the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with a 10Gi full limit. Any unsuccessful 5Gi attempt runs again in full at 10Gi, and only that result decides the check. Leave unset outside reviewed production qualification (ADRs 0026, 0047). |
@@ -336,9 +336,12 @@ the bytes read from its recorded object version.
   `create` and `get`. The admission policy `qed-verify-sandboxed` admits them (stubbi/cloud#494).
   Each slot pod is used once, so drop the per-pod series of `qed-slot-.+` pods from the
   `kube_pod_status_phase` and `kubelet-cadvisor-qed-verify` scrapes before a large share. A worker
-  deletes its own slot pods when it stops, and at its first refill every one an earlier worker
-  process left: the worker runs one pod at a time (Recreate). With a second worker pod, a slot of
-  the other that this deletes faults, and its step runs as a Job.
+  deletes its own slot pods when it stops. During a rollout another worker can still be using its
+  slots, even reading the exit of a finished pod. Each refill gives another worker's pending slots
+  600 s to start. For a started pod the refill waits for its own `activeDeadlineSeconds` to pass,
+  measured from the reported start or, if absent, from 600 s after creation. Install this cleanup
+  on both workers before running slots during overlapping deployments. Older workers delete other
+  workers' slots on startup.
 - **Work volume.** One claim per run. Each step mounts its inputs and outputs by `subPath`.
   The worker exchanges files with it through `collect` Jobs using pre-signed URLs.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
