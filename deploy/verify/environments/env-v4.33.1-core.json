@@ -39,7 +39,7 @@
     "parser": {
      "source": "stubbi/qed",
      "path": "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean",
-     "sha256": "71734f1551e8b92cfa9bd40f0a90baf40646aa48ec05aa5d394619ca48412cb8"
+     "sha256": "b975fa9f1acbd100323af1a98cf6635041a464e514f26140139273b611d18400"
     }
    }
   },
@@ -70,7 +70,7 @@
     "parser": {
      "source": "stubbi/qed",
      "path": "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean",
-     "sha256": "ac5ea0a9050d827ba4d4cbe165b1d61fbac9aca670cc3696e817c20dc7b0caa2"
+     "sha256": "cb63fe6d96d141bb306586760656e1dd36fe017879be9085d91da3aa8bdbdc27"
     }
    }
   },

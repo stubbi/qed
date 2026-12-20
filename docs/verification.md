@@ -1665,14 +1665,19 @@ did not finish within a step's 30 minutes.
 
 ### Checks of submitted exports
 
-A check of a submitted export (ADR 0056) gives each counted kernel the reader's canonical export and
-the entries of the registry modules it imports, through the kernel's export input: a binary of its
-own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`)
-with a parser that shares no code with any other.
-It imports the exact library closure the export names, adds the entries, has the kernel check every
-new declaration, and fails unless its own writer writes the lines it read back byte for byte.
-`deploy/lean/export-input/README.md` gives the formats and the rules; `qed-verify export-check` is
-the one-shot step command. Each kernel process has 30 s of CPU from the moment it gets its input
+A check of a submitted export (ADR 0056) gives each counted kernel the submission as the registry
+entries it would give, each in the bytes the registry would store, and the entries of the registry
+modules it imports, through the kernel's export input: a binary of its own
+(`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`) with a
+parser that shares no code with any other.
+It imports the exact library closure the export names (which must hold `Init.Prelude`), adds the
+imported entries (each using only constants already there), has the kernel check every entry of the
+submission, and fails unless its own writer writes the lines it read back byte for byte. The
+outcome names the registry module the checked entries make (`registry_module_sha256`), the only
+module the run may give the registry, so a stored entry's lines are lines both counted kernels
+read. `deploy/lean/export-input/README.md` gives the formats, the rules and the exit codes;
+`qed-verify export-check` is the one-shot step command, and exits 40 only when the kernel rejected
+the submission. Each kernel process has 30 s of CPU from the moment it gets its input
 (`kernel_time_limit`, decision 4). The image build stops unless both export inputs give every case
 of `export-verdicts.sh` the module path's verdict and agree on every mutant of `differential.sh`.
 Nothing runs them until `QED_EXPORT_CHECKS` names an environment.

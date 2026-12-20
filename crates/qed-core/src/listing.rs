@@ -73,9 +73,22 @@ fn own_and_independent(accepted: &[&CountedKernel]) -> bool {
         })
 }
 
+/// Whether a counted kernel step read a submitted export, which its outputs say by naming the
+/// registry module it checked (`registry_module_sha256`, as `registry_entries::RunFacts` reads
+/// it), and names no parser. Such a step counts no kernel: rule 2 of ADR 0056, decision 5, needs
+/// the parser to tell two kernels behind one parser apart, and must not fall back to the family.
+fn read_an_export_without_a_parser(s: &crate::run::StepRecord) -> bool {
+    s.outputs.contains_key("registry_module_sha256")
+        && s.outputs
+            .get("parser")
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+}
+
 /// The counting kernels that accepted a passing run, read from its steps. None, when the run took
 /// a library's compiled modules as given and names no replay of them ([`took_library_as_given`]),
 /// or is a marked private research dependency trial that has not been qualified for public listing.
+/// A step that read a submitted export without naming its parser is left out.
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
     if a.research_dependency.is_some() || took_library_as_given(a) {
         return Vec::new();
@@ -83,6 +96,7 @@ pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
     a.steps
         .iter()
         .filter(|s| s.kind == StepKind::Kernel && s.counts && s.verdict == StepVerdict::Ok)
+        .filter(|s| !read_an_export_without_a_parser(s))
         .map(|s| CountedKernel {
             name: s.name.clone(),
             family: s
@@ -460,5 +474,43 @@ mod tests {
             k("kernel:lean4lean-4.33.1", "lean4lean", false, false),
         ];
         assert_eq!(judge(&[], &mixed).status, "verified");
+    }
+
+    #[test]
+    fn a_kernel_that_read_an_export_counts_only_with_its_parser() {
+        let mut a = crate::attestation::tests::sample();
+        let step = a.steps[0].clone();
+        let kernel = |name: &str, family: &str, own: bool, parser: Option<&str>| {
+            let mut s = step.clone();
+            s.name = name.into();
+            s.outputs = BTreeMap::from([
+                ("family".to_string(), serde_json::json!(family)),
+                ("own".to_string(), serde_json::json!(own)),
+                (
+                    "registry_module_sha256".to_string(),
+                    serde_json::json!("ab".repeat(32)),
+                ),
+            ]);
+            if let Some(p) = parser {
+                s.outputs.insert("parser".to_string(), serde_json::json!(p));
+            }
+            s
+        };
+        a.steps = vec![
+            kernel("kernel:lean-4.33.1", "lean", true, Some("lean-parser")),
+            kernel(
+                "kernel:lean4lean-4.33.1",
+                "lean4lean",
+                false,
+                Some("l4l-parser"),
+            ),
+        ];
+        assert_eq!(judge(&[], &counted_kernels(&a)).status, "verified");
+        // The second names no parser: it could share the first one's, so it counts nothing.
+        a.steps[1] = kernel("kernel:lean4lean-4.33.1", "lean4lean", false, None);
+        assert_eq!(counted_kernels(&a).len(), 1);
+        assert_eq!(judge(&[], &counted_kernels(&a)).status, "unchecked");
+        a.steps[1] = kernel("kernel:lean4lean-4.33.1", "lean4lean", false, Some(""));
+        assert_eq!(judge(&[], &counted_kernels(&a)).status, "unchecked");
     }
 }

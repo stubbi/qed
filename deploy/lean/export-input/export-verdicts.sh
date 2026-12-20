@@ -11,13 +11,16 @@
 # and deploy/lean/export-input/fixtures, rewrites some with deploy/lean/replay/Forge.lean as
 # same-verdicts.sh does, writes each case's kernel input with qed-canonical-dump and gives it to
 # every export input. Every export input must give each case the verdict it expects, and all of
-# them the same exit code:
+# them the same exit code (README.md, "Exit codes"):
 # - `ok`: exit 0, `ready` before anything else, and `checked <n> declarations`;
-# - `fails <name>`: exit 1, naming the constant;
-# - `refused <name>`: exit 1 with the kernel's error for a name the environment holds
+# - `fails <text>`: exit 40 with the export input's report of the problem, holding the text;
+# - `refused <name>`: exit 40 with the kernel's error for a name the environment holds
 #   (`already been declared '<name>'`, rule 4);
-# - `malformed`: exit 2 (an input no export input reads, or a closure other than a pool's);
-# - `rejected`: exit 1 or 2 (a line one reader reads and another refuses to, both non-zero).
+# - `malformed`: exit 41 (an input no export input reads, a closure other than a pool's, or one
+#   without Init.Prelude);
+# - `rejected`: exit 40 or 41 (a line one reader reads and another refuses to);
+# - `crashed`: exit 43 and no report of a problem (a fault of the run after `ready`, such as an
+#   import that is not on LEAN_PATH), never the rejection of a valid input.
 # Every input that passes is also read and written back with `--rewrite`, which must give its bytes.
 # The image build runs this, so an export input that judges a case otherwise stops the build.
 set -eu
@@ -73,7 +76,7 @@ check() { # <want> <what> <dump arguments>...
   want=$1
   what=$2
   shift 2
-  label="$*${kargs:+ [$kargs]}${edit:+ [$edit]} in $library"
+  label="$*${kargs:+ [$kargs]}${edit:+ [$(printf '%s' "$edit" | tr '\n' ' ')]} in $library"
   LEAN_PATH=$tmp/lib:$tmp/lib-e:$tmp/run "$dump" "$@" > "$tmp/case.input"
   if [ -n "$edit" ]; then
     sed -e "$edit" "$tmp/case.input" > "$tmp/edited.input"
@@ -94,18 +97,23 @@ check() { # <want> <what> <dump arguments>...
         cmp -s "$tmp/case.input" "$tmp/rewritten" || fail "it wrote the input back otherwise"
         ;;
       fails)
-        [ "$status" -eq 1 ] || fail "it did not fail with exit 1"
+        [ "$status" -eq 40 ] || fail "it did not fail with exit 40"
+        printf '%s\n' "$out" | grep -q 'export found a problem in' || fail "it did not report the problem"
         printf '%s\n' "$out" | grep -qF "$what" || fail "it did not name $what"
         ;;
       refused)
-        [ "$status" -eq 1 ] || fail "it did not refuse with exit 1"
+        [ "$status" -eq 40 ] || fail "it did not refuse with exit 40"
         printf '%s\n' "$out" | grep -qF "already been declared '$what'" || fail "it did not name $what"
         ;;
       malformed)
-        [ "$status" -eq 2 ] || fail "it did not refuse the input with exit 2"
+        [ "$status" -eq 41 ] || fail "it did not refuse the input with exit 41"
         ;;
       rejected)
-        [ "$status" -ne 0 ] || fail "it passed"
+        [ "$status" -eq 40 ] || [ "$status" -eq 41 ] || fail "it did not reject the input"
+        ;;
+      crashed)
+        [ "$status" -eq 43 ] || fail "it did not end with exit 43"
+        printf '%s\n' "$out" | grep -q 'found a problem' && fail "it reported a problem with the input"
         ;;
     esac
     if [ "$want" != rejected ]; then
@@ -126,7 +134,8 @@ check ok "a diamond of entries" QedD3 QedD0 QedD1 QedD2
 check ok "a diamond from the library" QedD3
 check ok "unconnected modules with other imports" QedU2
 check ok "a module with other imports" QedU3
-check ok "no imports" QedP0
+# A closure without Init.Prelude holds none of the constants rule 4 must keep a unit from declaring.
+check malformed "no imports, so no Init.Prelude" QedP0
 # The kernels see only the closure: the reader refuses a new name any library module declares
 # (decision 2), inside the closure or outside it.
 check ok "a name a library module declares, outside the module's imports" QedL1
@@ -134,7 +143,9 @@ check fails QedBad.t QedBad
 check fails QedTwice.same QedT1
 # A name outside the exact closure: QedO1.w names Lean.Json, which its imports do not reach.
 check fails QedO1.w QedO1
-check fails QedDup.x QedR
+# QedR's module file forged to import QedY too: two modules of the closure declare QedDup.x, so the
+# library cannot be imported. A broken library image is a fault of the run, never a verdict.
+check crashed "a closure whose modules declare one name twice" QedR
 check refused QedDup.x QedR QedX QedY
 check refused QedTwice.same QedDupT
 check refused QedTwice.same QedDupT QedT2
@@ -158,6 +169,18 @@ check ok "a nested inductive type, its _unsafe_rec left out" QedTree \
   --leave-out QedTree.size._unsafe_rec --leave-out QedTree.sizes._unsafe_rec
 check ok "the same, every _unsafe_rec left out" QedTree --leave-out-unsafe-rec
 check ok "literals, let, projections, imax and quoted names" QedForms
+
+# A submission as the registry stores it: one unit for each entry it gives, each checked by the
+# kernel in the environment of the units before it.
+check ok "a submission as one unit for each entry" QedC6 QedC1 QedC2 QedC3 QedC4 QedC5 --split
+check ok "an inductive type and its use, one unit for each" QedOnIndB QedIndB --split
+check ok "a nested inductive type and a mutual block, one unit for each" QedTree --leave-out-unsafe-rec --split
+check ok "literals, let and projections, one unit for each declaration" QedForms --split
+check fails QedBad.t QedBad --split
+check refused QedDup.x QedR QedX QedY --split
+# An entry enters without a check, so each constant it uses must be in the environment already:
+# here QedC1.t's QedC1.n is not, and the submission could otherwise define it.
+check fails "QedC1.t uses QedC1.n, which the environment does not hold" QedC2 QedC1 --leave-out QedC1.n
 
 # Rule 3: a constructor or recursor line that differs from the one the kernel generates, new and as
 # an entry, whose other declarations enter without a check.
@@ -200,6 +223,21 @@ edit='s/"kind":"submission"/"kind":"entries"/'
 check malformed "no submission" QedC1
 edit='s/"copies":\[\]/"copies":[0]/'
 check fails "copy" QedC1
+# The second submission unit marked as entries: entries come before the submission, never in it.
+edit='/"kind":"submission"/{
+x
+s/^/x/
+/^xx$/{
+x
+s/"kind":"submission"/"kind":"entries"/
+b
+}
+x
+}'
+check malformed "entries after a submission unit" QedForms --split
+# A fault after `ready` is no verdict on the input: an import no module file on LEAN_PATH has.
+edit='1s/\[\["Init"\]\]/[["QedNowhere"]]/'
+check crashed "an import that is not on LEAN_PATH" QedC1
 edit=""
 
 # The slot modes: a pool's closure finalized before the input, and module files read before it.

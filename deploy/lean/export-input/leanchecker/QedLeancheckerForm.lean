@@ -541,9 +541,9 @@ def partLine (kind : String) (copies : Array Nat) (lines : Nat) : String :=
   "{\"copies\":" ++ nats copies.toList ++ ",\"form\":\"qed.canonical-export/v1\",\"kind\":" ++ jsonString kind ++
     ",\"lines\":" ++ toString lines ++ "}"
 
-/-- The kernel input's lines: its header, then each unit's header and lines. Every unit but the
-last holds entries; the last is the submission. Each header must be spelled as `headerLine` and
-`partLine` spell it. -/
+/-- The kernel input's lines: its header, then each unit's header and lines. The units holding
+entries come first, then one or more units of the submission, one for each registry entry it would
+give. Each header must be spelled as `headerLine` and `partLine` spell it. -/
 def readInput (lines : Array String) : Except String Input := do
   let some first := lines[0]? | throw "an empty kernel input"
   let h ← Json.parse first
@@ -560,8 +560,10 @@ def readInput (lines : Array String) : Except String Input := do
     unless (← (← u.getObjVal? "form").getStr?) == "qed.canonical-export/v1" do
       throw s!"unit {k + 1} is not in qed.canonical-export/v1"
     let kind ← (← u.getObjVal? "kind").getStr?
-    let want := if k + 1 == units then "submission" else "entries"
-    unless kind == want do throw s!"unit {k + 1} is {kind}, where the input has {want}"
+    unless kind == "entries" || kind == "submission" do throw s!"unit {k + 1} is {kind}, which no unit is"
+    if kind == "entries" && parts.any (·.kind == "submission") then
+      throw s!"unit {k + 1} holds entries after a submission unit"
+    if k + 1 == units && kind != "submission" then throw s!"unit {k + 1}, the last, is no submission unit"
     let copies ← (← (← u.getObjVal? "copies").getArr?).mapM (·.getNat?)
     let n ← (← u.getObjVal? "lines").getNat?
     unless partLine kind copies n == l do throw s!"the header of unit {k + 1} is not in its canonical spelling"

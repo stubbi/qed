@@ -70,7 +70,13 @@ for base in "QedForms" "QedOnIndB QedIndB" \
     if [ $((k % 10)) -eq 0 ]; then
       verdict=""
       for kernel in "$@"; do
-        if LEAN_PATH=$tmp/lib:$tmp/run "$kernel" < "$m" > /dev/null 2>&1; then v=accepted; else v=refused; fi
+        LEAN_PATH=$tmp/lib:$tmp/run "$kernel" < "$m" > /dev/null 2>&1 && status=0 || status=$?
+        # 40 rejected, 41 malformed (README.md); any other exit is a fault, which no input may cause.
+        case $status in
+          0) v=accepted ;;
+          40 | 41) v=refused ;;
+          *) fail "$kernel ended with exit $status, which is no verdict: $(diff "$tmp/base.input" "$m" | head -n 4)" ;;
+        esac
         [ -z "$verdict" ] || [ "$verdict" = "$v" ] ||
           fail "the export inputs disagree on whether it holds: $(diff "$tmp/base.input" "$m" | head -n 4)"
         verdict=$v

@@ -189,9 +189,11 @@ enum Cmd {
     Inspect { export: PathBuf, names: Vec<String> },
     /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
     /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
-    /// command of ADR 0056 (decisions 5 and 12). Exit 0 when the kernel accepted every declaration
-    /// and every rule held, 1 when it did not, 2 when the request was refused before the kernel
-    /// read it, 3 when `QED_EXPORT_CHECKS` does not name the environment.
+    /// command of ADR 0056 (decisions 5 and 12). The exit code is the verdict
+    /// (`kernel_export::exit`): 0 accepted, 40 rejected (the only code that means the kernel
+    /// rejected the submission), 41 malformed, 42 kernel time limit, 43 crashed (a fault of the
+    /// kernel's run), 44 refused before the kernel read the request, 45 `QED_EXPORT_CHECKS` does
+    /// not name the environment, 46 an error before any outcome. Clap's usage error is 2.
     ExportCheck {
         #[arg(long)]
         env: PathBuf,
@@ -456,7 +458,7 @@ fn main() -> anyhow::Result<()> {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("export-check: {e:#}");
-                64
+                qed_verify::kernel_export::exit::ERROR
             }
         };
         std::process::exit(code);
@@ -509,7 +511,7 @@ fn export_check(
     name_table_sha256: &str,
     cpu_seconds: u64,
 ) -> anyhow::Result<i32> {
-    use qed_verify::kernel_export::{self as ke, Verdict};
+    use qed_verify::kernel_export as ke;
     let env = qed_verify::env::Environment::read(env)?;
     if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
         println!(
@@ -523,7 +525,7 @@ fn export_check(
                 ),
             })
         );
-        return Ok(3);
+        return Ok(ke::exit::OFF);
     }
     let spec = env
         .kernels
@@ -542,11 +544,7 @@ fn export_check(
     };
     let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
     println!("{}", serde_json::to_string(&outcome)?);
-    Ok(match outcome.verdict {
-        Verdict::Accepted => 0,
-        Verdict::Refused => 2,
-        _ => 1,
-    })
+    Ok(outcome.verdict.exit_code())
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {

@@ -1,4 +1,5 @@
 import Lean4Lean.Replay
+import Lean.Util.FoldConsts
 import Lean.Util.ReplaceExpr
 import QedModules
 import QedLean4leanForm
@@ -17,14 +18,17 @@ input's library imports with lean4lean's kernel:
    `imports`, read from the pinned library image on `LEAN_PATH` and taken as given (ADR 0058);
 2. each `entries` unit in order: every inductive block through `Lean4Lean.Replay.replay`, which
    sends it to the kernel and compares each constructor and recursor the kernel generated with the
-   unit's (rule 3); every other declaration through `Lean4Lean.addDecl` without a check; a theorem
-   marked as a copy is left out where the environment holds the same theorem;
-3. the `submission` unit through `Lean4Lean.Replay.replay`: every declaration to the kernel.
+   unit's (rule 3); every other declaration through `Lean4Lean.addDecl` without a check, once
+   every constant it uses is in the environment; a theorem marked as a copy is left out where the
+   environment holds the same theorem;
+3. each `submission` unit, one per registry entry the submission would give, through
+   `Lean4Lean.Replay.replay`: every declaration to the kernel.
 
-Before it adds a unit it exits non-zero if the environment already holds one of the unit's names
-(rule 4), and after it has added a unit it exits non-zero unless the constants the environment
-gained are exactly the unit's, and unless its writer, given the constants the environment now holds
-under the unit's names, writes the unit's lines byte for byte (rule 1).
+Before it adds a unit it rejects the input if the environment already holds one of the unit's
+names (rule 4); after it has added a unit, unless each constant the unit declares is in the
+environment and its writer, given what the environment now holds under the unit's names, writes
+the unit's lines byte for byte (rule 1); after the last unit, unless the environment gained exactly
+the units' constants.
 
     qed-lean4lean-export [--config:FIELD=N]...                     # a cold slot, the one-shot step
     qed-lean4lean-export [--config:FIELD=N]... --pool MODULE...    # a pool's slot
@@ -32,10 +36,19 @@ under the unit's names, writes the unit's lines byte for byte (rule 1).
     qed-lean4lean-export --rewrite                                 # read and write back
 
 `--config:FIELD=N` sets a field of lean4lean's `FuelConfig`, as `lean4lean --config:FIELD=N` does.
-Exit codes and output are those of `qed-leanchecker-export`.
+Exit codes and output are those of `qed-leanchecker-export`: 0 accepted; 40 rejected, after
+`qed-lean4lean-export found a problem in`; 41 malformed; 43 a fault after `ready` (the input
+unread, the imports not loaded); 64 a usage error. Lean exits with 1 on an exception nothing
+catches, never with 40.
 -/
 
-/-- The constants added after the import: `finalizeImport` puts the import in stage 1. -/
+def rejectedExit : UInt32 := 40
+def malformedExit : UInt32 := 41
+def faultExit : UInt32 := 43
+def usageExit : UInt32 := 64
+
+/-- The constants added after the import: `finalizeImport` puts the import in stage 1. Read once,
+after the last unit. -/
 def gained (env : Kernel.Environment) : Std.HashSet Name :=
   env.constants.foldStage2 (fun s n _ => s.insert n) {}
 
@@ -96,6 +109,22 @@ def kernelFailure (ex : Kernel.Exception) : IO α := do
   let ex ← ex.mapEnvM fun _ => return env.toKernelEnv
   throw <| IO.userError (← (ex.toMessageData {}).toString)
 
+/-- What the declaration `it` refers to, in its types and values. -/
+def refsOf (it : Item) : Array Name := Id.run do
+  let mut out : Array Name := #[]
+  for ci in it.constants do
+    out := out ++ ci.type.getUsedConstants
+    if let some v := ci.value? (allowOpaque := true) then out := out ++ v.getUsedConstants
+  return out
+
+/-- Nothing looks up the constants of a declaration added without a check, so each must be in the
+environment before it, or a later unit could define it. Blocks go to the kernel, which checks them. -/
+def refsHeld (env : Kernel.Environment) (k : Nat) (it : Item) : IO Unit := do
+  if let .block .. := it then return
+  for n in refsOf it do
+    if (env.find? n).isNone then
+      throw <| IO.userError s!"unit {k}: {it.name} uses {n}, which the environment does not hold"
+
 /-- Add `d` to `env` without a check: an entry that every counted kernel accepted (decision 6). -/
 def addUnchecked (env : Kernel.Environment) (d : Declaration) : IO Kernel.Environment :=
   match Lean4Lean.addDecl env d (check := false) with
@@ -110,9 +139,9 @@ def toKernel (fuel : Lean4Lean.FuelConfig) (env : Kernel.Environment) (cs : Arra
   for ci in cs do newConstants := newConstants.insert ci.name ci
   return (← Lean4Lean.Replay.replay { newConstants, checkQuot := false, fuel } env).2
 
-/-- Add unit `k` under rules 1, 3 and 4; the environment and the count of constants added. -/
+/-- Add unit `k` under rules 1, 3 and 4; the environment and the names of the constants added. -/
 def addUnit (fuel : Lean4Lean.FuelConfig) (env : Kernel.Environment) (k : Nat) (u : Unit')
-    (items : Array Item) : IO (Kernel.Environment × Nat) := do
+    (items : Array Item) : IO (Kernel.Environment × Array Name) := do
   let isSubmission := u.kind == "submission"
   if isSubmission && u.copies.size > 0 then
     throw <| IO.userError "the submission marks a copy; only an entry may"
@@ -138,30 +167,25 @@ def addUnit (fuel : Lean4Lean.FuelConfig) (env : Kernel.Environment) (k : Nat) (
       if (env.find? ci.name).isSome then
         throw <| IO.userError s!"while adding declaration '{ci.name}':\n{QedModules.alreadyDeclared ci.name}"
     toAdd := toAdd.push it
-  let before := gained env
   let mut env := env
   if isSubmission then
     env ← toKernel fuel env (toAdd.foldl (fun acc it => acc ++ it.constants) #[])
   else
     for it in toAdd do
+      refsHeld env k it
       match it with
       | .block .. => env ← toKernel fuel env it.constants
       | .defn v => env ← addUnchecked env (.defnDecl v)
       | .thm v => env ← addUnchecked env (.thmDecl v)
       | .opaq v => env ← addUnchecked env (.opaqueDecl v)
-  -- Exactly the unit's constants: the kernel added no constant the unit leaves out.
-  let after := gained env
-  let mut expected := before
-  let mut count := 0
+  -- Each constant the unit adds is in the environment; that it gained no others is checked after
+  -- the last unit.
+  let mut added : Array Name := #[]
   for it in toAdd do
     for ci in it.constants do
-      expected := expected.insert ci.name
-      count := count + 1
-  for n in after do
-    unless expected.contains n do
-      throw <| IO.userError s!"unit {k}: the kernel added {n}, which the unit does not declare"
-  unless after.size == expected.size do
-    throw <| IO.userError s!"unit {k}: a constant the unit declares is not in the environment"
+      if (env.find? ci.name).isNone then
+        throw <| IO.userError s!"unit {k}: {ci.name}, which the unit declares, is not in the environment"
+      added := added.push ci.name
   -- Rule 1. A copy left out is written as the unit has it.
   let mut back : Array Item := #[]
   for i in List.range items.size do
@@ -177,20 +201,20 @@ def addUnit (fuel : Lean4Lean.FuelConfig) (env : Kernel.Environment) (k : Nat) (
     let mut j := 0
     while j < written.size && j < u.lines.size && written[j]! == u.lines[j]! do j := j + 1
     throw <| IO.userError s!"unit {k}: rule 1: line {j + 1} reads back as {written[j]?.getD "nothing"}, where the input has {u.lines[j]?.getD "nothing"}"
-  return (env, count)
+  return (env, added)
 
 def stdinBytes : IO ByteArray := do
   (← IO.getStdin).readBinToEnd
 
 def rewrite : IO UInt32 := do
   match splitInput (← stdinBytes) 0 0 #[] >>= readInput with
-  | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return 2
+  | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return malformedExit
   | .ok input =>
     let out ← IO.getStdout
     out.putStrLn (inputHeader input.imports input.units.size)
     for u in input.units do
       match readUnit u.lines >>= writeUnit with
-      | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return 2
+      | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return malformedExit
       | .ok w =>
         out.putStrLn (unitHeader u.kind u.copies w.size)
         for l in w do out.putStrLn l
@@ -218,34 +242,60 @@ unsafe def check (fuel : Lean4Lean.FuelConfig) (mode : String) (mods : List Stri
     discard <| imports.state roots
   IO.println "ready"
   (← IO.getStdout).flush
-  let input ← match splitInput (← stdinBytes) 0 0 #[] >>= readInput with
+  -- After `ready` only the kernel's verdict exits with `rejectedExit`: a fault of the run (the input
+  -- unread, a module not on `LEAN_PATH`, a broken module file) exits with `faultExit`.
+  let bytes ← match ← stdinBytes.toBaseIO with
+    | .ok b => pure b
+    | .error e => IO.eprintln s!"qed-lean4lean-export could not read its input: {e}"; return faultExit
+  let input ← match splitInput bytes 0 0 #[] >>= readInput with
     | .ok i => pure i
-    | .error e => IO.eprintln s!"qed-lean4lean-export: the input is malformed: {e}"; return 2
+    | .error e => IO.eprintln s!"qed-lean4lean-export: the input is malformed: {e}"; return malformedExit
   let mut parsed : Array (Array Item) := #[]
   for u in input.units do
     match readUnit u.lines with
     | .ok items => parsed := parsed.push items
-    | .error e => IO.eprintln s!"qed-lean4lean-export: unit {parsed.size + 1} is malformed: {e}"; return 2
+    | .error e => IO.eprintln s!"qed-lean4lean-export: unit {parsed.size + 1} is malformed: {e}"; return malformedExit
   let wanted := input.imports.map ({ module := · } : Name → Import)
-  let s ← imports.state wanted
+  let s ← match ← (imports.state wanted).toBaseIO with
+    | .ok s => pure s
+    | .error e => IO.eprintln s!"qed-lean4lean-export could not load the imports: {e}"; return faultExit
+  -- A closure without Init.Prelude has none of the constants every declaration rests on, which
+  -- rule 4 would then let a unit declare.
+  unless (moduleNames s).contains `Init.Prelude do
+    IO.eprintln "qed-lean4lean-export: the closure of the input's imports lacks Init.Prelude"
+    return malformedExit
   let env ← match pool with
     | some (env, closure) =>
       unless sameSet closure (moduleNames s) do
         IO.eprintln "qed-lean4lean-export: the input's library closure is not the pool's"
-        return 2
+        return malformedExit
       pure env
-    | none => kernelEnv s wanted
+    | none =>
+      match ← (kernelEnv s wanted).toBaseIO with
+      | .ok env => pure env
+      | .error e => IO.eprintln s!"qed-lean4lean-export could not finalize the import: {e}"; return faultExit
   let mut env := env
-  let mut count := 0
+  let mut names : Std.HashSet Name := {}
   let mut k := 0
   for u in input.units, items in parsed do
     k := k + 1
     match ← (addUnit fuel env k u items).toBaseIO with
-    | .ok (e, n) => env := e; count := count + n
+    | .ok (e, added) =>
+      env := e
+      names := added.foldl (·.insert ·) names
     | .error e =>
       IO.eprintln s!"qed-lean4lean-export found a problem in unit {k}:\n{e}"
-      return 1
-  IO.println s!"checked {count} declarations"
+      return rejectedExit
+  -- Exactly the units' constants: the kernel added none the units leave out.
+  let after := gained env
+  for n in after do
+    unless names.contains n do
+      IO.eprintln s!"qed-lean4lean-export found a problem in the input:\nthe kernel added {n}, which no unit declares"
+      return rejectedExit
+  unless after.size == names.size do
+    IO.eprintln "qed-lean4lean-export found a problem in the input:\na constant a unit declares is not in the environment"
+    return rejectedExit
+  IO.println s!"checked {names.size} declarations"
   return 0
 
 /-- `--config:FIELD=N` for a field of `Lean4Lean.FuelConfig`. -/
@@ -270,7 +320,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   for c in configs do
     match setFuel fuel c with
     | .ok f => fuel := f
-    | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return 2
+    | .error e => IO.eprintln s!"qed-lean4lean-export: {e}"; return usageExit
   match rest with
   | ["--rewrite"] => rewrite
   | [] => check fuel "cold" []
@@ -278,4 +328,4 @@ unsafe def main (args : List String) : IO UInt32 := do
   | "--generic" :: mods@(_ :: _) => check fuel "generic" mods
   | _ =>
     IO.eprintln "usage: qed-lean4lean-export [--config:FIELD=N]... [--pool MODULE... | --generic MODULE... | --rewrite]"
-    return 2
+    return usageExit
