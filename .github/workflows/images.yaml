@@ -45,6 +45,17 @@ on:
 
 permissions: {}
 
+# A push and CI completion can both reach the gate before either records the
+# hand-off. Queue them by the commit they sign through the final record. Keep
+# runs that skip the gate out of the queue so they cannot evict a pending run.
+concurrency:
+  group: >-
+    images-release-${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+    github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository))) && github.sha || github.run_id }}
+  cancel-in-progress: false
+
 env:
   # The images of a release. Each has deploy/<name>/Dockerfile and a job `image (<name>)` in CI.
   IMAGES: web worker verify
