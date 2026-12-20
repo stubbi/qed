@@ -49,6 +49,7 @@ pass took 42 to 43 s at 1,000 holds.
 - A room held outside QED, such as stuck volumes or pods of other kinds, keeps verify jobs queued
   until an operator acts. The alert names what to check first: volumes left behind, pods of other
   kinds, the quota.
-- The worker needs `list` on `resourcequotas` in `qed-verify`. Without it the room is unknown,
-  leasing is not limited, and refusals still use no attempt.
+- The worker needs `list` on `resourcequotas` in `qed-verify`. Verification waits for the first
+  successful reading, so a worker joining a release cannot assume all the room is free. If
+  readings later fail for a minute, only `QED_MAX_RUNS` limits the room. Refusals use no attempt.
 - The room loop writes a few rows every ten seconds, whatever the length of the queue.

@@ -261,8 +261,8 @@ async fn job_loop(
             break;
         }
         // Room held for checks is never batch work's (`lane::split`).
-        let (budget, for_checks) =
-            crate::lane::split(*room.borrow(), app.config.interactive.reserved);
+        let lease = *room.borrow();
+        let (budget, for_checks) = crate::lane::split(lease, app.config.interactive.reserved);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
             ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
@@ -288,6 +288,11 @@ async fn job_loop(
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
         };
+        // Until a quota read succeeds, only non-verification jobs can be claimed. After
+        // that, a full cluster is a normal wait, even if the previous worker holds every slot.
+        if lease != crate::room::Lease::Unread {
+            crate::health::HEALTH.claim_result(claimed.is_ok());
+        }
         let delay = match claimed {
             Ok(Some((job, borrowed))) => {
                 if borrowed {
@@ -442,12 +447,10 @@ pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<us
 const ROOM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Start taking jobs: one loop per fixed class with slots, or one elastic loop over the same
-/// total slots, and the room's measurement every ten
-/// seconds until `stop`. The loops start at once and take every kind of job, but no verify job
-/// until the first measurement has ended: a worker that starts while an earlier one's runs still
-/// hold the quota leases only what is left, and one whose API server does not answer leases verify
-/// jobs without a limit after `ROOM_READ_TIMEOUT`. The set ends when the loops have finished their
-/// jobs, or aborted them after `cancel`.
+/// total slots, and the room's measurement every ten seconds until `stop`. A Kubernetes worker
+/// takes other jobs immediately but waits for a successful quota read before leasing verify jobs.
+/// Runs of an earlier worker can still hold the quota during a release. The set ends when the
+/// loops have finished their jobs, or aborted them after `cancel`.
 pub fn take_jobs(
     app: &Arc<App>,
     stop: tokio::sync::watch::Receiver<bool>,
@@ -497,6 +500,7 @@ fn take_jobs_reading_room(
     let first = if app.kube.is_some() {
         Lease::Unread
     } else {
+        crate::health::HEALTH.quota_ready();
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
@@ -607,6 +611,10 @@ async fn room_loop(
             measured = measure_room(&app, &k, &mut reading, &room, read_timeout) => measured,
             _ = stop.changed() => return,
         };
+        // A starting worker must not clear the previous worker's shared room reading.
+        if reading.last_good().is_none() {
+            continue;
+        }
         // Logged when it starts, not on every read.
         let now_too_big: std::collections::BTreeSet<String> = measured
             .iter()
@@ -657,9 +665,8 @@ async fn note_room(
 }
 
 /// Measure the room once, within `read_timeout`, and send the job loops what `reading` makes of
-/// it (`room::Reading`): no limit when no quota limits what a run needs, or when no read has
-/// succeeded for a minute. The wait for room then keeps refused runs from using attempts. Returns
-/// the room.
+/// it (`room::Reading`). Keep `Lease::Unread` until a read succeeds. After that, a reading with
+/// no applicable quota or a minute without a fresh reading leaves only `QED_MAX_RUNS` as a cap.
 async fn measure_room(
     app: &App,
     k: &crate::kube::KubeExecutor,
@@ -676,6 +683,7 @@ async fn measure_room(
         ))
     }) {
         Ok(measured) => {
+            crate::health::HEALTH.quota_ready();
             crate::metrics::room_read(chrono::Utc::now().timestamp());
             if let Some(slots) = k.slots() {
                 slots.note_room(measured.clone());
@@ -683,12 +691,14 @@ async fn measure_room(
             reading.read(now, measured)
         }
         Err(error) => {
-            let room = reading.failed(now);
+            let last = reading.failed(now);
             if reading.failures() == 1 {
                 tracing::warn!(error = %format!("{error:#}"),
-                    "reading the quotas failed; leasing keeps the last room for a minute, then is not limited");
+                    "reading the quotas failed; verification waits for the first successful read, then keeps the last reading for a minute");
             }
-            room
+            // None after a failed first read is not a successful reading of an empty quota list.
+            reading.last_good()?;
+            last
         }
     };
     crate::metrics::room(measured.as_ref());
@@ -1767,10 +1777,35 @@ mod tests {
         stop_fixture(&pool, &app, loops, stop, cancel).await;
     }
 
-    /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
-    /// until it times out: then leasing is not limited, as when the quota cannot be read.
+    /// The API stops answering before we can ask Postgres about active runs. Exercise the
+    /// actual lease sent to the job loops without a database or a cluster.
     #[tokio::test]
-    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_and_only_for_a_while() {
+    async fn a_quota_timeout_cannot_open_verification_before_the_first_reading() {
+        use crate::room::{Lease, Reading};
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Hanging), Arc::new(NoStaging), settings).unwrap();
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=4");
+        for cap in [None, Some(4)] {
+            app.config.max_runs = cap;
+            let (room, lease) = tokio::sync::watch::channel(Lease::Unread);
+            let mut reading = Reading::default();
+            let timeout = Duration::from_millis(1);
+            for _ in 0..2 {
+                measure_room(&app, &kube, &mut reading, &room, timeout).await;
+                assert_eq!(*lease.borrow(), Lease::Unread);
+            }
+            assert_eq!(reading.failures(), 2);
+        }
+    }
+
+    /// The job loops can still take other work while waiting for the first successful read.
+    #[tokio::test]
+    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_even_after_timeout() {
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -1824,10 +1859,7 @@ mod tests {
             (1, 0),
             "the other job is taken while the read hangs"
         );
-        assert_eq!(
-            after, 1,
-            "the verify job is taken once the read has timed out"
-        );
+        assert_eq!(after, 0, "a timeout leaves the verify job queued");
     }
 
     /// An App whose only quota is `quota`, with the job loops' steps stuck once they start.
@@ -2321,6 +2353,8 @@ mod tests {
         let (_, job) = crate::testing::pair(&pool, "has the room").await;
         let (room, lease) = tokio::sync::watch::channel(crate::room::Lease::Unread);
         let mut reading = crate::room::Reading::default();
+        // An earlier failure must not keep the worker from using this first successful read.
+        reading.failed(std::time::Instant::now());
         let measured = measure_room(&app, &kube, &mut reading, &room, Duration::from_secs(5)).await;
         assert_eq!(measured.as_ref().map(|m| m.runs), Some(1));
         assert_eq!(*lease.borrow(), crate::room::Lease::Within(1));
