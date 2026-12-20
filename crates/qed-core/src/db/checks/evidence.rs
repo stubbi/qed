@@ -157,6 +157,7 @@ fn validate_steps(a: &Attestation) -> Result<()> {
     let mut kernels = std::collections::BTreeMap::new();
     let mut counted = 0;
     let mut analyses = 0;
+    let mut advisory_none = 0;
     for step in &a.steps {
         if step.kind == StepKind::Analyze && step.counts {
             ensure!(
@@ -182,6 +183,9 @@ fn validate_steps(a: &Attestation) -> Result<()> {
                 (named || no_advisory) && kernels.insert(step.name.clone(), step.verdict).is_none(),
                 "invalid or repeated kernel step"
             );
+            if no_advisory {
+                advisory_none += 1;
+            }
             if step.counts {
                 ensure!(
                     a.claim.result != RunResult::Pass || step.verdict == StepVerdict::Ok,
@@ -194,6 +198,15 @@ fn validate_steps(a: &Attestation) -> Result<()> {
     ensure!(
         kernels == a.claim.kernels,
         "claimed kernels differ from recorded steps"
+    );
+    ensure!(
+        advisory_none
+            == usize::from(
+                a.export_check
+                    .as_ref()
+                    .is_some_and(|c| c.advisory == "none"),
+            ),
+        "advisory:none does not match the recorded advisory mode"
     );
     if a.claim.result == RunResult::Pass {
         ensure!(
@@ -299,6 +312,15 @@ mod tests {
             reused: vec![],
         });
         assert!(validate_steps(&a).is_ok());
+
+        // Re-sealing cannot hide the mandatory evidence that the advisory path was unavailable.
+        let mut omitted = a.clone();
+        omitted.steps.remove(0);
+        omitted.claim.kernels.remove("advisory:none");
+        let omitted = omitted.seal().unwrap();
+        assert!(omitted.check_seal());
+        assert!(validate_steps(&omitted).is_err());
+
         a.steps[0].counts = true;
         assert!(validate_steps(&a).is_err());
         a.steps[0].counts = false;
