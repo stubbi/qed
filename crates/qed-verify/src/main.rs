@@ -242,6 +242,49 @@ enum Cmd {
         #[arg(long)]
         name: String,
     },
+    /// Read a submitted delta export as intake does (ADR 0056, Work 3): in an analysis child of
+    /// this binary with the reader's memory and CPU. Prints the outcome as JSON and what the
+    /// reading used; exits 1 unless it reads, or is refused with `--expect`.
+    ReadDelta {
+        #[arg(long)]
+        table: PathBuf,
+        #[arg(long)]
+        export: PathBuf,
+        /// The environment id; the table's header must name it.
+        #[arg(long)]
+        environment: String,
+        /// Header imports that are registry modules, as `Module=hash`; with `--registry`.
+        #[arg(long = "registry-import")]
+        registry_imports: Vec<String>,
+        /// A JSON file holding the registry modules of the closure.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// The pair's target, its expected names (comma separated) and whether it is a disproof.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, requires = "target")]
+        expected: Option<String>,
+        #[arg(long, requires = "target")]
+        disproof: bool,
+        #[arg(long)]
+        canonical_out: Option<PathBuf>,
+        /// Where to write the run's entries, one `qed.entry/v1` record a line.
+        #[arg(long)]
+        entries_out: Option<PathBuf>,
+        /// The table's SHA-256 as the image's record gives it; the file must have it. Without it
+        /// the table is hashed and taken as it is.
+        #[arg(long)]
+        name_table_sha256: Option<String>,
+        /// A name the submission's namespace binds, as `Name=entry_sha256`.
+        #[arg(long = "namespace")]
+        namespace: Vec<String>,
+        /// The refusal code to expect instead of a reading.
+        #[arg(long)]
+        expect: Option<String>,
+        /// The child's address space in MiB.
+        #[arg(long, default_value_t = qed_verify::delta::CHILD_MEMORY_BYTES >> 20)]
+        memory_mib: u64,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -408,7 +451,6 @@ async fn run(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer,
         modules: None,
     };
@@ -671,7 +713,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 comparator_derive_canary: false,
                 warm_placement_canary: false,
                 pair_readers_prestage_canary: false,
-                library_replay: None,
                 analyzer: &pipeline::IN_PROCESS,
                 modules: None,
             };
@@ -918,6 +959,100 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     c.differ.is_empty() && c.missing.is_empty(),
                     "the delta export does not hash as the whole export"
                 );
+            }
+        }
+        Cmd::ReadDelta {
+            table,
+            export,
+            environment,
+            registry_imports,
+            registry,
+            target,
+            expected,
+            disproof,
+            canonical_out,
+            entries_out,
+            name_table_sha256,
+            namespace,
+            expect,
+            memory_mib,
+        } => {
+            use qed_verify::delta;
+            let name_table_sha256 = match name_table_sha256 {
+                Some(sha) => sha,
+                None => {
+                    use sha2::Digest;
+                    hex::encode(sha2::Sha256::digest(std::fs::read(&table)?))
+                }
+            };
+            let header = qed_verify::name_table::Table::open(&table)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .header;
+            let registry: Vec<delta::RegistryModule> = match registry {
+                Some(p) => serde_json::from_slice(&std::fs::read(&p)?)?,
+                None => Vec::new(),
+            };
+            let registry_imports = registry_imports
+                .iter()
+                .map(|s| {
+                    s.split_once('=')
+                        .map(|(m, h)| (m.to_string(), h.to_string()))
+                        .context("--registry-import takes Module=hash")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let namespace = namespace
+                .iter()
+                .map(|s| {
+                    s.split_once('=')
+                        .map(|(n, h)| (n.to_string(), h.to_string()))
+                        .context("--namespace takes Name=entry_sha256")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let request = delta::DeltaRequest {
+                export: std::path::absolute(&export)?,
+                table: std::path::absolute(&table)?,
+                name_table_sha256,
+                image: header.image.clone(),
+                environment,
+                lean_version: header.lean.version.clone(),
+                lean_githash: header.lean.githash.clone(),
+                registry_imports,
+                registry,
+                statements: Vec::new(),
+                target: target.map(|name| delta::Target {
+                    name,
+                    expected: expected
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                    disproof,
+                }),
+                namespace,
+                canonical_out: canonical_out.map(std::path::absolute).transpose()?,
+                entries_out: entries_out.map(std::path::absolute).transpose()?,
+            };
+            let analyzer = pipeline::Analyzer::child(std::env::current_exe()?, memory_mib << 20, 1)
+                .with_delta_memory(memory_mib << 20);
+            let (outcome, usage) = analyzer
+                .delta(&request, std::time::Duration::from_secs(60))
+                .await;
+            let outcome = outcome.map_err(|e| anyhow::anyhow!("the reading stopped: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            println!(
+                "read in {} ms wall, {} ms CPU, peak memory {} KiB (in a child)",
+                usage.wall_ms,
+                usage.cpu_ms,
+                usage.peak_memory_bytes >> 10,
+            );
+            match (&outcome, expect) {
+                (delta::Outcome::Read(_), None) => {}
+                (delta::Outcome::Refused(r), Some(code)) if r.code == code => {}
+                (_, expect) => anyhow::bail!(
+                    "the reading did not end as expected ({})",
+                    expect.map_or("a reading".into(), |c| format!("refused with {c}"))
+                ),
             }
         }
         Cmd::Witness(WitnessCmd::Keygen { out }) => {

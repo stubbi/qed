@@ -9,9 +9,11 @@
 //! several modules of the closure declare resolves only when their `closure_sha256` values are
 //! identical, and a name declared only outside the closure does not resolve.
 //!
-//! [`Table`] reads a table from a file without loading it: its constants are sorted by name, and
-//! a lookup is a binary search over the file's lines. The reader of a submission runs in the
-//! analysis child, whose address space is limited, so it never holds the whole table.
+//! [`Table`] reads a table from a file without loading it. Its constants are sorted by name, and
+//! its index section holds the name and place of every [`STRIDE`]th of them: a lookup searches the
+//! index in memory, then reads the one stretch of at most [`STRIDE`] lines the name can be in. The
+//! reader of a submission runs in the analysis child, whose address space is limited, so it never
+//! holds the whole table.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -26,6 +28,13 @@ use crate::export::{Export, ExternFacts, Hash, Kind, Limits, hx};
 /// The format this module writes and reads.
 pub const FORMAT: &str = "qed.library-name-table/v1";
 
+/// Every how many lines of the constants and display sections the index section names one.
+pub const STRIDE: u64 = 32;
+
+/// The longest stretch of lines between two index lines that [`Table`] reads. Each of its lines is
+/// one name and its declarations, so a stretch this long is a broken table.
+const MAX_STRETCH_BYTES: u64 = 16 << 20;
+
 /// Line 1 of a table. Its fields are in the order of their names, so it is written with its keys
 /// sorted, as every line of the table is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +48,8 @@ pub struct Header {
     pub lean: Lean,
     pub modules: u64,
     pub sections: Sections,
+    /// [`STRIDE`] when the table was written.
+    pub stride: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +59,12 @@ pub struct Lean {
 }
 
 /// The size in bytes of each section that follows the header, in this order: modules, constants,
-/// display names.
+/// display names, index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sections {
     pub constants: u64,
     pub display: u64,
+    pub index: u64,
     pub modules: u64,
 }
 
@@ -75,6 +87,10 @@ pub struct Decl {
     pub level_params: Vec<String>,
     /// The module's line number in the modules section.
     pub module: u32,
+    /// Whether its closure mentions `Lean.reduceBool` or `Lean.reduceNat` ([`Export::native`]);
+    /// absent when it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
     pub statement: String,
     #[serde(rename = "type")]
     pub ty: String,
@@ -89,6 +105,7 @@ impl Decl {
         Ok(ExternFacts {
             closure: unhex(&self.closure)?,
             axioms: self.axioms.clone(),
+            native: self.native,
         })
     }
 }
@@ -105,6 +122,16 @@ pub struct ConstLine {
 pub struct DisplayLine {
     pub display: String,
     pub names: Vec<String>,
+}
+
+/// A line of the index section: the key of a line of the constants or display section, and where
+/// that line starts, in bytes from the start of its section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexLine {
+    pub at: u64,
+    pub key: String,
+    /// `constants` or `display`.
+    pub section: String,
 }
 
 /// What a name resolves to within a set of modules.
@@ -265,6 +292,7 @@ impl Builder {
                 kind: c.kind.as_str().to_string(),
                 level_params: c.level_params.clone(),
                 module: index,
+                native: e.native(i),
                 statement: hx(&e.statement_hash(i)),
                 ty: hx(&e.type_hash(c)),
                 value: e.value_hash(c).map(|v| hx(&v)),
@@ -280,77 +308,111 @@ impl Builder {
         Ok(())
     }
 
-    fn write<W: Write>(self, image: &str, environment: &str, mut out: W) -> Result<Built, String> {
-        let mut modules = Vec::new();
-        for m in &self.modules {
-            line(&mut modules, m)?;
+    fn write<W: Write>(self, image: &str, environment: &str, out: W) -> Result<Built, String> {
+        let lean = self.lean.clone().unwrap_or(Lean {
+            githash: String::new(),
+            version: String::new(),
+        });
+        write_table(
+            &self.modules,
+            self.consts.into_iter(),
+            lean,
+            image,
+            environment,
+            out,
+        )
+    }
+}
+
+/// Write a table of `modules` and `consts` (sorted by name) to `out`.
+fn write_table<W: Write>(
+    modules: &[ModuleLine],
+    consts: impl Iterator<Item = (String, Vec<Decl>)>,
+    lean: Lean,
+    image: &str,
+    environment: &str,
+    mut out: W,
+) -> Result<Built, String> {
+    let mut module_bytes = Vec::new();
+    for m in modules {
+        line(&mut module_bytes, m)?;
+    }
+    let mut constants = Vec::new();
+    let mut index = Vec::new();
+    let mut display: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (mut count, mut declarations) = (0u64, 0usize);
+    for (name, decls) in consts {
+        if count.is_multiple_of(STRIDE) {
+            let at = constants.len() as u64;
+            line(&mut index, &index_line(at, &name, "constants"))?;
         }
-        let mut constants = Vec::new();
-        let mut display: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut declarations = 0;
-        for (name, decls) in &self.consts {
-            declarations += decls.len();
-            line(
-                &mut constants,
-                &ConstLine {
-                    decls: decls.clone(),
-                    name: name.clone(),
-                },
-            )?;
-            if name.starts_with("_private.") {
-                display
-                    .entry(crate::pretty::display_name(name))
-                    .or_default()
-                    .push(name.clone());
-            }
+        declarations += decls.len();
+        count += 1;
+        if name.starts_with("_private.") {
+            display
+                .entry(crate::pretty::display_name(&name))
+                .or_default()
+                .push(name.clone());
         }
-        let mut display_bytes = Vec::new();
-        for (d, names) in &display {
-            line(
-                &mut display_bytes,
-                &DisplayLine {
-                    display: d.clone(),
-                    names: names.clone(),
-                },
-            )?;
+        line(&mut constants, &ConstLine { decls, name })?;
+    }
+    let mut display_bytes = Vec::new();
+    for (k, (d, names)) in display.iter().enumerate() {
+        if (k as u64).is_multiple_of(STRIDE) {
+            let at = display_bytes.len() as u64;
+            line(&mut index, &index_line(at, d, "display"))?;
         }
-        let header = Header {
-            constants: self.consts.len() as u64,
-            display: display.len() as u64,
-            environment: environment.to_string(),
-            exporter: crate::export::DELTA_FORMAT.to_string(),
-            format: FORMAT.to_string(),
-            image: image.to_string(),
-            lean: self.lean.clone().unwrap_or(Lean {
-                githash: String::new(),
-                version: String::new(),
-            }),
-            modules: self.modules.len() as u64,
-            sections: Sections {
-                constants: constants.len() as u64,
-                display: display_bytes.len() as u64,
-                modules: modules.len() as u64,
+        line(
+            &mut display_bytes,
+            &DisplayLine {
+                display: d.clone(),
+                names: names.clone(),
             },
-        };
-        let mut head = Vec::new();
-        line(&mut head, &header)?;
-        let mut sha = sha2::Sha256::new();
-        use sha2::Digest;
-        let mut bytes = 0u64;
-        for part in [&head, &modules, &constants, &display_bytes] {
-            sha.update(part);
-            bytes += part.len() as u64;
-            out.write_all(part).map_err(|e| e.to_string())?;
-        }
-        out.flush().map_err(|e| e.to_string())?;
-        Ok(Built {
-            modules: self.modules.len(),
-            constants: self.consts.len(),
-            declarations,
-            display: display.len(),
-            sha256: hex::encode(sha.finalize()),
-            bytes,
-        })
+        )?;
+    }
+    let header = Header {
+        constants: count,
+        display: display.len() as u64,
+        environment: environment.to_string(),
+        exporter: crate::export::DELTA_FORMAT.to_string(),
+        format: FORMAT.to_string(),
+        image: image.to_string(),
+        lean,
+        modules: modules.len() as u64,
+        sections: Sections {
+            constants: constants.len() as u64,
+            display: display_bytes.len() as u64,
+            index: index.len() as u64,
+            modules: module_bytes.len() as u64,
+        },
+        stride: STRIDE,
+    };
+    let mut head = Vec::new();
+    line(&mut head, &header)?;
+    let mut sha = sha2::Sha256::new();
+    use sha2::Digest;
+    let mut bytes = 0u64;
+    for part in [&head, &module_bytes, &constants, &display_bytes, &index] {
+        sha.update(part);
+        bytes += part.len() as u64;
+        out.write_all(part).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(Built {
+        modules: modules.len(),
+        constants: count as usize,
+        declarations,
+        display: display.len(),
+        sha256: hex::encode(sha.finalize()),
+        bytes,
+    })
+}
+
+fn index_line(at: u64, key: &str, section: &str) -> IndexLine {
+    IndexLine {
+        at,
+        key: key.to_string(),
+        section: section.to_string(),
     }
 }
 
@@ -598,20 +660,122 @@ pub fn compare_with_whole(delta: &Export, whole: &Export) -> Comparison {
     out
 }
 
-/// A table on disk, read by binary search.
+/// Check that the file at `path` has SHA-256 `expected`, the table's as the image's record gives
+/// it. A file this process has checked before, by path, size and modification time, is not read
+/// again: a reading runs in a child the worker starts for it, and the worker checks the table
+/// once.
+pub fn check_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::Digest;
+    use std::sync::{Mutex, OnceLock};
+    type Seen = HashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>;
+    static CHECKED: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mtime = meta.modified().map_err(|e| e.to_string())?;
+    let seen = CHECKED.get_or_init(|| Mutex::new(HashMap::new()));
+    let known = seen
+        .lock()
+        .ok()
+        .and_then(|m| m.get(path).cloned())
+        .filter(|(len, at, _)| *len == meta.len() && *at == mtime)
+        .map(|(_, _, sha)| sha);
+    let sha = match known {
+        Some(sha) => sha,
+        None => {
+            let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut h = sha2::Sha256::new();
+            std::io::copy(&mut file, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
+            let sha = hex::encode(h.finalize());
+            if let Ok(mut m) = seen.lock() {
+                m.insert(path.to_path_buf(), (meta.len(), mtime, sha.clone()));
+            }
+            sha
+        }
+    };
+    if sha != expected {
+        return Err(format!(
+            "the name table {} has SHA-256 {sha}, not {expected}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// A table on disk. [`Table::open`] reads its header, modules and index; a lookup reads one
+/// stretch of lines.
 pub struct Table {
     file: File,
     pub header: Header,
     pub modules: Vec<ModuleLine>,
     module_index: HashMap<String, u32>,
-    /// Where the constants section starts, and where the display section starts and ends.
-    constants_at: u64,
-    display_at: u64,
+    constants: Section,
+    display: Section,
+}
+
+/// Where a section of sorted lines is in the file, and the key and place of every [`STRIDE`]th
+/// line of it, by byte offset in the file.
+struct Section {
     end: u64,
+    index: Vec<(String, u64)>,
+}
+
+impl Section {
+    /// Check the index lines of a section of `lines` lines that runs from `start` to `end`.
+    fn new(
+        name: &str,
+        start: u64,
+        end: u64,
+        lines: u64,
+        stride: u64,
+        index: Vec<IndexLine>,
+    ) -> Result<Section, String> {
+        let want = lines.div_ceil(stride);
+        if index.len() as u64 != want {
+            return Err(format!(
+                "the name table's index has {} lines for its {name} section, not {want}",
+                index.len()
+            ));
+        }
+        let mut out: Vec<(String, u64)> = Vec::with_capacity(index.len());
+        for (k, i) in index.into_iter().enumerate() {
+            let at = start + i.at;
+            let in_order = match out.last() {
+                None => i.at == 0,
+                Some((key, last)) => *key < i.key && *last < at,
+            };
+            if !in_order || at >= end {
+                return Err(format!(
+                    "line {k} of the name table's index for its {name} section is out of order"
+                ));
+            }
+            out.push((i.key, at));
+        }
+        Ok(Section { end, index: out })
+    }
+
+    /// Where the lines that `key` can be among start and end: from the last index line whose key is
+    /// at most `key` to the next index line. `None` when `key` comes before every line.
+    fn stretch(&self, key: &str) -> Option<(u64, u64)> {
+        let k = self.index.partition_point(|(k, _)| k.as_str() <= key);
+        let (_, from) = self.index.get(k.checked_sub(1)?)?;
+        let to = self.index.get(k).map_or(self.end, |(_, at)| *at);
+        Some((*from, to))
+    }
+}
+
+/// The key of a constants line, read without its declarations.
+#[derive(Deserialize)]
+struct ConstKey {
+    name: String,
+}
+
+/// The key of a display line, read without its names.
+#[derive(Deserialize)]
+struct DisplayKey {
+    display: String,
 }
 
 impl Table {
-    /// Open the table at `path` and read its header and modules.
+    /// Open the table at `path` and read its header, modules and index.
     pub fn open(path: &Path) -> Result<Table, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -621,11 +785,15 @@ impl Table {
         if header.format != FORMAT {
             return Err(format!("the name table is {}, not {FORMAT}", header.format));
         }
+        if header.stride == 0 {
+            return Err("the name table's stride is 0".into());
+        }
         let s = header.sections;
         let modules_at = head_len;
         let constants_at = modules_at + s.modules;
         let display_at = constants_at + s.constants;
-        let end = display_at + s.display;
+        let index_at = display_at + s.display;
+        let end = index_at + s.index;
         if end != len {
             return Err(format!(
                 "the name table has {len} bytes, its header says {end}"
@@ -633,10 +801,8 @@ impl Table {
         }
         let mut modules = Vec::with_capacity(header.modules as usize);
         let mut module_index = HashMap::new();
-        let mut at = modules_at;
-        while at < constants_at {
-            let (bytes, next) = read_line_at(&file, at, constants_at)?;
-            let m: ModuleLine = serde_json::from_slice(&bytes)
+        for bytes in lines_of(&read_at(&file, modules_at, constants_at)?)? {
+            let m: ModuleLine = serde_json::from_slice(bytes)
                 .map_err(|e| format!("a module line of the name table: {e}"))?;
             if m.imports.iter().any(|&i| i as usize >= modules.len()) {
                 return Err(format!(
@@ -646,19 +812,48 @@ impl Table {
             }
             module_index.insert(m.module.clone(), modules.len() as u32);
             modules.push(m);
-            at = next;
         }
         if modules.len() as u64 != header.modules {
             return Err("the name table's modules are not as many as its header says".into());
         }
+        let (mut of_constants, mut of_display) = (Vec::new(), Vec::new());
+        for bytes in lines_of(&read_at(&file, index_at, end)?)? {
+            let i: IndexLine = serde_json::from_slice(bytes)
+                .map_err(|e| format!("an index line of the name table: {e}"))?;
+            match i.section.as_str() {
+                "constants" if of_display.is_empty() => of_constants.push(i),
+                "display" => of_display.push(i),
+                _ => {
+                    return Err(format!(
+                        "an index line of the name table names {:?}",
+                        i.section
+                    ));
+                }
+            }
+        }
+        let constants = Section::new(
+            "constants",
+            constants_at,
+            display_at,
+            header.constants,
+            header.stride,
+            of_constants,
+        )?;
+        let display = Section::new(
+            "display",
+            display_at,
+            index_at,
+            header.display,
+            header.stride,
+            of_display,
+        )?;
         Ok(Table {
             file,
             header,
             modules,
             module_index,
-            constants_at,
-            display_at,
-            end,
+            constants,
+            display,
         })
     }
 
@@ -675,74 +870,75 @@ impl Table {
 
     /// Every declaration of `name`, or `None` when no module declares it.
     pub fn lookup(&self, name: &str) -> Result<Option<ConstLine>, String> {
-        let found = self.search(self.constants_at, self.display_at, name, |bytes| {
-            let c: ConstLine =
-                serde_json::from_slice(bytes).map_err(|e| format!("a constant line: {e}"))?;
-            Ok((c.name.clone(), c))
-        })?;
-        Ok(found)
+        self.find(&self.constants, name, |bytes| {
+            serde_json::from_slice::<ConstKey>(bytes)
+                .map(|k| k.name)
+                .map_err(|e| format!("a constant line: {e}"))
+        })
     }
 
     /// The private names that display as `display`.
     pub fn private_names_displayed_as(&self, display: &str) -> Result<Vec<String>, String> {
-        let found = self.search(self.display_at, self.end, display, |bytes| {
-            let d: DisplayLine =
-                serde_json::from_slice(bytes).map_err(|e| format!("a display line: {e}"))?;
-            Ok((d.display.clone(), d))
+        let found: Option<DisplayLine> = self.find(&self.display, display, |bytes| {
+            serde_json::from_slice::<DisplayKey>(bytes)
+                .map(|k| k.display)
+                .map_err(|e| format!("a display line: {e}"))
         })?;
         Ok(found.map(|d| d.names).unwrap_or_default())
     }
 
-    /// Binary search for the line whose key is `key` among the sorted lines in `[start, end)`.
-    fn search<T>(
+    /// The line of `section` whose key is `key`: one read of the stretch the index gives, then a
+    /// binary search over its lines that reads only their keys until it finds the line.
+    fn find<T: serde::de::DeserializeOwned>(
         &self,
-        start: u64,
-        end: u64,
+        section: &Section,
         key: &str,
-        parse: impl Fn(&[u8]) -> Result<(String, T), String>,
+        key_of: impl Fn(&[u8]) -> Result<String, String>,
     ) -> Result<Option<T>, String> {
-        let (mut lo, mut hi) = (start, end);
+        let Some((from, to)) = section.stretch(key) else {
+            return Ok(None);
+        };
+        if to - from > MAX_STRETCH_BYTES {
+            return Err(format!(
+                "the name table has a stretch of {} bytes between two index lines",
+                to - from
+            ));
+        }
+        let bytes = read_at(&self.file, from, to)?;
+        let lines = lines_of(&bytes)?;
+        let (mut lo, mut hi) = (0, lines.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let at = self.line_start_from(mid, start, hi)?;
-            if at >= hi {
-                hi = mid;
-                continue;
-            }
-            let (bytes, next) = read_line_at(&self.file, at, end)?;
-            let (k, v) = parse(&bytes)?;
-            match k.as_str().cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(Some(v)),
-                std::cmp::Ordering::Less => lo = next,
+            match key_of(lines[mid])?.as_str().cmp(key) {
+                std::cmp::Ordering::Equal => {
+                    return serde_json::from_slice(lines[mid])
+                        .map(Some)
+                        .map_err(|e| format!("a line of the name table: {e}"));
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
         Ok(None)
     }
+}
 
-    /// The first line start at or after `pos`, or `limit` when there is none before it.
-    fn line_start_from(&self, pos: u64, start: u64, limit: u64) -> Result<u64, String> {
-        if pos == start {
-            return Ok(pos);
-        }
-        let mut at = pos - 1;
-        let mut buf = [0u8; 4096];
-        while at < limit {
-            let want = ((limit - at) as usize).min(buf.len());
-            let n = self
-                .file
-                .read_at(&mut buf[..want], at)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("the name table ends early".into());
-            }
-            if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
-                return Ok(at + i as u64 + 1);
-            }
-            at += n as u64;
-        }
-        Ok(limit)
+/// The bytes of `file` from `from` to `to`.
+fn read_at(file: &File, from: u64, to: u64) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; (to - from) as usize];
+    file.read_exact_at(&mut out, from)
+        .map_err(|e| format!("the name table at byte {from}: {e}"))?;
+    Ok(out)
+}
+
+/// The lines of `bytes`, each without its newline. Every line must end with one.
+fn lines_of(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if bytes.last().is_some_and(|&b| b != b'\n') {
+        return Err("a section of the name table does not end with a newline".into());
     }
+    let mut out: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    out.pop();
+    Ok(out)
 }
 
 /// The line that starts at `at`, without its newline, and where the next one starts. The line
@@ -1068,18 +1264,25 @@ mod tests {
     }
 
     #[test]
-    fn lookups_find_every_name_by_binary_search() {
+    fn lookups_find_every_name_through_the_index() {
         let mut w = W::delta("A", &[]);
         let one = w.succ(0);
         let ty1 = w.sort(one);
         let prop = w.prop();
         let mut names: Vec<String> = (0..300).map(|k| format!("n{}", k * 7 % 300)).collect();
+        let mut shown: Vec<String> = (0..70).map(|k| format!("p{k}")).collect();
         for n in &names {
             w.def(n, &[], ty1, prop);
         }
+        for p in &shown {
+            w.def(&format!("_private.A.0.{p}"), &[], ty1, prop);
+        }
         let (f, built) = build_table(&w.finish()).unwrap();
-        assert_eq!(built.constants, 300);
+        assert_eq!((built.constants, built.display), (370, 70));
         let table = Table::open(f.path()).unwrap();
+        // 370 constants and 70 display names make 12 and 3 index lines.
+        assert_eq!(table.constants.index.len(), 12);
+        assert_eq!(table.display.index.len(), 3);
         names.sort();
         for n in &names {
             assert_eq!(table.lookup(n).unwrap().unwrap().name, *n);
@@ -1087,7 +1290,190 @@ mod tests {
         for missing in ["", "a", "n", "n1000", "n299x", "o", "zzz"] {
             assert_eq!(table.lookup(missing).unwrap(), None, "{missing}");
         }
-        assert!(table.private_names_displayed_as("n1").unwrap().is_empty());
+        shown.sort();
+        for p in &shown {
+            assert_eq!(
+                table.private_names_displayed_as(p).unwrap(),
+                vec![format!("_private.A.0.{p}")]
+            );
+        }
+        for missing in ["", "n1", "p", "p70", "q"] {
+            assert!(
+                table
+                    .private_names_displayed_as(missing)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_is_checked_against_its_sha256_and_again_when_it_changes() {
+        let (f, built) = build_table(&module_a()).unwrap();
+        check_sha256(f.path(), &built.sha256).unwrap();
+        let err = check_sha256(f.path(), &"0".repeat(64)).unwrap_err();
+        assert!(err.contains(&built.sha256), "{err}");
+        // Other bytes of another size: read again, not taken from the first check.
+        let mut bytes = std::fs::read(f.path()).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(f.path(), &bytes).unwrap();
+        assert!(check_sha256(f.path(), &built.sha256).is_err());
+    }
+
+    #[test]
+    fn a_table_whose_index_is_out_of_order_or_short_does_not_open() {
+        let mut w = W::delta("A", &[]);
+        let one = w.succ(0);
+        let ty1 = w.sort(one);
+        let prop = w.prop();
+        for k in 0..100 {
+            w.def(&format!("n{k:03}"), &[], ty1, prop);
+        }
+        let (f, _) = build_table(&w.finish()).unwrap();
+        let text = std::fs::read_to_string(f.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len();
+        // The last four lines are the index of the constants section.
+        assert!(
+            lines[n - 4..]
+                .iter()
+                .all(|l| l.contains(r#""section":"constants""#))
+        );
+        let mut swapped = lines.clone();
+        swapped.swap(n - 1, n - 2);
+        let out = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(out.path(), swapped.join("\n") + "\n").unwrap();
+        let err = Table::open(out.path()).err().unwrap();
+        assert!(err.contains("out of order"), "{err}");
+        // The first index line must point at the first line of its section.
+        std::fs::write(out.path(), text.replacen(r#"{"at":0,"#, r#"{"at":9,"#, 1)).unwrap();
+        let err = Table::open(out.path()).err().unwrap();
+        assert!(err.contains("out of order"), "{err}");
+        // One index line too few, with a header that agrees.
+        let mut header: Header = serde_json::from_str(lines[0]).unwrap();
+        header.sections.index -= lines[n - 1].len() as u64 + 1;
+        let mut fewer = vec![serde_json::to_string(&header).unwrap()];
+        fewer.extend(lines[1..n - 1].iter().map(|l| l.to_string()));
+        std::fs::write(out.path(), fewer.join("\n") + "\n").unwrap();
+        let err = Table::open(out.path()).err().unwrap();
+        assert!(
+            err.contains("3 lines for its constants section, not 4"),
+            "{err}"
+        );
+    }
+
+    /// A made-up table of the size the FC image's would have: 12,000 modules and 1,000,000
+    /// constants, a sixth of them private. It prints how long opening the table and looking names
+    /// up takes, with the file in the page cache, as the analysis child finds it. Run it with
+    /// `cargo test --release -p qed-verify --lib fc_size -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "writes a table of some 400 MB; run by hand to measure"]
+    fn an_fc_size_table_is_quick_to_open_and_search() {
+        const MODULES: u32 = 12_000;
+        const CONSTANTS: u64 = 1_000_000;
+        let modules: Vec<ModuleLine> = (0..MODULES)
+            .map(|k| ModuleLine {
+                imports: (k.saturating_sub(40)..k).step_by(4).collect(),
+                module: format!("Lib.Area{}.Module{k}", k % 97),
+            })
+            .collect();
+        let name = |k: u64| {
+            if k.is_multiple_of(6) {
+                format!(
+                    "_private.Lib.Area{}.Module{}.0.Lib.aux_{k:07}",
+                    k % 97,
+                    k % 12_000
+                )
+            } else {
+                format!("Lib.Area{}.Topic{}.lemma_{k:07}", k % 97, k % 1_013)
+            }
+        };
+        let mut names: Vec<(String, u64)> = (0..CONSTANTS).map(|k| (name(k), k)).collect();
+        names.sort();
+        let h = |k: u64, salt: u64| {
+            let a = (k as u128 + 1) * 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+            format!("{a:032x}{:032x}", a ^ salt as u128)
+        };
+        let consts = names.iter().map(|(n, k)| {
+            let decl = Decl {
+                axioms: vec![
+                    "Classical.choice".into(),
+                    "Quot.sound".into(),
+                    "propext".into(),
+                ],
+                binders: "1103".into(),
+                closure: h(*k, 1),
+                kind: "theorem".into(),
+                level_params: vec!["u".into()],
+                module: (*k % MODULES as u64) as u32,
+                native: false,
+                statement: h(*k, 2),
+                ty: h(*k, 3),
+                value: Some(h(*k, 4)),
+            };
+            (n.clone(), vec![decl])
+        });
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let started = std::time::Instant::now();
+        let built = write_table(
+            &modules,
+            consts,
+            Lean {
+                githash: "0".into(),
+                version: "4.33.1".into(),
+            },
+            "image",
+            "environment",
+            std::io::BufWriter::new(f.as_file()),
+        )
+        .unwrap();
+        eprintln!(
+            "wrote {} constants, {} display names, {} bytes in {:?}",
+            built.constants,
+            built.display,
+            built.bytes,
+            started.elapsed()
+        );
+        let opens = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..opens {
+            Table::open(f.path()).unwrap();
+        }
+        eprintln!("open: {:?} each", started.elapsed() / opens);
+        let table = Table::open(f.path()).unwrap();
+        let mut x: u64 = 12_345;
+        let mut next = || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % CONSTANTS
+        };
+        let lookups = 20_000;
+        let (mut total, mut worst) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for i in 0..lookups {
+            let k = next();
+            let wanted = if i % 10 == 9 {
+                format!("{}x", name(k))
+            } else {
+                name(k)
+            };
+            let started = std::time::Instant::now();
+            let found = table.lookup(&wanted).unwrap();
+            let took = started.elapsed();
+            assert_eq!(found.is_some(), i % 10 != 9, "{wanted}");
+            total += took;
+            worst = worst.max(took);
+        }
+        eprintln!(
+            "lookup: {:?} each, {:?} at most, over {lookups} names (one in ten absent)",
+            total / lookups,
+            worst
+        );
+        let started = std::time::Instant::now();
+        for _ in 0..1_000 {
+            let k = next() / 6 * 6;
+            let shown = format!("Lib.aux_{k:07}");
+            assert_eq!(table.private_names_displayed_as(&shown).unwrap().len(), 1);
+        }
+        eprintln!("display lookup: {:?} each", started.elapsed() / 1_000);
     }
 
     #[test]

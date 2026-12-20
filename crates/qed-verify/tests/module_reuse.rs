@@ -279,7 +279,6 @@ fi"#
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
-            library_replay: None,
             analyzer: &pipeline::IN_PROCESS,
             modules,
         };
