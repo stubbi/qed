@@ -49,6 +49,8 @@ it, and the rest of the migration commits within milliseconds of it. The migrati
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
 exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
+The migration sets `lock_timeout` to 2 s. It rolls back if it cannot get a lock on the queue,
+runs or verifications in time. Retry after the competing transaction finishes.
 
 - New table `export_checks`: one row per request of the kind `export` that the intake accepted,
   with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
