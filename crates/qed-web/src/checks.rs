@@ -29,7 +29,7 @@ use axum::response::Response;
 use futures::StreamExt;
 use qed_core::blob::BlobStore;
 use qed_core::db::checks as db;
-use qed_core::db::export_checks::{self as runs, CreateError};
+use qed_core::db::export_checks::{CreateError, Created};
 use qed_core::db::registry_entries as registry;
 use qed_core::export_check::{self as kind, Serving, Stored, Via, Visibility};
 use qed_core::registry_entries::{self as closure_rules, Scope, Sizes};
@@ -58,8 +58,7 @@ pub const UPLOADS: usize = 2;
 /// How long a stopping process waits for the checks it is making and recording
 /// ([`Checks::tasks`]) once its requests are answered.
 pub const TASKS_GRACE: Duration = Duration::from_secs(10);
-/// How often a write after a check was made (its `Idempotency-Key`, its batch item) is tried
-/// before the request fails: without it a resend could make the check again.
+/// How often the site tries to release a key when no check was made.
 const RECORD_ATTEMPTS: u32 = 4;
 /// How long a whole upload may take: 16 MiB at 140 KB a second. Well under the proxy's 600 s, so
 /// a slow sender frees its slot.
@@ -76,8 +75,9 @@ pub const UPLOAD_FLOOR: Floor = Floor {
 };
 /// The body of `POST /api/v1/checks`: the source (256 KiB) as JSON escapes it, and the rest.
 pub const MAX_REQUEST_BYTES: usize = 2 << 20;
-/// Sources of one batch stored at once.
-const SOURCE_PUTS: usize = 8;
+/// Keep at least twelve of the site's sixteen database connections free of source writes.
+/// Take the slot before borrowing a connection, including for non-keyed and MCP checks.
+const SOURCE_PUTS: usize = 4;
 
 /// The least an upload must send in each window of its time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,14 +106,14 @@ pub struct Checks {
     /// ([`Checks::set_upload_slots`]).
     pub uploads: Arc<Semaphore>,
     pub upload_slots: usize,
+    source_slots: Arc<Semaphore>,
     /// The uploads this process reads, by account.
     pub uploading: Arc<Uploads>,
     /// [`UPLOAD_WAIT`], [`UPLOAD_DEADLINE`] and [`UPLOAD_FLOOR`]; tests change them.
     pub upload_wait: Duration,
     pub upload_deadline: Duration,
     pub upload_floor: Floor,
-    /// Tests only: where a check made waits after its creation, before it is recorded, to show
-    /// that a request dropped then still records it.
+    /// Tests only. Pause after committing the check and its key or batch item, before replying.
     pub pause_after_create: Option<Arc<Pause>>,
     /// The tasks that make and record checks, which a stopping process waits for.
     pub tasks: Arc<Tasks>,
@@ -176,8 +176,7 @@ impl Tasks {
     }
 }
 
-/// `write` until it succeeds, at most [`RECORD_ATTEMPTS`] times, a little longer apart each time:
-/// the record of a check made, which a resend reads so as not to make it again.
+/// Retry a fenced write up to [`RECORD_ATTEMPTS`] times, a little longer apart each time.
 async fn record<F, Fut>(what: &str, mut write: F) -> Result<(), sqlx::Error>
 where
     F: FnMut() -> Fut,
@@ -189,11 +188,11 @@ where
         match write().await {
             Ok(()) => return Ok(()),
             Err(e) if attempt >= RECORD_ATTEMPTS => {
-                tracing::error!(what, error = %e, "recording a check made failed");
+                tracing::error!(what, error = %e, "writing a check request failed");
                 return Err(e);
             }
             Err(e) => {
-                tracing::warn!(what, attempt, error = %e, "recording a check made failed; trying again");
+                tracing::warn!(what, attempt, error = %e, "writing a check request failed; trying again");
                 tokio::time::sleep(pause).await;
                 pause *= 3;
                 attempt += 1;
@@ -242,6 +241,7 @@ impl Checks {
             staging: std::env::temp_dir(),
             uploads: Arc::new(Semaphore::new(UPLOADS)),
             upload_slots: UPLOADS,
+            source_slots: Arc::new(Semaphore::new(SOURCE_PUTS)),
             uploading: Arc::new(Uploads::default()),
             upload_wait: UPLOAD_WAIT,
             upload_deadline: UPLOAD_DEADLINE,
@@ -265,6 +265,14 @@ impl Checks {
             store: Some(store),
             ..Checks::off()
         }
+    }
+
+    /// Refuse overload before cloning source bytes or queuing tasks behind slow writes.
+    fn reserve_source(&self) -> Result<OwnedSemaphorePermit, CreateError> {
+        self.source_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CreateError::SourceUnavailable)
     }
 
     /// Whether QED takes checks in `environment`.
@@ -320,6 +328,15 @@ fn not_created(e: CreateError) -> ApiError {
             message,
             "Check the request's fields against POST /api/v1/checks in /api/openapi.json.",
         ),
+        CreateError::UploadBudget { limit, used } => over_budget(limit, used),
+        CreateError::SourceUnavailable => {
+            let mut error = ApiError::unavailable(
+                "QED could not store the check's source.",
+                "Send the same request again in a second.",
+            );
+            error.header("retry-after", "1".into());
+            error
+        }
         CreateError::Database(e) => e.into(),
     }
 }
@@ -662,8 +679,8 @@ pub async fn slot(st: &AppState, owner: Uuid, declared: Option<u64>) -> Result<S
 /// Nothing is reserved: uploads of one account that start at once each read against what was left
 /// when it started. So an account can pass its budget by at most what its uploads in flight hold:
 /// one less than its uploads at once per process ([`at_once`]) times the site's pods times 16 MiB
-/// (16 MiB on the 3 pods of today at the default of 1), plus 256 KiB for each check request whose
-/// new source is counted at once. The next upload of the day then answers `upload_budget`.
+/// (16 MiB on the 3 pods of today at the default of 1). Check sources are counted under the
+/// account lock. The next upload of the day then answers `upload_budget`.
 async fn budget(st: &AppState, owner: Uuid, wanted: u64) -> Result<u64, ApiError> {
     let limit = limits_of(st, owner)
         .await
@@ -910,8 +927,37 @@ pub async fn upload_inline(
 /// The account's check `id`, with where to read it.
 pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<CheckReply, ApiError> {
     read(st)?;
-    let check = db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
+    let check = db::get(&st.db, owner.id, id)
+        .await?
+        .filter(|c| owner.granted(&c.environment) && st.checks.enabled(&c.environment))
+        .ok_or_else(missing)?;
     Ok(reply(check))
+}
+
+/// Only the owner can read a check's own seal, and only in a served, granted environment.
+/// The public verification route remains restricted to public records.
+pub async fn verification_reply(
+    st: &AppState,
+    owner: &Owner,
+    id: Uuid,
+) -> Result<db::evidence::Evidence, ApiError> {
+    read(st)?;
+    let environments = owner.readable(st);
+    db::evidence::get(&st.db, owner.id, id, &environments)
+        .await
+        .map_err(|_| {
+            tracing::error!(check = %id, "could not read or validate a private verification");
+            ApiError::unavailable(
+                "QED could not verify this record.",
+                "Retry later. Do not rely on this check until its verification is available.",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "QED could not find a sealed verification for this check.",
+                "Use the id of your own ended check. A reused answer has no seal of its own.",
+            )
+        })
 }
 
 /// Why an upload was not taken. The sender's doing is charged against the account's budget
@@ -1071,11 +1117,12 @@ pub async fn admissible(
 pub async fn admissible_batch(
     st: &AppState,
     owner: Uuid,
+    environments: Vec<String>,
     batch: &qed_source::verification::Batch,
 ) -> Result<(), ApiError> {
     let owner = Owner {
         id: owner,
-        environments: None,
+        environments: Some(environments),
     };
     for item in &batch.items {
         let qed_source::verification::Input::Export(spec) = &item.input else {
@@ -1109,12 +1156,25 @@ async fn owns(st: &AppState, owner: Uuid, namespace: &str) -> Result<(), ApiErro
     }
 }
 
+impl Owner {
+    fn readable(&self, st: &AppState) -> Vec<String> {
+        st.checks
+            .serving
+            .environments()
+            .filter(|env| self.granted(env))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn granted(&self, environment: &str) -> bool {
+        self.environments
+            .as_ref()
+            .is_none_or(|e| e.iter().any(|e| e == environment))
+    }
+}
+
 fn gate(st: &AppState, owner: &Owner, environment: &str) -> Result<(), ApiError> {
-    let granted = owner
-        .environments
-        .as_ref()
-        .is_none_or(|e| e.iter().any(|e| e == environment));
-    if st.checks.enabled(environment) && granted {
+    if st.checks.enabled(environment) && owner.granted(environment) {
         Ok(())
     } else {
         Err(off(Some(environment)))
@@ -1198,8 +1258,7 @@ async fn target_in_scope(
     }
 }
 
-/// A check's source as the check records it: its SHA-256 and size. The bytes are stored once the
-/// check is made ([`save_source`]), so a refused request stores nothing.
+/// A check records the SHA-256 and size of the source stored before it commits.
 fn source_of(source: &str) -> Stored {
     Stored {
         sha256: qed_core::sha256_hex(source.as_bytes()),
@@ -1207,48 +1266,19 @@ fn source_of(source: &str) -> Stored {
     }
 }
 
-/// A source new to the account counts against its upload bytes of the last day, before its check
-/// is made; one it sent before adds nothing.
-async fn source_budget(st: &AppState, owner: Uuid, source: &Stored) -> Result<(), ApiError> {
-    if !db::source_known(&st.db, owner, &source.sha256).await? {
-        budget(st, owner, source.bytes).await?;
-    }
-    Ok(())
-}
-
-/// Record a made check's source for its account. True when the account had not sent it before, so
-/// its bytes are to be stored ([`store_source`]).
-async fn record_source(st: &AppState, owner: Uuid, check: Uuid, source: &Stored) -> bool {
-    match db::record_source(&st.db, owner, source).await {
-        Ok(new) => new,
-        Err(e) => {
-            tracing::error!(%check, error = %e, "recording a check's source failed");
-            false
-        }
-    }
-}
-
-/// Store a source for display after its check was made. No step compiles or reads it, so a
-/// failure is logged, the source is forgotten for the account so a later check stores it, and the
-/// check stands.
-async fn store_source(st: &AppState, owner: Uuid, check: Uuid, source: &str) {
-    let Some(store) = st.checks.store.as_ref() else {
-        return;
-    };
-    if let Err(e) = store.put_always(source.as_bytes().to_vec()).await {
-        tracing::error!(%check, error = %e, "storing a check's source failed");
-        let sha256 = qed_core::sha256_hex(source.as_bytes());
-        if let Err(e) = db::forget_source(&st.db, owner, &sha256).await {
-            tracing::error!(%check, error = %e, "forgetting a source not stored failed");
-        }
-    }
-}
-
-/// [`record_source`], then [`store_source`] when it is new.
-async fn save_source(st: &AppState, owner: Uuid, check: Uuid, source: &str) {
-    if record_source(st, owner, check, &source_of(source)).await {
-        store_source(st, owner, check, source).await;
-    }
+async fn create(
+    st: &AppState,
+    request: &kind::Request,
+    binding: Option<db::Binding<'_>>,
+    text: &str,
+    _slot: OwnedSemaphorePermit,
+) -> Result<Option<Created>, CreateError> {
+    let store = st
+        .checks
+        .store
+        .as_deref()
+        .ok_or(CreateError::SourceUnavailable)?;
+    db::create(&st.db, &st.checks.serving, request, binding, text, store).await
 }
 
 /// Check everything intake checks, make the check and store its source. Returns the check.
@@ -1264,48 +1294,34 @@ pub async fn submit(
 /// [`submit`] with `key`, the request's `Idempotency-Key`: the key records the check made, or is released when
 /// none was. Once intake has passed, the check is made, recorded and its source stored in a task of
 /// its own, so a client that goes away mid-request leaves no check unrecorded.
-pub async fn submit_keyed(
+async fn submit_keyed(
     st: &Shared,
     owner: &Owner,
     request: &CheckRequest,
     via: Via,
-    key: Option<&str>,
+    key: Option<db::KeyClaim>,
 ) -> Result<CheckReply, ApiError> {
-    let release = |e: ApiError| async {
-        if let Some(key) = key
-            && let Err(failed) = db::keyed_failed(&st.db, owner.id, key).await
-        {
-            tracing::error!(error = %failed, "releasing an idempotency key failed");
-        }
-        e
-    };
-    let made = match intake(st, owner, request, via).await {
+    let (made, slot) = match intake(st, owner, request, via).await {
         Ok(made) => made,
-        Err(e) => return Err(release(e).await),
+        Err(e) => {
+            release_key(st, owner.id, key.as_ref()).await;
+            return Err(e);
+        }
     };
     let task = {
-        let (st, owner, key) = (st.clone(), owner.id, key.map(str::to_string));
+        let (st, owner) = (st.clone(), owner.id);
         let source = request.fields.source.clone();
         st.checks.tasks.clone().spawn(async move {
-            let created = match runs::create(&st.db, &st.checks.serving, &made).await {
-                Ok(created) => created,
+            let binding = key.as_ref().map(db::Binding::Key);
+            let created = match create(&st, &made, binding, &source, slot).await {
+                Ok(Some(created)) => created,
+                Ok(None) => return Err(in_progress()),
                 Err(e) => {
-                    if let Some(key) = &key
-                        && let Err(failed) = db::keyed_failed(&st.db, owner, key).await
-                    {
-                        tracing::error!(error = %failed, "releasing an idempotency key failed");
-                    }
+                    release_key(&st, owner, key.as_ref()).await;
                     return Err(not_created(e));
                 }
             };
             pause(&st).await;
-            if let Some(key) = &key {
-                record("idempotency key", || {
-                    db::keyed_made(&st.db, owner, key, created.id())
-                })
-                .await?;
-            }
-            save_source(&st, owner, created.id(), &source).await;
             let check = db::get(&st.db, owner, created.id())
                 .await?
                 .ok_or_else(missing)?;
@@ -1321,24 +1337,33 @@ pub async fn submit_keyed(
     })?
 }
 
-/// The checks intake makes before a check: the rate, every limit, and the source's bytes.
+async fn release_key(st: &AppState, owner: Uuid, key: Option<&db::KeyClaim>) {
+    if let Some(key) = key {
+        let _ = record("release idempotency key", || {
+            db::keyed_failed(&st.db, owner, key)
+        })
+        .await;
+    }
+}
+
+/// Check the request and reserve a source slot. The transaction enforces the daily budget.
 async fn intake(
     st: &AppState,
     owner: &Owner,
     request: &CheckRequest,
     via: Via,
-) -> Result<kind::Request, ApiError> {
+) -> Result<(kind::Request, OwnedSemaphorePermit), ApiError> {
     check_request(st, owner.id).await?;
     let export = admissible(st, owner, request).await?;
     let source = source_of(&request.fields.source);
-    source_budget(st, owner.id, &source).await?;
-    Ok(db::request(owner.id, request, &export, source, via))
+    let slot = st.checks.reserve_source().map_err(not_created)?;
+    Ok((db::request(owner.id, request, &export, source, via), slot))
 }
 
 /// Make the checks of a batch's pending check items, after the batch was recorded or sent again.
 /// Each item is claimed first, so two sends of one request make one check per item. Checks are
-/// made one at a time, on one connection; the sources of those made are then stored a few at a
-/// time. A refusal of the run kind (`environment_defect`, `kernel_budget`) is the item's answer,
+/// made one at a time with their sources. A refusal of the run kind
+/// (`environment_defect`, `kernel_budget`) is the item's answer,
 /// and so is a source past the account's bytes a day. It runs in a task of its own, so a client
 /// that goes away mid-request leaves no item made and unsettled.
 pub async fn make_batch_checks(st: &Shared, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
@@ -1358,82 +1383,64 @@ pub async fn make_batch_checks(st: &Shared, owner: Uuid, batch: Uuid) -> Result<
 
 async fn make_batch(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
     let claimed = db::claim(&st.db, owner, batch).await?;
-    let mut made: Vec<(Uuid, String)> = Vec::new();
     for item in claimed {
         // A stopping process makes no further item; a resend makes the rest once their claim ends.
         if st.checks.tasks.stopping() {
             break;
         }
         let Some(export) = db::export(&st.db, owner, &item.request.export_sha256).await? else {
-            db::settle(
+            db::refuse(
                 &st.db,
-                batch,
-                item.ordinal,
-                Err((
-                    "export_not_uploaded",
-                    "This client uploaded no export with this SHA-256.",
-                    "Upload it with PUT /api/v1/exports/{sha256}, then send a new batch.",
-                )),
+                &item,
+                "export_not_uploaded",
+                "This client uploaded no export with this SHA-256.",
+                "Upload it with PUT /api/v1/exports/{sha256}, then send a new batch.",
             )
             .await?;
             continue;
         };
         let source = source_of(&item.request.fields.source);
-        if let Err(e) = source_budget(st, owner, &source).await {
-            if e.code != "upload_budget" {
-                return Err(e);
-            }
-            db::settle(
-                &st.db,
-                batch,
-                item.ordinal,
-                Err(("upload_budget", &e.message, &e.next)),
-            )
-            .await?;
-            continue;
-        }
-        let request = db::request(owner, &item.request, &export, source.clone(), Via::Batch);
-        match runs::create(&st.db, &st.checks.serving, &request).await {
-            Ok(created) => {
-                pause(st).await;
-                record("batch item", || {
-                    db::settle(&st.db, batch, item.ordinal, Ok(created.id()))
-                })
-                .await?;
-                if record_source(st, owner, created.id(), &source).await {
-                    made.push((created.id(), item.request.fields.source));
-                }
-            }
-            Err(CreateError::Refused(r)) => {
-                db::settle(
-                    &st.db,
-                    batch,
-                    item.ordinal,
-                    Err((r.code.as_str(), &r.message, &r.next_step)),
+        let request = db::request(owner, &item.request, &export, source, Via::Batch);
+        let binding = db::Binding::Item(&item);
+        let created = match st.checks.reserve_source() {
+            Ok(slot) => {
+                create(
+                    st,
+                    &request,
+                    Some(binding),
+                    &item.request.fields.source,
+                    slot,
                 )
-                .await?
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match created {
+            Err(CreateError::UploadBudget { limit, used }) => {
+                let e = over_budget(limit, used);
+                db::refuse(&st.db, &item, "upload_budget", &e.message, &e.next).await?;
+            }
+            Ok(Some(_)) => pause(st).await,
+            Ok(None) => continue,
+            Err(CreateError::Refused(r)) => {
+                db::refuse(&st.db, &item, r.code.as_str(), &r.message, &r.next_step).await?
             }
             Err(CreateError::Invalid(m)) => {
-                db::settle(
+                db::refuse(
                     &st.db,
-                    batch,
-                    item.ordinal,
-                    Err((
-                        "invalid_check",
-                        &m,
-                        "Fix the item and send it in a new batch.",
-                    )),
+                    &item,
+                    "invalid_check",
+                    &m,
+                    "Fix the item and send it in a new batch.",
                 )
                 .await?
             }
-            Err(CreateError::Database(e)) => return Err(e.into()),
+            Err(e @ (CreateError::Database(_) | CreateError::SourceUnavailable)) => {
+                db::release_batch(&st.db, &item).await?;
+                return Err(not_created(e));
+            }
         }
     }
-    futures::stream::iter(made)
-        .for_each_concurrent(SOURCE_PUTS, |(check, source)| async move {
-            store_source(st, owner, check, &source).await;
-        })
-        .await;
     Ok(())
 }
 
@@ -1469,26 +1476,17 @@ pub async fn post(
         let reply = submit(&st, &owner, &request, via).await?;
         return Ok(made(StatusCode::ACCEPTED, reply));
     };
-    if !st.checks.enabled(&request.environment) {
-        return Err(off(Some(&request.environment)));
-    }
+    // A grant can narrow between requests. Even the distinction between an identical
+    // retry and a key conflict would disclose information about an inaccessible source.
+    gate(&st, &owner, &request.environment)?;
     let digest = qed_core::sha256_hex(&serde_json::to_vec(&request).unwrap_or_default());
     match db::keyed(&st.db, owner.id, key, &digest).await? {
-        db::Keyed::Make => Ok(made(
+        db::Keyed::Make(key) => Ok(made(
             StatusCode::ACCEPTED,
             submit_keyed(&st, &owner, &request, via, Some(key)).await?,
         )),
         db::Keyed::Made(id) => Ok(made(StatusCode::OK, check_reply(&st, &owner, id).await?)),
-        db::Keyed::InProgress => {
-            let mut e = ApiError::new(
-                StatusCode::CONFLICT,
-                "check_in_progress",
-                "A request with this Idempotency-Key is making its check now.",
-                "Send the same request again in a second; it answers the check it made.",
-            );
-            e.header("retry-after", "1".into());
-            Err(e)
-        }
+        db::Keyed::InProgress => Err(in_progress()),
         db::Keyed::Conflict => Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "idempotency_key_reused",
@@ -1496,6 +1494,17 @@ pub async fn post(
             "Use a new key for each new check request.",
         )),
     }
+}
+
+fn in_progress() -> ApiError {
+    let mut e = ApiError::new(
+        StatusCode::CONFLICT,
+        "check_in_progress",
+        "This Idempotency-Key needs a retry.",
+        "Send the same request again in a second to recover the check.",
+    );
+    e.header("retry-after", "1".into());
+    e
 }
 
 /// The request's `Idempotency-Key`: 1 to 128 visible ASCII characters.
@@ -1539,6 +1548,18 @@ pub async fn get(
     ))
 }
 
+/// `GET /api/v1/checks/{id}/verification`.
+pub async fn verification(
+    State(st): State<Shared>,
+    owner: Owner,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    Ok(no_store(
+        StatusCode::OK,
+        verification_reply(&st, &owner, id).await?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     state: Option<String>,
@@ -1575,7 +1596,15 @@ pub async fn list(
             "Send a smaller limit and follow next_cursor.",
         ));
     }
-    let checks = db::list(&st.db, owner.id, q.state.as_deref(), q.cursor, limit + 1).await?;
+    let checks = db::list(
+        &st.db,
+        owner.id,
+        q.state.as_deref(),
+        q.cursor,
+        limit + 1,
+        &owner.readable(&st),
+    )
+    .await?;
     let more = checks.len() as i64 > limit;
     let checks: Vec<CheckReply> = checks.into_iter().take(limit as usize).map(reply).collect();
     let next_cursor = more.then(|| checks.last().map(|c| c.check.id)).flatten();
@@ -1595,8 +1624,7 @@ pub async fn events(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    read(&st)?;
-    db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
+    check_reply(&st, &owner, id).await?;
     let slot = st
         .changes
         .open(&format!("owner:{}", owner.id))
@@ -1620,34 +1648,36 @@ pub async fn events(
             e
         })?;
     let token = bearer(&headers).unwrap_or_default().to_string();
-    let (reader, checker, owner_id) = (st.clone(), st.clone(), owner.id);
+    let (reader, owner_id) = (st.clone(), owner.id);
     let read = move || {
-        let st = reader.clone();
+        let (st, token) = (reader.clone(), token.clone());
         async move {
-            Ok::<_, sqlx::Error>(db::get(&st.db, owner_id, id).await?.map(|c| {
-                let (last, queued) = (c.state == "ended", c.state == "queued");
-                crate::live::Read {
-                    data: serde_json::to_value(reply(c)).unwrap_or_default(),
-                    last,
-                    every: if queued {
-                        crate::live::QUEUED_EVERY
-                    } else {
-                        crate::live::RUNNING_EVERY
-                    },
-                }
+            let Some(check) = db::get(&st.db, owner_id, id).await? else {
+                return Ok(None);
+            };
+            // A grant can narrow while the check is being read. Check the credential
+            // against the record we are about to send, even on the first or final event.
+            if !owner_of(&st.db, &token)
+                .await?
+                .is_some_and(|o| o.id == owner_id && o.granted(&check.environment))
+                || !st.checks.enabled(&check.environment)
+            {
+                return Ok(None);
+            }
+            let (last, queued) = (check.state == "ended", check.state == "queued");
+            Ok::<_, sqlx::Error>(Some(crate::live::Read {
+                data: serde_json::to_value(reply(check)).unwrap_or_default(),
+                last,
+                every: if queued {
+                    crate::live::QUEUED_EVERY
+                } else {
+                    crate::live::RUNNING_EVERY
+                },
             }))
         }
     };
-    // A revoked token or credential ends the stream, as a draft's.
-    let allowed = move || {
-        let (st, token) = (checker.clone(), token.clone());
-        async move {
-            owner_of(&st.db, &token)
-                .await
-                .ok()
-                .map(|o| o.is_some_and(|o| o.id == owner_id))
-        }
-    };
+    // Each read above already checks the credential, including the first one.
+    let allowed = || async { Some(true) };
     let events = crate::live::follow(&st.changes, slot, vec![id], "check", read, allowed);
     Ok(crate::live::respond(events))
 }
@@ -1655,6 +1685,20 @@ pub async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_source_writes_have_bounded_slots_and_no_waiting_queue() {
+        let checks = Checks::default();
+        let held: Vec<_> = (0..SOURCE_PUTS)
+            .map(|_| checks.reserve_source().unwrap())
+            .collect();
+        assert!(matches!(
+            checks.reserve_source(),
+            Err(CreateError::SourceUnavailable)
+        ));
+        drop(held);
+        assert!(checks.reserve_source().is_ok());
+    }
 
     /// An account never takes every upload slot of a process, whatever its limit.
     #[test]
@@ -1667,9 +1711,9 @@ mod tests {
         assert_eq!(at_once(4, 1), 1);
     }
 
-    /// A write after a check was made is tried again until it succeeds, a few times at most.
+    /// A failed release is tried again a few times at most.
     #[tokio::test]
-    async fn a_record_of_a_check_made_is_tried_again() {
+    async fn a_key_release_is_tried_again() {
         let tries = std::sync::atomic::AtomicU32::new(0);
         let failing_twice = || async {
             if tries.fetch_add(1, Ordering::Relaxed) < 2 {

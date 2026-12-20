@@ -473,3 +473,45 @@ fn command_status_distinguishes_rejection_from_a_missing_verdict() {
     assert_eq!(Verdict::Crashed.command_exit(), 5);
     assert_eq!(Verdict::KernelTimeLimit.command_exit(), 124);
 }
+
+#[test]
+fn only_canonical_library_quotes_are_decoded_and_mounted_requests_refuse_registry_entries() {
+    let command = CheckCommand {
+        env: "env.json".into(),
+        library_id: Some(pool().environment),
+        kernel: "lean-4.33.1".into(),
+        request: "/dev/stdin".into(),
+        image_digest: pool().image_digest,
+        name_table_sha256: pool().name_table_sha256,
+        cpu_seconds: 30,
+    };
+    let mut r = request();
+    assert!(command.check_imports(&r).is_err());
+    r.registry_modules.clear();
+    assert!(command.check_imports(&r).is_err());
+    r.imports = vec![
+        lib("FormalConjectures.ErdosProblems.«1»"),
+        lib("FormalConjectures.Arxiv.«0805.3777».TensorRank"),
+    ];
+    command.check_imports(&r).unwrap();
+    let input = r.kernel_input(&pool()).unwrap();
+    let header: serde_json::Value =
+        serde_json::from_slice(input.bytes.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(
+        header["imports"],
+        serde_json::json!([
+            ["FormalConjectures", "ErdosProblems", "1"],
+            ["FormalConjectures", "Arxiv", "0805.3777", "TensorRank"]
+        ])
+    );
+    for name in ["Foo.«1", "Foo.«..»", "Foo.«/tmp»", "Foo.«Nat»", "Foo.1"] {
+        r.imports = vec![lib(name)];
+        assert!(
+            matches!(
+                r.kernel_input(&pool()),
+                Err(RequestError::ModuleNameSyntax(_))
+            ),
+            "{name}"
+        );
+    }
+}

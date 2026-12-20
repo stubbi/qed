@@ -26,6 +26,9 @@ use sha2::{Digest, Sha256};
 
 use crate::env::{Environment, ExportInputSpec, KernelSpec};
 
+mod one_shot;
+pub use one_shot::CheckCommand;
+
 /// The schema of a slot request.
 pub const REQUEST_SCHEMA: &str = "qed.kernel-request/v1";
 /// The format of what a kernel reads on standard input.
@@ -48,6 +51,8 @@ pub const MAX_LINE_BYTES: usize = 1 << 20;
 pub const MAX_EXPORT_BYTES: usize = 16 << 20;
 /// The largest closure of registry entries (Qualification: "whose closure is over 16 MiB").
 pub const MAX_CLOSURE_BYTES: usize = 16 << 20;
+/// The one-shot command and the worker enforce the same upper bound before parsing or sending.
+pub const MAX_REQUEST_BYTES: usize = 2 * (MAX_EXPORT_BYTES + MAX_CLOSURE_BYTES);
 
 /// What a slot was made with, and what every request it serves must name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +316,19 @@ fn module_components(name: &str) -> Result<Vec<&str>, RequestError> {
     }
 }
 
+/// Formal Conjectures includes quoted file names such as `ErdosProblems.«1»`. Require
+/// exactly the spelling used by QED's library enumeration. Registry names remain plain.
+fn library_components(name: &str) -> Result<Vec<String>, RequestError> {
+    if name.contains('«') {
+        let parts = crate::library_replay::components(name);
+        if crate::library_replay::escaped(&parts).as_deref() == Ok(name) {
+            return Ok(parts);
+        }
+        return Err(RequestError::ModuleNameSyntax(name.into()));
+    }
+    module_components(name).map(|parts| parts.into_iter().map(str::to_owned).collect())
+}
+
 impl KernelRequest {
     /// Check the request as a slot checks it (decision 5) and write the kernel input: the library
     /// imports of the header and of every registry module of its closure, then each entry of each
@@ -437,9 +455,9 @@ impl KernelRequest {
         }
         units.push(("submission", vec![], &self.export.lines));
         let mut out = Vec::with_capacity(export_bytes + closure_bytes + 4096);
-        let imports: Vec<Vec<&str>> = library
+        let imports: Vec<Vec<String>> = library
             .iter()
-            .map(|n| module_components(n))
+            .map(|n| library_components(n))
             .collect::<Result<_, _>>()?;
         let header = serde_json::json!({
             "format": INPUT_FORMAT,
@@ -484,7 +502,7 @@ fn visit<'a>(
     for i in imports {
         match &i.registry {
             None => {
-                module_components(&i.module)?;
+                library_components(&i.module)?;
                 if !library.contains(&i.module) {
                     library.push(i.module.clone());
                 }

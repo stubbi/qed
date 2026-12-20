@@ -27,6 +27,7 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+mod input;
 pub mod seams;
 pub mod steps;
 #[cfg(test)]
@@ -115,8 +116,8 @@ pub struct Checker {
     pub blobs: Arc<dyn BlobStore>,
     /// Each environment the worker mounts, as an attestation names it.
     pub environments: BTreeMap<String, EnvironmentRecord>,
-    /// Each environment's counted kernels: the name and the SHA-256 of the binary of each. A pass
-    /// needs exactly these, each once (decision 5).
+    /// Only registered profiles have an entry. A pass needs these counted kernels by name and
+    /// binary SHA-256, each once (decision 5).
     pub counted: BTreeMap<String, Vec<(String, String)>>,
     /// ADR 0058's table of the library images taken as given.
     pub given: Arc<dyn Given>,
@@ -145,10 +146,22 @@ impl Checker {
         let mut kernels = BTreeMap::new();
         let mut counted = BTreeMap::new();
         let mut images = BTreeMap::new();
+        let mut input = input::Mounted::default();
+        let profiles = Path::new(input::PROFILES);
         for (id, (env, reference, _)) in &app.environments.by_id {
-            let record = environment_record(env, &reference.lean_githash);
+            let record = environment_record(env, &reference.lean_githash, profiles);
+            if serving.serves(id)
+                && let Some(kube) = &app.kube
+            {
+                match input.register(env, &record, &kube.settings.image, profiles) {
+                    Ok(binaries) => {
+                        counted.insert(id.clone(), binaries);
+                    }
+                    Err(error) => tracing::error!(environment = %id, error = %format!("{error:#}"),
+                        "the mounted export profile could not be registered"),
+                }
+            }
             let these = steps::counted(&env.kernels);
-            counted.insert(id.clone(), counted_binaries(&these, &record));
             if let Some(image) = record.images.get(LIBRARY_ROLE) {
                 images.insert(id.clone(), image.clone());
             }
@@ -183,7 +196,7 @@ impl Checker {
                     .unwrap_or_default(),
                 kernels,
                 images,
-                input: Arc::new(steps::NoExportInput),
+                input: Arc::new(input),
             }),
             registry: Arc::new(seams::NoRegistry),
             reuse: Arc::new(seams::NoReuse),
@@ -301,11 +314,17 @@ impl Checker {
             let refusal = Refusal::library_not_given(&req.environment, &image);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
-        let expected = self
-            .counted
-            .get(&req.environment)
-            .cloned()
-            .unwrap_or_default();
+        // An older or incomplete verifier image must not supply a reuse key or an attestation.
+        if !qed_core::library_replay::is_sha256(&environment.verifier_sha256) {
+            let why = "missing or invalid verifier checksum in the mounted image".into();
+            return self.end(claim, check, first, fault(Code::Fault, why)).await;
+        }
+        // Reader rejections, reuse and warm slots can all finish without making a one-shot pod.
+        // Require the same qualified profile before any of these paths.
+        let Some(expected) = self.counted.get(&req.environment).cloned() else {
+            let why = "no qualified export profile on this worker".into();
+            return self.end(claim, check, first, fault(Code::Fault, why)).await;
+        };
         // The export as stored.
         let export = scratch.join("submitted.export");
         if let Err(why) = self.fetch(req, &export).await {
@@ -1038,16 +1057,23 @@ fn export_subject(req: &Request, read: &Read, image: &str) -> ExportSubject {
 }
 
 /// An environment as an attestation of this kind names it.
-pub fn environment_record(
+fn environment_record(
     env: &qed_verify::env::Environment,
     lean_githash: &str,
+    profiles: &Path,
 ) -> EnvironmentRecord {
     let hash = |p: &Path| qed_verify::pipeline::file_sha256(p).unwrap_or_else(|_| "missing".into());
     let tools = env
         .kernels
         .iter()
         .filter_map(|k| {
-            k.argv.first().map(|b| attestation::Tool {
+            // Export checks run a different executable from ordinary module replay.
+            let argv = if k.counts {
+                &k.export_input.as_ref()?.argv
+            } else {
+                &k.argv
+            };
+            argv.first().map(|b| attestation::Tool {
                 name: k.name.clone(),
                 version: k.version.clone(),
                 sha256: hash(Path::new(b)),
@@ -1063,10 +1089,7 @@ pub fn environment_record(
         images: env.images.clone(),
         tools,
         verifier: format!("qed-verify {}", qed_verify::pipeline::VERSION),
-        verifier_sha256: std::env::current_exe()
-            .ok()
-            .map(|p| hash(&p))
-            .unwrap_or_default(),
+        verifier_sha256: input::verifier_sha256(profiles).unwrap_or_default(),
         kernel_profile: env.kernel_profile.clone(),
         library: qed_core::library_basis::LibraryRecord::of(
             &env.id,
@@ -1187,6 +1210,7 @@ pub fn classes(opt_in: bool) -> Vec<String> {
 /// besides.
 pub async fn check_loop(
     checker: Arc<Checker>,
+    paused: Arc<dyn Fn() -> bool + Send + Sync>,
     at_once: usize,
     mut rooms: watch::Receiver<crate::room::Lease>,
     mut stop: watch::Receiver<bool>,
@@ -1204,7 +1228,8 @@ pub async fn check_loop(
             p = places.take() => p,
             _ = stop.changed() => break,
         };
-        let (budget, for_checks) = crate::lane::split(*rooms.borrow(), checker.reserved);
+        let (budget, for_checks) =
+            crate::app::claim_budget(*rooms.borrow(), checker.reserved, paused());
         let job = match jobs::claim_counted(
             &checker.pool,
             &checker.worker,
@@ -1336,8 +1361,10 @@ pub fn start(
         "checking submitted exports");
     let checker = Arc::new(Checker::of_app(app, serving));
     let wake = Arc::new(Notify::new());
+    let pause_app = Arc::clone(app);
     loops.spawn(check_loop(
         checker.clone(),
+        Arc::new(move || pause_app.verifier_paused()),
         at_once,
         rooms,
         stop.clone(),

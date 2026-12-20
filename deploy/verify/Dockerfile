@@ -123,6 +123,8 @@ FROM lean AS environments
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 COPY deploy/verify/environments /opt/qed/environments
+# The worker mounts /opt from this image. Its local copy of qed-verify can differ (ADR 0007).
+RUN sha256sum /usr/local/bin/qed-verify > /opt/qed/environments/qed-verify.sha256
 RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \

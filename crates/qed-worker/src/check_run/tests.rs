@@ -1054,6 +1054,36 @@ async fn a_repeated_private_request_is_answered_from_the_table() {
     assert_eq!(status.outcome.as_deref(), Some("reused"));
     assert_eq!(status.verification_id, Some(sealed));
     assert_eq!(s.slots.limits().len(), 1, "the repeat ran no kernel");
+    // A worker without the pod executable's checksum cannot serve even a repeated request.
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &r).await.unwrap() else {
+        panic!("request did not start");
+    };
+    let mut missing = s.checker();
+    missing
+        .environments
+        .get_mut(ENV)
+        .unwrap()
+        .verifier_sha256
+        .clear();
+    missing.run(&s.claim().await).await.unwrap();
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    assert!(status.verification_id.is_none());
+    assert_eq!(s.slots.limits().len(), 1);
+    // A valid executable checksum alone cannot qualify a broken profile. This request would
+    // otherwise reuse a sealed answer without running a kernel pod.
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &r).await.unwrap() else {
+        panic!("request did not start");
+    };
+    let mut unqualified = s.checker();
+    unqualified.counted.clear();
+    *s.reader.1.lock().unwrap() = Some(|_| panic!("the reader ran without a registered profile"));
+    unqualified.run(&s.claim().await).await.unwrap();
+    *s.reader.1.lock().unwrap() = None;
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    assert!(status.verification_id.is_none());
+    assert_eq!(s.slots.limits().len(), 1);
     // A fresh request takes no answer and runs.
     let mut fresh = r.clone();
     fresh.fresh = true;
@@ -1260,6 +1290,50 @@ async fn the_lease_is_renewed_while_a_check_runs_and_a_lost_one_revokes_the_fenc
 }
 
 #[tokio::test]
+async fn the_loop_does_not_claim_checks_while_verification_is_paused() {
+    let s = setup_or_skip!(
+        FakeKernels::new(true, vec![]),
+        FakeKernels::new(true, vec![])
+    );
+    let checker = Arc::new(s.checker());
+    let (stop, stopped) = watch::channel(false);
+    let (_cancel, cancelled) = watch::channel(false);
+    let wake = Arc::new(Notify::new());
+    let (_room, rooms) = watch::channel(crate::room::Lease::Any);
+    let looping = tokio::spawn(check_loop(
+        checker,
+        Arc::new(|| true),
+        1,
+        rooms,
+        stopped,
+        cancelled,
+        wake.clone(),
+    ));
+    db::create(&s.pool, &s.serving, &s.request().await)
+        .await
+        .unwrap();
+    wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(
+        count(
+            &s.pool,
+            "select count(*) from jobs where state <> 'queued' or locked_by is not null",
+        )
+        .await,
+        0,
+        "a paused verifier must leave export-check jobs queued and unclaimed"
+    );
+    assert!(s.slots.limits().is_empty() && s.steps.limits().is_empty());
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), looping)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn the_loop_runs_checks_as_they_come_and_stops() {
     let s = setup_or_skip!(
         FakeKernels::new(
@@ -1275,6 +1349,7 @@ async fn the_loop_runs_checks_as_they_come_and_stops() {
     let (_room, rooms) = watch::channel(crate::room::Lease::Any);
     let looping = tokio::spawn(check_loop(
         checker,
+        Arc::new(|| false),
         2,
         rooms,
         stopped.clone(),

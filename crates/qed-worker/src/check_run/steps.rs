@@ -37,12 +37,13 @@ use super::seams::{Attempted, KernelJob, KernelRun, Kernels, Read};
 
 /// Decision 1's caps on a request's canonical lines: 16 MiB for the export and 16 MiB for its
 /// registry closure.
-pub const MAX_LINES_BYTES: usize = 32 << 20;
+pub const MAX_LINES_BYTES: usize =
+    qed_verify::kernel_export::MAX_EXPORT_BYTES + qed_verify::kernel_export::MAX_CLOSURE_BYTES;
 
 /// The most a kernel's standard input may hold: the request carries at most [`MAX_LINES_BYTES`]
 /// of canonical lines as JSON strings, and escaping at most doubles a canonical line (only `"` and
 /// `\` need it).
-pub const MAX_STDIN_BYTES: usize = 2 * MAX_LINES_BYTES;
+pub const MAX_STDIN_BYTES: usize = qed_verify::kernel_export::MAX_REQUEST_BYTES;
 
 /// The size limit of a kernel pod's `/tmp`: the request and the kernel input written from it, each
 /// at most [`MAX_STDIN_BYTES`] (64 MiB).
@@ -65,7 +66,7 @@ pub const NAME_PREFIX: &str = "qed-kernel-";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OneShot {
     /// The command, which reads its request from `/dev/stdin`
-    /// (`qed-verify export-check --request /dev/stdin` on `feat/kernel-export-input`).
+    /// (`qed-verify export-check --request /dev/stdin`).
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     /// The request (`qed.kernel-request/v1`).
@@ -73,35 +74,17 @@ pub struct OneShot {
 }
 
 /// How a counted kernel's export input runs as a one-shot command.
+#[async_trait]
 pub trait ExportInput: Send + Sync {
     /// The command of `kernel` for `read`'s canonical export under `request`, with `cpu` of CPU;
     /// or why there is none.
-    fn one_shot(
+    async fn one_shot(
         &self,
         kernel: &KernelSpec,
         request: &Request,
         read: &Read,
         cpu: Duration,
     ) -> Result<OneShot, String>;
-}
-
-/// Production's export input until the kernels' export input lands (ADR 0056, Work 4): none, so a
-/// kernel step faults and says why, and no pod is made.
-pub struct NoExportInput;
-
-impl ExportInput for NoExportInput {
-    fn one_shot(
-        &self,
-        kernel: &KernelSpec,
-        _: &Request,
-        _: &Read,
-        _: Duration,
-    ) -> Result<OneShot, String> {
-        Err(format!(
-            "kernel:{} has no export input in this build (ADR 0056, Work 4)",
-            kernel.name
-        ))
-    }
 }
 
 /// How a kernel pod ended, as the cluster reports it.
@@ -320,7 +303,7 @@ pub struct OneShotPods {
 
 impl OneShotPods {
     /// The pod of kernel step `idx`, its name and its command; or why there is none.
-    fn prepare(
+    async fn prepare(
         &self,
         job: &KernelJob<'_>,
         idx: u32,
@@ -328,7 +311,10 @@ impl OneShotPods {
         limit: Duration,
     ) -> Result<(OneShot, Pod), String> {
         let environment = &job.request.environment;
-        let shot = self.input.one_shot(kernel, job.request, job.read, limit)?;
+        let shot = self
+            .input
+            .one_shot(kernel, job.request, job.read, limit)
+            .await?;
         if shot.stdin.len() > MAX_STDIN_BYTES {
             return Err(format!(
                 "the request is {} bytes, more than a kernel's {MAX_STDIN_BYTES}",
@@ -362,7 +348,7 @@ impl OneShotPods {
         let name = format!("kernel:{}", kernel.name);
         let started_at = now();
         let limit = Duration::from_secs(job.limit.cpu_secs());
-        let (shot, pod) = match self.prepare(job, idx, kernel, limit) {
+        let (shot, pod) = match self.prepare(job, idx, kernel, limit).await {
             Ok(p) => p,
             Err(reason) => {
                 job.observer
@@ -520,11 +506,29 @@ pub fn counted(kernels: &[KernelSpec]) -> Vec<KernelSpec> {
     kernels.iter().filter(|k| k.counts).cloned().collect()
 }
 
-fn outputs(kernel: &KernelSpec) -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::from([
+pub(super) fn outputs(kernel: &KernelSpec) -> BTreeMap<String, serde_json::Value> {
+    let mut outputs = BTreeMap::from([
         ("version".into(), kernel.version.clone().into()),
         ("from".into(), kernel.from.clone().into()),
-    ])
+        (
+            "family".into(),
+            kernel
+                .family
+                .as_ref()
+                .unwrap_or(&kernel.name)
+                .clone()
+                .into(),
+        ),
+        ("own".into(), kernel.own.into()),
+        (
+            "standard_axioms_only".into(),
+            kernel.standard_axioms_only.into(),
+        ),
+    ]);
+    if let Some(input) = &kernel.export_input {
+        outputs.insert("parser".into(), input.parser.id().into());
+    }
+    outputs
 }
 
 fn faulted(idx: u32, name: &str, started_at: &str, reason: String) -> KernelRun {
@@ -678,8 +682,9 @@ mod tests {
 
     struct ByName;
 
+    #[async_trait]
     impl ExportInput for ByName {
-        fn one_shot(
+        async fn one_shot(
             &self,
             k: &KernelSpec,
             _: &Request,

@@ -5,6 +5,9 @@
 //! run, on what (the export, or a compiled module), and whether their verdict counts. See
 //! `docs/verification.md`, "Kernels per toolchain".
 
+mod library;
+pub use library::LibraryImage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

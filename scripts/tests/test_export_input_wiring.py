@@ -14,6 +14,14 @@ LEAN4LEAN = HERE / "lean4lean"
 
 
 class TheImageBuildRunsIt(unittest.TestCase):
+    def test_the_worker_mount_names_the_binary_the_verify_image_runs(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        mount = "/opt/qed/environments/qed-verify.sha256"
+        binary = "/usr/local/bin/qed-verify"
+        self.assertIn(f"RUN sha256sum {binary} > {mount}\n", dockerfile)
+        smoke = (ROOT / "scripts/smoke-image.sh").read_text()
+        self.assertIn(f'test "$(cat {mount})" = "$(sha256sum {binary})"\n', smoke)
+
     def test_the_build_checks_what_it_built(self):
         build = (HERE / "build.sh").read_text()
         self.assertIn("\nset -eu\n", build)
