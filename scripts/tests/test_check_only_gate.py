@@ -1132,7 +1132,13 @@ class Passable(WithLogFixture):
 
     def test_n20_needs_the_proof_refusal_even_when_lean_exits_before_flushing(self):
         cid = "compile-path-attacks/n20_exits_as_if_killed"
-        case = next(c for c in corpus.load_cases() if c["id"] == cid)
+        # The mutation suite copies the scripts without the Lean integration fixtures.
+        case = {"id": cid, "export": {"module": "QedSubmission", "fixture": "n20.lean",
+                                        "with": {"QedStatement": "statement.lean"}}}
+        fixtures = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (fixtures / "statement.lean").write_text("theorem main : False := by sorry")
+        (fixtures / "n20.lean").write_text("example : False := by rfl\n#eval (IO.Process.exit 139 : IO Unit)\n")
+        self.enterContext(patch.object(corpus, "ATTACK_FIXTURES", fixtures))
         for diagnostic, expected in [
             ("lean exited 1: Tactic `rfl` failed", "not expressible"),
             ("lean exited 1: other", "error"),
