@@ -1201,6 +1201,24 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             )
             .into());
         }
+        // An open problem has its own placeholder. A transitive sorry
+        // belongs to another declaration and cannot be used even here.
+        if statement
+            && (!x.proof_mentions_sorry(i)
+                || x.refs(i).any(|j| {
+                    x.consts[j].name != "sorryAx" && x.axioms(j).iter().any(|a| a == "sorryAx")
+                }))
+        {
+            return Err(refuse_at(
+                "axiom_not_allowed",
+                &c.name,
+                format!(
+                    "{} must have its own sorryAx value and no dependency on another placeholder",
+                    c.name
+                ),
+            )
+            .into());
+        }
         if statement && x.statement_rests_on_sorry(i) {
             return Err(refuse_at(
                 "axiom_not_allowed",
@@ -1784,6 +1802,8 @@ mod tests {
         let propext = w.c("propext", &[]);
         w.thm("lib_thm", &[], p, propext);
         w.thm("conj", &[], p, propext);
+        let sorry = w.c("sorryAx", &[]);
+        w.thm("open_problem", &[], p, sorry);
         w.thm("_private.Lib.0.secret", &[], p, propext);
         // Qm, a private theorem that mentions it, and a private definition, for the realized
         // constants of departure 1; viaReduce, whose value mentions Lean.reduceBool.
@@ -2548,6 +2568,29 @@ mod tests {
         assert_eq!(second.entries, vec![r.entries[0].entry_sha256.clone()]);
         assert_eq!(second.constants[0].kind, "theorem");
         assert!(second.constants[0].statement_sha256.is_some());
+    }
+
+    #[test]
+    fn statement_placeholders_are_direct_and_do_not_use_other_open_problems() {
+        let s = setup(&[]);
+        for mode in ["closed", "indirect", "both"] {
+            let mut w = sub(&["sorryAx", "open_problem", "lib_thm"]);
+            let p = w.c("P", &[]);
+            let other = w.c("open_problem", &[]);
+            let sorry = w.c("sorryAx", &[]);
+            let value = match mode {
+                "closed" => w.c("lib_thm", &[]),
+                "indirect" => other,
+                _ => w.e(format!(r#""app":{{"arg":{other},"fn":{sorry}}}"#)),
+            };
+            w.thm("st", &[], p, value);
+            let mut req = s.request(&w.finish());
+            req.statements = vec!["st".into()];
+            assert_eq!(
+                refused(&read(&req, &InMemoryRegistry::default())),
+                ("axiom_not_allowed", Some("st"))
+            );
+        }
     }
 
     #[test]

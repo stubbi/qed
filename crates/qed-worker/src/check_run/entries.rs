@@ -43,7 +43,7 @@ pub(super) fn verified(ask: &DeltaRequest, r: &Reading) -> anyhow::Result<Vec<En
             size <= MAX_ENTRY_BYTES
                 && entry.environment == ask.environment
                 && entry.form == r.canonical.form
-                && !entry.statement
+                && (!entry.statement || (!entry.copy && entry.constants.len() == 1))
                 && entry.lines.ends_with('\n')
                 && entry.lines.len() as u64 == summary.lines_bytes
                 && entry.lines_sha256() == summary.lines_sha256
@@ -57,6 +57,7 @@ pub(super) fn verified(ask: &DeltaRequest, r: &Reading) -> anyhow::Result<Vec<En
             let d = declared.next().context("missing declaration")?;
             ensure!(
                 d.name == c.name
+                    && d.statement_entry == entry.statement
                     && summary.names[i] == c.name
                     && (if d.kind == "def" {
                         "definition"
@@ -265,4 +266,51 @@ pub(super) fn refusal(
         verification_id: None,
         detail: None,
     })
+}
+
+pub(super) fn statements_match(req: &Request, read: &Read) -> bool {
+    let Some(mut names) = req.direct_challenge() else {
+        return false;
+    };
+    if !read.claim.conditional
+        || read.claim.theorem.is_some()
+        || read.claim.target.is_some()
+        || read.claim.polarity.is_some()
+        || read.target_sha256.is_some()
+    {
+        return false;
+    }
+    let mut declared = read.declarations.iter();
+    let mut axioms = std::collections::BTreeSet::new();
+    for entry in &read.entries {
+        if entry
+            .problem(&qed_core::registry_entries::Limits::INITIAL)
+            .is_some()
+            || entry.environment != FC
+            || entry.statement && (entry.copy || entry.constants.len() != 1)
+        {
+            return false;
+        }
+        let key = entry.key();
+        for c in &entry.constants {
+            let Some(d) = declared.next() else {
+                return false;
+            };
+            if d.name != c.name
+                || d.entry_sha256 != key
+                || entry.statement != names.remove(c.name.as_str())
+                || entry.statement && (d.kind != "theorem" || d.axioms != entry.axioms)
+                || !entry.statement
+                    && d.axioms
+                        .iter()
+                        .any(|a| !super::ALLOWED_AXIOMS.contains(&a.as_str()))
+            {
+                return false;
+            }
+            axioms.extend(d.axioms.iter().cloned());
+        }
+    }
+    names.is_empty()
+        && declared.next().is_none()
+        && axioms.into_iter().eq(read.claim.axioms.iter().cloned())
 }

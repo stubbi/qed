@@ -96,6 +96,11 @@ impl Record {
                 && a.claim.result.as_str() == self.outcome,
             "invalid export verification seal or result"
         );
+        let challenge = matches!(req.subject, Subject::Challenge { .. });
+        ensure!(
+            !challenge || req.direct_challenge().is_some(),
+            "invalid challenge scope"
+        );
         validate_steps(&a)?;
         let check = a
             .export_check
@@ -210,15 +215,39 @@ fn validate_steps(a: &Attestation) -> Result<()> {
     );
     if a.claim.result == RunResult::Pass {
         ensure!(
-            analyses == 1
-                && counted > 0
-                && !a.claim.conditional
-                && a.claim
-                    .axioms
-                    .iter()
-                    .all(|axiom| crate::read::is_standard_axiom(axiom)),
-            "a passing check needs analysis, counted kernels and only standard axioms"
+            analyses == 1 && counted > 0,
+            "missing analysis or counted kernels"
         );
+        if let attestation::Subject::Export(s) = &a.subject
+            && matches!(s.asks, Subject::Challenge { .. })
+        {
+            // A challenge seal attests only to well-formed statements. Never
+            // expose one as an unconditional theorem or a pair result.
+            ensure!(
+                a.claim.conditional
+                    && s.target_sha256.is_none()
+                    && a.claim.target.is_none()
+                    && a.claim.theorem.is_none()
+                    && a.claim.polarity.is_none()
+                    && a.claim.axioms.iter().any(|ax| ax == "sorryAx")
+                    && a.claim
+                        .axioms
+                        .iter()
+                        .all(|ax| ax == "sorryAx" || crate::read::is_standard_axiom(ax))
+                    && counted == 2
+                    && crate::registry_entries::RunFacts::of(a).is_ok(),
+                "invalid challenge evidence"
+            );
+        } else {
+            ensure!(
+                !a.claim.conditional
+                    && a.claim
+                        .axioms
+                        .iter()
+                        .all(|ax| crate::read::is_standard_axiom(ax)),
+                "a passing proof needs only standard axioms"
+            );
+        }
     }
     Ok(())
 }

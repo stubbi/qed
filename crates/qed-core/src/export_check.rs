@@ -295,6 +295,25 @@ pub struct Request {
 }
 
 impl Request {
+    /// Only an owner-scoped, fresh check can register a challenge. No statement
+    /// is evidence for a theorem, including another statement in the same file.
+    pub fn direct_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {
+        let Subject::Challenge { statements } = &self.subject else {
+            return None;
+        };
+        let names: std::collections::BTreeSet<_> = statements.iter().map(String::as_str).collect();
+        (self.environment == "v4.33.1-fc-9097e2f9"
+            && self.fresh
+            && self.candidate.is_none()
+            && self.visibility == Visibility::Private
+            && self.imports.is_empty()
+            && !self.namespace.is_empty()
+            && !names.is_empty()
+            && !names.contains("")
+            && names.len() == statements.len())
+        .then_some(names)
+    }
+
     /// The path a check of this request tries first: the batch path for a batch item, the lane
     /// otherwise (decision 1). The worker moves a check that a slot cannot take at once to the
     /// batch path ([`rules::first`]).

@@ -388,7 +388,16 @@ impl Checker {
             .filter(|a| !ALLOWED_AXIOMS.contains(&a.as_str()))
             .cloned()
             .collect();
-        if read.claim.conditional || !beyond.is_empty() {
+        let challenge = matches!(
+            req.subject,
+            qed_core::export_check::Subject::Challenge { .. }
+        );
+        let invalid = if challenge {
+            !entries::statements_match(req, &read)
+        } else {
+            read.claim.conditional || !beyond.is_empty() || read.entries.iter().any(|e| e.statement)
+        };
+        if invalid {
             let refusal = Refusal::axiom_not_allowed(&beyond);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
@@ -419,7 +428,8 @@ impl Checker {
             read.target_sha256.as_deref(),
             &basis,
         )?;
-        if reuse::may_take(req)
+        if !challenge
+            && reuse::may_take(req)
             && let Some(hit) = self
                 .reuse
                 .lookup(check.owner, &spec, &read.name_table_sha256)
@@ -716,7 +726,8 @@ impl Checker {
             }
         };
         // After the seal: entries and the table. Neither changes the verdict.
-        if result == RunResult::Pass
+        if !challenge
+            && result == RunResult::Pass
             && let Err(error) = self
                 .registry
                 .record(req, &read, verification, &kernels)
@@ -725,7 +736,8 @@ impl Checker {
             tracing::warn!(check = %check.id, error = %format!("{error:#}"),
                 "the run's registry entries could not be recorded; its verdict stands");
         }
-        if reuse::may_answer(req)
+        if !challenge
+            && reuse::may_answer(req)
             && reuse::may_record(result)
             && let Err(error) = self
                 .reuse
