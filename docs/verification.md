@@ -2476,8 +2476,18 @@ input (`qed-verify export-check --request /dev/stdin`) with:
 - one CPU, its request and its limit, a read-only root, no token, no restart, and the label
   `qed.so/step: kernel`.
 
-The worker deletes the pod when it ended. The cluster's admission policy must admit such a pod
-(stubbi/cloud): today it gives standard input to slot pods alone.
+The Kubernetes executor waits for the named container to run and sends the request once. Attach
+must report success after standard input closes. The worker watches the API server for the pod's
+terminal status and checks the UID from creation at every read. Only exits 0 and 1 of
+`qed-verify export-check` can accept and reject, respectively. Exit 124 and a pod deadline after
+the container started count as time limits. Other exits, a failed attach, a restarted container,
+a missing clock or a different UID give no verdict. The worker keeps at most 64 KiB of diagnostic
+log and never reads a verdict from it. It deletes the pod with a UID precondition after success
+or failure. Each housekeeping pass also spends at most five seconds removing up to 32 kernel
+pods of ended runs. It keeps each pod for the whole startup and execution window plus two minutes
+before treating it as abandoned. The cluster must allow attach and admit this exact pod in
+stubbi/cloud. Keep
+`QED_EXPORT_CHECKS` unset until the command, admission policy and environment pass qualification.
 
 **The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
 ends the check without a run. So does a claim that is conditional or rests on an axiom besides
@@ -2532,7 +2542,7 @@ own and abandons the earlier one. No kernel pod is made once the lease may have 
 #325's table, closure exports for the advisory steps and the journal each come from their own
 work. The worker codes against a trait for each (`check_run::seams`), and until each lands
 production has none: no reader (every check faults), no slot (every check takes the batch path),
-no export input and no attach stream to kernel pods (every kernel step faults, and no pod is made),
+no export input (every kernel step faults before its pod can be made),
 no entries, no table, no advisory step, no table of images taken as given (every check is refused
 with `library_not_given`), and the answer at the seal.
 

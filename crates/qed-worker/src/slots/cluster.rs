@@ -9,13 +9,13 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{Pod, ResourceQuota};
-use kube::api::{AttachParams, DeleteParams, ListParams, PostParams, WatchEvent, WatchParams};
+use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::kube::Quota;
+use crate::kube::cluster::until;
 
 /// A slot pod as the cluster lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,57 +76,6 @@ impl KubeSlotCluster {
             quotas: Api::namespaced(client, namespace),
         }
     }
-
-    /// Wait until `done` says something of the pod, by a watch from the pod as it is now.
-    async fn until<T>(
-        &self,
-        name: &str,
-        within: Duration,
-        done: impl Fn(&Pod) -> Option<anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let deadline = tokio::time::Instant::now() + within;
-        loop {
-            let pod = self.pods.get(name).await?;
-            if let Some(r) = done(&pod) {
-                return r;
-            }
-            let version = pod.metadata.resource_version.clone().unwrap_or_default();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            anyhow::ensure!(
-                !left.is_zero(),
-                "pod {name} did not get there in {within:?}"
-            );
-            let wp = WatchParams::default()
-                .fields(&format!("metadata.name={name}"))
-                .timeout(left.as_secs().clamp(1, 290) as u32);
-            let mut events = self.pods.watch(&wp, &version).await?.boxed();
-            let watched = tokio::time::timeout(left, async {
-                while let Some(event) = events.try_next().await? {
-                    match event {
-                        WatchEvent::Added(p) | WatchEvent::Modified(p) => {
-                            if let Some(r) = done(&p) {
-                                return Ok(Some(r));
-                            }
-                        }
-                        WatchEvent::Deleted(_) => {
-                            return Ok(Some(Err(anyhow::anyhow!("pod {name} was deleted"))));
-                        }
-                        WatchEvent::Bookmark(_) => {}
-                        // An expired resource version: read the pod again.
-                        WatchEvent::Error(_) => return Ok(None),
-                    }
-                }
-                Ok::<_, kube::Error>(None)
-            })
-            .await;
-            match watched {
-                Ok(Ok(Some(r))) => return r,
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => anyhow::bail!("pod {name} did not get there in {within:?}"),
-            }
-        }
-    }
 }
 
 /// The first container's state: running, or how it ended.
@@ -164,7 +113,7 @@ impl SlotCluster for KubeSlotCluster {
     }
 
     async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
-        self.until(name, within, |pod| {
+        until(&self.pods, name, within, |pod| {
             let (running, ended) = container_state(pod);
             if running {
                 return Some(Ok(()));
@@ -205,8 +154,10 @@ impl SlotCluster for KubeSlotCluster {
     }
 
     async fn ended(&self, name: &str, within: Duration) -> anyhow::Result<Exit> {
-        self.until(name, within, |pod| container_state(pod).1.map(Ok))
-            .await
+        until(&self.pods, name, within, |pod| {
+            container_state(pod).1.map(Ok)
+        })
+        .await
     }
 
     async fn delete(&self, name: &str) -> anyhow::Result<()> {

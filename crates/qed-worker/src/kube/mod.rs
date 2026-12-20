@@ -137,6 +137,8 @@ struct RunPolicy {
 }
 
 pub struct KubeExecutor {
+    /// Bare, single-use pods for checks of submitted exports. No volume or Job is made for them.
+    pub(crate) kernel_pods: Arc<dyn crate::check_run::steps::PodCluster>,
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
@@ -250,7 +252,9 @@ impl KubeExecutor {
         }
         let client = kube::Client::try_default().await?;
         let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
-        KubeExecutor::with(cluster, staging, settings)
+        let mut executor = KubeExecutor::with(cluster.clone(), staging, settings)?;
+        executor.kernel_pods = cluster;
+        Ok(executor)
     }
 
     pub fn with(
@@ -308,6 +312,7 @@ impl KubeExecutor {
         }
         let step_ttl = settings.ttl_after_finished;
         Ok(KubeExecutor {
+            kernel_pods: Arc::new(crate::check_run::steps::NoPods),
             cluster,
             staging,
             settings,
@@ -1418,6 +1423,8 @@ impl KubeExecutor {
             }
             n += 1;
         }
+        // A bare kernel pod has no Job controller or TTL to clean it up after a worker crash.
+        n += self.kernel_pods.reap_kernels(&running).await?;
         Ok(n)
     }
 

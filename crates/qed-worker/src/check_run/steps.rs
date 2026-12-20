@@ -6,7 +6,7 @@
 //! of its own ([`kernel_pod`]) that has:
 //!
 //! - the request (`qed.kernel-request/v1`) on standard input, which the worker writes through the
-//!   pod's attach stream ([`PodCluster::send`]) and the command reads from `/dev/stdin`; at most
+//!   pod's attach stream ([`PodCluster::run`]) and the command reads from `/dev/stdin`; at most
 //!   [`MAX_STDIN_BYTES`];
 //! - the library image as an image volume at the environment's root, read only, which holds the
 //!   library and its name table;
@@ -114,44 +114,70 @@ pub struct PodEnd {
     /// The container's time from its start to its end, by the cluster's clock; `None` when the
     /// container never started.
     pub container_wall_ms: Option<u64>,
-    /// The pod reached its deadline.
+    /// The pod reached its deadline or the kernel reached its CPU limit.
     pub deadline_exceeded: bool,
     /// What the container wrote.
     pub log: Vec<u8>,
 }
 
-/// The cluster as kernel pods use it: bare pods in `qed-verify` and their attach stream. A small
-/// seam: production's is [`NoPods`] until the attach stream lands on main with the slots
-/// (`feat/kernel-slots`, whose cluster has each of these), and the tests use a double.
+/// A single creation. A later pod by the same name must never supply its result or be deleted.
+#[derive(Clone, Debug)]
+pub struct Created {
+    pub name: String,
+    pub uid: String,
+}
+
+/// The cluster as kernel pods use it: bare pods in `qed-verify` and their attach stream.
 #[async_trait]
 pub trait PodCluster: Send + Sync {
     /// Make `pod`. A quota's refusal for want of room is a `room::NoRoom` in the error's chain.
-    async fn create(&self, pod: &Pod) -> anyhow::Result<()>;
-    /// Write `input` to the pod's standard input once its container runs, then close it.
-    async fn send(&self, name: &str, input: &[u8]) -> anyhow::Result<()>;
-    /// Wait at most `within` for the pod to end, and how it ended. A pod no node had room for is a
-    /// `room::NoRoom` in the error's chain.
-    async fn end(&self, name: &str, within: Duration) -> anyhow::Result<PodEnd>;
-    /// Delete the pod, whatever it is doing.
-    async fn delete(&self, name: &str);
+    async fn create(&self, pod: &Pod) -> anyhow::Result<Created>;
+    /// Wait for the container, write `input` once, close standard input and wait for its end.
+    /// A pod no node had room for is a `room::NoRoom` in the error's chain.
+    async fn run(&self, pod: &Created, input: &[u8], within: Duration) -> anyhow::Result<PodEnd>;
+    /// Delete this creation, whatever it is doing.
+    async fn delete(&self, pod: &Created);
+    /// Remove old kernel pods a previous worker left behind, preserving runs still in progress.
+    async fn reap_kernels(
+        &self,
+        _running: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<usize> {
+        Ok(0)
+    }
 }
 
-/// Production's cluster for kernel pods until the attach stream lands: none, so a kernel step
-/// faults and says why. No pod and no volume is made.
+/// A check may be cancelled during the attach or watch. Normal completion awaits deletion.
+/// On cancellation, make a best effort to delete the same UID before the worker stops.
+struct InFlight {
+    cluster: Arc<dyn PodCluster>,
+    pod: Created,
+    done: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if !self.done
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let cluster = self.cluster.clone();
+            let pod = self.pod.clone();
+            handle.spawn(async move { cluster.delete(&pod).await });
+        }
+    }
+}
+
+/// Workers without a Kubernetes executor cannot run kernel pods.
 pub struct NoPods;
 
 #[async_trait]
 impl PodCluster for NoPods {
-    async fn create(&self, _: &Pod) -> anyhow::Result<()> {
-        anyhow::bail!("this worker cannot attach to kernel pods yet (ADR 0056, Work 4)")
+    async fn create(&self, _: &Pod) -> anyhow::Result<Created> {
+        anyhow::bail!("kernel pods require the Kubernetes executor")
     }
-    async fn send(&self, _: &str, _: &[u8]) -> anyhow::Result<()> {
+    async fn run(&self, _: &Created, _: &[u8], _: Duration) -> anyhow::Result<PodEnd> {
         anyhow::bail!("no kernel pods")
     }
-    async fn end(&self, _: &str, _: Duration) -> anyhow::Result<PodEnd> {
-        anyhow::bail!("no kernel pods")
-    }
-    async fn delete(&self, _: &str) {}
+    async fn delete(&self, _: &Created) {}
 }
 
 /// What a kernel pod is made with: the step pods' settings.
@@ -298,7 +324,7 @@ impl OneShotPods {
         idx: u32,
         kernel: &KernelSpec,
         limit: Duration,
-    ) -> Result<(String, OneShot, Pod), String> {
+    ) -> Result<(OneShot, Pod), String> {
         let environment = &job.request.environment;
         let shot = self.input.one_shot(kernel, job.request, job.read, limit)?;
         if shot.stdin.len() > MAX_STDIN_BYTES {
@@ -306,9 +332,6 @@ impl OneShotPods {
                 "the request is {} bytes, more than a kernel's {MAX_STDIN_BYTES}",
                 shot.stdin.len()
             ));
-        }
-        if job.fence.as_ref().is_some_and(|f| !f.holds()) {
-            return Err("the check's lease may have run out, so no pod was made".into());
         }
         let image = self
             .images
@@ -325,7 +348,7 @@ impl OneShotPods {
             limit,
         )
         .map_err(|e| format!("{e:#}"))?;
-        Ok((name, shot, pod))
+        Ok((shot, pod))
     }
 
     async fn one(
@@ -337,7 +360,7 @@ impl OneShotPods {
         let name = format!("kernel:{}", kernel.name);
         let started_at = now();
         let limit = Duration::from_secs(job.limit.cpu_secs());
-        let (pod_name, shot, pod) = match self.prepare(job, idx, kernel, limit) {
+        let (shot, pod) = match self.prepare(job, idx, kernel, limit) {
             Ok(p) => p,
             Err(reason) => {
                 job.observer
@@ -352,18 +375,26 @@ impl OneShotPods {
             .step_started(idx, &name, StepKind::Kernel, &shot.argv)
             .await;
         let began = Instant::now();
-        let ended = match self.cluster.create(&pod).await {
-            Ok(()) => {
-                let ended = async {
-                    self.cluster.send(&pod_name, &shot.stdin).await?;
-                    self.cluster.end(&pod_name, limit + START_MARGIN).await
-                }
+        let ended = async {
+            // The observer write can take time. Check the lease immediately before creation.
+            anyhow::ensure!(
+                job.fence.as_ref().is_none_or(|f| f.holds()),
+                "the check's lease may have run out, so no pod was made"
+            );
+            let mut active = InFlight {
+                cluster: self.cluster.clone(),
+                pod: self.cluster.create(&pod).await?,
+                done: false,
+            };
+            let ended = self
+                .cluster
+                .run(&active.pod, &shot.stdin, limit + START_MARGIN)
                 .await;
-                self.cluster.delete(&pod_name).await;
-                ended
-            }
-            Err(e) => Err(e),
-        };
+            self.cluster.delete(&active.pod).await;
+            active.done = true;
+            ended
+        }
+        .await;
         let end = match ended {
             Ok(end) => end,
             Err(e) => {
@@ -563,7 +594,7 @@ mod tests {
 
     #[async_trait]
     impl PodCluster for Pods {
-        async fn create(&self, pod: &Pod) -> anyhow::Result<()> {
+        async fn create(&self, pod: &Pod) -> anyhow::Result<Created> {
             let word = pod.spec.as_ref().unwrap().containers[0]
                 .command
                 .as_ref()
@@ -577,19 +608,23 @@ mod tests {
                 .context("kernel pod"));
             }
             self.made.lock().unwrap().push(pod.clone());
-            Ok(())
+            Ok(Created {
+                name: pod.metadata.name.clone().unwrap(),
+                uid: "test".into(),
+            })
         }
-        async fn send(&self, name: &str, input: &[u8]) -> anyhow::Result<()> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push((name.to_string(), input.len()));
-            Ok(())
-        }
-        async fn end(&self, name: &str, within: Duration) -> anyhow::Result<PodEnd> {
+        async fn run(
+            &self,
+            pod: &Created,
+            input: &[u8],
+            within: Duration,
+        ) -> anyhow::Result<PodEnd> {
+            let name = &pod.name;
+            self.sent.lock().unwrap().push((name.clone(), input.len()));
             assert_eq!(within, Duration::from_secs(30) + START_MARGIN);
             let log = b"checked\n".to_vec();
             Ok(match self.first_word(name).as_str() {
+                "pending" => std::future::pending().await,
                 "accept" => PodEnd {
                     exit_code: Some(0),
                     container_wall_ms: Some(1_300),
@@ -633,8 +668,8 @@ mod tests {
                 _ => anyhow::bail!("the cluster said no"),
             })
         }
-        async fn delete(&self, name: &str) {
-            self.deleted.lock().unwrap().push(name.to_string());
+        async fn delete(&self, pod: &Created) {
+            self.deleted.lock().unwrap().push(pod.name.clone());
         }
     }
 
@@ -872,6 +907,31 @@ mod tests {
             assert!(done.no_room.is_some(), "{word}: no room is not a fault");
             assert_eq!(done.runs.len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_check_deletes_its_pod() {
+        use futures::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = Arc::new(Pods::default());
+        let request = request_in("v4.33.1-fc-9097e2f9");
+        let steps = pods(
+            cluster.clone(),
+            &request.environment,
+            vec![kernel("a", "pending")],
+        );
+        let read = read_of(dir.path());
+        assert!(
+            steps
+                .run(job(&request, &read, dir.path()))
+                .now_or_never()
+                .is_none()
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *cluster.deleted.lock().unwrap(),
+            [pod_name(uuid::Uuid::nil(), 1)]
+        );
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 //! | [`Reader`] | the reader's delta mode and the name table (Work 3, `feat/export-delta`) | [`NoReader`]: every check ends `fault` |
 //! | [`Kernels`] on the lane | slots (Work 4, `feat/kernel-slots`) | [`NoSlots`]: every check takes the batch path |
 //! | [`super::steps::ExportInput`] | the kernels' export input (Work 4, `feat/kernel-export-input`) | `NoExportInput`: every kernel faults |
-//! | [`super::steps::PodCluster`] | the attach stream to bare pods (Work 4, `feat/kernel-slots`), and an admission rule for kernel pods in stubbi/cloud | `NoPods`: every kernel faults, no pod is made |
+//! | [`super::steps::PodCluster`] | one-shot kernel pods and an admission rule in stubbi/cloud | `KubeCluster` on Kubernetes, `NoPods` locally |
 //! | [`Registry`] | registry entries (Work 5, `feat/registry-entries`) | [`NoRegistry`]: nothing is known, nothing recorded |
 //! | [`Reuse`] | #325's table (`feat/identical-input-cache`) | [`NoReuse`]: nothing is answered from it |
 //! | [`Advisory`] | closure exports (Work 12) | [`NoAdvisory`]: one advisory step that faults, and the record says `none` |
