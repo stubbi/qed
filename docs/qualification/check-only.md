@@ -48,7 +48,9 @@ whose module `qed-export` refuses, cannot be sent by a client, and the corpus re
 expressible. Only the 12 attacks in `not-expressible.json` may be: each entry names the step
 that refuses it (`compile`, `export` or `timeout`), a part of the message that shows it, and why.
 An attack that is not listed and does not build, or a listed one whose step or message differs,
-or a listed one that builds, is an error. A container that Docker could not run (exit 125 to 127),
+or a listed one that builds, is an error. The n20 fixture explicitly exits 139. When this leaves no diagnostic, the harness compiles
+the same proof without its final exit command in a fresh directory. It requires exit 1 and
+the listed failed tactic. A silent exit alone remains an error. A container that Docker could not run (exit 125 to 127),
 a time limit (124) and a kill (137) are never taken for Lean's refusal. Only
 `a13_never_terminates`, which never finishes by design, may end at a limit: the time limit, or the
 container's memory limit when that comes first (its entry lists the second under `also`). A

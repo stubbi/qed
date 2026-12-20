@@ -1130,6 +1130,34 @@ class Passable(WithLogFixture):
                 self.assertTrue(gate.applies_problem(c, "v4.36.0-fc-x"), "it applies from v4.36")
                 self.assertTrue(gate.applies_problem({**c, "applies": ">= v4.30"}, gate.ENVIRONMENT))
 
+    def test_n20_needs_the_proof_refusal_even_when_lean_exits_before_flushing(self):
+        cid = "compile-path-attacks/n20_exits_as_if_killed"
+        # The mutation suite copies the scripts without the Lean integration fixtures.
+        case = {"id": cid, "export": {"module": "QedSubmission", "fixture": "n20.lean",
+                                        "with": {"QedStatement": "statement.lean"}}}
+        fixtures = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (fixtures / "statement.lean").write_text("theorem main : False := by sorry")
+        (fixtures / "n20.lean").write_text("example : False := by rfl\n#eval (IO.Process.exit 139 : IO Unit)\n")
+        self.enterContext(patch.object(corpus, "ATTACK_FIXTURES", fixtures))
+        for diagnostic, expected in [
+            ("lean exited 1: Tactic `rfl` failed", "not expressible"),
+            ("lean exited 1: other", "error"),
+            ("lean exited 139: ", "error"),
+            ("lean exited 137: Tactic `rfl` failed", "error"),
+            (None, "error"),
+        ]:
+            first = (None, None, "lean exited 139: ", "compile")
+            second = (None, None, diagnostic, "compile" if diagnostic else None)
+            with patch.object(corpus, "compile_unit", side_effect=[
+                    {"QedSubmission": first}, {"QedSubmission": second}]) as build:
+                results = corpus.build_attack_fixtures(None, [case], 1, False)
+            original, replay = (call.kwargs for call in build.call_args_list)
+            self.assertNotEqual(original["root"], replay["root"])
+            self.assertEqual(original["sources"]["QedSubmission"].rstrip(),
+                             replay["sources"]["QedSubmission"] + "#eval (IO.Process.exit 139 : IO Unit)")
+            _, err, why = results[cid, "QedSubmission"]
+            self.assertEqual(corpus.fixture_status(cid, "attack", "QedSubmission", why, err), expected)
+
     def test_only_a_listed_attacks_refused_build_is_not_expressible(self):
         allowed = corpus.load_not_expressible()
         a05 = "compile-path-attacks/a05_code_before_import"
