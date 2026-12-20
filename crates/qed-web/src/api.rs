@@ -2693,6 +2693,7 @@ pub async fn feed_json(
     after: Option<&str>,
     headers: Option<&HeaderMap>,
     ip: &str,
+    limit: qed_core::db::account_limits::Limit,
 ) -> Result<r::Feed, ApiError> {
     use read::feed::{Cursor, Scope};
     let tab: &'static str = match tab.filter(|t| !t.is_empty()).unwrap_or("all") {
@@ -2725,7 +2726,7 @@ pub async fn feed_json(
     let scope = match tab {
         "all" => Scope::All,
         _ => {
-            let account = crate::native::authenticate(st, headers, ip)
+            let account = crate::native::authenticate_for(st, headers, ip, limit)
                 .await
                 .map_err(|mut e| {
                     if e.code == "authentication_required" {
@@ -2765,6 +2766,7 @@ pub async fn get_feed(
         q.after.as_deref(),
         Some(&headers),
         &ip,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
     )
     .await?;
     let mut resp = Json(&feed).into_response();

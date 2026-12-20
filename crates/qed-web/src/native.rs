@@ -123,13 +123,31 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
-/// The account of a request's QED access token. Authentications are limited per address, so that
-/// tokens cannot be guessed, as before limits per account; only an account the operator raised
-/// past the default API limit counts against its own limits alone (`crate::account_limits`).
+/// The account of an API request's QED access token ([`authenticate_for`] its API requests).
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: Option<&HeaderMap>,
     ip: &str,
+) -> Result<native::Account, ApiError> {
+    authenticate_for(
+        state,
+        headers,
+        ip,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+    )
+    .await
+}
+
+/// The account of a request's QED access token. Authentications are limited per address, so that
+/// tokens cannot be guessed, as before limits per account: a failed one always counts, and so
+/// does a successful one unless the operator raised the account's `limit` (its API requests, or
+/// its MCP requests for a tool) above its plan. Past the address's limit, every authentication
+/// from it is refused, a raised account's too.
+pub(crate) async fn authenticate_for(
+    state: &AppState,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+    limit: qed_core::db::account_limits::Limit,
 ) -> Result<native::Account, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
     // Looked up for this request's limits a moment ago, found to be no one's, and counted then.
@@ -149,13 +167,7 @@ pub(crate) async fn authenticate(
         crate::account_limits::count_failure(&state.limiter, ip);
         return Err(unauthenticated());
     };
-    if crate::account_limits::counts_per_address(
-        state,
-        account.id,
-        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
-    )
-    .await
-    {
+    if crate::account_limits::counts_per_address(state, account.id, limit).await {
         crate::account_limits::count_failure(&state.limiter, ip);
     }
     Ok(account)

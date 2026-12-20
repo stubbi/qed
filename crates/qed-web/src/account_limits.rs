@@ -268,7 +268,12 @@ pub(crate) async fn draft(st: &AppState, account: Uuid) -> Result<Decision, ApiE
 
 /// The account a request to `GET /api/v1/account/limits` is for: a QED access token's, or a
 /// verification client's.
-async fn account_of(st: &AppState, headers: &HeaderMap, ip: &str) -> Result<Uuid, ApiError> {
+async fn account_of(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: &str,
+    limit: Limit,
+) -> Result<Uuid, ApiError> {
     match crate::native::bearer(headers) {
         Some(token) if token.starts_with("qedv_") => {
             if st.callers.refused(token) {
@@ -289,7 +294,7 @@ async fn account_of(st: &AppState, headers: &HeaderMap, ip: &str) -> Result<Uuid
                 }
             }
         }
-        _ => crate::native::authenticate(st, Some(headers), ip)
+        _ => crate::native::authenticate_for(st, Some(headers), ip, limit)
             .await
             .map(|a| a.id),
     }
@@ -303,7 +308,7 @@ pub(crate) async fn get(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let body = reply(&st, &headers, &ip).await?;
+    let body = reply(&st, &headers, &ip, Limit::ApiRequestsPerMinute).await?;
     Ok(crate::native::no_store(StatusCode::OK, body))
 }
 
@@ -312,8 +317,9 @@ pub(crate) async fn reply(
     st: &AppState,
     headers: &HeaderMap,
     ip: &str,
+    limit: Limit,
 ) -> Result<r::AccountLimits, ApiError> {
-    let account = account_of(st, headers, ip).await?;
+    let account = account_of(st, headers, ip, limit).await?;
     let limits = db::effective(&st.db, account).await?;
     let batch_access = db::has_batch_grant(&st.db, account).await?;
     let usage = db::usage(&st.db, account, batch_access).await?;
