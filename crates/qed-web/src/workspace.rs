@@ -16,7 +16,6 @@ use uuid::Uuid;
 use crate::api::ApiError;
 use crate::native::{api_error, api_error_at};
 use crate::pages::{Chrome, Meta, PageError, html_status};
-use crate::ratelimit;
 use crate::state::{AppState, Shared};
 
 const PATH: &str = "/workspace";
@@ -323,15 +322,8 @@ pub(crate) async fn push(
         Ok(None) => return private(Redirect::to(PATH).into_response()),
         Err(error) => return browser_error(&state, PATH, error),
     };
-    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
-    if !limit.allowed {
-        return workspace(
-            &state,
-            Some(owner),
-            form,
-            Some(ApiError::limited(&limit, "draft uploads an hour")),
-        )
-        .await;
+    if let Err(limited) = crate::account_limits::draft(&state, owner.id).await {
+        return workspace(&state, Some(owner), form, Some(limited)).await;
     }
     let result = match source_revision(&form) {
         Ok(revision) => {

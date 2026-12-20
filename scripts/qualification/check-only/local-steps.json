@@ -1,0 +1,29 @@
+{
+ "schema": "qed.check-only-local-steps/v1",
+ "about": "What gate.py's local mode can run now. A capability is ready once the work it waits for is on main; a command is set once a one-shot step command exists that reads one qed.gate-check-request/v1 on standard input and writes one result on standard output (docs/qualification/check-only.md, \"The local adapter\"). Set each when its branch merges, in the same pull request or the next.",
+ "capabilities": {
+  "reader": {"ready": false, "waits_for": ["feat/export-delta (the reader's delta mode, the name table and qed-verify delta-check; ADR 0056 Work 3)"]},
+  "kernels": {"ready": false, "waits_for": ["feat/kernel-export-input (the counted kernels' export input; ADR 0056 Work 4)"]},
+  "slots": {"ready": false, "waits_for": ["feat/kernel-slots (ADR 0056 Work 4 and ADR 0055's slots)"]},
+  "registry": {"ready": false, "waits_for": ["feat/registry-entries (ADR 0056 Work 5)"]},
+  "run": {"ready": false, "waits_for": ["feat/check-run (the run kind export; ADR 0056 Work 6)"]},
+  "intake": {"ready": false, "deployed": false, "waits_for": ["feat/check-intake (REST drafts and batch items of kind export; ADR 0056 Work 7)"]},
+  "listing": {"ready": false, "deployed": false, "waits_for": ["ADR 0056 Work 9 (listings and printed statements)"]},
+  "public": {"ready": false, "deployed": false, "waits_for": ["ADR 0056 Work 9 (public entries)"]},
+  "accounts": {"ready": false, "waits_for": ["feat/check-intake (a second account in the local harness)"]},
+  "successor": {"ready": false, "waits_for": ["ADR 0056 Work 8 (entries across a kernel change, successor environments)"]},
+  "defects": {"ready": false, "waits_for": ["ADR 0056 Work 8 (may_accept and may_reject records against entries)"]},
+  "plant": {"ready": false, "waits_for": ["feat/registry-entries (a test harness that writes stored entries directly)"]},
+  "budget": {"ready": false, "waits_for": ["feat/check-run (the kernel-CPU budget and the opt-in)"]},
+  "cap": {"ready": false, "waits_for": ["feat/check-run and feat/check-intake (the cap on checks in flight and queued)"]},
+  "memory-fault": {"ready": false, "waits_for": ["feat/check-run (a lane fault and its batch retry)"]},
+  "request": {"ready": false, "waits_for": ["feat/kernel-export-input and feat/kernel-slots (a framed kernel request the test harness can forge)"]},
+  "roundtrip": {"ready": false, "waits_for": ["feat/kernel-export-input (each counted kernel's writer, rule 1)"]}
+ },
+ "commands": {
+  "check": {"argv": null, "waits_for": ["feat/check-run", "feat/registry-entries", "feat/kernel-export-input"]},
+  "kernel_request": {"argv": null, "waits_for": ["feat/kernel-export-input", "feat/kernel-slots"]},
+  "roundtrip": {"argv": null, "waits_for": ["feat/kernel-export-input"]},
+  "world": {"argv": null, "waits_for": ["ADR 0056 Work 8", "feat/check-intake"]}
+ }
+}

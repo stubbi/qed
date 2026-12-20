@@ -123,6 +123,7 @@ fn pair(source: &str, compiled: &str) -> Attestation {
             verifier: "qed-verify test".into(),
             verifier_sha256: String::new(),
             kernel_profile: "test".into(),
+            library: None,
         },
         evidence: Evidence {
             exports: vec![],
@@ -154,6 +155,7 @@ fn pair(source: &str, compiled: &str) -> Attestation {
             host: "h".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()

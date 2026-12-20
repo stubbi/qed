@@ -916,49 +916,6 @@ async fn a_run_alone_keeps_its_lease_until_its_record_is_written() {
     assert_eq!(interruptions, 0);
 }
 
-/// While the library replay of the environment is pending (ADR 0048), no grouped run bypasses
-/// the hold: the job leads no group, and a group run started anyway holds its lead before it
-/// claims any follower, with no run and no step, and without using an attempt.
-#[tokio::test]
-async fn a_pending_library_replay_holds_every_member_of_a_group() {
-    let Some(mut s) = setup(3).await else {
-        return;
-    };
-    let a = account(&s.pool, "a").await;
-    let jobs = [
-        item(&s.pool, a, "proves it").await,
-        item(&s.pool, a, "also proves it").await,
-        item(&s.pool, a, "rejected").await,
-    ];
-    let (env, _, _) = s.app.environments.by_id.get_mut("room-test").unwrap();
-    env.images.insert(
-        "environment".into(),
-        format!("ghcr.io/example/library@sha256:{}", "a".repeat(64)),
-    );
-    s.app.library_replay = Some(crate::library_replay::Runtime::pending_for(env));
-    let lead = claim(&s).await;
-    assert_eq!(super::lead(&s.app, &lead).await, None);
-    let key = jobs::group_key(&s.pool, "w", &lead).await.unwrap().unwrap();
-    super::run(&s.app, &lead, key).await.unwrap();
-    for job in jobs {
-        let (state, attempts, _, run) = ended(&s.pool, job).await;
-        assert_eq!(
-            (state.as_str(), attempts, run),
-            ("queued", 0, None),
-            "{job}"
-        );
-        assert_eq!(member_state(&s.pool, job).await, (None, false), "{job}");
-        let held: i64 =
-            sqlx::query_scalar("select count(*) from library_replay_holds where job_id = $1")
-                .bind(job)
-                .fetch_one(&s.pool)
-                .await
-                .unwrap();
-        assert_eq!(held, i64::from(job == lead.id), "{job}");
-    }
-    assert!(s.steps.dirs.lock().unwrap().is_empty(), "no step ran");
-}
-
 /// With nothing else ready, or with groups off, an item runs as a run of its own.
 #[tokio::test]
 async fn a_lone_item_and_groups_that_are_off_run_alone() {

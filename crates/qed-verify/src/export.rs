@@ -51,6 +51,19 @@ impl Default for Limits {
     }
 }
 
+/// Bounds a delta export's reader adds to [`Limits`]: what a submitter controls beyond the bytes
+/// (docs/export-format.md, "The reading").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaLimits {
+    /// The longest name, spelled as QED spells names. Each name is held whole, so a long chain of
+    /// name parts would otherwise cost memory quadratic in the export's size.
+    pub max_name_bytes: usize,
+    /// The most expression nodes the walks that find each constant's references visit, over all
+    /// constants. A walk starts again for each constant, so expressions shared by many
+    /// declarations would otherwise cost time quadratic in the export's size.
+    pub max_walk: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
     #[error("line {line}: {msg}")]
@@ -59,6 +72,10 @@ pub enum ExportError {
     TooLarge(u64),
     #[error("line {0} is longer than the limit")]
     LineTooLong(u64),
+    #[error("line {line}: a name is longer than {max} bytes")]
+    NameTooLong { line: u64, max: usize },
+    #[error("finding what each declaration refers to visits more than {0} expressions")]
+    Walk(u64),
     #[error("reading the export: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -92,7 +109,13 @@ pub struct DeltaHeader {
 pub struct ExternFacts {
     pub closure: Hash,
     pub axioms: Vec<String>,
+    /// Whether its closure mentions `Lean.reduceBool` or `Lean.reduceNat` ([`Export::native`]).
+    pub native: bool,
 }
+
+/// The constants a kernel evaluates with compiled code when it meets them applied: what
+/// `native_decide` rests on before v4.36.
+pub const NATIVE_CONSTANTS: [&str; 2] = ["Lean.reduceBool", "Lean.reduceNat"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -165,6 +188,22 @@ pub(crate) enum Level {
     Param(u32),
 }
 
+/// The last part of a name, as the export writes it: a string or a number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum NamePart {
+    Anonymous,
+    Str(String),
+    Num(u64),
+}
+
+/// A definition's reducibility hints, as the export writes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Hints {
+    Opaque,
+    Abbrev,
+    Regular(u64),
+}
+
 /// One constant of the export.
 #[derive(Debug, Clone)]
 pub struct Const {
@@ -184,12 +223,19 @@ pub struct Const {
     pub is_unsafe: bool,
     /// The line of the export the constant is declared on.
     pub line: u64,
+    /// The names of `all`, for the kinds that have it (definitions, theorems, opaques, inductive
+    /// types and recursors), as the export lists them.
+    pub all: Vec<String>,
+    /// A definition's reducibility hints, when the export gives them.
+    pub hints: Option<Hints>,
 }
 
 /// A parsed, hashed export.
 pub struct Export {
     pub meta: Meta,
     names: Vec<String>,
+    /// Each name's prefix and last part, by name index: what a writer of the export needs.
+    name_parts: Vec<(u32, NamePart)>,
     levels: Vec<Level>,
     /// The distinct lists of universe arguments of the export's constants, as level indices.
     level_lists: Vec<Vec<u32>>,
@@ -206,6 +252,11 @@ pub struct Export {
     analysis: Analysis,
     /// For a delta export: the facts [`Export::settle_externs`] gave its `extern` constants.
     extern_facts: HashMap<usize, ExternFacts>,
+    /// Each name's index by its spelling, the first index where two names are spelled alike;
+    /// built when first asked.
+    name_ids: std::sync::OnceLock<HashMap<String, u32>>,
+    /// How many expression nodes the walks for references visited.
+    walked: u64,
 }
 
 #[derive(Default)]
@@ -213,6 +264,8 @@ struct Analysis {
     type_refs: Vec<Vec<usize>>,
     value_refs: Vec<Vec<usize>>,
     closure: Vec<Hash>,
+    /// Whether each constant's closure mentions one of [`NATIVE_CONSTANTS`].
+    native: Vec<bool>,
     /// Each constant's axioms, as indices into `axiom_names`.
     axioms: Vec<Vec<u32>>,
     /// The names of the axioms: the export's `axiom` declarations, then those the facts of its
@@ -336,11 +389,29 @@ impl Parser {
 impl Export {
     /// Parse and hash an export read from `r`.
     pub fn parse<R: Read>(r: R, limits: Limits) -> Result<Export, ExportError> {
+        Self::parse_with(r, limits, None)
+    }
+
+    /// Parse and hash a submitted export, within `delta`'s bounds too.
+    pub fn parse_delta<R: Read>(
+        r: R,
+        limits: Limits,
+        delta: DeltaLimits,
+    ) -> Result<Export, ExportError> {
+        Self::parse_with(r, limits, Some(delta))
+    }
+
+    fn parse_with<R: Read>(
+        r: R,
+        limits: Limits,
+        delta_limits: Option<DeltaLimits>,
+    ) -> Result<Export, ExportError> {
         let mut reader = BufReader::with_capacity(1 << 20, r);
         let mut file_hash = Sha256::new();
         let mut total: u64 = 0;
         let mut p = Parser { line: 0 };
         let mut names: Vec<String> = vec![String::new()];
+        let mut name_parts: Vec<(u32, NamePart)> = vec![(0, NamePart::Anonymous)];
         let mut level_hash: Vec<Hash> = vec![zero_hash()];
         let mut levels: Vec<Level> = vec![Level::Zero];
         let mut level_lists: Vec<Vec<u32>> = Vec::new();
@@ -447,14 +518,24 @@ impl Export {
                             "the name part {part:?} has « or », which a delta export may not have"
                         ));
                     }
+                    name_parts.push((pre, NamePart::Str(part.to_string())));
                     join_name(&names[pre as usize], &escape_part(part))
                 } else if let Some(s) = obj.get("num") {
                     let pre = p.idx(&s["pre"], names.len(), "name prefix")?;
                     let k = p.u(&s["i"], "name number")?;
+                    name_parts.push((pre, NamePart::Num(k)));
                     join_name(&names[pre as usize], &k.to_string())
                 } else {
                     return p.err("a name entry is neither str nor num");
                 };
+                if let Some(d) = delta_limits
+                    && full.len() > d.max_name_bytes
+                {
+                    return Err(ExportError::NameTooLong {
+                        line: p.line,
+                        max: d.max_name_bytes,
+                    });
+                }
                 names.push(full);
                 continue;
             }
@@ -555,6 +636,17 @@ impl Export {
                     safety: String::new(),
                     is_unsafe: false,
                     line,
+                    all: match d.get("all").and_then(Value::as_array) {
+                        None => vec![],
+                        Some(all) => {
+                            let mut v = Vec::with_capacity(all.len());
+                            for a in all {
+                                v.push(names[p.idx(a, names.len(), "all")? as usize].clone());
+                            }
+                            v
+                        }
+                    },
+                    hints: None,
                 })
             };
             if let Some(d) = obj.get("axiom") {
@@ -569,6 +661,14 @@ impl Export {
                     return p.err("unknown definition safety");
                 }
                 c.is_unsafe = c.safety == "unsafe";
+                c.hints = match &d["hints"] {
+                    Value::String(h) if h == "opaque" => Some(Hints::Opaque),
+                    Value::String(h) if h == "abbrev" => Some(Hints::Abbrev),
+                    h => h["regular"].as_u64().map(Hints::Regular),
+                };
+                if delta && c.hints.is_none() {
+                    return p.err("a definition without reducibility hints");
+                }
                 new_consts.push(c);
             } else if let Some(d) = obj.get("thm") {
                 let mut c = mk(&p, d, Kind::Thm)?;
@@ -649,6 +749,15 @@ impl Export {
                 if new_consts.is_empty() {
                     return p.err("an inductive declaration with no types");
                 }
+                if delta {
+                    let mut recs = Vec::new();
+                    for t in d["recs"].as_array().unwrap_or(&empty) {
+                        recs.push(p.idx(&t["name"], names.len(), "declaration name")?);
+                    }
+                    if let Err(msg) = block_in_order(&new_consts, &recs, &name_parts) {
+                        return p.err(msg);
+                    }
+                }
                 blocks.push(vec![]);
             } else {
                 return p.err("unknown entry");
@@ -674,6 +783,7 @@ impl Export {
         let mut e = Export {
             meta,
             names,
+            name_parts,
             levels,
             level_lists,
             exprs,
@@ -687,10 +797,18 @@ impl Export {
             bytes: total,
             analysis: Analysis::default(),
             extern_facts: HashMap::new(),
+            name_ids: std::sync::OnceLock::new(),
+            walked: 0,
         };
-        e.analyze()
-            .map_err(|msg| ExportError::Malformed { line: 0, msg })?;
+        let budget = delta_limits.map_or(u64::MAX, |d| d.max_walk);
+        e.find_refs(budget)?;
+        e.hash_closures();
         Ok(e)
+    }
+
+    /// How many expression nodes the walks for references visited, over all constants.
+    pub fn walked(&self) -> u64 {
+        self.walked
     }
 
     pub(crate) fn expr(&self, e: u32) -> &Expr {
@@ -703,6 +821,65 @@ impl Export {
 
     pub(crate) fn name_str(&self, n: u32) -> &str {
         &self.names[n as usize]
+    }
+
+    /// Name `n`'s prefix and last part.
+    pub(crate) fn name_part(&self, n: u32) -> &(u32, NamePart) {
+        &self.name_parts[n as usize]
+    }
+
+    /// The index of the name spelled `name`, when the export has it: the first, where two names
+    /// are spelled alike.
+    pub(crate) fn name_index(&self, name: &str) -> Option<u32> {
+        let ids = self.name_ids.get_or_init(|| {
+            let mut m = HashMap::with_capacity(self.names.len());
+            for (k, n) in self.names.iter().enumerate() {
+                m.entry(n.clone()).or_insert(k as u32);
+            }
+            m
+        });
+        ids.get(name).copied()
+    }
+
+    /// The universe arguments of a `const` expression, by the index [`Expr::Const`] holds.
+    pub(crate) fn level_list(&self, ls: u32) -> &[u32] {
+        &self.level_lists[ls as usize]
+    }
+
+    /// Recursor rules and constructor links of constant `i`: `(constructor or type name, fields,
+    /// right-hand side)`; see [`Const`].
+    pub(crate) fn rules_of(&self, i: usize) -> &[(String, u64, u32)] {
+        &self.consts[i].rules
+    }
+
+    /// The numbers that make up the shape of an inductive type, a constructor or a recursor.
+    pub(crate) fn shape_of(&self, i: usize) -> &[u64] {
+        &self.consts[i].shape
+    }
+
+    /// The members of inductive block `b`, by constant index, in the order of the export.
+    pub(crate) fn block(&self, b: usize) -> &[usize] {
+        &self.blocks[b]
+    }
+
+    /// The deepest nesting of any expression of the export: a leaf counts 1, and every other
+    /// expression one more than its deepest part. Computed in one pass, since every part comes
+    /// before the expression that uses it.
+    pub fn max_depth(&self) -> u64 {
+        let mut depth: Vec<u64> = Vec::with_capacity(self.exprs.len());
+        let mut max = 0;
+        for e in &self.exprs {
+            let d = |x: &u32| depth[*x as usize];
+            let mine = 1 + match e {
+                Expr::App(a, b) | Expr::Binder { ty: a, body: b, .. } => d(a).max(d(b)),
+                Expr::Let(a, b, c) => d(a).max(d(b)).max(d(c)),
+                Expr::Proj(_, _, a) | Expr::MData(a) => d(a),
+                _ => 0,
+            };
+            depth.push(mine);
+            max = max.max(mine);
+        }
+        max
     }
 
     pub(crate) fn let_name(&self, e: u32) -> Option<u32> {
@@ -816,6 +993,12 @@ impl Export {
     /// list, or when the lists differ and a name in either is not [`plain_name`]: no renaming makes
     /// those the statement of a declaration with the parameters `to`.
     pub fn type_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        self.expr_hash_as(i, self.consts[i].ty, to)
+    }
+
+    /// The hash of expression `root`, a part of declaration `i`, with `i`'s universe parameters
+    /// renamed to `to` as [`Export::type_hash_as`] renames them.
+    fn expr_hash_as(&self, i: usize, root: u32, to: &[String]) -> Option<Hash> {
         let c = &self.consts[i];
         if c.level_params.len() != to.len() || named_twice(&c.level_params) || named_twice(to) {
             return None;
@@ -832,7 +1015,7 @@ impl Export {
         let mut levels: HashMap<u32, Hash> = HashMap::new();
         let mut done: HashMap<u32, Hash> = HashMap::new();
         // Children before parents, without recursion: an untrusted export can nest deeply.
-        let mut stack = vec![(c.ty, false)];
+        let mut stack = vec![(root, false)];
         while let Some((e, ready)) = stack.pop() {
             if done.contains_key(&e) {
                 continue;
@@ -874,7 +1057,7 @@ impl Export {
             };
             done.insert(e, hash);
         }
-        done.get(&c.ty).copied()
+        done.get(&root).copied()
     }
 
     /// The hash of level `l` with its parameters renamed by `rename`; `None` when it mentions a
@@ -917,6 +1100,26 @@ impl Export {
     pub fn statement_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
         let ty = self.type_hash_as(i, to)?;
         Some(self.statement_hash_of(to, ty, &self.a().type_refs[i]))
+    }
+
+    /// For a theorem `i` whose type is `Not t`: what `t` states with `i`'s universe parameters
+    /// renamed to `to`, as [`Export::statement_hash_as`] computes it for a type. `None` when the
+    /// type is not `Not` applied to one argument, or the renaming does not apply.
+    pub fn negated_statement_hash_as(&self, i: usize, to: &[String]) -> Option<Hash> {
+        let Expr::App(f, t) = self.exprs[self.consts[i].ty as usize] else {
+            return None;
+        };
+        let Expr::Const(n, ls) = self.exprs[f as usize] else {
+            return None;
+        };
+        if self.names[n as usize] != "Not" || !self.level_lists[ls as usize].is_empty() {
+            return None;
+        }
+        let hash = self.expr_hash_as(i, t, to)?;
+        let refs = self
+            .collect_refs(&[t], self.consts[i].block, i, &mut u64::MAX.clone())
+            .ok()??;
+        Some(self.statement_hash_of(to, hash, &refs))
     }
 
     /// The lines of the declarations that rest on an axiom outside `permitted`, and how many
@@ -1005,6 +1208,12 @@ impl Export {
         c.is_unsafe || c.safety == "partial"
     }
 
+    /// Whether constant `i`'s closure mentions one of [`NATIVE_CONSTANTS`], which a kernel
+    /// evaluates with compiled code: in its own type or value, or through a constant it mentions.
+    pub fn native(&self, i: usize) -> bool {
+        self.a().native[i]
+    }
+
     /// The axioms declaration `i` depends on, sorted by name.
     pub fn axioms(&self, i: usize) -> Vec<String> {
         let a = self.a();
@@ -1069,12 +1278,15 @@ impl Export {
         const_hash(name, levels.iter())
     }
 
+    /// The constants the expressions `roots` mention, outside constant `me` and its block. Each
+    /// expression node visited costs one of `budget`; `Ok(None)` when it runs out.
     fn collect_refs(
         &self,
         roots: &[u32],
         self_block: Option<usize>,
         me: usize,
-    ) -> Result<Vec<usize>, String> {
+        budget: &mut u64,
+    ) -> Result<Option<Vec<usize>>, String> {
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut stack: Vec<u32> = roots.to_vec();
         let mut out: BTreeSet<usize> = BTreeSet::new();
@@ -1082,6 +1294,10 @@ impl Export {
             if !seen.insert(e) {
                 continue;
             }
+            if *budget == 0 {
+                return Ok(None);
+            }
+            *budget -= 1;
             match &self.exprs[e as usize] {
                 Expr::BVar(_) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
                 Expr::Const(n, _) => {
@@ -1121,11 +1337,16 @@ impl Export {
                 Expr::MData(x) => stack.push(*x),
             }
         }
-        Ok(out.into_iter().collect())
+        Ok(Some(out.into_iter().collect()))
     }
 
-    fn analyze(&mut self) -> Result<(), String> {
+    /// Find what each constant's type and value mention, visiting at most `budget` expression
+    /// nodes in all. The references do not change when [`Export::settle_externs`] gives the
+    /// `extern` constants their facts, so this runs once.
+    fn find_refs(&mut self, budget: u64) -> Result<(), ExportError> {
+        let malformed = |msg| ExportError::Malformed { line: 0, msg };
         let n = self.consts.len();
+        let mut left = budget;
         let mut type_refs = Vec::with_capacity(n);
         let mut value_refs = Vec::with_capacity(n);
         for i in 0..n {
@@ -1136,22 +1357,46 @@ impl Export {
                 value_refs.push(vec![]);
                 continue;
             }
-            type_refs.push(self.collect_refs(&[c.ty], c.block, i)?);
+            let Some(t) = self
+                .collect_refs(&[c.ty], c.block, i, &mut left)
+                .map_err(malformed)?
+            else {
+                return Err(ExportError::Walk(budget));
+            };
+            type_refs.push(t);
             let mut vroots: Vec<u32> = c.value.into_iter().collect();
             if c.kind == Kind::Rec {
                 vroots.extend(c.rules.iter().map(|r| r.2));
             }
-            value_refs.push(self.collect_refs(&vroots, c.block, i)?);
+            let Some(v) = self
+                .collect_refs(&vroots, c.block, i, &mut left)
+                .map_err(malformed)?
+            else {
+                return Err(ExportError::Walk(budget));
+            };
+            value_refs.push(v);
             // Constructor-of and type-of links inside a block are by name; check they exist.
             for (nm, _, _) in &c.rules {
                 if !self.by_name.contains_key(nm) {
-                    return Err(format!(
+                    return Err(malformed(format!(
                         "{} names {nm}, which the export does not declare",
                         c.name
-                    ));
+                    )));
                 }
             }
         }
+        self.walked = budget - left;
+        self.analysis.type_refs = type_refs;
+        self.analysis.value_refs = value_refs;
+        Ok(())
+    }
+
+    /// Hash every constant's closure and gather its axioms, from the references [`find_refs`]
+    /// found and the facts of the `extern` constants.
+    fn hash_closures(&mut self) {
+        let n = self.consts.len();
+        let type_refs = std::mem::take(&mut self.analysis.type_refs);
+        let value_refs = std::mem::take(&mut self.analysis.value_refs);
         // Nodes: an inductive block is one node; every other constant is its own node.
         let nnodes = n + self.blocks.len();
         let node_of = |i: usize| self.consts[i].block.map(|b| n + b).unwrap_or(i);
@@ -1196,6 +1441,14 @@ impl Export {
         for (&i, facts) in &self.extern_facts {
             own_axioms[i] = facts.axioms.iter().map(|a| intern(a)).collect();
         }
+        let own_native: Vec<bool> = (0..n)
+            .map(|i| match self.extern_facts.get(&i) {
+                Some(f) => f.native,
+                None => NATIVE_CONSTANTS.contains(&self.consts[i].name.as_str()),
+            })
+            .collect();
+        let mut node_native: Vec<bool> = vec![false; nnodes];
+        let mut native: Vec<bool> = vec![false; n];
         let mut comp_of: Vec<usize> = vec![usize::MAX; nnodes];
         for (k, scc) in sccs.iter().enumerate() {
             for &node in scc {
@@ -1208,14 +1461,23 @@ impl Export {
                 .flat_map(|&nd| members[nd].iter().copied())
                 .collect();
             let mut ax: BTreeSet<u32> = BTreeSet::new();
+            let mut nat = false;
             for &node in scc {
                 for &i in &members[node] {
                     ax.extend(own_axioms[i].iter().copied());
+                    nat |= own_native[i];
                 }
                 for &r in &adj[node] {
                     if comp_of[r] != k {
                         ax.extend(node_axioms[r].iter().copied());
+                        nat |= node_native[r];
                     }
+                }
+            }
+            for &node in scc {
+                node_native[node] = nat;
+                for &i in &members[node] {
+                    native[i] = nat;
                 }
             }
             let mut sorted: Vec<usize> = scc.clone();
@@ -1283,10 +1545,10 @@ impl Export {
             type_refs,
             value_refs,
             closure,
+            native,
             axioms,
             axiom_names,
         };
-        Ok(())
     }
 
     /// Whether this is a delta export (its first line has the `qed` header).
@@ -1317,7 +1579,8 @@ impl Export {
             settled.insert(i, f);
         }
         self.extern_facts = settled;
-        self.analyze()
+        self.hash_closures();
+        Ok(())
     }
 
     /// Whether every `extern` constant has its facts (always true of a whole export).
@@ -1692,8 +1955,154 @@ pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
     Some(name)
 }
 
+/// Whether an inductive line of a delta export lists its members in the one order lean4export
+/// writes: the types in the order of the first type's `all`, which every type lists alike; the
+/// constructors type by type, each type's in the order of its `ctors`, each naming the type that
+/// lists it; the recursors, by name index `recs`, in the order of Lean's `Name.quickCmp`. A block
+/// in any other order would hash as another block (docs/export-format.md, "The delta export").
+fn block_in_order(
+    members: &[Const],
+    recs: &[u32],
+    parts: &[(u32, NamePart)],
+) -> Result<(), String> {
+    let types: Vec<&Const> = members
+        .iter()
+        .filter(|c| c.kind == Kind::Inductive)
+        .collect();
+    let ctors: Vec<&Const> = members.iter().filter(|c| c.kind == Kind::Ctor).collect();
+    let Some(first) = types.first() else {
+        return Err("an inductive declaration with no types".into());
+    };
+    if first.all.len() != types.len() || first.all.iter().zip(&types).any(|(a, t)| *a != t.name) {
+        return Err(format!(
+            "the types of the block of {} are not the ones its `all` lists, in that order",
+            first.name
+        ));
+    }
+    if let Some(t) = types.iter().find(|t| t.all != first.all) {
+        return Err(format!(
+            "{} and {} list different types in `all`",
+            t.name, first.name
+        ));
+    }
+    let listed: Vec<(&str, &str)> = types
+        .iter()
+        .flat_map(|t| t.rules.iter().map(|r| (r.0.as_str(), t.name.as_str())))
+        .collect();
+    if listed.len() != ctors.len() || ctors.iter().zip(&listed).any(|(c, (n, _))| c.name != *n) {
+        return Err(format!(
+            "the constructors of the block of {} are not the ones its types list, in that order",
+            first.name
+        ));
+    }
+    for (c, (_, t)) in ctors.iter().zip(&listed) {
+        if c.rules.first().map(|r| r.0.as_str()) != Some(*t) {
+            return Err(format!(
+                "{t} lists {} as a constructor, which names another type",
+                c.name
+            ));
+        }
+    }
+    if recs
+        .windows(2)
+        .any(|w| quick_cmp(parts, w[0], w[1]) != std::cmp::Ordering::Less)
+    {
+        return Err(format!(
+            "the recursors of the block of {} are not in the order of Lean's Name.quickCmp",
+            first.name
+        ));
+    }
+    Ok(())
+}
+
+/// Lean's `Name.quickCmp` of names `a` and `b` of `parts`: by [`lean_name_hash`] first, then part
+/// by part from the last (`Lean.Name.quickCmpAux`).
+pub(crate) fn quick_cmp(parts: &[(u32, NamePart)], a: u32, b: u32) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match lean_name_hash(parts, a).cmp(&lean_name_hash(parts, b)) {
+        Equal => {}
+        o => return o,
+    }
+    let (mut a, mut b) = (a, b);
+    loop {
+        match (a, b) {
+            (0, 0) => return Equal,
+            (0, _) => return Less,
+            (_, 0) => return Greater,
+            _ => {}
+        }
+        let (pa, xa) = &parts[a as usize];
+        let (pb, xb) = &parts[b as usize];
+        let o = match (xa, xb) {
+            (NamePart::Num(x), NamePart::Num(y)) => x.cmp(y),
+            (NamePart::Num(_), _) => Less,
+            (_, NamePart::Num(_)) => Greater,
+            (NamePart::Str(x), NamePart::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+            _ => Equal,
+        };
+        if o != Equal {
+            return o;
+        }
+        (a, b) = (*pa, *pb);
+    }
+}
+
+/// Lean's `Name.hash` of name `n` of `parts`: 1723 for the anonymous name, and `mixHash` of the
+/// prefix's hash with the part's (a string's `String.hash`, a number itself).
+pub(crate) fn lean_name_hash(parts: &[(u32, NamePart)], n: u32) -> u64 {
+    let mut chain = Vec::new();
+    let mut at = n;
+    while at != 0 {
+        chain.push(at);
+        at = parts[at as usize].0;
+    }
+    let mut h: u64 = 1723;
+    for &k in chain.iter().rev() {
+        h = match &parts[k as usize].1 {
+            NamePart::Str(s) => mix_hash(h, lean_string_hash(s.as_bytes())),
+            NamePart::Num(v) => mix_hash(h, *v),
+            NamePart::Anonymous => h,
+        };
+    }
+    h
+}
+
+const MURMUR_M: u64 = 0xc6a4_a793_5bd1_e995;
+
+/// `lean_uint64_mix_hash` of Lean's runtime (`lean.h`), as it is written there.
+fn mix_hash(mut h: u64, mut k: u64) -> u64 {
+    k = k.wrapping_mul(MURMUR_M);
+    k ^= k >> 47;
+    k ^= MURMUR_M;
+    h ^= k;
+    h.wrapping_mul(MURMUR_M)
+}
+
+/// `lean_string_hash`: MurmurHash64A of the string's UTF-8 bytes with seed 11 (`runtime/hash.cpp`).
+fn lean_string_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 11 ^ (data.len() as u64).wrapping_mul(MURMUR_M);
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
+        let mut k = u64::from_le_bytes(*c);
+        k = k.wrapping_mul(MURMUR_M);
+        k ^= k >> 47;
+        k = k.wrapping_mul(MURMUR_M);
+        h ^= k;
+        h = h.wrapping_mul(MURMUR_M);
+    }
+    if !rest.is_empty() {
+        for (i, &b) in rest.iter().enumerate() {
+            h ^= u64::from(b) << (8 * i);
+        }
+        h = h.wrapping_mul(MURMUR_M);
+    }
+    h ^= h >> 47;
+    h = h.wrapping_mul(MURMUR_M);
+    h ^ (h >> 47)
+}
+
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
-fn escape_part(part: &str) -> String {
+pub(crate) fn escape_part(part: &str) -> String {
     if plain_name(part) {
         part.to_string()
     } else {
@@ -1717,7 +2126,7 @@ pub(crate) fn plain_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
-fn join_name(pre: &str, part: &str) -> String {
+pub(crate) fn join_name(pre: &str, part: &str) -> String {
     if pre.is_empty() {
         part.to_string()
     } else {
@@ -1853,6 +2262,127 @@ mod tests {
         w
     }
 
+    /// A delta export's inductive block parses only in lean4export's order (docs/export-format.md,
+    /// "The delta export").
+    #[test]
+    fn a_delta_block_is_taken_only_in_lean4exports_order() {
+        let block = |types: &[(&str, &[&str], &[&str])], ctors: &[(&str, &str)], recs: &[&str]| {
+            let mut w = testing::W::delta("Sub", &[]);
+            let prop = w.prop();
+            w.inductive(types, ctors, recs, prop);
+            let text = w.finish();
+            let limits = DeltaLimits {
+                max_name_bytes: 4096,
+                max_walk: u64::MAX,
+            };
+            Export::parse_delta(text.as_bytes(), Limits::default(), limits).map(|_| ())
+        };
+        let two = [
+            ("T", &["T", "U"][..], &["T.mk"][..]),
+            ("U", &["T", "U"], &["U.mk"]),
+        ];
+        let ctors = [("T.mk", "T"), ("U.mk", "U")];
+        let recs = if block(&two, &ctors, &["T.rec", "U.rec"]).is_ok() {
+            ["T.rec", "U.rec"]
+        } else {
+            ["U.rec", "T.rec"]
+        };
+        block(&two, &ctors, &recs).unwrap();
+        // The recursors in the other order.
+        assert!(block(&two, &ctors, &[recs[1], recs[0]]).is_err());
+        // A second type that is not in the first type's `all` (the review's probe).
+        let probe = block(
+            &[("T", &["T"], &["T.mk"]), ("U", &["T"], &["U.cheat"])],
+            &[("T.mk", "T"), ("U.cheat", "U")],
+            &["T.rec"],
+        );
+        assert!(probe.is_err());
+        // Types whose `all` lists differ.
+        let other_all = [
+            ("T", &["T", "U"][..], &["T.mk"][..]),
+            ("U", &["U", "T"], &["U.mk"]),
+        ];
+        assert!(block(&other_all, &ctors, &recs).is_err());
+        // A constructor no type lists.
+        let unlisted = [
+            ("T", &["T", "U"][..], &["T.mk"][..]),
+            ("U", &["T", "U"], &[]),
+        ];
+        assert!(block(&unlisted, &ctors, &recs).is_err());
+        // A constructor that names another type than the one that lists it.
+        assert!(block(&two, &[("T.mk", "U"), ("U.mk", "U")], &recs).is_err());
+    }
+
+    /// The walks that find each declaration's references stop at the delta limits' budget,
+    /// however much the declarations share.
+    #[test]
+    fn the_walk_for_references_stops_at_its_budget() {
+        let mut w = testing::W::delta("Sub", &[]);
+        let prop = w.prop();
+        w.axiom("P", &[], prop);
+        let mut e = w.c("P", &[]);
+        let g_ty = w.pi("a", "default", prop, prop);
+        w.axiom("g", &[], g_ty);
+        let g = w.c("g", &[]);
+        for _ in 0..50 {
+            e = w.e(format!(r#""app":{{"arg":{e},"fn":{g}}}"#));
+        }
+        // Ten theorems share one expression of 52 nodes as their proof: each walk visits it.
+        let p = w.c("P", &[]);
+        for k in 0..10 {
+            w.thm(&format!("t{k}"), &[], p, e);
+        }
+        let text = w.finish();
+        let limits = |max_walk| DeltaLimits {
+            max_name_bytes: 4096,
+            max_walk,
+        };
+        let x = Export::parse_delta(text.as_bytes(), Limits::default(), limits(10_000)).unwrap();
+        let walked = x.walked();
+        assert!(walked >= 10 * 52, "{walked}");
+        let err = Export::parse_delta(text.as_bytes(), Limits::default(), limits(walked - 1))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ExportError::Walk(n) if n == walked - 1),
+            "{err}"
+        );
+        // A name over the limit.
+        let err = Export::parse_delta(
+            text.as_bytes(),
+            Limits::default(),
+            DeltaLimits {
+                max_name_bytes: 1,
+                max_walk: u64::MAX,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, ExportError::NameTooLong { .. }), "{err}");
+    }
+
+    /// lean4export keeps a block's recursors in a `NameSet`, ordered by `Name.quickCmp`. Its
+    /// export of Lean v4.33.1's `Init.Prelude` lists `Lean.Syntax`'s as `rec_2`, `rec`, `rec_1`
+    /// (scripts/export-delta-check.sh compares the delta export with it).
+    #[test]
+    fn recursors_order_as_leans_name_quick_cmp_orders_them() {
+        let s = |pre: u32, x: &str| (pre, NamePart::Str(x.into()));
+        let parts = vec![
+            (0, NamePart::Anonymous),
+            s(0, "Lean"),
+            s(1, "Syntax"),
+            s(2, "rec"),
+            s(2, "rec_1"),
+            s(2, "rec_2"),
+        ];
+        let mut recs = vec![3u32, 4, 5];
+        recs.sort_by(|&a, &b| quick_cmp(&parts, a, b));
+        assert_eq!(recs, vec![5, 3, 4]);
+        // The anonymous name and a name's own hash, as Lean's `Name.hash` gives them.
+        assert_eq!(lean_name_hash(&parts, 0), 1723);
+        assert_eq!(quick_cmp(&parts, 3, 3), std::cmp::Ordering::Equal);
+    }
+
     fn parse_str(s: &str) -> Result<Export, ExportError> {
         Export::parse(s.as_bytes(), Limits::default())
     }
@@ -1877,6 +2407,7 @@ mod tests {
                 (c.name == "T").then(|| ExternFacts {
                     closure: [1; 32],
                     axioms: vec![],
+                    native: false,
                 })
             })
             .unwrap_err();
@@ -1889,10 +2420,14 @@ mod tests {
                 } else {
                     vec![]
                 },
+                native: c.name == "t1",
             })
         })
         .unwrap();
         assert!(e.is_settled());
+        // What an extern's facts say of native evaluation reaches what mentions it.
+        assert!(e.native(t2));
+        assert!(!e.native(e.index_of("T").unwrap()));
         assert_ne!(e.closure_hash(t2), before);
         assert_eq!(e.axioms(t2), vec!["ax".to_string(), "propext".to_string()]);
         assert_eq!(e.closure_hash(e.index_of("T").unwrap()), [1; 32]);
@@ -1903,6 +2438,7 @@ mod tests {
                 Some(ExternFacts {
                     closure: if c.name == "T" { [1; 32] } else { [3; 32] },
                     axioms: vec![],
+                    native: false,
                 })
             })
             .unwrap();
@@ -2564,6 +3100,48 @@ pub(crate) mod testing {
             let l = self.lps(lps);
             self.lines.push(format!(
                 r#"{{"extern":{{"levelParams":{l:?},"name":{n},"type":{ty}}}}}"#
+            ));
+        }
+
+        /// An inductive line as given, every member of type `ty` with no parameters: the types
+        /// with their `all` and `ctors`, the constructors with the type each names, and the
+        /// recursors.
+        pub(crate) fn inductive(
+            &mut self,
+            types: &[(&str, &[&str], &[&str])],
+            ctors: &[(&str, &str)],
+            recs: &[&str],
+            ty: u32,
+        ) {
+            let names =
+                |w: &mut W, ns: &[&str]| -> Vec<u32> { ns.iter().map(|n| w.name(n)).collect() };
+            let mut tj = Vec::new();
+            for (n, all, cs) in types {
+                let (n, all, cs) = (self.name(n), names(self, all), names(self, cs));
+                tj.push(format!(
+                    r#"{{"all":{all:?},"ctors":{cs:?},"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":{n},"numIndices":0,"numNested":0,"numParams":0,"type":{ty}}}"#
+                ));
+            }
+            let mut cj = Vec::new();
+            for (k, (n, t)) in ctors.iter().enumerate() {
+                let (n, t) = (self.name(n), self.name(t));
+                cj.push(format!(
+                    r#"{{"cidx":{k},"induct":{t},"isUnsafe":false,"levelParams":[],"name":{n},"numFields":0,"numParams":0,"type":{ty}}}"#
+                ));
+            }
+            let all = names(self, &[types[0].0]);
+            let mut rj = Vec::new();
+            for n in recs {
+                let n = self.name(n);
+                rj.push(format!(
+                    r#"{{"all":{all:?},"isUnsafe":false,"k":false,"levelParams":[],"name":{n},"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":{ty}}}"#
+                ));
+            }
+            self.lines.push(format!(
+                r#"{{"inductive":{{"ctors":[{}],"recs":[{}],"types":[{}]}}}}"#,
+                cj.join(","),
+                rj.join(","),
+                tj.join(",")
             ));
         }
 

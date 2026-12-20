@@ -1,4 +1,4 @@
-//! Prometheus metrics, served at `/metrics` beside `/healthz`.
+//! Prometheus metrics, served at `/metrics` beside the worker probes.
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -285,8 +285,8 @@ static RUN_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
         IntGauge::new(
             "qed_verify_run_slots",
             "Verify jobs that may run at once across workers: the least the quotas of the \
-             verification namespace leave over the resources a run needs; -1 when not known, \
-             and then leasing is not limited",
+             verification namespace leave over the resources a run needs; -1 when unknown \
+             or no quota applies",
         )
         .expect("valid metric"),
     )
@@ -342,8 +342,8 @@ static LEASE_BUDGET: LazyLock<IntGauge> = LazyLock::new(|| {
     let gauge = register(
         IntGauge::new(
             "qed_verify_lease_budget",
-            "Verify jobs this worker may lease at once: qed_verify_run_slots less the run the \
-             library replay keeps while roots are left; -1 when leasing is not limited",
+            "Verify jobs this worker may lease at once: 0 before its first successful quota \
+             read on Kubernetes, -1 when leasing is not limited",
         )
         .expect("valid metric"),
     );
@@ -592,31 +592,6 @@ pub(crate) fn steps_adopted(from: &str) -> u64 {
     STEPS_ADOPTED.with_label_values(&[from]).get()
 }
 
-static LIBRARY_REPLAY_ROOTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(
-        IntGaugeVec::new(
-            Opts::new(
-                "qed_library_replay_roots",
-                "Roots of the library replay QED_LIBRARY_REPLAY names, by state: pass, fail, \
-                 fault, running, waiting, or planned (no row yet)",
-            ),
-            &["environment", "state"],
-        )
-        .expect("valid metric"),
-    )
-});
-static LIBRARY_REPLAY_SET: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(
-        IntGaugeVec::new(
-            Opts::new(
-                "qed_library_replay_set",
-                "1 when a replay set covers the library image, so its runs can be listed",
-            ),
-            &["environment"],
-        )
-        .expect("valid metric"),
-    )
-});
 static FAST_PATH_INACTIVE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     register(
         IntGaugeVec::new(
@@ -678,32 +653,12 @@ pub fn init() {
         PUBLICATION_SOURCE_CHECKS.with_label_values(&[result]);
     }
     LazyLock::force(&PUBLICATION_ITEMS);
-    LazyLock::force(&LIBRARY_REPLAY_ROOTS);
-    LazyLock::force(&LIBRARY_REPLAY_SET);
     LazyLock::force(&LEASE_BUDGET);
     LazyLock::force(&STARTED_AT);
     LazyLock::force(&STARTS);
     LazyLock::force(&LOOP_PROGRESS);
     LazyLock::force(&TASK_PANICS);
     LazyLock::force(&RESIDENT);
-}
-
-/// How many roots of the replay of `environment` are in each state, and whether a set covers it.
-pub fn library_replay(environment: &str, states: &[(&str, i64)], set: bool) {
-    let _guard = lock_snapshot();
-    for state in ["pass", "fail", "fault", "running", "waiting", "planned"] {
-        let n = states
-            .iter()
-            .filter(|(s, _)| *s == state)
-            .map(|(_, n)| n)
-            .sum();
-        LIBRARY_REPLAY_ROOTS
-            .with_label_values(&[environment, state])
-            .set(n);
-    }
-    LIBRARY_REPLAY_SET
-        .with_label_values(&[environment])
-        .set(i64::from(set));
 }
 
 /// The outcome of one challenge module's lookup: `reused`, `built`, `refused`, `error` or
@@ -910,7 +865,7 @@ pub fn render() -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Serve `/metrics` and the worker's `/healthz` (`crate::health`) on `addr`.
+/// Serve `/metrics` and both worker probes (`crate::health`) on `addr`.
 pub async fn serve(addr: String, health: &'static crate::health::Health) -> anyhow::Result<()> {
     use axum::routing::get;
     init();
@@ -920,7 +875,7 @@ pub async fn serve(addr: String, health: &'static crate::health::Health) -> anyh
     Ok(())
 }
 
-/// Serve the worker's `/healthz` (`crate::health`) alone on `addr`, the port the kubelet probes.
+/// Serve `/healthz` and `/readyz` (`crate::health`) on `addr`, the port the kubelet probes.
 pub async fn serve_worker_health(
     addr: String,
     health: &'static crate::health::Health,

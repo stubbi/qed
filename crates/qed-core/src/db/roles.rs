@@ -11,9 +11,10 @@ const WEB: &str = "qed_web_access";
 const WORKER: &str = "qed_worker_access";
 const SIGNER: &str = "qed_signer_access";
 
-/// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
-/// row of these.
-const EVIDENCE: [&str; 24] = [
+/// The verdict, the log and what is derived from a verdict, and the record of changes to account
+/// limits. Only the owner may change or remove a row of these.
+const EVIDENCE: [&str; 25] = [
+    "account_limit_changes",
     "verifications",
     "declarations",
     "statements",
@@ -39,9 +40,10 @@ const EVIDENCE: [&str; 24] = [
     "registry_trusted_checks",
     "registry_run_imports",
 ];
-/// What the worker appends when it records a run or a publication, and the sets of a library's
-/// replay.
-const WORKER_APPENDS: [&str; 21] = [
+/// What the worker appends when it records a run or a publication, the sets of a library's
+/// replay, and a change to an account's limits (`qed-worker limits`).
+const WORKER_APPENDS: [&str; 22] = [
+    "account_limit_changes",
     "verifications",
     "declarations",
     "statements",
@@ -88,14 +90,19 @@ const ARTIFACT_LEDGER: [&str; 6] = [
 ];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 36] = [
+const WEB_WRITES: [(&str, &[&str]); 42] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("avatars", &["insert", "update", "delete"]),
     ("candidates", &["insert", "update"]),
     ("certificates", &["insert", "update"]),
+    ("check_exports", &["insert", "delete"]),
+    ("check_requests", &["insert", "update", "delete"]),
+    ("check_sources", &["insert", "delete"]),
+    ("check_upload_charges", &["insert", "delete"]),
     ("discussion_comments", &["insert"]),
     ("discussions", &["insert", "update"]),
+    ("export_checks", &["insert"]),
     ("follows", &["insert", "delete"]),
     ("identities", &["insert", "update"]),
     ("indexnow_queue", &["insert", "update", "delete"]),
@@ -124,6 +131,7 @@ const WEB_WRITES: [(&str, &[&str]); 36] = [
     ("toolchain_demand", &["insert", "update"]),
     ("verification_batches", &["insert"]),
     ("verification_batch_items", &["insert"]),
+    ("verification_batch_checks", &["insert", "update"]),
     ("witness_runs", &["insert"]),
 ];
 

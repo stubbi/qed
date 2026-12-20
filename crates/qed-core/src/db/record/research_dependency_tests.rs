@@ -76,9 +76,10 @@ async fn private_trial_fixture(pool: &sqlx::PgPool) -> anyhow::Result<TrialFixtu
             batches::Grant {
                 owner,
                 environments: &["v4.36.0-00000000".into()],
-                items_per_hour: 2,
-                in_flight: 1,
-                bytes_per_hour: 100000,
+                items_per_hour: Some(2),
+                in_flight: Some(1),
+                bytes_per_hour: Some(100000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )

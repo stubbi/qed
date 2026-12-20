@@ -26,6 +26,8 @@ pub struct AppState {
     pub cfg: Config,
     pub assets: Assets,
     pub limiter: RateLimiter,
+    /// The account each credential seen lately belongs to, for its limits.
+    pub callers: crate::account_limits::Callers,
     pub og: OgCache,
     pub metrics: Metrics,
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
@@ -71,6 +73,9 @@ pub struct AppState {
     pub avatar_budget: crate::avatar::budget::FetchBudget,
     /// When QED last asked GitHub again about a course finding that waits, by finding.
     finding_retries: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Checks of submitted exports (ADR 0056): off unless `QED_EXPORT_CHECKS` names an
+    /// environment and the run kind is there.
+    pub checks: crate::checks::Checks,
 }
 
 /// Pictures QED decodes at the same time.
@@ -117,6 +122,7 @@ impl AppState {
             cfg,
             assets: Assets::load(),
             limiter: RateLimiter::default(),
+            callers: Default::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
@@ -140,6 +146,7 @@ impl AppState {
             avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
             avatar_budget: crate::avatar::budget::FetchBudget::default(),
             finding_retries: Mutex::new(HashMap::new()),
+            checks: crate::checks::Checks::off(),
         }
     }
 

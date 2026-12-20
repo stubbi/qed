@@ -1,0 +1,79 @@
+{
+ "class": "ahead-of-release",
+ "cases": [
+  {
+   "id": "ahead-of-release/recheck-in-successor",
+   "summary": "An entry Foo.bar made in E (world/AheadFoo.lean); S's image (world/S) declares Foo.bar. S's re-check of the entry fails decision 2's rules.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world, with S as E's successor"
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "ahead-of-release/import-in-successor",
+   "summary": "A submission in S that imports the entry Foo.bar made in E is refused.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world, with S as E's successor"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Foo.bar"
+    ],
+    "refusal": [
+     "entry_not_counted",
+     "name_taken",
+     "ambiguous_name"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "ahead-of-release/kernel-request",
+   "summary": "A kernel request whose registry module QedGate.DupOther holds an entry named trivial with another proof, not a copy, while the header's closure holds Init.Core, which declares trivial. Both counted kernels exit non-zero (decision 5, rule 4).",
+   "export": {
+    "lean": "QedGate.AheadUser",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupOther.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "kernel_request": {
+    "registry_modules": [
+     "shadowing/copy-other-proof"
+    ],
+    "forge": "none"
+   },
+   "expect": {
+    "outcome": "kernels-reject"
+   },
+   "needs": [
+    "kernels",
+    "request"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}
