@@ -1064,6 +1064,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 lean_githash: header.lean.githash.clone(),
                 registry_imports,
                 registry,
+                sealed_registry: None,
                 statements: Vec::new(),
                 target: target.map(|name| delta::Target {
                     name,

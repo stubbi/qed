@@ -817,15 +817,15 @@ impl Export {
         Ok(e)
     }
 
-    /// Recover binder kinds for one sealed theorem. Never return an unanalyzed export.
-    pub(crate) fn theorem_binders(
+    /// Recover binder kinds and the target hash of a sealed theorem or named proposition. Never return an unanalyzed export.
+    pub(crate) fn registry_target(
         entry: &qed_core::registry_entries::Entry,
         version: &str,
         githash: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, String, Kind), String> {
         use crate::{canonical, delta};
         let [constant] = entry.constants.as_slice() else {
-            return Err("expected one theorem constant".into());
+            return Err("expected one registry constant".into());
         };
         let x = Self::decode(
             entry.lines.as_bytes(),
@@ -842,8 +842,31 @@ impl Export {
         let [c] = x.consts.as_slice() else {
             return Err("expected one canonical declaration".into());
         };
-        if c.kind != Kind::Thm
-            || c.name != constant.name
+        let statement = match (c.kind, constant.kind) {
+            (Kind::Thm, qed_core::registry_entries::ConstantKind::Theorem) => constant
+                .statement_sha256
+                .clone()
+                .ok_or("missing statement hash")?,
+            (Kind::Def, qed_core::registry_entries::ConstantKind::Definition)
+                if c.hints.is_some()
+                    && c.safety == "safe"
+                    && crate::analysis::is_prop_sort(&x, c) =>
+            {
+                // `H : Prop` names a proposition. A solution must prove H, never Prop.
+                let closure: Hash = hex::decode(&entry.closure_sha256)
+                    .map_err(|_| "invalid entry closure")?
+                    .try_into()
+                    .map_err(|_| "invalid closure length")?;
+                let ty = x.const_expr_hash(&c.name, &c.level_params);
+                hx(&Self::resolved_statement(
+                    &c.level_params,
+                    ty,
+                    [(&c.name, closure)],
+                ))
+            }
+            _ => return Err("unsupported registry target".into()),
+        };
+        if c.name != constant.name
             || c.level_params != entry.levels
             || hx(&x.type_hash(c)) != constant.type_sha256
             || x.value_hash(c).map(|v| hx(&v)) != constant.value_sha256
@@ -851,9 +874,9 @@ impl Export {
             || canonical::write(&x, &[canonical::Unit::Decl(0)], version, githash).bytes
                 != entry.lines.as_bytes()
         {
-            return Err("canonical theorem differs from registry or toolchain".into());
+            return Err("canonical target differs from registry or toolchain".into());
         }
-        Ok(x.binder_kinds(0))
+        Ok((x.binder_kinds(0), statement, c.kind))
     }
 
     /// How many expression nodes the walks for references visited, over all constants.
@@ -1021,6 +1044,23 @@ impl Export {
     }
 
     fn statement_hash_of(&self, lps: &[String], ty: Hash, refs: &[usize]) -> Hash {
+        let mut sorted: Vec<&usize> = refs.iter().collect();
+        sorted.sort_by(|a, b| self.consts[**a].name.cmp(&self.consts[**b].name));
+        Self::resolved_statement(
+            lps,
+            ty,
+            sorted
+                .into_iter()
+                .map(|&r| (&self.consts[r].name, self.a().closure[r])),
+        )
+    }
+
+    /// The caller orders resolved declarations by name.
+    fn resolved_statement<'a>(
+        lps: &[String],
+        ty: Hash,
+        refs: impl IntoIterator<Item = (&'a String, Hash)>,
+    ) -> Hash {
         let mut s = Sha256::new();
         s.update(b"qed-statement/v1");
         s.update((lps.len() as u64).to_be_bytes());
@@ -1028,11 +1068,9 @@ impl Export {
             s.update(lp(l.as_bytes()));
         }
         s.update(ty);
-        let mut sorted: Vec<&usize> = refs.iter().collect();
-        sorted.sort_by(|a, b| self.consts[**a].name.cmp(&self.consts[**b].name));
-        for r in sorted {
-            s.update(lp(self.consts[*r].name.as_bytes()));
-            s.update(self.a().closure[*r]);
+        for (name, closure) in refs {
+            s.update(lp(name.as_bytes()));
+            s.update(closure);
         }
         s.finalize().into()
     }
