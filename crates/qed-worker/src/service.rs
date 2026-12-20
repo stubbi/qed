@@ -176,7 +176,10 @@ async fn serve_until_stopped(
     // Side loops start again after a panic, and the worker goes on verifying.
     let mut side = JoinSet::new();
     {
-        let (app, stopped) = (app.clone(), stopped.clone());
+        let (app, stopped) = (
+            app.clone(),
+            side_stop("cache-routes", &claims_stopped, &stopped),
+        );
         side.spawn(health::respawning(
             &HEALTH,
             "cache-routes",
@@ -294,7 +297,7 @@ fn starts_work(name: &str) -> bool {
         "registry-publication" | "registry-retry" | "trust" => true,
         // The metrics read what the alerts need, also while the jobs drain; signing is a pass of
         // housekeeping, which goes on too.
-        "metrics" | "signing" => false,
+        "metrics" | "signing" | "cache-routes" => false,
         other => unreachable!("side loop {other} is not classified"),
     }
 }

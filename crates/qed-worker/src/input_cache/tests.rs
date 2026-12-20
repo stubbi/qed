@@ -618,6 +618,15 @@ async fn only_an_attestation_of_this_worker_has_a_key() {
         Some(&format!("library@sha256:{}", given.image_sha256)),
     );
     assert!(other.environment.library.is_some());
+    assert!(matches!(
+        other.clone().seal(),
+        Err(qed_core::attestation::SealError::Library)
+    ));
+    other.environment.id = given.environment.into();
+    other.environment.images.insert(
+        "environment".into(),
+        format!("library@sha256:{}", given.image_sha256),
+    );
     let other = other.seal().unwrap();
     assert_eq!(
         run_key(&app, &spec, &env, &reference, false, &other).unwrap(),
