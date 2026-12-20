@@ -484,18 +484,19 @@ def cmd_prepare(args):
     out = Path(args.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     tc = corpus.Toolchain(args.image, Path(args.work), args.env_dir)
-    use_delta = tc.has_delta()
+    if not tc.has_delta():
+        raise SystemExit("Cohort preparation requires native qed-export --delta")
     shard, of = (int(x) for x in args.shard.split("/"))
     pairs = [p for k, p in enumerate(co["pairs"]) if k % of == shard]
-    made = {"schema": "qed.check-only-prepared/v1", "made_by": "qed-export --delta" if use_delta
-            else "cut from qed-export's closure export", "pairs": {}, "modules": {}}
+    made = {"schema": "qed.check-only-prepared/v1", "made_by": "qed-export --delta",
+             "pairs": {}, "modules": {}}
 
     def one(p):
         sources = {m: cohort_source(repo, co["modules"][m]["path"]) for m in p["challenge"]}
         sources["QedSubmission"] = cohort_source(repo, p["proof"])
         root = "p-" + hashlib.sha256(p["proof"].encode()).hexdigest()[:16]
         res = corpus.compile_unit(tc, unit=p["proof"], sources=sources, root=root,
-                                  use_delta=use_delta)
+                                  use_delta=True)
         rec = {"modules": {}}
         for mod, (d, raw, err, why) in res.items():
             if err:

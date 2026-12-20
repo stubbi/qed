@@ -1576,6 +1576,10 @@ class Client(unittest.TestCase):
                         "QedSubmission": (None, delta, None, None)}) as compile_unit:
                 self.assertEqual(gate.cmd_prepare(args), 0)
                 pinned.assert_called_once_with(root, gate.COHORT_COMMIT)
+                corpus.Toolchain.return_value.has_delta.return_value = False
+                with self.assertRaisesRegex(SystemExit, "requires native"):
+                    gate.cmd_prepare(args)
+                compile_unit.assert_called_once()
                 self.assertEqual(compile_unit.call_args.kwargs["sources"]["QedSubmission"], source)
             prepared = json.loads((args.out / "prepared-0.json").read_text())
             self.assertEqual(args.out.stat().st_mode & 0o077, 0)
@@ -1868,6 +1872,45 @@ class LocalRun(unittest.TestCase):
             self.assertEqual(status["native-decide"], "incomplete")
             self.assertEqual(status["controls"], "incomplete")
             self.assertFalse(rep["gate"]["passed"])
+
+
+class FCImage(unittest.TestCase):
+    def test_delta_probe_requires_the_delta_usage_message(self):
+        tc = object.__new__(corpus.Toolchain)
+        with patch.object(tc, 'run', return_value=(2, 'usage: qed-export --delta MODULE')) as run:
+            self.assertTrue(tc.has_delta())
+            run.assert_called_once_with([corpus.QED_EXPORT, '--delta'], root='tools')
+        with patch.object(tc, 'run', return_value=(2, 'unknown option --delta')):
+            self.assertFalse(tc.has_delta())
+
+    def test_dotted_arxiv_component_is_passed_intact(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = Path(root)
+            obj = env / "lib/lean/FormalConjectures/Arxiv/0805.3777/TensorRank.olean"
+            obj.parent.mkdir(parents=True)
+            obj.touch()
+            tc = corpus.Toolchain("fixture", env / 'work', env)
+            def run(argv, stdout, **kwargs):
+                self.assertEqual(argv[4:], ['FormalConjectures','Arxiv','0805.3777','TensorRank'])
+                stdout.write_text('SomeTheorem\n')
+                return 0, ''
+            tc.run = run
+            with patch.object(corpus,'compile_unit',return_value={'QedGate.AxSorryLib':(None,'raw',None,None)}) as compile_unit:
+                corpus.library_export(tc, 'sorry-lemma', env, True, {})
+                source = compile_unit.call_args.kwargs['sources']['QedGate.AxSorryLib']
+                self.assertIn('import FormalConjectures.Arxiv.«0805.3777».TensorRank\n',source)
+
+    def test_nested_delta_output_is_outside_the_compiler_mount(self):
+        with tempfile.TemporaryDirectory() as root:
+            tc = corpus.Toolchain("fixture", Path(root))
+            def run(argv, stdout=None, **kwargs):
+                if stdout:
+                    self.assertFalse(stdout.is_relative_to(tc.work / "root"))
+                    stdout.write_text("delta")
+                return 0, ""
+            tc.run = run
+            result = corpus.compile_unit(tc, "sample", {"A.B": "def b := 1"}, "root", True)
+            self.assertEqual(result["A.B"], (None, "delta", None, None))
 
 
 if __name__ == "__main__":
