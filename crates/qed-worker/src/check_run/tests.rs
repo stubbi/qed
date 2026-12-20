@@ -1286,9 +1286,13 @@ async fn the_loop_does_not_claim_checks_while_verification_is_paused() {
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     assert_eq!(
-        count(&s.pool, "select count(*) from jobs where state <> 'ready'").await,
+        count(
+            &s.pool,
+            "select count(*) from jobs where state <> 'queued' or locked_by is not null",
+        )
+        .await,
         0,
-        "a paused verifier must leave export-check jobs ready"
+        "a paused verifier must leave export-check jobs queued and unclaimed"
     );
     assert!(s.slots.limits().is_empty() && s.steps.limits().is_empty());
 
