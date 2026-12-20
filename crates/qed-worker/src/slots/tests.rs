@@ -38,6 +38,7 @@ pub(crate) struct FakeSlots {
     pub no_attach: AtomicBool,
     /// Never schedule a pod: it stays Pending.
     pub unscheduled: AtomicBool,
+    pub preparation_fails: AtomicBool,
     /// Never open an attach once it is asked for.
     pub attach_hangs: AtomicBool,
     /// Slot pods another worker process left, listed with the fake's own.
@@ -103,6 +104,9 @@ impl SlotCluster for FakeSlots {
     }
 
     async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
+        if self.preparation_fails.load(Ordering::SeqCst) {
+            return cluster::prepared(&b"qed-slot: the role failed preparation\n"[..]).await;
+        }
         if self.unscheduled.load(Ordering::SeqCst) {
             tokio::time::sleep(within).await;
             anyhow::bail!("pod {name} is still Pending after {} s", within.as_secs());
@@ -1291,4 +1295,50 @@ fn the_refill_backs_off_after_slots_that_did_not_become_ready() {
     assert!(!slots.backing_off(now + Duration::from_secs(301)));
     slots.refilled(true);
     assert!(!slots.backing_off(std::time::Instant::now()));
+}
+
+#[tokio::test]
+async fn readiness_requires_a_complete_bounded_preparation_record() {
+    cluster::prepared(&b"loading\nqed-slot: ready as kernel after 18 ms\n"[..])
+        .await
+        .unwrap();
+    for line in [
+        "qed-slot: ready as kernel after 18 ms",
+        "error: qed-slot: ready as kernel after 1 ms\n",
+        "qed-slot: ready as kernel after ? ms\n",
+    ] {
+        assert!(cluster::prepared(line.as_bytes()).await.is_err());
+    }
+    let long = format!(
+        "{}\nqed-slot: ready as kernel after 1 ms\n",
+        "a".repeat(65536)
+    );
+    assert!(cluster::prepared(long.as_bytes()).await.is_err());
+}
+
+#[tokio::test]
+async fn failed_preparation_backs_off_and_leaves_the_job_path_available() {
+    let cluster = Arc::new(FakeSlots::default());
+    cluster.preparation_fails.store(true, Ordering::SeqCst);
+    let leases = Arc::new(MemoryLeases::default());
+    leases.hold(&claim());
+    let slots = slots(cluster.clone(), leases);
+    let p = plan("true");
+    assert!(slots.take(&slots.pool_of(&p)).is_none());
+    slots.refill_once().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cluster.deleted().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(slots.backing_off(Instant::now()));
+    assert!(matches!(
+        slots.run(&slot_claim(), &p).await,
+        Err(Unserved::NotTried("none ready"))
+    ));
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.made().len(), 1);
+    assert_eq!(cluster.attaches(&cluster.deleted()[0]), 0);
 }

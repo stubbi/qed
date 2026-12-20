@@ -20,6 +20,7 @@ pub mod kernel_export;
 mod lake_archive_readback;
 pub mod lake_capture;
 pub mod libraries;
+pub mod library_index;
 pub mod library_replay;
 pub mod local;
 pub mod name_table;

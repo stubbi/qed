@@ -22,6 +22,12 @@ env:
   # The compiler of deploy/*/Dockerfile, so CI tests what the images build.
   RUST_VERSION: 1.100.1
   CARGO_TERM_COLOR: always
+  # The integration test binaries link large workspace crates. Keep debug information and
+  # incremental compilation off on the hosted runner. Every Rust job restores the same compilation,
+  # so they all compile with these.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   # The verify image's own inputs, the same list as in images.yaml. A pull request that changes
   # none of them reuses the verify image check of a green main ancestor (scripts/ci-image.sh).
   VERIFY_PATHS: |
@@ -40,10 +46,182 @@ env:
     !**/*.md
 
 jobs:
+  # `rust` passes only when the Rust checks and every test shard passed. A job whose `needs` failed
+  # is skipped, and a skipped job is not successful, so the gates that require `rust`
+  # (REQUIRED_JOBS) require each job it needs as well.
   rust:
     name: rust
+    needs: [rust-checks, rust-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every Rust job passed
+        run: echo "The Rust checks and every Rust test shard passed." >>"$GITHUB_STEP_SUMMARY"
+
+  # Format, lints, licences and advisories, the web scripts' own tests, and the tests that need the
+  # runner itself: the batch pod's sandboxes under bubblewrap and the slots under runsc. They run
+  # beside the test shards. Each check runs even when one before it failed, so a run reports every
+  # failure at once. On main it also keeps the compilation that every Rust job restores.
+  rust-checks:
+    name: rust checks
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+
+      # Cargo checks fingerprints against the current sources. Cache loss only costs compilation.
+      # Pull requests only restore the cache. Only successful pushes to main save it. It holds the
+      # dependencies' compilation only: a fresh checkout recompiles the workspace's own crates anyway.
+      - name: Restore Cargo compilation
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          # v1 held the workspace's own compilation too; it serves until main saved a v2.
+          restore-keys: |
+            cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+            cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+
+      - name: Install cargo-deny
+        run: scripts/install-ci-tools.sh cargo-deny
+
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
+
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Licences and advisories
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked check
+
+      - name: Check live run interactions
+        if: ${{ !cancelled() }}
+        run: |
+          node --check web/static/site.js
+          node web/tests/live-run.test.mjs
+
+      - name: Check the landing renderer and interactions
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/build-hero.py --check
+          node --check web/static/landing.js
+          node --check web/static/milky-way.js
+          node web/tests/landing.test.mjs
+          node web/tests/milky-way.test.mjs
+          node web/tests/milky-way-startup.test.mjs
+
+      # The batch pod's sandbox (docs/decisions/0046-multi-pair-runs.md), with the verifier image's
+      # bubblewrap, as the runner's user, which is not root, and under a directory that no sandbox
+      # covers by default, as a run's directory in a pod is not. A test that would skip fails here.
+      - name: Install the verifier image's bubblewrap
+        if: ${{ !cancelled() }}
+        run: scripts/install-ci-tools.sh bubblewrap
+
+      - name: Test the batch pod's sandboxes
+        if: ${{ !cancelled() }}
+        env:
+          QED_REQUIRE_SANDBOX_TESTS: "1"
+        run: |
+          [[ "$(id -u)" != 0 ]]
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/qed-batch
+          QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test -p qed-verify --test batch --locked
+
+      # Slots (docs/decisions/0055-interactive-tier.md, Work 4): the pod the allocator makes, run
+      # under the pinned runsc with this tree's qed-verify, then leased, fed and read as the worker
+      # does (crates/qed-worker/src/slots/runsc.rs). The job's summary keeps what each round trip
+      # took. The test must run here: a run that skipped it fails.
+      - name: Serve steps in slots under runsc
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
+          from pathlib import Path
+          from setup import install_runsc_tree, runsc
+          print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-slot-gvisor"), ("sudo", "install")))
+          ')"
+          "$runtime" --version
+          cargo build --locked -p qed-verify --bin qed-verify --features test-role
+          sudo install -m 0755 target/debug/qed-verify /usr/local/bin/qed-verify
+          bin=$(cargo test --locked -p qed-worker --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "qed_worker") | .executable' | tail -1)
+          sudo env QED_SLOT_RUNSC="$runtime" "$bin" slots::runsc:: --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/slots.txt"
+          grep -q '^slot summary' "$RUNNER_TEMP/slots.txt"
+          {
+            echo '## Slots under runsc'
+            echo '```'
+            grep -E '^slot ' "$RUNNER_TEMP/slots.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # The test shards restore this job's cache, so the one main saves holds their compilation too.
+      - name: Compile the test binaries for the cache
+        if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cargo test --workspace --locked --no-run
+
+      - name: Report disk usage
+        if: ${{ !cancelled() }}
+        run: |
+          df -h .
+          if [ -d target ]; then
+            du -sh target
+          fi
+
+      # Each job extracts the cache before it compiles; most of target is the workspace's own test
+      # binaries, which every job builds again. Leave the dependencies only.
+      - name: Drop the workspace's own compilation
+        if: ${{ !cancelled() }}
+        run: |
+          packages=()
+          while read -r name; do packages+=(--package "$name"); done < <(
+            cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+          # An empty list would clean everything.
+          ((${#packages[@]} > 0))
+          cargo clean --locked "${packages[@]}"
+          du -sh target
+
+      - name: Save Cargo compilation
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Every test of the workspace (cargo-nextest, .config/nextest.toml), dealt round-robin into four
+  # shards. Each shard restores the compilation, builds every test binary, runs its slice against
+  # a database of its own, and the first also runs the documentation tests. A failing test stops
+  # neither the other tests of its shard (the profile's fail-fast = false), nor the documentation
+  # tests, nor the other shards (fail-fast: false): a run reports every failure at once.
+  rust-test:
+    name: rust test (${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read # pulls the Postgres image below from ghcr.io with this job's token
@@ -68,11 +246,6 @@ jobs:
           --health-retries 12
     env:
       DATABASE_URL: postgres://qed:qed@localhost:5432/qed
-      # The integration test binaries link large workspace crates. Keep debug information and
-      # incremental compilation off on the hosted runner.
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,108 +256,46 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
 
-      # Cargo checks fingerprints against the current sources. Cache loss only costs compilation.
-      # Pull requests only restore the cache. Only successful pushes to main save it.
       - name: Restore Cargo compilation
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: cache
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+          key: cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          # v1 held the workspace's own compilation too; it serves until main saved a v2.
+          restore-keys: |
+            cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+            cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
-      - name: Install cargo-deny
-        run: scripts/install-ci-tools.sh cargo-deny
+      - name: Install cargo-nextest
+        run: scripts/install-ci-tools.sh cargo-nextest
 
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+      # Each test makes a schema of its own and applies every migration to it, which is mostly
+      # write-ahead log and checkpoints. The database is thrown away with the job and need not
+      # survive a crash: no fsync, no full-page writes, and checkpoints at most every 30 minutes.
+      - name: Let the throwaway database skip durability
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          psql=(docker exec "$POSTGRES_CONTAINER" psql -U qed -d qed -v ON_ERROR_STOP=1 -qAt)
+          "${psql[@]}" -c "alter system set fsync = off" -c "alter system set synchronous_commit = off" \
+            -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '8GB'" \
+            -c "alter system set checkpoint_timeout = '30min'" -c "select pg_reload_conf()"
+          "${psql[@]}" -c "select name || ' = ' || setting from pg_settings where name in
+            ('fsync', 'synchronous_commit', 'full_page_writes', 'max_wal_size', 'checkpoint_timeout')"
 
       - name: Test
-        run: cargo test --all --locked
-
-      # The batch pod's sandbox (docs/decisions/0046-multi-pair-runs.md), with the verifier image's
-      # bubblewrap, as the runner's user, which is not root, and under a directory that no sandbox
-      # covers by default, as a run's directory in a pod is not. A test that would skip fails here.
-      - name: Install the verifier image's bubblewrap
-        run: scripts/install-ci-tools.sh bubblewrap
-
-      - name: Test the batch pod's sandboxes
         env:
-          QED_REQUIRE_SANDBOX_TESTS: "1"
-        run: |
-          [[ "$(id -u)" != 0 ]]
-          sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/qed-batch
-          QED_BATCH_TEST_ROOT=/srv/qed-batch cargo test -p qed-verify --test batch --locked
+          SHARD: ${{ matrix.shard }}
+        run: cargo nextest run --workspace --locked --profile ci --partition "slice:$SHARD/4"
 
-      # Slots (docs/decisions/0055-interactive-tier.md, Work 4): the pod the allocator makes, run
-      # under the pinned runsc with this tree's qed-verify, then leased, fed and read as the worker
-      # does (crates/qed-worker/src/slots/runsc.rs). The job's summary keeps what each round trip
-      # took. The test must run here: a run that skipped it fails.
-      - name: Serve steps in slots under runsc
-        run: |
-          set -euo pipefail
-          runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
-          from pathlib import Path
-          from setup import install_runsc_tree, runsc
-          print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-slot-gvisor"), ("sudo", "install")))
-          ')"
-          "$runtime" --version
-          cargo build --locked -p qed-verify --bin qed-verify --features test-role
-          sudo install -m 0755 target/debug/qed-verify /usr/local/bin/qed-verify
-          bin=$(cargo test --locked -p qed-worker --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test == true and .target.name == "qed_worker") | .executable' | tail -1)
-          sudo env QED_SLOT_RUNSC="$runtime" "$bin" slots::runsc:: --nocapture --test-threads=1 \
-            2>&1 | tee "$RUNNER_TEMP/slots.txt"
-          grep -q '^slot summary' "$RUNNER_TEMP/slots.txt"
-          {
-            echo '## Slots under runsc'
-            echo '```'
-            grep -E '^slot ' "$RUNNER_TEMP/slots.txt"
-            echo '```'
-          } >>"$GITHUB_STEP_SUMMARY"
-
-      - name: Check live run interactions
-        run: |
-          node --check web/static/site.js
-          node web/tests/live-run.test.mjs
-
-      - name: Check the landing renderer and interactions
-        run: |
-          python3 scripts/build-hero.py --check
-          node --check web/static/landing.js
-          node --check web/static/milky-way.js
-          node web/tests/landing.test.mjs
-          node web/tests/milky-way.test.mjs
-          node web/tests/milky-way-startup.test.mjs
-
-      - name: Licences and advisories
-        run: cargo deny --locked check
-
-      - name: Report disk usage
-        if: ${{ !cancelled() }}
-        run: |
-          df -h .
-          if [ -d target ]; then
-            du -sh target
-          fi
-
-      - name: Save Cargo compilation
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # cargo-nextest runs no documentation tests; cargo test does, once.
+      - name: Test the documentation examples
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: cargo test --workspace --locked --doc
 
   # The workflows, the scripts and the Dockerfiles that take a change to production, and the tests
   # that fail when one of them is weakened (scripts/tests).
@@ -377,7 +488,7 @@ jobs:
   # publishes it without waiting for CI on main (scripts/check-merged-pr.sh, rule 4).
   tested:
     name: tested ${{ needs.tree.outputs.tree }}
-    needs: [tree, rust, pipeline, wasm, image]
+    needs: [tree, rust, rust-checks, rust-test, pipeline, wasm, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

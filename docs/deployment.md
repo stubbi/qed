@@ -25,7 +25,9 @@ The deployment repository pins each image by digest.
    on the exact `main` commit. Either way it checks the dispatch installation's
    permission. It names the release once, chooses its images, and builds, tests and
    signs each image in a job of its own, in parallel. Each image has its own queue,
-   `images-publish-<image>`. A web-only release still builds only web.
+   `images-publish-<image>`. A web-only release still builds only web. Images runs
+   for the same commit also share a queue through the release record. If the push
+   and CI completion both start Images, the second checks that record before building.
 4. The hand-off waits for all selected images, then sends one exact release set to the
    deployment repository. Missing or mismatched images stop the set. The QED receiver
    checks each signature, tag and digest, checks retained images against the release,
@@ -36,6 +38,10 @@ The deployment repository pins each image by digest.
 5. CI checks the proposed pins, and the deployment repository publishes the merged
    pin set through Flux. The production check compares live versions with the completed
    release. A merged pin set is not evidence of live readiness.
+
+Wait for any Images run on the commit to finish before requesting a manual rebuild.
+GitHub keeps only one pending run in the group. A newer trigger can replace a pending
+request. A manual rebuild that starts still requests publication even after success.
 
 If a receiving run fails after images were published, retry the complete signed set at
 the same tag. Do not create a partial pin pull request. Retry the failed hand-off job
@@ -134,7 +140,7 @@ login; switch the Deployments back to the owner first.
 | Workflow and release rules | CI, on pull requests and pushes to `main` |
 | Container startup, version, and verifier smoke checks | CI and Images |
 | Image signatures and immutable digest pins | Images and deployment CI |
-| Live version, availability, queue progress and the signed log head | Production check |
+| Live version, availability, queue progress, active worker revision and the signed log head | Production check |
 
 ### Checking the live log
 
@@ -162,7 +168,12 @@ See [Images](../deploy/README.md) for the build commands.
 ### `GET /api/v1/version`
 
 The response identifies the running commit and image references. Compare those with
-the deployed pins when checking a rollout.
+the deployed pins when checking a rollout. When runnable verification work is ready or running,
+the production check requires a worker ID for the advertised worker image revision to
+have claimed work within the release grace. It waits through that grace for a rollout and
+does not require claims while verification is idle. If only running jobs remain and every
+claim predates the window, the result is inconclusive. Claim times include maintenance jobs.
+They indicate worker activity and cannot establish which build verified a particular proof.
 
 ## CLI releases
 

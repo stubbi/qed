@@ -28,7 +28,7 @@ static REFILL: LazyLock<HistogramVec> = LazyLock::new(|| {
         HistogramVec::new(
             HistogramOpts::new(
                 "qed_slot_refill_seconds",
-                "From a slot pod's creation to its container running, by role",
+                "From a slot pod's creation to its role finishing preparation, by role",
             )
             .buckets(vec![0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]),
             &["role"],
