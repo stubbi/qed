@@ -557,6 +557,21 @@ pub enum Verdict {
     Refused,
 }
 
+impl Verdict {
+    /// Exit of the one-shot wrapper. The worker trusts the container status, never the text
+    /// the child prints. Only an explicit kernel rejection may leave this command with 1.
+    pub fn command_exit(self) -> i32 {
+        match self {
+            Self::Accepted => 0,
+            Self::Rejected => 1,
+            Self::Refused => 2,
+            Self::Malformed => 4,
+            Self::Crashed => 5,
+            Self::KernelTimeLimit => 124,
+        }
+    }
+}
+
 /// What one check of one kernel came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {

@@ -189,9 +189,9 @@ enum Cmd {
     Inspect { export: PathBuf, names: Vec<String> },
     /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
     /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
-    /// command of ADR 0056 (decisions 5 and 12). Exit 0 when the kernel accepted every declaration
-    /// and every rule held, 1 when it did not, 2 when the request was refused before the kernel
-    /// read it, 3 when `QED_EXPORT_CHECKS` does not name the environment.
+    /// command of ADR 0056 (decisions 5 and 12). Only 0 (accepted) and 1 (rejected) are verdicts.
+    /// Other exits mean refusal (2), disabled (3), malformed input (4), a kernel crash (5),
+    /// a command error (64) or a CPU timeout (124).
     ExportCheck {
         #[arg(long)]
         env: PathBuf,
@@ -551,7 +551,7 @@ fn export_check(
     name_table_sha256: &str,
     cpu_seconds: u64,
 ) -> anyhow::Result<i32> {
-    use qed_verify::kernel_export::{self as ke, Verdict};
+    use qed_verify::kernel_export as ke;
     let env = qed_verify::env::Environment::read(env)?;
     if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
         println!(
@@ -584,11 +584,7 @@ fn export_check(
     };
     let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
     println!("{}", serde_json::to_string(&outcome)?);
-    Ok(match outcome.verdict {
-        Verdict::Accepted => 0,
-        Verdict::Refused => 2,
-        _ => 1,
-    })
+    Ok(outcome.verdict.command_exit())
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {

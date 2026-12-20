@@ -421,3 +421,13 @@ mod process {
         assert_eq!(o.code.as_deref(), Some("kernel_wall_limit"));
     }
 }
+
+#[test]
+fn command_status_distinguishes_rejection_from_a_missing_verdict() {
+    assert_eq!(Verdict::Accepted.command_exit(), 0);
+    assert_eq!(Verdict::Rejected.command_exit(), 1);
+    assert_eq!(Verdict::Refused.command_exit(), 2);
+    assert_eq!(Verdict::Malformed.command_exit(), 4);
+    assert_eq!(Verdict::Crashed.command_exit(), 5);
+    assert_eq!(Verdict::KernelTimeLimit.command_exit(), 124);
+}
