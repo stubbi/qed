@@ -20,8 +20,7 @@ use crate::library_index::{Declaration, Module, Path};
 /// Steps of a part that ran and failed before its fault stays.
 pub const MAX_ATTEMPTS: i32 = 3;
 
-/// Runs of a part cut off by a lease that ran out before such a run uses an attempt (as
-/// `db::library_replay::MAX_INTERRUPTIONS`, which explains the number).
+/// Runs of a part cut off by a lease that ran out before such a run uses an attempt.
 pub const MAX_INTERRUPTIONS: i32 = 40;
 
 /// Rows a statement inserts at once. The widest row binds 29 values, under Postgres' 65,535.
@@ -152,14 +151,26 @@ pub async fn claim(
     lease_secs: i64,
 ) -> anyhow::Result<Option<Claim>> {
     let row = sqlx::query(
-        "with candidate as (
+        "with exhausted as (
+             select p.image_sha256, p.part from library_index_parts p
+             join library_indexes i using (image_sha256)
+             where i.environment_id = $1 and i.state = 'building'
+               and p.state = 'running' and p.lease_expires_at < now()
+               and p.interruptions >= $5 and p.attempts >= $6
+             order by p.part limit 1 for update of p skip locked
+         ), retire as (
+             update library_index_parts p set state = 'fault', worker = null,
+                 lease_expires_at = null, reason = 'lease retry limit reached', updated_at = now()
+             from exhausted e where p.image_sha256 = e.image_sha256 and p.part = e.part
+         ), candidate as (
              select p.image_sha256, p.part
              from library_index_parts p
              join library_indexes i using (image_sha256)
              where i.environment_id = $1 and i.state = 'building'
                and p.run_after <= now()
                and (p.state = 'waiting'
-                    or (p.state = 'running' and p.lease_expires_at < now()))
+                    or (p.state = 'running' and p.lease_expires_at < now()
+                        and (p.interruptions < $5 or p.attempts < $6)))
              order by p.part
              limit 1
              for update of p skip locked
@@ -183,6 +194,7 @@ pub async fn claim(
     .bind(worker)
     .bind(lease_secs as f64)
     .bind(MAX_INTERRUPTIONS)
+    .bind(MAX_ATTEMPTS)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| Claim {

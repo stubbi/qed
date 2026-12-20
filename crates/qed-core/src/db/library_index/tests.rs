@@ -345,3 +345,31 @@ async fn simultaneous_begins_and_last_parts_leave_one_ready_index() {
     assert!(x.unwrap() && y.unwrap());
     assert!(ready(&pool, &first.image_sha256).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn repeated_lease_loss_cannot_starve_the_next_part() {
+    let Some(pool) = testdb::pool().await else {
+        return;
+    };
+    let image = digest('e');
+    begin_at(&pool, &image, &plan()).await;
+    let first = claim(&pool, ENV, "old", Uuid::new_v4(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "update library_index_parts set attempts = $1, interruptions = $2,
+                 lease_expires_at = now() - interval '1 second' where state = 'running'",
+    )
+    .bind(MAX_ATTEMPTS)
+    .bind(MAX_INTERRUPTIONS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let next = claim(&pool, ENV, "new", Uuid::new_v4(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.part, next.part);
+    assert_eq!(status(&pool, &image).await.unwrap().unwrap().faults, 1);
+}
