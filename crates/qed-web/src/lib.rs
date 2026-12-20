@@ -20,6 +20,7 @@ pub mod downloads;
 mod filters;
 pub mod identity;
 mod lean_messages;
+pub mod library;
 pub mod live;
 pub mod mcp;
 pub mod metrics;

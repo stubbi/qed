@@ -250,9 +250,6 @@ pub struct Context<'a> {
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
-    /// The passing replay of the library image's own modules, which the trusted worker found for
-    /// this environment and the attestation names (ADR 0048). `None` names none.
-    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
     /// Where a pair's exports are parsed for its analysis and for the files its export kernels
     /// check: in a child process ([`Analyzer::this_binary`]), or here ([`IN_PROCESS`]).
     pub analyzer: &'a Analyzer,
@@ -1155,6 +1152,12 @@ impl<'a> Context<'a> {
             verifier: format!("qed-verify {VERSION}"),
             verifier_sha256,
             kernel_profile: self.env.kernel_profile.clone(),
+            // The library image QED takes as given, when it is one (ADR 0058): the record says
+            // so, so that the trust basis of the run's kernels is in what the log seals.
+            library: qed_core::library_basis::LibraryRecord::of(
+                &self.env.id,
+                self.env.images.get("environment").map(String::as_str),
+            ),
         }
     }
 
@@ -3509,7 +3512,8 @@ async fn run_pair_inner(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: dependency_record.clone(),
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -4753,7 +4757,8 @@ async fn run_project_input(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {

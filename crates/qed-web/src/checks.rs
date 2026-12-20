@@ -910,7 +910,10 @@ pub async fn upload_inline(
 /// The account's check `id`, with where to read it.
 pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<CheckReply, ApiError> {
     read(st)?;
-    let check = db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
+    let check = db::get(&st.db, owner.id, id)
+        .await?
+        .filter(|c| owner.granted(&c.environment) && st.checks.enabled(&c.environment))
+        .ok_or_else(missing)?;
     Ok(reply(check))
 }
 
@@ -922,13 +925,7 @@ pub async fn verification_reply(
     id: Uuid,
 ) -> Result<db::evidence::Evidence, ApiError> {
     read(st)?;
-    let environments: Vec<String> = st
-        .checks
-        .serving
-        .environments()
-        .filter(|env| owner.granted(env))
-        .map(str::to_owned)
-        .collect();
+    let environments = owner.readable(st);
     db::evidence::get(&st.db, owner.id, id, &environments)
         .await
         .map_err(|_| {
@@ -1103,11 +1100,12 @@ pub async fn admissible(
 pub async fn admissible_batch(
     st: &AppState,
     owner: Uuid,
+    environments: Vec<String>,
     batch: &qed_source::verification::Batch,
 ) -> Result<(), ApiError> {
     let owner = Owner {
         id: owner,
-        environments: None,
+        environments: Some(environments),
     };
     for item in &batch.items {
         let qed_source::verification::Input::Export(spec) = &item.input else {
@@ -1142,6 +1140,15 @@ async fn owns(st: &AppState, owner: Uuid, namespace: &str) -> Result<(), ApiErro
 }
 
 impl Owner {
+    fn readable(&self, st: &AppState) -> Vec<String> {
+        st.checks
+            .serving
+            .environments()
+            .filter(|env| self.granted(env))
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn granted(&self, environment: &str) -> bool {
         self.environments
             .as_ref()
@@ -1623,7 +1630,15 @@ pub async fn list(
             "Send a smaller limit and follow next_cursor.",
         ));
     }
-    let checks = db::list(&st.db, owner.id, q.state.as_deref(), q.cursor, limit + 1).await?;
+    let checks = db::list(
+        &st.db,
+        owner.id,
+        q.state.as_deref(),
+        q.cursor,
+        limit + 1,
+        &owner.readable(&st),
+    )
+    .await?;
     let more = checks.len() as i64 > limit;
     let checks: Vec<CheckReply> = checks.into_iter().take(limit as usize).map(reply).collect();
     let next_cursor = more.then(|| checks.last().map(|c| c.check.id)).flatten();
@@ -1643,8 +1658,7 @@ pub async fn events(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    read(&st)?;
-    db::get(&st.db, owner.id, id).await?.ok_or_else(missing)?;
+    check_reply(&st, &owner, id).await?;
     let slot = st
         .changes
         .open(&format!("owner:{}", owner.id))
@@ -1668,34 +1682,36 @@ pub async fn events(
             e
         })?;
     let token = bearer(&headers).unwrap_or_default().to_string();
-    let (reader, checker, owner_id) = (st.clone(), st.clone(), owner.id);
+    let (reader, owner_id) = (st.clone(), owner.id);
     let read = move || {
-        let st = reader.clone();
+        let (st, token) = (reader.clone(), token.clone());
         async move {
-            Ok::<_, sqlx::Error>(db::get(&st.db, owner_id, id).await?.map(|c| {
-                let (last, queued) = (c.state == "ended", c.state == "queued");
-                crate::live::Read {
-                    data: serde_json::to_value(reply(c)).unwrap_or_default(),
-                    last,
-                    every: if queued {
-                        crate::live::QUEUED_EVERY
-                    } else {
-                        crate::live::RUNNING_EVERY
-                    },
-                }
+            let Some(check) = db::get(&st.db, owner_id, id).await? else {
+                return Ok(None);
+            };
+            // A grant can narrow while the check is being read. Check the credential
+            // against the record we are about to send, even on the first or final event.
+            if !owner_of(&st.db, &token)
+                .await?
+                .is_some_and(|o| o.id == owner_id && o.granted(&check.environment))
+                || !st.checks.enabled(&check.environment)
+            {
+                return Ok(None);
+            }
+            let (last, queued) = (check.state == "ended", check.state == "queued");
+            Ok::<_, sqlx::Error>(Some(crate::live::Read {
+                data: serde_json::to_value(reply(check)).unwrap_or_default(),
+                last,
+                every: if queued {
+                    crate::live::QUEUED_EVERY
+                } else {
+                    crate::live::RUNNING_EVERY
+                },
             }))
         }
     };
-    // A revoked token or credential ends the stream, as a draft's.
-    let allowed = move || {
-        let (st, token) = (checker.clone(), token.clone());
-        async move {
-            owner_of(&st.db, &token)
-                .await
-                .ok()
-                .map(|o| o.is_some_and(|o| o.id == owner_id))
-        }
-    };
+    // Each read above already checks the credential, including the first one.
+    let allowed = || async { Some(true) };
     let events = crate::live::follow(&st.changes, slot, vec![id], "check", read, allowed);
     Ok(crate::live::respond(events))
 }

@@ -159,6 +159,10 @@ fn validate_steps(a: &Attestation) -> Result<()> {
     let mut analyses = 0;
     for step in &a.steps {
         if step.kind == StepKind::Analyze && step.counts {
+            ensure!(
+                a.claim.result != RunResult::Pass || step.verdict == StepVerdict::Ok,
+                "analysis did not accept a passing check"
+            );
             analyses += 1;
         }
         if step.kind == StepKind::Kernel {
@@ -169,7 +173,11 @@ fn validate_steps(a: &Attestation) -> Result<()> {
                     && kernels.insert(step.name.clone(), step.verdict).is_none(),
                 "invalid or repeated kernel step"
             );
-            if step.counts && step.verdict == StepVerdict::Ok {
+            if step.counts {
+                ensure!(
+                    a.claim.result != RunResult::Pass || step.verdict == StepVerdict::Ok,
+                    "counted kernel did not accept a passing check"
+                );
                 counted += 1;
             }
         }
@@ -242,11 +250,22 @@ mod tests {
         assert!(validate_steps(&a).is_err());
         a.claim.kernels.insert(kernel.name.clone(), kernel.verdict);
         assert!(validate_steps(&a).is_ok());
+        a.steps[0].verdict = StepVerdict::NotApplicable;
+        assert!(validate_steps(&a).is_err());
+        a.steps[0].verdict = StepVerdict::Ok;
         a.steps[1].counts = false;
         assert!(validate_steps(&a).is_err());
         a.steps[1].counts = true;
         a.steps.push(kernel);
         assert!(validate_steps(&a).is_err());
+        a.steps[2].name = "kernel:other".into();
+        a.steps[2].verdict = StepVerdict::NotApplicable;
+        a.claim
+            .kernels
+            .insert(a.steps[2].name.clone(), StepVerdict::NotApplicable);
+        assert!(validate_steps(&a).is_err());
+        a.steps[2].counts = false;
+        assert!(validate_steps(&a).is_ok());
     }
 
     #[test]

@@ -33,6 +33,30 @@ async fn changes(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// Postgres holds every lock until the migration commits, so the one long step, the index build
+/// on `candidates`, comes before the migration takes any other lock: no lock on
+/// `verification_clients` or `identities` is held through it.
+#[test]
+fn the_index_build_comes_before_every_other_lock() {
+    let sql: String = MIGRATION
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at = |text: &str| sql.find(text).unwrap_or_else(|| panic!("{text}"));
+    let build = at("create index account_limits_native_drafts on candidates");
+    assert!(at("set local lock_timeout") < build);
+    for later in [
+        "create table",
+        "alter table",
+        "insert into",
+        "revoke",
+        "comment on",
+    ] {
+        assert!(build < at(later), "{later} comes before the index build");
+    }
+}
+
 #[test]
 fn every_limit_has_a_name_with_its_unit_and_a_bound() {
     for limit in Limit::ALL {
@@ -302,6 +326,87 @@ async fn a_raised_limit_takes_effect_within_the_cache_time() {
     assert_eq!(CACHE_TTL, Duration::from_secs(30));
     let shared = effective(&pool, alice).await.unwrap();
     assert_eq!(shared.get(Limit::ApiRequestsPerMinute), 6000);
+}
+
+/// When the database does not answer, an account keeps the limits last read for it, however old,
+/// so that a limit lowered to 0 stays 0; an account never read gets the `default` plan.
+#[tokio::test]
+async fn a_failed_read_keeps_the_last_known_limits() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = identity(&pool, "qed:alice").await;
+    let bob = identity(&pool, "qed:bob").await;
+    set(
+        &pool,
+        &account(alice),
+        &change(&[(Limit::ApiRequestsPerMinute, 0)]),
+        "operator",
+    )
+    .await
+    .unwrap();
+    let cache = Cache::new(Duration::from_millis(1));
+    assert_eq!(
+        cache
+            .get_or_last(&pool, alice)
+            .await
+            .get(Limit::ApiRequestsPerMinute),
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let closed = PgPool::connect_lazy_with((*pool.connect_options()).clone());
+    closed.close().await;
+    assert!(cache.get(&closed, alice).await.is_err());
+    assert_eq!(
+        cache
+            .get_or_last(&closed, alice)
+            .await
+            .get(Limit::ApiRequestsPerMinute),
+        0
+    );
+    assert_eq!(cache.get_or_last(&closed, bob).await, Limits::defaults());
+}
+
+/// An account is raised for a limit when its value is above its plan's: an override at or below
+/// the plan is not, and raising the plan raises no account.
+#[tokio::test]
+async fn raised_is_above_the_plan() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = identity(&pool, "qed:alice").await;
+    let bob = identity(&pool, "qed:bob").await;
+    let api = Limit::ApiRequestsPerMinute;
+    assert!(!Limits::defaults().raised(api));
+    set(&pool, &account(alice), &change(&[(api, 1200)]), "operator")
+        .await
+        .unwrap();
+    set(&pool, &account(bob), &change(&[(api, 600)]), "operator")
+        .await
+        .unwrap();
+    let a = load(&pool, alice).await.unwrap();
+    assert!(a.raised(api) && a.plan_value(api) == 600);
+    assert!(!load(&pool, bob).await.unwrap().raised(api));
+    set(
+        &pool,
+        &Target::Plan(DEFAULT_PLAN.into()),
+        &change(&[(api, 1500)]),
+        "operator",
+    )
+    .await
+    .unwrap();
+    let (a, b) = (
+        load(&pool, alice).await.unwrap(),
+        load(&pool, bob).await.unwrap(),
+    );
+    assert_eq!((a.plan_value(api), b.plan_value(api)), (1500, 1500));
+    assert!(!a.raised(api) && !b.raised(api));
+    let other = load(&pool, identity(&pool, "qed:carol").await)
+        .await
+        .unwrap();
+    assert!(!other.raised(api) && other.get(api) == 1500);
 }
 
 /// An account is named by its id, its full handle, or a QED account's handle; a plan by

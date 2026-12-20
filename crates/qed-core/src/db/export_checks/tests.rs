@@ -905,6 +905,27 @@ async fn a_check_counts_as_a_run_and_batch_items_never_take_the_room_held_for_ch
     assert!(claim_in(&pool, Some(2), 2).await.is_none());
     let job = claim_in(&pool, Some(2), 1).await.unwrap();
     assert_eq!(check_of(&job), batch);
+
+    // Another worker's elastic claim must count both running exports, including the batch
+    // item against batch work's share. The queued verification has its own free class.
+    let verify = jobs::enqueue(&pool, jobs::NewJob::new("verify", json!({})))
+        .await
+        .unwrap();
+    let classes = jobs::ElasticClasses::new(&std::collections::BTreeMap::from([
+        ("S".into(), 1),
+        ("M".into(), 6),
+    ]))
+    .unwrap();
+    let kinds = ["verify".to_string()];
+    let claim = |room, held| {
+        jobs::claim_elastic_reserving(&pool, "other", &kinds, &classes, 60, Some(room), held)
+    };
+    assert!(claim(2, 0).await.unwrap().is_none(), "both runs are taken");
+    assert!(
+        claim(3, 2).await.unwrap().is_none(),
+        "the free run is held for checks"
+    );
+    assert_eq!(claim(3, 1).await.unwrap().unwrap().job.id, verify);
 }
 
 #[tokio::test]

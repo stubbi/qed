@@ -748,7 +748,7 @@ async fn batch_items_are_checks_on_the_batch_path() {
         return;
     };
     let site = site(&db.pool, true).await;
-    let (auth, _) = client(&db.pool, "c").await;
+    let (auth, owner) = client(&db.pool, "c").await;
     let a = export("a").into_bytes();
     let b = export("b").into_bytes();
     // The client's credential uploads too.
@@ -810,6 +810,30 @@ async fn batch_items_are_checks_on_the_batch_path() {
     let r = send(&site.app, &auth, &pending).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(body(&r)["checks"][0]["pending"], false);
+    assert_eq!(count(&db.pool, "export_checks").await, 4);
+    // A retry can recover a pending item, but only while the environment is still granted.
+    sqlx::query("update verification_batch_checks set check_id = null, settled_at = null, claimed_at = null where batch_id = $1")
+        .bind(batch_id).execute(&db.pool).await.unwrap();
+    // The same grant controls the nested check metadata in the batch response.
+    sqlx::query("update verification_clients set environments = array['v4.36.0-ca45ccf8'] where owner_id = $1")
+        .bind(owner).execute(&db.pool).await.unwrap();
+    for batch_id in [
+        batch_id,
+        Uuid::parse_str(status["id"].as_str().unwrap()).unwrap(),
+    ] {
+        let hidden = site
+            .app
+            .req(
+                "GET",
+                &format!("/api/v1/verification-batches/{batch_id}"),
+                &[("authorization", &auth)],
+                None,
+            )
+            .await;
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.body);
+    }
+    let retry = send(&site.app, &auth, &pending).await;
+    assert_eq!(retry.status, StatusCode::FORBIDDEN, "{}", retry.body);
     assert_eq!(count(&db.pool, "export_checks").await, 4);
     db.drop().await;
 }

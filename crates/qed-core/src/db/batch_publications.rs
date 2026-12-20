@@ -264,19 +264,28 @@ async fn lock_source(tx: &mut Transaction<'_, Postgres>, source: Uuid) -> Result
     Ok(())
 }
 
-async fn owned_batch(
+/// A grant may have narrowed since submission. Under the client's lock, take the same
+/// private items its current grant can see in the batch status, even for "publish all".
+async fn granted_items(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     batch: Uuid,
-) -> Result<(), Error> {
-    let found: bool = sqlx::query_scalar(
-        "select exists (select 1 from verification_batches where id = $1 and owner_id = $2)",
+) -> Result<Vec<i32>, Error> {
+    let ordinals = sqlx::query_scalar(
+        "select i.ordinal from verification_batches b
+         join verification_clients v on v.owner_id = b.owner_id and v.enabled
+         join verification_batch_items i on i.batch_id = b.id
+         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
+         where b.id = $1 and b.owner_id = $2 and c.payload->>'environment' = any(v.environments)",
     )
     .bind(batch)
     .bind(owner)
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    if found { Ok(()) } else { Err(Error::Missing) }
+    if ordinals.is_empty() {
+        return Err(Error::Missing);
+    }
+    Ok(ordinals)
 }
 
 /// Record a client's request to publish items of its batch from a public source, and queue the
@@ -297,7 +306,7 @@ pub async fn publish(
     let mut tx = pool.begin().await?;
     // One request of a client at a time, so that no two requests both find an item unrequested.
     let owner = locked_owner(&mut tx, token).await?;
-    owned_batch(&mut tx, owner, batch).await?;
+    let granted = granted_items(&mut tx, owner, batch).await?;
     let items: Vec<Facts> = sqlx::query_as(
         "select i.ordinal, i.client_key as key, c.kind,
                 case when j.state in ('done','failed') then
@@ -324,12 +333,13 @@ pub async fn publish(
                             join publication_sources s on s.id = bp.source_id
                             where bp.batch_id = i.batch_id and bp.ordinal = i.ordinal
                               and bp.state <> 'source_refused') live on true
-         where i.batch_id = $1 order by i.ordinal",
+         where i.batch_id = $1 and i.ordinal = any($5) order by i.ordinal",
     )
     .bind(batch)
     .bind(&repo_key)
     .bind(&source.commit)
     .bind(&RECHECKED[..])
+    .bind(&granted)
     .fetch_all(&mut *tx)
     .await?;
     let mut new = Vec::new();
@@ -473,7 +483,7 @@ pub async fn withdraw(
     request.validate()?;
     let mut tx = pool.begin().await?;
     let owner = locked_owner(&mut tx, token).await?;
-    owned_batch(&mut tx, owner, batch).await?;
+    let granted = granted_items(&mut tx, owner, batch).await?;
     let mut ordinals = Vec::new();
     let mut sources = Vec::new();
     for key in &request.items {
@@ -481,10 +491,11 @@ pub async fn withdraw(
             "select i.ordinal, bp.source_id from verification_batch_items i
              left join batch_publications bp on bp.batch_id = i.batch_id and bp.ordinal = i.ordinal
                   and bp.state <> 'source_refused'
-             where i.batch_id = $1 and i.client_key = $2",
+             where i.batch_id = $1 and i.client_key = $2 and i.ordinal = any($3)",
         )
         .bind(batch)
         .bind(key)
+        .bind(&granted)
         .fetch_optional(&mut *tx)
         .await?;
         match found {
@@ -871,34 +882,6 @@ pub async fn settle(pool: &PgPool, source: &Source, page: i64) -> anyhow::Result
         }
         tx.commit().await?;
     }
-}
-
-/// Re-read every waiting item of environment `environment`: each goes back to `checking_source`,
-/// and its source gets a `publish` job that decides it again. QED calls it when it records a
-/// passing replay of the environment's library, the condition `library_replay_required` waits
-/// for (ADR 0021, ADR 0045). Returns how many items it moved.
-pub async fn requeue_waiting(
-    tx: &mut Transaction<'_, Postgres>,
-    environment: &str,
-) -> anyhow::Result<u64> {
-    let moved: Vec<Uuid> = sqlx::query_scalar(
-        "update batch_publications bp set state = 'checking_source', reason = null, detail = null,
-             updated_at = now()
-         from verification_batch_items i join candidates c on c.id = i.candidate_id
-         where bp.state = 'waiting' and i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
-           and c.payload->>'environment' = $1
-         returning bp.source_id",
-    )
-    .bind(environment)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut sources = moved.clone();
-    sources.sort();
-    sources.dedup();
-    for source in sources {
-        queue_publish_job(tx, source).await?;
-    }
-    Ok(moved.len() as u64)
 }
 
 async fn set_state(

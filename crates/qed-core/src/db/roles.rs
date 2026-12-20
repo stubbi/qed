@@ -11,9 +11,10 @@ const WEB: &str = "qed_web_access";
 const WORKER: &str = "qed_worker_access";
 const SIGNER: &str = "qed_signer_access";
 
-/// The verdict, the log and what is derived from a verdict. Only the owner may change or remove a
-/// row of these.
-const EVIDENCE: [&str; 24] = [
+/// The verdict, the log and what is derived from a verdict, and the record of changes to account
+/// limits. Only the owner may change or remove a row of these.
+const EVIDENCE: [&str; 25] = [
+    "account_limit_changes",
     "verifications",
     "declarations",
     "statements",
@@ -39,9 +40,10 @@ const EVIDENCE: [&str; 24] = [
     "registry_trusted_checks",
     "registry_run_imports",
 ];
-/// What the worker appends when it records a run or a publication, and the sets of a library's
-/// replay.
-const WORKER_APPENDS: [&str; 21] = [
+/// What the worker appends when it records a run or a publication, the sets of a library's
+/// replay, and a change to an account's limits (`qed-worker limits`).
+const WORKER_APPENDS: [&str; 22] = [
+    "account_limit_changes",
     "verifications",
     "declarations",
     "statements",

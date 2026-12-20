@@ -4,12 +4,16 @@ use super::{
     App, body, check, client, code, common, end, export, fits, fresh_db, post, put, sha, site,
     token,
 };
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
 use qed_core::attestation::{self, Attestation, Subject};
 use qed_core::db::{export_checks as db, jobs, runs::Claim};
 use qed_core::export_check::JOB_KIND;
 use serde_json::json;
 use sqlx::PgPool;
+use std::time::Duration;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn submit(app: &App, auth: &str, namespace: &str) -> Uuid {
@@ -186,9 +190,39 @@ async fn a_checks_verification_is_private_and_bound_to_its_log_entry() {
         StatusCode::NOT_FOUND
     );
 
-    // A verification client may lose access to an environment after the check was made.
+    // Open the stream while the client still has access. Hold off polling its body until
+    // the grant narrows. Even the first event would disclose this ended check's result.
+    let request = Request::get(format!("/api/v1/checks/{id}/events"))
+        .header("host", "qedsquare.com")
+        .header("authorization", auth.as_str())
+        .header("accept", "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let stream = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
     sqlx::query("update verification_clients set environments = array['v4.36.0-ca45ccf8'] where owner_id = $1")
         .bind(owner).execute(&db.pool).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(5), stream.into_body().collect())
+        .await
+        .expect("a stream outside the grant must close")
+        .unwrap()
+        .to_bytes();
+    assert!(
+        events.is_empty(),
+        "the stream disclosed a check after access ended"
+    );
+
+    let headers = [("authorization", auth.as_str())];
+    for suffix in ["", "/events"] {
+        let path = format!("/api/v1/checks/{id}{suffix}");
+        let hidden = app.req("GET", &path, &headers, None).await;
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.body);
+    }
+    let list = app
+        .req("GET", "/api/v1/checks?limit=1", &headers, None)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(body(&list), json!({"checks": [], "next_cursor": null}));
     let narrowed = evidence(app, &auth, id).await;
     assert_eq!(narrowed.status, StatusCode::NOT_FOUND, "{}", narrowed.body);
     assert!(!narrowed.body.contains(&att.attestation_sha256));

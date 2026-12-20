@@ -30,6 +30,10 @@ use crate::net::client_ip;
 use crate::openapi;
 use crate::proof_graph;
 use crate::responses as r;
+
+/// The limit a tool's request counts against, for the per-address count of its authentication.
+const MCP: qed_core::db::account_limits::Limit =
+    qed_core::db::account_limits::Limit::McpRequestsPerMinute;
 use crate::schema_check;
 use crate::state::{AppState, Shared};
 use crate::util;
@@ -717,7 +721,10 @@ impl QedMcp {
             }
             "get_feed" => {
                 let a: FeedArgs = read_args(name, args)?;
-                done(api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip).await?)
+                done(
+                    api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip, MCP)
+                        .await?,
+                )
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;
@@ -767,14 +774,14 @@ impl QedMcp {
                 done(api::entries_json(st, a.after.unwrap_or(0), a.limit.unwrap_or(100)).await?)
             }
             "push_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeDraftArgs = read_args(name, args)?;
                 let (draft, _) =
                     native::push_reply(st, &owner, &args.project, &args.revision).await?;
                 done(draft)
             }
             "get_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeIdArgs = read_args(name, args)?;
                 done(native::draft_reply(st, owner.id, args.id).await?)
             }
@@ -822,12 +829,12 @@ impl QedMcp {
                 done(checks::verification_reply(st, &owner, a.id).await?)
             }
             "get_native_run" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeRunArgs = read_args(name, args)?;
                 done(native::run_reply(st, owner.id, args.draft_id, args.run_id).await?)
             }
             "publish_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativePublishArgs = read_args(name, args)?;
                 done(native::publication(st, owner.id, args.draft_id, args.verification_id).await?)
             }
@@ -842,7 +849,7 @@ impl QedMcp {
             "get_account_limits" => {
                 let _: NoArgs = read_args(name, args)?;
                 let headers = headers.ok_or_else(crate::native::unauthenticated)?;
-                done(crate::account_limits::reply(st, headers, ip).await?)
+                done(crate::account_limits::reply(st, headers, ip, MCP).await?)
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),

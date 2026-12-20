@@ -189,7 +189,7 @@ impl SlotCluster for RunscSlots {
         })
     }
 
-    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+    async fn delete(&self, name: &str, _version: Option<&str>) -> anyhow::Result<()> {
         let sandbox = self.pods.lock().unwrap().remove(name);
         if let Some(mut s) = sandbox
             && let Some(mut child) = s.child.take()
@@ -213,9 +213,12 @@ impl SlotCluster for RunscSlots {
             .iter()
             .map(|(name, s)| SlotPod {
                 name: name.clone(),
+                version: "1".into(),
                 owner: None,
                 phase: "Running".into(),
                 age_secs: s.started.elapsed().as_secs(),
+                active_secs: Some(s.started.elapsed().as_secs()),
+                deadline_secs: super::MAX_DEADLINE_SECS,
             })
             .collect())
     }
