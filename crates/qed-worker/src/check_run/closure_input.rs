@@ -47,6 +47,74 @@ fn unit(row: &LoadedEntry, environment: &str) -> anyhow::Result<ke::Entry> {
     })
 }
 
+/// Bind a child reading to the complete set of requested registry roots and
+/// the modules resolved for this owner. Preserve repeated library imports.
+pub fn imports(
+    reading: &qed_verify::delta::Reading,
+    requested: &[qed_core::export_check::Import],
+    loaded: &[LoadedModule],
+) -> anyhow::Result<Vec<ke::Import>> {
+    let resolved: BTreeMap<_, _> = loaded
+        .iter()
+        .map(|m| (m.module_sha256.as_str(), m.lean_module.as_str()))
+        .collect();
+    let seen: BTreeSet<_> = reading
+        .registry_modules
+        .iter()
+        .map(String::as_str)
+        .collect();
+    ensure!(
+        resolved.len() == loaded.len()
+            && seen.len() == reading.registry_modules.len()
+            && seen.iter().copied().eq(resolved.keys().copied()),
+        "reader and worker resolved different registry modules"
+    );
+    for i in requested {
+        ensure!(
+            resolved.get(i.hash.as_str()) == Some(&i.module.as_str()),
+            "registry import identity differs"
+        );
+    }
+    header(&reading.direct_imports, &reading.library_imports, requested)
+}
+
+fn header(
+    direct: &[String],
+    library: &[String],
+    requested: &[qed_core::export_check::Import],
+) -> anyhow::Result<Vec<ke::Import>> {
+    ensure!(
+        direct.len() <= qed_verify::delta::MAX_IMPORTS && requested.len() <= direct.len(),
+        "too many imports"
+    );
+    let roots: BTreeMap<_, _> = requested
+        .iter()
+        .map(|i| (i.module.as_str(), i.hash.as_str()))
+        .collect();
+    ensure!(roots.len() == requested.len(), "duplicate registry binding");
+    let mut names = BTreeSet::new();
+    let mut libs = library.iter();
+    let mut result = Vec::new();
+    for name in direct {
+        let registry = if let Some(hash) = roots.get(name.as_str()) {
+            names.insert(name);
+            Some(hash.to_string())
+        } else {
+            ensure!(libs.next() == Some(name), "library order differs");
+            None
+        };
+        result.push(ke::Import {
+            module: name.clone(),
+            registry,
+        });
+    }
+    ensure!(
+        libs.next().is_none() && names.len() == requested.len(),
+        "unused import"
+    );
+    Ok(result)
+}
+
 /// The caller must resolve scope, counting and defects before calling this.
 /// The header uses original registry hashes and the reader's exact import
 /// order. The input must not already contain any transport modules.
@@ -333,5 +401,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn direct_imports_keep_the_headers_order_and_exclude_transitive_roots() {
+        let binding = qed_core::export_check::Import {
+            module: "R".into(),
+            hash: "b".repeat(64),
+        };
+        let req = std::slice::from_ref(&binding);
+        let direct = ["Init".into(), "R".into(), "Other".into(), "Init".into()];
+        let libs = ["Init".into(), "Other".into(), "Init".into()];
+        let ordered = header(&direct, &libs, req).unwrap();
+        assert_eq!(ordered[1].registry.as_ref(), Some(&binding.hash));
+        assert_eq!(ordered[2].module, "Other");
+        assert_eq!(ordered.len(), 4);
+        assert!(header(&libs, &libs, req).is_err());
+        assert!(header(&direct, &libs[..2], req).is_err());
+        assert!(header(&direct, &libs, &[binding.clone(), binding]).is_err());
     }
 }
