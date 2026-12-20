@@ -435,6 +435,16 @@ class Gate(unittest.TestCase):
 
     # What was handed off already.
 
+    def test_second_automatic_trigger_skips_the_recorded_release(self):
+        self.tested()
+        for first, second in (("push", "workflow_run"), ("workflow_run", "push")):
+            with self.subTest(first=first):
+                self.s.state["deployments"].clear()
+                self.assertPublishes(self.gate(GITHUB_EVENT_NAME=first), "true")
+                self.record(self.merge, "success")
+                self.assertPublishes(self.gate(GITHUB_EVENT_NAME=second), "false")
+                self.assertPublishes(self.gate(GITHUB_EVENT_NAME="workflow_dispatch"), "true")
+
     def test_skips_when_nothing_that_is_published_changed_since_the_last_release(self):
         self.record(self.base, "success")
         self.s.state["branches"]["main"] = tip = self.s.commit({"docs/x.md": "b", "crates/README.md": "b"})

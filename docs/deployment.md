@@ -25,7 +25,9 @@ The deployment repository pins each image by digest.
    on the exact `main` commit. Either way it checks the dispatch installation's
    permission. It names the release once, chooses its images, and builds, tests and
    signs each image in a job of its own, in parallel. Each image has its own queue,
-   `images-publish-<image>`. A web-only release still builds only web.
+   `images-publish-<image>`. A web-only release still builds only web. Images runs
+   for the same commit also share a queue through the release record. If the push
+   and CI completion both start Images, the second checks that record before building.
 4. The hand-off waits for all selected images, then sends one exact release set to the
    deployment repository. Missing or mismatched images stop the set. The QED receiver
    checks each signature, tag and digest, checks retained images against the release,
@@ -36,6 +38,10 @@ The deployment repository pins each image by digest.
 5. CI checks the proposed pins, and the deployment repository publishes the merged
    pin set through Flux. The production check compares live versions with the completed
    release. A merged pin set is not evidence of live readiness.
+
+Wait for any Images run on the commit to finish before requesting a manual rebuild.
+GitHub keeps only one pending run in the group. A newer trigger can replace a pending
+request. A manual rebuild that starts still requests publication even after success.
 
 If a receiving run fails after images were published, retry the complete signed set at
 the same tag. Do not create a partial pin pull request. Retry the failed hand-off job
