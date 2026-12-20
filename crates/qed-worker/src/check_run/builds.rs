@@ -56,6 +56,45 @@ pub(super) fn profile(
     Ok(())
 }
 
+/// The queue can outlive a change of policy. Check the exact mounted
+/// profile again before reading an export, consulting reuse or taking a slot.
+pub(super) fn blocking_defect<'a>(
+    records: &'a [super::defects::DefectRecord],
+    environment: &str,
+    env: &qed_core::attestation::EnvironmentRecord,
+    counted: &[(String, String)],
+) -> anyhow::Result<Option<&'a super::defects::DefectRecord>> {
+    ensure!(environment == env.id, "mounted environment differs");
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let mut identities = vec![
+        env.id.clone(),
+        env.verifier.clone(),
+        env.verifier_sha256.clone(),
+    ];
+    for image in env.images.values() {
+        identities.push(image.clone());
+        if let Some(sha) = qed_core::library_replay::image_sha256(image) {
+            identities.push(sha.into());
+            identities.push(format!("sha256:{sha}"));
+        }
+    }
+    for (name, binary) in counted {
+        identities.push(binary.clone());
+        if env.id == super::entries::FC {
+            let p = pin(name)?;
+            ensure!(
+                p.binary_sha256 == *binary,
+                "unexpected counted binary at defect gate"
+            );
+            identities.push(p.identity_sha256);
+        }
+    }
+    let ids: Vec<_> = identities.iter().map(String::as_str).collect();
+    Ok(super::defects::gate(records, &ids))
+}
+
 #[cfg(test)]
 pub(super) fn fixture(kernel: &str) -> (String, String) {
     let p = pin(kernel).unwrap();
@@ -169,5 +208,49 @@ mod tests {
             assert!(identity(kernel, &"0".repeat(64), &parser).is_err());
             assert!(identity(kernel, &binary, "wrong").is_err());
         }
+    }
+}
+
+#[test]
+fn active_defects_cover_mounted_binaries_builds_verifier_and_image() {
+    use super::defects::{DefectRecord, Effect};
+    let env = super::tests::environment();
+    let kernel = "lean-4.33.1";
+    let counted = [(kernel.into(), fixture(kernel).0)];
+    for affects in [
+        &["8cde213f88f8fdb66a680590092162d40a5e6cb492f9bff1fc976ba7a3dd7487"],
+        &["4c76bf11aa51135bfe5a466cca2a99e6f86e6e9fb865fdddbd681750a065f516"],
+        &["qed-verify test"],
+        &["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+        &["ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654ab24a654"],
+    ] {
+        let d = DefectRecord {
+            id: "bad",
+            effect: Effect::MayAccept,
+            affects,
+            supersedes: &[],
+            fixed_by: None,
+        };
+        let fixed = DefectRecord {
+            id: "cleared",
+            effect: Effect::MayFault,
+            supersedes: &["bad"],
+            ..d
+        };
+        assert_eq!(
+            blocking_defect(&[d], &env.id, &env, &counted)
+                .unwrap()
+                .unwrap()
+                .id,
+            "bad"
+        );
+        assert!(
+            blocking_defect(&[d, fixed], &env.id, &env, &counted)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blocking_defect(&[d], &env.id, &env, &[(kernel.into(), "unexpected".into())]).is_err()
+        );
     }
 }
