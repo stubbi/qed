@@ -3,6 +3,17 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
+
+New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or
+running with `payload->>'via' = 'verification-batch'`: the batch jobs in flight, at most the
+in-flight limits of the granted accounts together. Before it accepts a batch, `submit` counts the
+account's batch items in flight from it (`verification_batches::ACTIVE`), looking up each job's
+item and batch by key. The statement it replaces joined every item the account had ever sent, so
+its read grew with the account's history. No column, row or verdict changes. A plain build in the
+migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
+once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
