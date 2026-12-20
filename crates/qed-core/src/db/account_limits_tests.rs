@@ -33,6 +33,30 @@ async fn changes(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// Postgres holds every lock until the migration commits, so the one long step, the index build
+/// on `candidates`, comes before the migration takes any other lock: no lock on
+/// `verification_clients` or `identities` is held through it.
+#[test]
+fn the_index_build_comes_before_every_other_lock() {
+    let sql: String = MIGRATION
+        .lines()
+        .map(|line| line.split("--").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at = |text: &str| sql.find(text).unwrap_or_else(|| panic!("{text}"));
+    let build = at("create index account_limits_native_drafts on candidates");
+    assert!(at("set local lock_timeout") < build);
+    for later in [
+        "create table",
+        "alter table",
+        "insert into",
+        "revoke",
+        "comment on",
+    ] {
+        assert!(build < at(later), "{later} comes before the index build");
+    }
+}
+
 #[test]
 fn every_limit_has_a_name_with_its_unit_and_a_bound() {
     for limit in Limit::ALL {

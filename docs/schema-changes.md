@@ -30,7 +30,9 @@ and the credentials are unchanged: a grant is access, and a limit is a separate 
 New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
 `source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
 the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
-0448: new drafts wait for it, reads do not. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
+workers recording states) waits for the build and reads do not. No other lock is taken before
+it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
 
 ## 0448_web_project_pages.sql (site, 19 Dec 2026)
 

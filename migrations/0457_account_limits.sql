@@ -11,13 +11,21 @@
 -- after it; each client's values are copied into `account_limits` below, so no client's limit
 -- changes.
 --
--- Locks: `verification_clients` and the three new tables are small. The index on `candidates`
--- is a plain build in the migration's transaction, as in 0419 and 0448: it holds SHARE on
--- `candidates` for the build, so new drafts wait for it and reads go on. The build reads the
--- table once; `select pg_size_pretty(pg_relation_size('candidates'))` before deploying says how
--- long that is. A lock that is not granted in 5 s fails the migration rather than queueing the
--- site's writes behind it; run it again.
+-- Locks: Postgres holds every lock until the migration commits, so the one long step comes
+-- first, before any other lock is taken. The index on `candidates` is a plain build in the
+-- migration's transaction, as in 0419 and 0448: it holds SHARE on `candidates`, so every write to
+-- it (a new draft, a batch item, a worker recording a state) waits for the build while reads go
+-- on. `select pg_size_pretty(pg_relation_size('candidates'))` before deploying says how much the
+-- build reads. The rest takes its locks after the build, on small tables: ACCESS EXCLUSIVE on
+-- `verification_clients` for its checks, SHARE ROW EXCLUSIVE on `identities` and `limit_plans`
+-- for the new foreign keys; it commits within milliseconds of the build. A lock that is not
+-- granted in 5 s fails the migration rather than queueing the site behind it; run it again.
 set local lock_timeout = '5s';
+
+-- An account's new drafts in the last hour, counted from their rows on every push.
+create index account_limits_native_drafts on candidates (owner_id, created_at)
+    where source_id = 'native';
+
 
 -- What a plan gives an account. Units are in the names. 0 means none: the action is refused.
 create table limit_plans (
@@ -138,7 +146,3 @@ comment on column verification_clients.in_flight is
     'A copy of the account''s batch_items_in_flight (account_limits), kept for replicas on code older than 0457; read by nothing since.';
 comment on column verification_clients.bytes_per_hour is
     'A copy of the account''s batch_bytes_per_hour (account_limits), kept for replicas on code older than 0457; read by nothing since.';
-
--- An account's new drafts in the last hour, counted from their rows on every push.
-create index account_limits_native_drafts on candidates (owner_id, created_at)
-    where source_id = 'native';
