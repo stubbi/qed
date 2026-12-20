@@ -806,7 +806,8 @@ pub struct RunCounts {
 /// a new ID, and a job keeps the ID of the worker that completed it or runs it now. Only the last
 /// day's claims are read, so a worker running since before the day counts in `last_day` too. A
 /// claim that was put back or taken over loses the ID, so a worker whose every claim went that way
-/// is not counted. Every release starts a new worker, so starts are not a fault by themselves.
+/// is not counted. A release that moves the worker or the verifier starts a new worker, so starts
+/// are not a fault by themselves.
 #[derive(Serialize, JsonSchema)]
 pub struct WorkerStarts {
     pub last_hour: i64,

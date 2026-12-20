@@ -7,6 +7,11 @@ keep an image that no longer matches main. These tests derive what each build re
 Dockerfile, the workspace manifests and the files the crates name at compile time, so a new crate
 dependency, a new include or a new COPY fails CI until the list covers it. They also fail when an
 entry of a list covers nothing the build reads.
+
+Includes are read in test code too: that can only add inputs. What these tests cannot follow they
+refuse: a build script, a procedural macro crate of the workspace, a macro that reads repository
+files on its own (sqlx's query macros with `.sqlx`, rust-embed, askama), a Dockerfile bind mount and
+a COPY continued on the next line.
 """
 
 import functools
@@ -36,6 +41,8 @@ CRATE_CONTEXT = {".", "crates", "migrations"}
 INCLUDE = re.compile(r"\b(?:include_str|include_bytes|include)!\s*\(([^)]*)\)")
 MIGRATE = re.compile(r"\bsqlx::migrate!\s*\(([^)]*)\)")
 PATH_ATTRIBUTE = re.compile(r"#\[path\s*=\s*([^\]]*)\]")
+# Macros that read files of the repository without naming them in their arguments.
+UNFOLLOWED = re.compile(r"\b(?:query|query_as|query_scalar|query_file|query_file_as)!|#\[(?:folder|template)\s*\(?\s*=?")
 LITERAL = re.compile(r'\s*"([^"\\]+)"\s*')
 
 
@@ -121,8 +128,10 @@ def copied(dockerfile):
     """The paths of the build context that a Dockerfile copies."""
     sources = []
     for line in (ROOT / dockerfile).read_text().splitlines():
+        assert "--mount=type=bind" not in line, f"{dockerfile}: {line}: teach this test what the mount reads"
         words = line.split()
         if words[:1] in (["COPY"], ["ADD"]):
+            assert not line.rstrip().endswith("\\"), f"{dockerfile}: {line}: keep a COPY on one line"
             assert words[0] == "COPY", f"{dockerfile}: {line}"
             args = [w for w in words[1:] if not w.startswith("--")]
             if not any(w.startswith("--from=") for w in words[1:]):
@@ -146,6 +155,7 @@ def includes(crate, left_out=()):
     found = set()
     for source in compiled_sources(crate, left_out):
         text = (ROOT / source).read_text()
+        assert not UNFOLLOWED.search(text), f"{source} uses a macro that reads files; teach this test which"
         here = (ROOT / source).parent
         names = [here / literal(a, source) for a in INCLUDE.findall(text) + PATH_ATTRIBUTE.findall(text)]
         for argument in MIGRATE.findall(text):

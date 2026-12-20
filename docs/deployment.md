@@ -235,13 +235,17 @@ again, publishes it regardless. The list holds:
   `read`, which this build compiles), `qed-doi`, `qed-review`, `qed-source` and `qed-verify`;
 - `migrations/`: `qed-core` embeds them, the migration Job runs `qed-worker migrate` from this
   image, and the site waits until every migration it embeds is applied;
-- the files the crates compile in from elsewhere: `deploy/verify/environments/` and the review
-  prompt in `crates/qed-review/prompts/`, which is Markdown;
+- the files the crates include from elsewhere at compile time, their tests included:
+  `deploy/verify/environments/` and the review prompt in `crates/qed-review/prompts/`, which is
+  Markdown;
 - `deploy/worker/`, `.dockerignore` and `scripts/build-image.sh`.
 
 `scripts/tests/test_image_inputs.py` derives what each image build reads from its Dockerfile, the
 crate graph and the files the crates include, and fails when `WORKER_PATHS` or `VERIFY_PATHS`
-leaves one out or lists an entry that covers nothing.
+leaves one out or lists an entry that covers nothing. It reads includes in test code too, which
+can only add inputs. It refuses what it cannot follow: a build script, a procedural macro crate
+of the workspace, a macro that reads files of the repository (`sqlx::query!` with `.sqlx`,
+`rust-embed`, `askama`), and Dockerfile bind mounts.
 
 What couples the site and the worker: the database schema (the migrations), and the rows and
 stored objects one writes and the other reads (job rows, runs, records, exports in object
@@ -255,8 +259,12 @@ stubbi/cloud's QED release hand-off makes the final decision against what it has
 the pinned worker when none of `WORKER_PATHS` changed between the pinned worker's commit and the
 release, even when the release built a new worker, and refuses a release without a worker when
 one changed. The same holds for the verifier and `VERIFY_PATHS`. Both lists are copied in
-stubbi/cloud's `scripts/qed-release-handoff.mjs`; a change to either list needs that copy updated
-first, or the hand-off pins every image the release built.
+stubbi/cloud's `scripts/qed-release-handoff.mjs`, and the hand-off compares the list at the
+release commit with its copy. While the two differ, it pins the worker or verifier a release
+supplies and refuses a release that leaves one out (a worker may still be left out when only the
+site or documentation changed). So a change to either list goes with a change to the copy, and
+the first release after the second of the two merges should publish the image: start the Images
+workflow by hand, which publishes the worker, or include a change to the verifier's inputs.
 
 ## Actions minutes
 

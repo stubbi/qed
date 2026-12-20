@@ -553,7 +553,7 @@ limit, and starts with reason `killed`, mean the limit is too low.
   QedVerificationFaultsRising in stubbi/cloud covers that. Many `abandoned` runs with several
   worker starts mean the worker restarts before its runs end: each restart abandons the runs under
   way and counts an interruption of their jobs. The Production check does not judge worker
-  starts, since every release starts a new worker; QedWorkerRestarting in stubbi/cloud reads the
+  starts, since a release that moves the worker or the verifier starts a new worker; QedWorkerRestarting in stubbi/cloud reads the
   restart counter of each worker pod and leaves rollouts out. Look at the worker pod's restarts
   and its last state (`OOMKilled`, a failed liveness probe) and at its log before the restart.
   Ready jobs of one class with an old `oldest_ready_since` while others run point at that class:
