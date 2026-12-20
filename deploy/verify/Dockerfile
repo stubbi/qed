@@ -78,6 +78,9 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
 # It is not a kernel, and no environment descriptor selects it.
 RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-view-report.sh /opt/qed-view-report/v4.33.1; \
     sha256sum /opt/qed-view-report/v4.33.1/bin/qed-view-report
+# The library indexer of ADR 0057, Work 2 (docs/library-index.md), for the exact v4.33.1 pin. It is
+# not a kernel: it writes search data, which no verdict reads.
+RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-index.sh /opt/qed-index/v4.33.1
 # qed-lean4lean is lean4lean's Main.lean with QED's module lookup, one import for several modules
 # and the rule for a name a module's imports have (deploy/lean/replay). Its replay is a copy of
 # replayFromImports from Lean4Lean/Replay.lean, so the build first checks that this file is the one
@@ -158,6 +161,7 @@ COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
 COPY --from=lean /opt/qed-export-input/v4.33.1/bin/qed-leanchecker-export /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
 COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report
+COPY --from=lean /opt/qed-index/v4.33.1/bin/qed-index /opt/qed-export/v4.33.1/bin/qed-index
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
