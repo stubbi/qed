@@ -19,8 +19,8 @@ own that takes only the canonical spelling (keys in byte order, each once, no sp
 Each kernel's parser is named in the environment file (`export_input.parser`, with the SHA-256 of
 its source file), and a check's step outputs name it (`parser`). `qed_core::listing::enough` counts
 two kernels that read with one parser as one family (rule 2). The export inputs are binaries of
-their own, so the module kernels and their keyed binaries (`deploy/verify/keyed-binaries.sha256`)
-do not change.
+their own. The module kernels keep their existing digests. The release smoke test also compares
+both installed export inputs with their own pins in `deploy/verify/keyed-binaries.sha256`.
 
 ## What the kernel does
 

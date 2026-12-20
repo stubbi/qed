@@ -412,6 +412,9 @@ MUTATIONS = [
     ("the smoke test checks no hash of a counted kernel", "deploy/verify/keyed-binaries.sha256",
      "43615eae60f63022296deb015a9c4d07f9f5d6d5bc64d147d7a14d78f08e90bb  /opt/lean4lean/v4.33.1/bin/qed-lean4lean\n",
      "", "test_smoke_image"),
+    ("the smoke test drops an export input pin", "deploy/verify/keyed-binaries.sha256",
+     "352ccaedcca97ad6b0cf36178c918378d9c198be90999c37506956dc1023b6df  /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export\n",
+     "", "test_smoke_image"),
     # The batch pod's bubblewrap
     ("the verifier image takes bubblewrap without its checksum", "deploy/verify/Dockerfile",
      ' && echo "${BUBBLEWRAP_SHA256}  bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb" | sha256sum -c - \\\n', "",
