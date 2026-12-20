@@ -1152,6 +1152,20 @@ pub async fn record(
     a: &crate::attestation::Attestation,
     end: &End,
 ) -> anyhow::Result<Option<Uuid>> {
+    record_with_entries(pool, claim, id, run, a, end, None).await
+}
+
+/// A passing private export and its new module commit together under the same job lock.
+/// Failed registration must not leave a successful check without the promised entries.
+pub async fn record_with_entries(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    id: Uuid,
+    run: Uuid,
+    a: &crate::attestation::Attestation,
+    end: &End,
+    registration: Option<(&Serving, Vec<crate::registry_entries::Entry>)>,
+) -> anyhow::Result<Option<Uuid>> {
     use crate::attestation::Subject;
     anyhow::ensure!(
         a.check_seal(),
@@ -1249,6 +1263,30 @@ pub async fn record(
     };
     if !end_claimed(&mut tx, claim, id, &end).await? {
         return Ok(None);
+    }
+    if let Some((serving, entries)) = registration {
+        use crate::registry_entries::{ExportChecks, Import, Limits};
+        anyhow::ensure!(
+            serving.serves(&a.environment.id)
+                && subject.imports.is_empty()
+                && a.claim.result == crate::run::RunResult::Pass
+                && !entries.is_empty(),
+            "private registration requires a passing, enabled direct export"
+        );
+        let gate = ExportChecks::parse(&a.environment.id).map_err(anyhow::Error::msg)?;
+        let module = super::registry_entries::NewModule {
+            verification_id: vid,
+            lean_module: subject.module.clone(),
+            namespace: subject.namespace.clone(),
+            entries,
+            imports: subject
+                .library_modules
+                .iter()
+                .cloned()
+                .map(Import::Library)
+                .collect(),
+        };
+        super::registry_entries::record_module(&mut tx, &gate, &Limits::INITIAL, &module).await?;
     }
     tx.commit().await?;
     Ok(Some(vid))

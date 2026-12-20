@@ -27,6 +27,7 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+mod entries;
 mod input;
 mod reader;
 pub mod seams;
@@ -505,6 +506,7 @@ impl Checker {
         BACKLOG.set(backlog.map_or(0, |b| b.as_secs() as i64));
         let mode = rules::advisory_mode(backlog, self.trimmed_qualified);
         ADVISORY_TRIMMED.set(i64::from(mode == rules::AdvisoryMode::Trimmed));
+        entries::bind(req, &read, &mut kernels, &expected)?;
         let mut steps = vec![read.step.clone()];
         steps.extend(kernels.iter().map(|k| k.step.clone()));
         steps.extend(reused_steps(&reused));
@@ -664,7 +666,11 @@ impl Checker {
             run_id: Some(run),
             verification_id: None,
         };
-        let Some(verification) = db::record(&self.pool, claim, check.id, run, &att, &end).await?
+        let registration = (result == RunResult::Pass && !read.entries.is_empty())
+            .then(|| (&self.serving, std::mem::take(&mut read.entries)));
+        let Some(verification) =
+            db::record_with_entries(&self.pool, claim, check.id, run, &att, &end, registration)
+                .await?
         else {
             return Ok(None);
         };

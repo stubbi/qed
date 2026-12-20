@@ -1006,6 +1006,45 @@ async fn sealed_run(conn: &mut PgConnection, id: Uuid) -> Result<SealedRun, Reco
         {
             Scope::Owner(owner)
         }
+        ("private", None) if v_owner.is_some() => {
+            // A private check submitted through the export API can have no candidate.
+            // Verify ownership through the exact completed check, never owner_id alone.
+            let crate::attestation::Subject::Export(subject) = &a.subject else {
+                return Err(wrong("a candidate-less run must be an export"));
+            };
+            let check = a
+                .export_check
+                .as_ref()
+                .and_then(|r| Uuid::parse_str(&r.check).ok())
+                .ok_or_else(|| wrong("missing export check"))?;
+            let run = Uuid::parse_str(&a.run.run_id).map_err(|_| wrong("missing export run"))?;
+            let owner = v_owner.ok_or_else(|| wrong("missing owner"))?;
+            let linked: bool = sqlx::query_scalar(
+                "select exists(select 1 from verifications v
+                   join export_checks e on e.verification_id=v.id and e.run_id=v.run_id
+                   join runs r on r.id=e.run_id and r.verification_id=v.id
+                  where v.id=$1 and e.id=$2 and r.id=$3 and v.kind='export'
+                    and e.owner_id=$4 and v.owner_id=e.owner_id
+                    and v.candidate_id is null and e.candidate_id is null
+                    and e.visibility='private' and v.visibility=e.visibility
+                    and e.environment_id=v.environment_id and e.export_sha256=$5
+                    and e.state='ended' and e.outcome=v.result and r.state='finished'
+                    and e.request->>'namespace'=$6 and e.request->>'module'=$7)",
+            )
+            .bind(id)
+            .bind(check)
+            .bind(run)
+            .bind(owner)
+            .bind(&subject.submitted.sha256)
+            .bind(&subject.namespace)
+            .bind(&subject.module)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !linked || subject.visibility != crate::export_check::Visibility::Private {
+                return Err(wrong("private export does not match the sealed request"));
+            }
+            Scope::Owner(owner)
+        }
         ("private", _) => {
             return Err(wrong(
                 "its owner and visibility disagree with its request's",

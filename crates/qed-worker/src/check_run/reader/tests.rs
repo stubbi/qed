@@ -309,3 +309,24 @@ async fn no_child_or_missing_or_changed_table_gives_no_reading() {
     fs::remove_file(&path).unwrap();
     assert!(fault(reader.read(&req, &export, dir.path()).await).contains("table.bin"));
 }
+
+#[test]
+fn private_entries_match_the_reading_and_reject_substitutions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, req, export) = sample(dir.path());
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    let r = read(&ask);
+    let path = ask.entries_out.as_ref().unwrap();
+    let rows = fs::read_to_string(path).unwrap();
+    let verified = super::super::entries::verified(&ask, &r).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].key(), r.entries[0].entry_sha256);
+    for changed in [
+        String::new(),
+        rows.repeat(2),
+        rows.replace("solution", "elsewhere"),
+    ] {
+        fs::write(path, changed).unwrap();
+        assert!(super::super::entries::verified(&ask, &r).is_err());
+    }
+}

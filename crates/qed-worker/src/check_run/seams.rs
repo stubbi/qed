@@ -29,6 +29,7 @@ use uuid::Uuid;
 /// read, and the trusted analysis of decisions 2 to 4.
 #[derive(Debug, Clone)]
 pub struct Read {
+    pub entries: Vec<qed_core::registry_entries::Entry>,
     /// The canonical export (`qed.canonical-export/v1`), written in the run's directory.
     pub canonical: PathBuf,
     pub canonical_sha256: String,
