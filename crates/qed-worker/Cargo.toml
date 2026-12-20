@@ -41,3 +41,4 @@ uuid.workspace = true
 [dev-dependencies]
 libc.workspace = true
 qed-verify = { workspace = true, features = ["test-role"] }
+tower.workspace = true

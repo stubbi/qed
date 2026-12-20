@@ -35,6 +35,7 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     }
     // Before the database and the environments: start-up can take minutes, and the kubelet
     // probes from the start. `/healthz` answers 200 until housekeeping is `health::STALE` late.
+    // `/readyz` waits for the job loops to reach the queue.
     let mut servers = JoinSet::new();
     if let Some(addr) = config.metrics_addr.clone() {
         servers.spawn(async move {
@@ -108,7 +109,16 @@ async fn serve_until_stopped(
 
     // The repositories declared in configuration: new or changed ones get a run.
     if serve {
-        match qed_worker::declared::enqueue(&app, &app.config.projects).await {
+        // A stop while the database is slow must still precede the first claim.
+        let declared = tokio::select! {
+            biased;
+            signal = shutdown.wait() => {
+                tracing::info!(signal, "stopping while declaring projects");
+                return Ok(Stop::Signal(signal));
+            }
+            result = qed_worker::declared::enqueue(&app, &app.config.projects) => result,
+        };
+        match declared {
             Ok(n) => tracing::info!(
                 declared = app.config.projects.len(),
                 queued = n,

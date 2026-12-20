@@ -19,7 +19,7 @@ the engine.
 qed-worker migrate                       apply migrations; the only command that does, run as
                                          the database owner
 qed-worker serve                         wait for the migrations, then job loops, housekeeping,
-                                         DOIs and reviews when enabled, /healthz and /metrics
+                                         DOIs and reviews when enabled, /healthz, /readyz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
 qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS
                                          until stopped; refuses to start without a key
@@ -129,8 +129,8 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
 | `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
-| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080`. It answers from the start, before the database and the environments (see "Health") |
-| `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
+| `QED_HTTP` | none (off) | `/healthz` and `/readyz` for the kubelet, for example `0.0.0.0:8080` (see "Health") |
+| `QED_METRICS` | none (off) | `/metrics` and both worker probes, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
 | `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
@@ -427,8 +427,19 @@ stamp nothing here, so however long one runs it never fails the probe. The body 
 loop that panicked: how often, what it said last, when), and for `qed-worker serve` the `worker`,
 its `start_reason` and `starts_on_this_volume`.
 
-The health endpoints start before the database connection and the environments, and answer 200
-during start-up for five minutes. A start-up that takes longer fails the probe.
+Both probes start before the database connection and the environments. During start-up only
+`/healthz` answers 200, for up to five minutes.
+
+Use `/readyz` for readiness. It answers 503 until a job loop successfully polls the queue.
+On Kubernetes the worker must first read the quotas successfully, even when a timeout allowed
+leasing to resume. An empty queue and a full cluster both count as a successful poll.
+A worker with no enabled classes stays unready. A failed poll takes readiness down until
+the next successful poll. The probe also answers 503 whenever liveness fails and from the start
+of shutdown, even if a poll finishes while jobs drain. Keep `/healthz` as the liveness probe.
+
+For a rolling release, first pin an image that serves `/readyz` on the worker's HTTP port.
+Then switch the readiness probe and allow the two workers to overlap. An older image answers
+404 and would stall the rollout.
 
 A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
 and uses its attempt; its lease ends with it. A loop the worker cannot do without that panics

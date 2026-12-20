@@ -1,4 +1,5 @@
-//! Whether the worker is alive, for `/healthz`, and why it started (docs/operations.md, "Health").
+//! Whether the worker is alive (`/healthz`) and ready to claim jobs (`/readyz`), and why it started
+//! (docs/operations.md, "Health").
 //!
 //! Liveness is the housekeeping loop: it stamps its progress at each step, every 15 seconds or so.
 //! `/healthz` answers 503 when the last stamp is older than [`STALE`], or when one of the loops the
@@ -52,8 +53,16 @@ pub const START_REASONS: [&str; 6] = [
     "unknown",
 ];
 
-/// The process's health; `/healthz` serves it.
+/// The process's health, shared by both probes.
 pub static HEALTH: LazyLock<Health> = LazyLock::new(Health::new);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claims {
+    WaitingForQuota,
+    WaitingForPoll,
+    Ready,
+    Stopped,
+}
 
 pub struct Health {
     base: Instant,
@@ -62,6 +71,8 @@ pub struct Health {
     /// Milliseconds after `base` of the last housekeeping stamp.
     housekeeping_ms: AtomicU64,
     failed: Mutex<Option<String>>,
+    /// The last poll of the queue, until a stop closes the gate for good.
+    claims: Mutex<Claims>,
     /// The marker and its file; held while the file is written, never by `/healthz`.
     record: Mutex<Option<Record>>,
     /// What `/healthz` says of this start, set once by [`Health::begin`].
@@ -141,6 +152,7 @@ impl Health {
             started_at: DateTime::from(started),
             housekeeping_ms: AtomicU64::new(0),
             failed: Mutex::new(None),
+            claims: Mutex::new(Claims::WaitingForQuota),
             record: Mutex::new(None),
             shown: OnceLock::new(),
             side_panics: Mutex::new(BTreeMap::new()),
@@ -195,6 +207,37 @@ impl Health {
 
     pub fn check(&self) -> Check {
         self.check_at(Instant::now())
+    }
+
+    /// A local worker has no quota to read. A Kubernetes worker must reach the cluster once
+    /// before a release can retire its predecessor, even if leasing fell back after a timeout.
+    pub(crate) fn quota_ready(&self) {
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        if *claims == Claims::WaitingForQuota {
+            *claims = Claims::WaitingForPoll;
+        }
+    }
+
+    /// A successful poll counts even when there was no job to take. A database error clears
+    /// readiness until the next successful poll. A poll in flight at a stop cannot undo it.
+    pub(crate) fn claim_result(&self, ok: bool) {
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*claims, Claims::WaitingForPoll | Claims::Ready) {
+            *claims = if ok {
+                Claims::Ready
+            } else {
+                Claims::WaitingForPoll
+            };
+        }
+    }
+
+    fn stop_claims(&self) {
+        *self.claims.lock().unwrap_or_else(|e| e.into_inner()) = Claims::Stopped;
+    }
+
+    fn ready_at(&self, now: Instant) -> bool {
+        self.check_at(now).healthy
+            && *self.claims.lock().unwrap_or_else(|e| e.into_inner()) == Claims::Ready
     }
 
     fn check_at(&self, now: Instant) -> Check {
@@ -279,6 +322,7 @@ impl Health {
     /// The worker stops for `stop`: a signal, `loop_failed` or `error`. Recorded when the stop
     /// begins, so that a worker killed at the end of its grace period still names the signal.
     pub fn stopped(&self, stop: &str) {
+        self.stop_claims();
         self.update(|m| {
             m.state = "stopped".into();
             m.stopped_at = Some(Utc::now());
@@ -342,22 +386,33 @@ pub fn panic_message(panic: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "no message".into())
 }
 
-/// `/healthz`: 200 and what the worker is, or 503 and why not.
+/// `/healthz` reports liveness. Only `/readyz` tells a rollout it can stop the previous worker.
 pub fn router(health: &'static Health) -> axum::Router {
     use axum::http::StatusCode;
     use axum::routing::get;
-    axum::Router::new().route(
-        "/healthz",
-        get(move || async move {
-            let check = health.check();
-            let status = if check.healthy {
-                StatusCode::OK
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            (status, axum::Json(health.body(&check)))
-        }),
-    )
+    axum::Router::new()
+        .route(
+            "/readyz",
+            get(move || async move {
+                if health.ready_at(Instant::now()) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move || async move {
+                let check = health.check();
+                let status = if check.healthy {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                (status, axum::Json(health.body(&check)))
+            }),
+        )
 }
 
 impl Health {
@@ -487,16 +542,15 @@ pub async fn wait_for_stop(
     core: &mut JoinSet<()>,
     drained: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<Stop> {
-    let stop = tokio::select! {
+    let result = tokio::select! {
         biased;
-        signal = signal => Stop::Signal(signal),
-        why = first_panic(job_loops) => Stop::LoopFailed(why),
-        why = first_panic(core) => Stop::LoopFailed(why),
-        result = drained => {
-            result?;
-            Stop::Drained
-        }
+        signal = signal => Ok(Stop::Signal(signal)),
+        why = first_panic(job_loops) => Ok(Stop::LoopFailed(why)),
+        why = first_panic(core) => Ok(Stop::LoopFailed(why)),
+        result = drained => result.map(|()| Stop::Drained),
     };
+    health.stop_claims();
+    let stop = result?;
     if let Stop::LoopFailed(why) = &stop {
         crate::metrics::task_panicked("loop");
         let why = format!("a loop of the worker panicked: {why}");
@@ -509,12 +563,26 @@ pub async fn wait_for_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn probe(app: &axum::Router, path: &str) -> axum::response::Response {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
 
     /// 503 only once housekeeping is more than five minutes late; a stamp makes it healthy again.
     #[test]
     fn healthz_fails_only_when_housekeeping_is_five_minutes_late() {
         let h = Health::new();
         let at = |secs: u64| h.base + Duration::from_secs(secs);
+        h.quota_ready();
+        h.claim_result(true);
+        assert!(h.ready_at(at(300)));
+        assert!(!h.ready_at(at(301)));
         assert!(h.check_at(at(0)).healthy);
         assert!(h.check_at(at(300)).healthy, "five minutes is not late yet");
         let late = h.check_at(at(301));
@@ -525,12 +593,65 @@ mod tests {
             Some("housekeeping has not run for 301 s; it runs every 15 s")
         );
         h.stamp_at(at(200));
+        assert!(h.ready_at(at(301)));
         assert!(h.check_at(at(301)).healthy);
         assert!(h.check_at(at(500)).healthy);
         assert!(!h.check_at(at(501)).healthy);
         // A stamp never moves back.
         h.stamp_at(at(10));
         assert!(h.check_at(at(500)).healthy);
+    }
+
+    #[tokio::test]
+    async fn readyz_needs_a_working_claim_loop_and_stays_off_while_jobs_drain() {
+        let health: &'static Health = Box::leak(Box::new(Health::new()));
+        let app = router(health);
+        assert_eq!(probe(&app, "/healthz").await.status(), 200);
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        health.housekeeping_done();
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        // A quota timeout can allow leasing, but cannot retire a working predecessor.
+        health.claim_result(true);
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        health.quota_ready();
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        health.claim_result(true);
+        health.quota_ready();
+        assert_eq!(probe(&app, "/readyz").await.status(), 200);
+        health.claim_result(false);
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        assert_eq!(probe(&app, "/healthz").await.status(), 200);
+        health.claim_result(true);
+        assert_eq!(probe(&app, "/readyz").await.status(), 200);
+        health.stopped("SIGTERM");
+        // A claim sent before the signal may still come back successful.
+        health.quota_ready();
+        health.claim_result(true);
+        health.housekeeping_done();
+        assert_eq!(probe(&app, "/readyz").await.status(), 503);
+        assert_eq!(probe(&app, "/healthz").await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn both_a_drained_queue_and_a_drain_error_end_readiness() {
+        for failed in [false, true] {
+            let health = Health::new();
+            health.quota_ready();
+            health.claim_result(true);
+            let result = wait_for_stop(
+                &health,
+                std::future::pending(),
+                &mut JoinSet::new(),
+                &mut JoinSet::new(),
+                async {
+                    anyhow::ensure!(!failed, "drain failed");
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), failed);
+            assert!(!health.ready_at(Instant::now()));
+        }
     }
 
     /// A failed loop makes the worker unhealthy at once, however fresh housekeeping is, and the
@@ -638,15 +759,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let health: &'static Health = Box::leak(Box::new(Health::new()));
         health.begin(root.path(), "w");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router(health)).await });
-        let get = || async move {
-            let r = reqwest::get(format!("http://{addr}/healthz"))
-                .await
-                .unwrap();
+        let app = router(health);
+        let get = || async {
+            let r = probe(&app, "/healthz").await;
             let status = r.status().as_u16();
-            (status, r.json::<serde_json::Value>().await.unwrap())
+            let body = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
         };
         let (status, body) = get().await;
         assert_eq!(status, 200);
@@ -661,7 +782,6 @@ mod tests {
         assert_eq!(status, 503);
         assert_eq!(body["status"], "unhealthy");
         assert_eq!(body["why"], "the room loop panicked: boom");
-        server.abort();
     }
 
     /// A side loop that panics starts again after a wait that doubles, is counted and shown on
@@ -739,6 +859,8 @@ mod tests {
     #[tokio::test]
     async fn a_core_loop_that_panics_stops_the_worker_with_status_1() {
         let health = Health::new();
+        health.quota_ready();
+        health.claim_result(true);
         let mut job_loops = JoinSet::new();
         job_loops.spawn(std::future::pending());
         let mut core = JoinSet::new();
@@ -758,6 +880,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stop, Stop::LoopFailed("housekeeping broke".into()));
+        assert!(!health.ready_at(Instant::now()));
         assert_eq!((stop.exit_code(), stop.marker()), (1, "loop_failed"));
         let check = health.check();
         assert!(!check.healthy);
@@ -768,6 +891,8 @@ mod tests {
         job_loops.abort_all();
 
         let health = Health::new();
+        health.quota_ready();
+        health.claim_result(true);
         let mut core = JoinSet::new();
         core.spawn(std::future::pending());
         let stop = wait_for_stop(
@@ -780,6 +905,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((stop.exit_code(), stop.marker()), (0, "SIGTERM"));
+        assert!(!health.ready_at(Instant::now()));
         assert!(health.check().healthy);
         core.abort_all();
     }

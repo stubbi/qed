@@ -261,8 +261,8 @@ async fn job_loop(
             break;
         }
         // Room held for checks is never batch work's (`lane::split`).
-        let (budget, for_checks) =
-            crate::lane::split(*room.borrow(), app.config.interactive.reserved);
+        let lease = *room.borrow();
+        let (budget, for_checks) = crate::lane::split(lease, app.config.interactive.reserved);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
             ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
@@ -288,6 +288,11 @@ async fn job_loop(
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
         };
+        // Until the first quota read ends, only non-verification jobs can be claimed. After
+        // that, a full cluster is a normal wait, even if the previous worker holds every slot.
+        if lease != crate::room::Lease::Unread {
+            crate::health::HEALTH.claim_result(claimed.is_ok());
+        }
         let delay = match claimed {
             Ok(Some((job, borrowed))) => {
                 if borrowed {
@@ -471,6 +476,7 @@ fn take_jobs_reading(
     let first = if app.kube.is_some() {
         Lease::Unread
     } else {
+        crate::health::HEALTH.quota_ready();
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
@@ -650,6 +656,7 @@ async fn measure_room(
         ))
     }) {
         Ok(measured) => {
+            crate::health::HEALTH.quota_ready();
             crate::metrics::room_read(chrono::Utc::now().timestamp());
             if let Some(slots) = k.slots() {
                 slots.note_room(measured.clone());

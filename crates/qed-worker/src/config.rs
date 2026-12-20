@@ -96,9 +96,9 @@ pub struct Config {
     pub head_interval_secs: u64,
     /// Explicit 300-second signing cadence, at most one anchor attempt per pass.
     pub fast_signing_cadence: bool,
-    /// `/healthz`, for the kubelet (`QED_HTTP`).
+    /// `/healthz` and `/readyz` for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
-    /// `/metrics` and `/healthz` (`QED_METRICS`).
+    /// `/metrics`, `/healthz` and `/readyz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
     /// Whether a pair's exports are parsed in a child process of this binary (`QED_ANALYSIS`:

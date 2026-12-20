@@ -1,4 +1,4 @@
-//! Prometheus metrics, served at `/metrics` beside `/healthz`.
+//! Prometheus metrics, served at `/metrics` beside the worker probes.
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -865,7 +865,7 @@ pub fn render() -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Serve `/metrics` and the worker's `/healthz` (`crate::health`) on `addr`.
+/// Serve `/metrics` and both worker probes (`crate::health`) on `addr`.
 pub async fn serve(addr: String, health: &'static crate::health::Health) -> anyhow::Result<()> {
     use axum::routing::get;
     init();
@@ -875,7 +875,7 @@ pub async fn serve(addr: String, health: &'static crate::health::Health) -> anyh
     Ok(())
 }
 
-/// Serve the worker's `/healthz` (`crate::health`) alone on `addr`, the port the kubelet probes.
+/// Serve `/healthz` and `/readyz` (`crate::health`) on `addr`, the port the kubelet probes.
 pub async fn serve_worker_health(
     addr: String,
     health: &'static crate::health::Health,
