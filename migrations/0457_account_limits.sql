@@ -7,14 +7,25 @@
 --
 -- `verification_clients` keeps the grant: who may send batches (`enabled`), in which
 -- environments, with which credentials. Its three limit columns stay for replicas on the code
--- before this migration during a rollout. Nothing reads them after it; each client's values are
--- copied into `account_limits` below, so no client's limit changes.
+-- before this migration during a rollout, and get a copy of each change. Nothing else reads them
+-- after it; each client's values are copied into `account_limits` below, so no client's limit
+-- changes.
 --
--- Locks: `verification_clients` and the three new tables are small. The index on `candidates`
--- is a plain build in the migration's transaction, as in 0419 and 0448: it holds SHARE on
--- `candidates` for the build, so writes wait for it and reads go on. A lock that is not granted
--- in 5 s fails the migration rather than queueing the site's writes behind it; run it again.
+-- Locks: Postgres holds every lock until the migration commits, so the one long step comes
+-- first, before any other lock is taken. The index on `candidates` is a plain build in the
+-- migration's transaction, as in 0419 and 0448: it holds SHARE on `candidates`, so every write to
+-- it (a new draft, a batch item, a worker recording a state) waits for the build while reads go
+-- on. `select pg_size_pretty(pg_relation_size('candidates'))` before deploying says how much the
+-- build reads. The rest takes its locks after the build, on small tables: ACCESS EXCLUSIVE on
+-- `verification_clients` for its checks, SHARE ROW EXCLUSIVE on `identities` and `limit_plans`
+-- for the new foreign keys; it commits within milliseconds of the build. A lock that is not
+-- granted in 5 s fails the migration rather than queueing the site behind it; run it again.
 set local lock_timeout = '5s';
+
+-- An account's new drafts in the last hour, counted from their rows on every push.
+create index account_limits_native_drafts on candidates (owner_id, created_at)
+    where source_id = 'native';
+
 
 -- What a plan gives an account. Units are in the names. 0 means none: the action is refused.
 create table limit_plans (
@@ -105,6 +116,8 @@ create table account_limit_changes (
 );
 create index account_limit_changes_account on account_limit_changes (account_id, changed_at)
     where account_id is not null;
+-- The record of changes only grows: the worker appends to it, and no role changes or removes a row.
+revoke update, delete on account_limit_changes from qed_worker_access, qed_web_access;
 
 -- Each verification client keeps its limits: they become the account's overrides.
 insert into account_limits (account_id, batch_items_per_hour, batch_bytes_per_hour,
@@ -116,25 +129,22 @@ insert into account_limit_changes (account_id, changed_by, old_values, new_value
 select l.account_id, 'migration 0457', null, to_jsonb(l) - 'updated_at', l.note
 from account_limits l;
 
--- The limits are read from `account_limits` only. The columns stay, with bounds as wide as
--- `account_limits` allows and at least 1, until a later migration drops them.
+-- The limits are read from `account_limits` only. The columns stay, with the bounds
+-- `account_limits` has, until a later migration drops them; every change to an account's or a
+-- plan's limits copies the batch limits in force into them (`account_limits::mirror_clients`).
 alter table verification_clients
     drop constraint verification_clients_items_per_hour_check,
     drop constraint verification_clients_in_flight_check,
     drop constraint verification_clients_bytes_per_hour_check,
     add constraint verification_clients_items_per_hour_check
-        check (items_per_hour between 1 and 100000000),
+        check (items_per_hour between 0 and 100000000),
     add constraint verification_clients_in_flight_check
-        check (in_flight between 1 and 1000000),
+        check (in_flight between 0 and 1000000),
     add constraint verification_clients_bytes_per_hour_check
-        check (bytes_per_hour between 1 and 1099511627776);
+        check (bytes_per_hour between 0 and 1099511627776);
 comment on column verification_clients.items_per_hour is
-    'Not read since migration 0457: account_limits.batch_items_per_hour holds the limit.';
+    'A copy of the account''s batch_items_per_hour (account_limits), kept for replicas on code older than 0457; read by nothing since.';
 comment on column verification_clients.in_flight is
-    'Not read since migration 0457: account_limits.batch_items_in_flight holds the limit.';
+    'A copy of the account''s batch_items_in_flight (account_limits), kept for replicas on code older than 0457; read by nothing since.';
 comment on column verification_clients.bytes_per_hour is
-    'Not read since migration 0457: account_limits.batch_bytes_per_hour holds the limit.';
-
--- An account's new drafts in the last hour, counted from their rows on every push.
-create index account_limits_native_drafts on candidates (owner_id, created_at)
-    where source_id = 'native';
+    'A copy of the account''s batch_bytes_per_hour (account_limits), kept for replicas on code older than 0457; read by nothing since.';

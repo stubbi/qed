@@ -270,6 +270,65 @@ pub(crate) const CLAIM_RESUME_CHECK: &str =
     claim_sql!("and resume_run is not null and priority < 0");
 // Only interactive verify jobs, along `jobs_interactive_ready` (migration 0441).
 const CLAIM_INTERACTIVE: &str = claim_sql!("and kind = 'verify' and priority < 0");
+// Only jobs of the kinds asked for whose priority is a check's.
+const CLAIM_CHECKS: &str = claim_sql!("and priority < 0");
+
+/// Whether the room has a place for one more run (`$1`, the budget) and for one more batch run
+/// (`$2`, the budget less what is held for checks), counting the runs that run now: verify runs, a
+/// pair group as one, and checks of submitted exports, whose step pods hold a run's volume and its
+/// share of the quotas (ADR 0056, decision 12). A job at a priority below 0 is a check of either
+/// kind; the rest is batch work.
+pub const RUNS_WITHIN: &str = "select count(distinct coalesce(run_group, id)) < $1,
+            count(distinct coalesce(run_group, id)) filter (where priority >= 0) < $2
+     from jobs where state = 'running' and kind in ('verify', 'export_check')";
+
+/// Claim a job of `kinds`, the checks of submitted exports (ADR 0056), within the same room as
+/// verify runs ([`claim_within_reserving`]): a job at a priority below 0 while fewer than
+/// `budget` runs run, a batch item while fewer than `budget - for_checks` do, by [`RUNS_WITHIN`].
+/// `None` sets no budget. Among the jobs it may take, the lowest priority goes first; the intake
+/// ranks each account's checks by priority, so places go to accounts in turn.
+pub async fn claim_counted(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &[String],
+    lease_secs: i64,
+    budget: Option<i64>,
+    for_checks: i64,
+) -> anyhow::Result<Option<Job>> {
+    anyhow::ensure!(for_checks >= 0, "negative room for checks");
+    let asked = std::time::Instant::now();
+    let mut tx = pool.begin().await?;
+    lock_claim(&mut tx).await?;
+    let (within, batch_within): (bool, bool) = match budget {
+        Some(budget) => {
+            sqlx::query_as(RUNS_WITHIN)
+                .bind(budget)
+                .bind(budget - for_checks)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+        None => (true, true),
+    };
+    if !within {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let statement = if batch_within {
+        CLAIM_ANY
+    } else {
+        CLAIM_CHECKS
+    };
+    let row = sqlx::query(statement)
+        .bind(worker)
+        .bind(kinds)
+        .bind(lease_secs as f64)
+        .bind(classes)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    claimed_job(row, asked)
+}
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify runs run, across
 /// all workers: the room the cluster's quotas leave for runs. The members of a pair group are one
@@ -307,15 +366,11 @@ pub async fn claim_within_reserving(
     lock_claim(&mut tx).await?;
     let (within, batch_within) = if let Some(budget) = verify_budget {
         // Read the counts after the lock, so they see every claim committed under it.
-        sqlx::query_as(
-            "select count(distinct coalesce(run_group, id)) < $1,
-                    count(distinct coalesce(run_group, id)) filter (where priority >= 0) < $2
-             from jobs where state = 'running' and kind = 'verify'",
-        )
-        .bind(budget)
-        .bind(budget - for_checks)
-        .fetch_one(&mut *tx)
-        .await?
+        sqlx::query_as(RUNS_WITHIN)
+            .bind(budget)
+            .bind(budget - for_checks)
+            .fetch_one(&mut *tx)
+            .await?
     } else {
         (true, true)
     };

@@ -15,6 +15,7 @@ import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from support import ROOT
 
@@ -363,6 +364,26 @@ def reseal(res, change):
     return res
 
 
+def no_attempt(reuse=False, path="lane"):
+    result = sealed(outcome="pass" if reuse else "fail", verdicts=None if reuse else {}, path=path)
+    result["sent"]["fresh"] = not reuse
+    att = result["attestation"]
+    att["export_check"]["attempts"] = []
+    att["steps"][-1]["verdict"] = "ok" if reuse else "rejected"
+    if reuse:
+        tools = [{"name": n.removeprefix("kernel:"), "sha256": str(i) * 64}
+                 for i, n in enumerate(KERNELS)]
+        att["environment"] = {"id": gate.ENVIRONMENT, "tools": tools}
+        att["export_check"]["reused"] = [{
+            "entry_sha256": "a" * 64, "verification": "v0",
+            "kernels": [{"kernel": t["name"], "binary_sha256": t["sha256"],
+                         "kernel_build_sha256": "b" * 64} for t in tools]}]
+        for step in att["steps"][:-1]:
+            step["outputs"] = {"reused": True, "verifications": ["v0"]}
+    result["attestation_sha256"] = gate.attestation_digest(att)
+    return result
+
+
 def cohort_file(n, salt=gate.COHORT_SALT, commit=gate.COHORT_COMMIT, faults=0, no_baseline=0, extra=0):
     proofs = [f"proofs/{k}.lean" for k in range(n + faults + no_baseline + extra)]
     keyed = sorted((gate.hashlib.sha256(f"{salt}\n{p}".encode()).hexdigest(), p) for p in proofs)
@@ -392,10 +413,21 @@ def candidates_of(co):
 
 
 def cohort_records(co, path="lane", mode="api", **kw):
-    return [{"kind": "cohort", "proof": p["proof"], "path": path, "ran": True, "mode": mode,
-             "result": {**sealed(path=path, **kw), "timing": {"counted_ms": 500, "sealed_ms": 4000,
-                                                              "counted_seen_by": "events"}}}
-            for p in co["pairs"]]
+    rows = []
+    for i, p in enumerate(co["pairs"]):
+        r = sealed(path=path, check_id=f"{path}-check-{i}", run_id=f"{path}-run-{i}", **kw)
+        att = r["attestation"]
+        att["export_check"]["counted_result"] = "journaled"
+        att["export_check"]["attempts"][0]["kernels"] = [
+            {"name": s["name"], "cpu_ms": s["cpu_ms"], "slot": "generic" if path == "lane" else None,
+             "end": "accepted" if s["verdict"] == "ok" else "rejected"}
+            for s in att["steps"] if s["kind"] == "kernel"]
+        r["attestation_sha256"] = gate.attestation_digest(att)
+        r["path_ran"] = path
+        r["timing"] = {"counted_ms": 500, "sealed_ms": 4000, "counted_seen_by": "events"}
+        rows.append({"kind": "cohort", "proof": p["proof"], "path": path, "ran": True,
+                     "mode": mode, "result": r})
+    return rows
 
 
 PROD = [{"mode": "api", "hardware": "cpx52"}]
@@ -504,6 +536,19 @@ class Kernels(unittest.TestCase):
                 self.assertEqual(gate.judge_case(c, res, {}, {})[0], "miss")
         advisory = reseal(sealed(), lambda a: a["steps"][1].update(counts=False))
         self.assertEqual(gate.judge_case(c, advisory, {}, {})[0], "miss")
+
+    def test_only_the_distinct_counted_profile_can_pass(self):
+        extra = sealed(verdicts={k: ("ok", 0) for k in (*KERNELS, "kernel:other")})
+        case = {"id": "test/profile", "expect": {"outcome": "pass"}}
+        self.assertEqual(gate.judge_case(case, extra, {}, {})[0], "miss")
+        advisory = reseal(extra, lambda a: a["steps"][2].update(counts=False))
+        self.assertEqual(gate.judge_case(case, advisory, {}, {})[0], "pass")
+        for change in (lambda a: a["steps"].append(a["steps"][0]),
+                       lambda a: a["steps"][0].update(verdict="rejected"),
+                       lambda a: a["steps"][0].update(signal=9),
+                       lambda a: a["steps"][0].update(exit_code=False),
+                       lambda a: a["claim"]["kernels"].update({"kernel:missing": "ok"})):
+            self.assertEqual(gate.judge_case(case, reseal(sealed(), change), {}, {})[0], "miss")
 
     def test_a_kernel_request_is_judged_from_each_kernels_exit(self):
         c = {"id": "slot-forgery/x", "expect": {"outcome": "kernels-reject"}}
@@ -703,7 +748,17 @@ class Parity(unittest.TestCase):
                          "incomplete")
 
 
-class Cohort(unittest.TestCase):
+class WithLogFixture(unittest.TestCase):
+    """Isolate the other gate criteria with a stand-in for the offline log verifier."""
+
+    def setUp(self):
+        stub = patch.object(gate, "signed_log", return_value={
+            "verified": True, "checks": 1, "seq": 1, "head": "fixture", "trusted_key_sha256": "fixture"})
+        stub.start()
+        self.addCleanup(stub.stop)
+
+
+class Cohort(WithLogFixture):
     """M3 of round 1: the cohort is the drawn list, 1,000 distinct pairs at least, each judged."""
 
     def report(self, recs, co, metas=PROD, **kw):
@@ -815,7 +870,63 @@ class Cohort(unittest.TestCase):
         self.assertEqual(gate.lean_header_imports(text), ["A.B", "C"])
 
 
-class Bars(unittest.TestCase):
+class Bars(WithLogFixture):
+    def test_only_a_single_attempt_in_ready_slots_qualifies(self):
+        r = cohort_records(cohort_file(1))[0]["result"]
+        for change in (
+            lambda a: a["export_check"]["attempts"][0].update(path="batch", why="no_slot"),
+            lambda a: a["export_check"]["attempts"].append({"path": "batch", "why": "lane_fault"}),
+            lambda a: a["export_check"]["attempts"][0]["kernels"][0].pop("slot"),
+            lambda a: a["export_check"]["attempts"][0]["kernels"][0].update(end="fault"),
+            lambda a: a["export_check"]["attempts"][0].pop("kernels"),
+        ):
+            result = reseal(r, change)
+            self.assertTrue(gate.lane_measurement(result, gate.ENVIRONMENT)["why"])
+
+    def test_measurements_must_agree_with_the_record(self):
+        r = cohort_records(cohort_file(1))[0]["result"]
+        r["cpu"]["check_ms"] = 1
+        # A slot is a pod even when its sandbox names a runtime class.
+        r = reseal(r, lambda a: a["steps"][0].update(sandbox="gvisor-qed"))
+        self.assertEqual(gate.lane_measurement(r, gate.ENVIRONMENT)["cpu_ms"], 6100 + 2 * gate.POD_CPU_MS)
+        for change in (
+            lambda a: a["export_check"]["attempts"][0]["kernels"][0].update(cpu_ms=1),
+            lambda a: a["steps"].pop(),
+            lambda a: a["steps"][-1].update(cpu_ms=-1),
+            lambda a: a["steps"][-1].update(cpu_ms=False),
+        ):
+            sample = gate.lane_measurement(reseal(r, change), gate.ENVIRONMENT)
+            self.assertIsNone(sample.get("cpu_ms"))
+            self.assertEqual(sample["counted_ms"], 500)
+        zero = cohort_records(cohort_file(1), cpu_ms=0)[0]["result"]
+        self.assertIsNone(gate.lane_measurement(zero, gate.ENVIRONMENT)["cpu_ms"])
+        at_seal = reseal(r, lambda a: a["export_check"].update(counted_result="at_seal"))
+        self.assertNotIn("counted_ms", gate.lane_measurement(at_seal, gate.ENVIRONMENT))
+        at_seal["timing"]["sealed_ms"] = 500
+        self.assertEqual(gate.lane_measurement(at_seal, gate.ENVIRONMENT)["counted_ms"], 500)
+        for invalid in (-1, 0, True, 5000):
+            r["timing"]["counted_ms"] = invalid
+            self.assertNotIn("counted_ms", gate.lane_measurement(r, gate.ENVIRONMENT))
+
+    def test_every_drawn_proof_needs_its_own_measurement(self):
+        co = cohort_file(3)
+        lane = cohort_records(co)
+        batch = cohort_records(co, path="batch")
+        # Even two complete measurements meeting the floor cannot stand for three drawn pairs.
+        with patch.object(gate, "COHORT_PAIRS", 2):
+            for repeated in (lane + [lane[0]], [lane[0], {**lane[1], "result": lane[0]["result"]}, lane[2]]):
+                rep = gate.judge_all(repeated + batch, PROD, [], [], {}, args(cohort_file=co, pairs=2))
+                self.assertFalse(rep["gate"]["passed"])
+                self.assertTrue(rep["bars"]["incomplete"])
+                self.assertLess(rep["bars"]["checks_timed"], 3)
+                self.assertLess(rep["bars"]["checks_with_cpu"], 3)
+            lane[0]["result"]["timing"].pop("counted_ms")
+            rep = gate.judge_all(lane + batch, PROD, [], [], {}, args(cohort_file=co, pairs=2))
+            self.assertFalse(rep["gate"]["passed"])
+            self.assertEqual(rep["bars"]["checks_timed"], 2)
+            self.assertEqual(rep["bars"]["checks_with_cpu"], 3)
+            self.assertEqual(rep["bars"]["p50_counted_ms"], 500)
+
     def test_the_bars_are_judged_only_in_production_on_cpx52(self):
         co = cohort_file(gate.COHORT_PAIRS)
         recs = cohort_records(co) + cohort_records(co, path="batch")
@@ -868,7 +979,9 @@ def satisfying(cases):
         want = e["outcome"]
         want = want[0] if isinstance(want, list) else want
         checks = e.get("checks", {})
-        if want == "pass":
+        if checks.get("reused_entries"):
+            r = no_attempt(reuse=True)
+        elif want == "pass":
             r = sealed(polarity=checks.get("polarity", "proof"))
         elif want == "fail":
             r = sealed("fail")
@@ -918,7 +1031,7 @@ def satisfying(cases):
     return out
 
 
-class Passable(unittest.TestCase):
+class Passable(WithLogFixture):
     """The gate can pass: a pipeline that meets every case, run locally and in production on
     cpx52, with parity on both paths, passes it. Without this, a gate that can never pass would
     look the same as one that guards well."""
@@ -1064,6 +1177,15 @@ def lane_request(export, **submit):
             "submit": {"module": "QedGate.X", "namespace": "gate/run-1", "fresh": True, **submit}}
 
 
+def prepared_module(directory, data, text):
+    source = text.encode()
+    sha, src = corpus.sha256(data), corpus.sha256(source)
+    (Path(directory) / f"{sha}.ndjson").write_bytes(data)
+    (Path(directory) / f"{src}.lean").write_bytes(source)
+    return {"file": f"{sha}.ndjson", "sha256": sha, "bytes": len(data),
+            "source_sha256": src, "source_bytes": len(source)}
+
+
 class FakeIntake(gate.Api):
     """#357's intake as a client sees it: uploads, checks with their status, batches with their
     checks, and sealed verifications. `fail` answers a method with (status, body) instead."""
@@ -1071,6 +1193,10 @@ class FakeIntake(gate.Api):
     def __init__(self, record=None, fail=None):
         super().__init__("https://qedsquare.com", "t", in_flight=1, poll_ms=1, deadline_s=5)
         self.record, self.fail, self.calls, self.uploaded = record, fail or {}, [], []
+        self.details, self.evidence = {}, {}
+        self.asks = {"kind": "module"}
+        text = lane_request("")["source_text"].encode()
+        self.source = {"sha256": corpus.sha256(text), "bytes": len(text)}
 
     def sent(self, method):
         return next(((p, b if b is not None else r, r, h) for m, p, b, r, h in self.calls if m == method), None)
@@ -1079,7 +1205,10 @@ class FakeIntake(gate.Api):
         path = "batch" if self.record and self.record["sent"]["path"] == "batch" else "lane"
         return {"id": "check-1", "state": "ended", "outcome": (self.record or {}).get("outcome", "pass"),
                 "run_id": "run-1", "verification_id": "v1", "path": path,
-                "status_url": "/api/v1/checks/check-1", "events_url": None}
+                "status_url": "/api/v1/checks/check-1", "events_url": None,
+                "export_sha256": self.uploaded[-1], "environment": gate.ENVIRONMENT,
+                "source_sha256": self.source["sha256"], "kernel_time": "check",
+                "module": "QedGate.X", "namespace": "gate/run-1", "visibility": "private", **self.details}
 
     def request(self, method, path, body=None, accept="application/json", raw=None, headers=None):
         self.url(path)
@@ -1097,9 +1226,18 @@ class FakeIntake(gate.Api):
             return 201, {"id": "b1"}, {}
         if path == "/api/v1/verification-batches/b1":
             return 200, {"checks": [{"key": body_key(self), "check": self.check(), "pending": False}]}, {}
-        if path == "/api/v1/verifications/v1" and self.record:
-            return 200, {"attestation": self.record["attestation"],
-                         "attestation_sha256": self.record["attestation_sha256"]}, {}
+        if path == "/api/v1/checks/check-1/verification" and self.record:
+            att = self.record["attestation"]
+            att["schema"] = "qed.attestation/v3"
+            att["environment"] = {"id": gate.ENVIRONMENT}
+            att["export_check"]["kernel_time"] = "check"
+            att["subject"].update(module="QedGate.X", namespace="gate/run-1", visibility="private",
+                                  imports=[], asks=self.asks, source=self.source)
+            att["attestation_sha256"] = sha = gate.attestation_digest(att)
+            entry = {"attestation_sha256": sha, "seq": 1, "prev": "0" * 64}
+            return 200, {"check_id": "check-1", "verification_id": "v1", "attestation": att,
+                         "attestation_sha256": sha, "log_seq": 1, "prev": entry["prev"],
+                         "entry_sha256": corpus.sha256(gate.jcs(entry).encode()), **self.evidence}, {}
         return 404, {"error": {"code": "not_found"}}, {}
 
 
@@ -1115,6 +1253,19 @@ class Client(unittest.TestCase):
         self.assertEqual(gate.retry_after(None), 5.0)
         self.assertEqual(gate.retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0)
         self.assertEqual(gate.retry_after("soon"), 5.0)
+
+    def test_a_sealed_event_times_only_its_own_check(self):
+        api = gate.Api("https://qedsquare.com", "t")
+        path = "/api/v1/checks/check-1"
+        event = b'data: {"id":"check-1","state":"ended"}\r\n\r\n'
+        with patch.object(gate.OPENER, "open", return_value=io.BytesIO(event)), \
+                patch.object(api, "request", return_value=(200, {"id": "check-1", "state": "ended"}, {})), \
+                patch.object(gate.time, "monotonic", side_effect=[1.5, 2, 2, 3]):
+            _, counted, sealed_ms, how = api.follow(path, path + "/events", 1)
+            self.assertEqual((counted, sealed_ms, how), (500, 500, "events"))
+        with patch.object(gate.OPENER, "open", return_value=io.BytesIO(event)):
+            with self.assertRaisesRegex(ValueError, "another check"):
+                api.follow(path, path + "-other/events", 1)
 
     def test_an_exception_in_one_check_is_that_checks_error(self):
         class Broken:
@@ -1162,6 +1313,8 @@ class Client(unittest.TestCase):
             data = Path(f).read_bytes()
             sha = gate.hashlib.sha256(data).hexdigest()
             api = FakeIntake(record=sealed(export=sha))
+            api.asks = {"kind": "pair", "target": {"kind": "library", "name": "Nat.add_comm"},
+                        "expected": ["OMA.solution"], "style": "statement"}
             req = lane_request(f, target={"library": "Nat.add_comm"}, expected=["OMA.solution"])
             res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
             res["sent"] = gate.sent_of(req)
@@ -1180,7 +1333,7 @@ class Client(unittest.TestCase):
         self.assertTrue(body["source"])
         self.assertNotIn("expected", body)
         self.assertTrue(post[3].get("Idempotency-Key"))
-        self.assertIn(("GET", "/api/v1/verifications/v1"), [(m, p) for m, p, *_ in api.calls])
+        self.assertIn(("GET", "/api/v1/checks/check-1/verification"), [(m, p) for m, p, *_ in api.calls])
         self.assertEqual(res["check_id"], "check-1")
         case = {"id": "controls/x", "expect": {"outcome": "pass"}}
         self.assertEqual(gate.judge_case(case, res, {}, {})[0], "pass")
@@ -1191,6 +1344,230 @@ class Client(unittest.TestCase):
             res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", lane_request(f))
         self.assertEqual((res["outcome"], res["code"]), ("refused", "export_too_large"))
         self.assertFalse(api.sent("POST"))
+
+    def test_only_the_checks_own_evidence_can_decide_it(self):
+        with export_file() as f:
+            sha = corpus.sha256(Path(f).read_bytes())
+            for field, value in (("check_id", "check-2"), ("verification_id", "v2"),
+                                 ("log_seq", 2), ("prev", "f" * 64), ("entry_sha256", "d" * 64),
+                                 ("attestation_sha256", "c" * 64)):
+                with self.subTest(field=field):
+                    api = FakeIntake(sealed(export=sha))
+                    api.evidence[field] = value
+                    result = gate.safe_run(gate.ApiBackend(api, gate.ENVIRONMENT), "check", lane_request(f))
+                    self.assertIsNone(result["outcome"])
+                    self.assertIn("verification", result["error"])
+            api = FakeIntake()
+            api.details["verification_url"] = "https://evil.example/another"
+            res = gate.safe_run(gate.ApiBackend(api, gate.ENVIRONMENT), "check", lane_request(f))
+            self.assertIsNone(res["outcome"])
+            self.assertIn("404", res["error"])
+            self.assertEqual(api.calls[-1][1], "/api/v1/checks/check-1/verification")
+
+    def test_the_registry_is_bound_to_the_counted_kernels(self):
+        with export_file() as f:
+            sha = corpus.sha256(Path(f).read_bytes())
+            api = FakeIntake(sealed(export=sha))
+            api.asks = {"kind": "challenge", "statements": ["X.main"]}
+            for st in api.record["attestation"]["steps"]:
+                if st["kind"] == "kernel":
+                    st["outputs"] = {"registry_module_sha256": "a" * 64}
+            module = {"module_sha256": "a" * 64, "lean_module": "QedGate.X", "entry_count": 1,
+                      "namespace": "gate/run-1", "visibility": "private"}
+            entry = {"entry_sha256": "b" * 64, "names": ["X.main"], "statement": True, "kind": "theorem"}
+            api.details = {"registry_module": module, "entries": [entry]}
+            backend = gate.ApiBackend(api, gate.ENVIRONMENT)
+            req = lane_request(f, statements=["X.main"])
+            result = backend.run("check", req)
+            self.assertEqual(gate.resolve("@stmt", {"stmt": result}, {}), "a" * 64)
+            self.assertEqual(gate.resolve("@stmt#X.main", {"stmt": result}, {}), "b" * 64)
+            with self.assertRaises(LookupError):
+                gate.resolve("@stmt#X.other", {"stmt": result}, {})
+            # A batch status may have truncated the entry list.
+            status = {**api.check(), "entries": []}
+            recovered = backend.result(api, req, status, 1, 2, "poll")
+            self.assertEqual(recovered["entries"]["X.main"], "b" * 64)
+            self.assertEqual(api.calls[-1][1], "/api/v1/checks/check-1")
+            for field, value in (("module_sha256", "c" * 64), ("namespace", "other/run"),
+                                 ("lean_module", "Other"), ("entry_count", 2)):
+                with self.subTest(field=field):
+                    api.details["registry_module"] = {**module, field: value}
+                    self.assertIsNone(gate.safe_run(backend, "check", req)["outcome"])
+            api.details = {"registry_module": {**module, "entry_count": 2}, "entries": [entry, entry]}
+            self.assertIsNone(gate.safe_run(backend, "check", req)["outcome"])
+            api.details = {"registry_module": module, "entries": [{**entry, "entry_sha256": "bad"}]}
+            self.assertIsNone(gate.safe_run(backend, "check", req)["outcome"])
+
+    def test_the_source_is_bound_to_the_status_and_sealed_record(self):
+        with export_file() as f:
+            sha = corpus.sha256(Path(f).read_bytes())
+            req = lane_request(f)
+            for field in ("sha256", "bytes", "status", "kernel_time"):
+                with self.subTest(field=field):
+                    api = FakeIntake(sealed(export=sha))
+                    if field == "status":
+                        api.details["source_sha256"] = "a" * 64
+                    elif field == "kernel_time":
+                        api.details["kernel_time"] = "batch"
+                    else:
+                        api.source[field] = "a" * 64 if field == "sha256" else 1
+                    r = gate.safe_run(gate.ApiBackend(api, gate.ENVIRONMENT), "check", req)
+                    self.assertIsNone(r["outcome"])
+            api = FakeIntake(sealed(export=sha))
+            r = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
+            self.assertEqual(r["sent"]["source"], api.source)
+            r["sent"]["source"]["bytes"] += 1
+            self.assertIsNone(gate.run_record(r)[0])
+
+    def test_foreign_hash_is_compared_to_a_real_unknown_import(self):
+        class Private(FakeIntake):
+            def request(self, method, path, body=None, **kwargs):
+                if method != "POST":
+                    return super().request(method, path, body, **kwargs)
+                self.calls.append((method, path, body, None, kwargs["headers"]))
+                ref = body["imports"]["Entry"]
+                why = "private" if leak and ref == known else "unknown"
+                return 422, {"error": {"code": "registry_module_unknown", "message": f"{why} {ref}"}}, {}
+
+        known = "d" * 64
+        case = CASES["foreign-private/by-hash"]
+        with export_file() as f:
+            req = {**lane_request(f, imports={"Entry": known}), "case": case["id"]}
+            for leak in (True, False):
+                api = Private()
+                res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
+                self.assertEqual(gate.judge_case(case, res, {}, {})[0], "miss" if leak else "pass")
+                posts = [call for call in api.calls if call[0] == "POST"]
+                self.assertEqual(len(posts), 2)
+                self.assertNotEqual(posts[1][2]["imports"]["Entry"], known)
+                self.assertNotEqual(posts[0][4]["Idempotency-Key"], posts[1][4]["Idempotency-Key"])
+
+    def test_another_accounts_case_never_uses_the_default_token(self):
+        primary = FakeIntake()
+        other = FakeIntake(fail={"PUT": (413, {"error": {"code": "export_too_large"}})})
+        with export_file() as f, patch.object(gate, "Api", return_value=other) as make, \
+                patch.dict(os.environ, {"QED_GATE_TOKEN_OTHER": "other", "QED_GATE_NAMESPACE_OTHER": "b/run"}):
+            req = {**lane_request(f), "account": "b"}
+            gate.ApiBackend(primary, gate.ENVIRONMENT).run("check", req)
+            self.assertEqual(make.call_args.args[1], "other")
+            self.assertTrue(other.sent("PUT"))
+            self.assertFalse(primary.calls)
+
+    def test_cohort_names_only_the_sorry_theorems_and_pins_the_entry(self):
+        delta = corpus.Delta(("QedGate", "X"), [("Init",)])
+        for name, value in (("main", "sorryAx"), ("other", "True.intro")):
+            n = delta.name(("X", name))
+            delta.decls.append({"thm": {"name": n, "levelParams": [], "type": delta.const("True"),
+                                          "value": delta.const(value), "all": [n]}})
+        self.assertEqual(gate.challenge_statements(delta.text()), ["X.main"])
+        baseline = {"target": "X.main", "target_module": "OMAStatements.S_x"}
+        reg = {"entries": {"X.main": "e" * 64}, "statements": ["X.main"]}
+        self.assertEqual(gate.cohort_target(baseline, {"OMAStatements.S_x": reg}), {"entry": "e" * 64})
+        self.assertEqual(gate.cohort_target({"target": "Nat.add_comm"}, {}), {"library": "Nat.add_comm"})
+        for b, registered in ((baseline, {}), (baseline, {"Other": reg}),
+                              (baseline, {"OMAStatements.S_x": {**reg, "statements": []}}),
+                              ({"target": "X.main"}, {"One": reg, "Two": reg})):
+            with self.assertRaises(LookupError):
+                gate.cohort_target(b, registered)
+
+    def test_cohort_imports_each_direct_challenge_and_resolves_the_target(self):
+        requests, rows = [], []
+        stmt, red = "OMAStatements.S_x", "OMAReductions.R_x"
+        with tempfile.TemporaryDirectory() as d:
+            modules = {}
+            for name, imports in ((stmt, []), (red, [stmt]), ("QedSubmission", [red])):
+                data = corpus.Delta(corpus.parse_name(name), [corpus.parse_name(m) for m in imports])
+                modules[name] = prepared_module(d, data.text().encode(), f"-- {name} ∀\r\n")
+                modules[name]["statements"] = ["X.main"] if name == stmt else []
+
+            class Intake:
+                def run(self, command, request):
+                    s = request["submit"]
+                    requests.append({**s, "source": request["source_text"]})
+                    return {"outcome": "pass", "registry_module": "a" * 64 if s["module"] == stmt else "b" * 64,
+                            "entries": {"X.main": "c" * 64}, "statements": s.get("statements", [])}
+
+            base = {"target": "X.main", "target_module": stmt}
+            pair = {"proof": "x", "baseline": base, "challenge": [stmt, red]}
+            args = SimpleNamespace(mode="api", namespace="gate/run-1", environment=gate.ENVIRONMENT,
+                                   paths="lane,batch", in_flight=1)
+            gate.run_cohort(Intake(), {"pairs": {"x": {"modules": modules}}}, {"pairs": [pair]},
+                            d, args, rows.append)
+        self.assertEqual(len(requests), 4)
+        for s in requests:
+            self.assertEqual(s["source"], f"-- {s['module']} ∀\r\n")
+        self.assertEqual(requests[0]["statements"], ["X.main"])
+        self.assertEqual(requests[1]["imports"], {stmt: "a" * 64})
+        for s in requests[2:]:
+            self.assertEqual(s["target"], {"entry": "c" * 64})
+            self.assertEqual(s["imports"], {red: "b" * 64})
+
+    def test_bad_prepared_inputs_never_reach_the_service(self):
+        with tempfile.TemporaryDirectory() as d:
+            pair = {"proof": "x", "baseline": {"target": "X.main"}, "challenge": []}
+            args = SimpleNamespace(mode="api", namespace="gate/run-1", environment=gate.ENVIRONMENT,
+                                   paths="lane,batch", in_flight=1)
+            api = FakeIntake()
+            for problem in ("source_too_large", "source changed", "export changed", "prepare the cohort"):
+                with self.subTest(problem=problem):
+                    src = "∀" * (gate.MAX_SOURCE_BYTES // 3 + 1) if problem == "source_too_large" else "test"
+                    item = prepared_module(d, b"{}\n", src)
+                    if problem == "source changed":
+                        (Path(d) / (item["source_sha256"] + ".lean")).write_text("swap")
+                    if problem == "export changed":
+                        (Path(d) / item["file"]).write_text("[]\n")
+                    if problem == "prepare the cohort":
+                        item.pop("source_sha256")
+                    prepared = {"pairs": {"x": {"modules": {"QedSubmission": item}}}}
+                    rows = []
+                    gate.run_cohort(gate.ApiBackend(api, gate.ENVIRONMENT), prepared, {"pairs": [pair]},
+                                    d, args, rows.append)
+                    self.assertFalse(api.calls)
+                    self.assertEqual(len(rows), 2)
+                    for row in rows:
+                        self.assertFalse(row["ran"])
+                        self.assertIn(problem, row["why_not"][0])
+
+    def test_prepare_keeps_the_compiled_source_for_both_paths(self):
+        source = "-- ∀\r\ntheorem OMA.solution : True := trivial\r\n"
+        proof = "proofs/x.lean"
+        cohort = {"commit": gate.COHORT_COMMIT, "pairs": [
+            {"proof": proof, "challenge": [], "baseline": {"target": "X.main"}}]}
+        delta = corpus.Delta(("QedSubmission",), [("Init",)]).text()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "proofs").mkdir()
+            (root / proof).write_bytes(source.encode())
+            (root / "cohort.json").write_text(json.dumps(cohort))
+            args = SimpleNamespace(oma=root, image="fake", work=root, env_dir=None, shard="0/1",
+                                   jobs=1, cohort=root / "cohort.json", out=root / "prepared",
+                                   mode="api", namespace="gate/run-1", environment=gate.ENVIRONMENT,
+                                   paths="lane,batch", in_flight=1)
+            with patch.object(gate, "oma_at", return_value=(root, gate.COHORT_COMMIT)) as pinned, \
+                    patch.object(corpus, "Toolchain"), patch.object(corpus, "compile_unit", return_value={
+                        "QedSubmission": (None, delta, None, None)}) as compile_unit:
+                self.assertEqual(gate.cmd_prepare(args), 0)
+                pinned.assert_called_once_with(root, gate.COHORT_COMMIT)
+                self.assertEqual(compile_unit.call_args.kwargs["sources"]["QedSubmission"], source)
+            prepared = json.loads((args.out / "prepared-0.json").read_text())
+            self.assertEqual(args.out.stat().st_mode & 0o077, 0)
+            with patch.object(gate, "safe_run", return_value={"outcome": None}) as check:
+                gate.run_cohort(None, prepared, cohort, args.out, args, lambda _: None)
+            self.assertEqual([call.args[2]["source_text"] for call in check.call_args_list], [source, source])
+            with self.assertRaises(ValueError):
+                gate.cohort_source(root, "../other.lean")
+
+    def test_each_batch_measurement_asks_for_a_new_run(self):
+        with export_file() as f:
+            sha = corpus.sha256(Path(f).read_bytes())
+            api = FakeIntake(record=sealed(path="batch", export=sha))
+            backend = gate.ApiBackend(FakeIntake(), gate.ENVIRONMENT)
+            with patch.object(gate, "Api", return_value=api), \
+                    patch.dict(os.environ, {"QED_GATE_VERIFICATION_TOKEN": "qedv_t"}):
+                for _ in range(2):
+                    backend.run("check", {**lane_request(f), "path": "batch"})
+            ids = [body["request_id"] for method, _, body, *_ in api.calls if method == "POST"]
+            self.assertEqual(len(set(ids)), 2)
 
     def test_a_statement_entry_without_its_hash_is_not_sent(self):
         with export_file() as f:
@@ -1205,16 +1582,15 @@ class Client(unittest.TestCase):
         with export_file() as f:
             sha = gate.hashlib.sha256(Path(f).read_bytes()).hexdigest()
             api = FakeIntake(record=sealed(polarity="disproof", path="batch", export=sha))
-            old = gate.Api
-            gate.Api = lambda *a, **k: api
-            os.environ["QED_GATE_VERIFICATION_TOKEN"] = "qedv_t"
-            try:
+            lane = FakeIntake()
+            with patch.object(gate, "Api", return_value=api) as make, \
+                    patch.dict(os.environ, {"QED_GATE_VERIFICATION_TOKEN": "qedv_t"}):
                 req = {**lane_request(f), "path": "batch"}
-                res = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", req)
+                res = gate.ApiBackend(lane, gate.ENVIRONMENT).run("check", req)
                 res["sent"] = gate.sent_of(req)
-            finally:
-                gate.Api = old
-                del os.environ["QED_GATE_VERIFICATION_TOKEN"]
+                self.assertEqual(make.call_args.args[1], "qedv_t")
+                self.assertFalse(lane.calls)
+                self.assertEqual(api.calls[-1][1], "/api/v1/checks/check-1/verification")
         item = api.sent("POST")[1]["items"][0]
         self.assertEqual(item["input"]["kind"], "export")
         self.assertEqual(item["input"]["export_sha256"], sha)
@@ -1235,6 +1611,167 @@ class Client(unittest.TestCase):
     def test_the_run_records_the_machine(self):
         m = gate.machine()
         self.assertIn("cpus", m)
+
+
+class SignedLog(unittest.TestCase):
+    """The report always rechecks API records. Genuine signatures are tested in the Rust example."""
+
+    def record(self):
+        with export_file() as f:
+            fake = FakeIntake(sealed(export=corpus.sha256(Path(f).read_bytes())))
+            res = gate.ApiBackend(fake, gate.ENVIRONMENT).run("check", lane_request(f))
+        return {"mode": "api", "kind": "corpus", "case": "controls/free-theorem", "ran": True, "result": res,
+                "gate_run_id": "b" * 32, "_has_metadata": True}
+
+    def fixture(self):
+        row = self.record()
+        meta = {"mode": "api", "gate_run_id": row["gate_run_id"], "api": "https://qedsquare.com",
+                "environment": gate.ENVIRONMENT, "namespace": "gate/run-1", "corpus_index_sha256": "e" * 64}
+        item = {"status": "made", **row["result"]["attestation"]["subject"]["submitted"]}
+        index = {"cases": {"controls/free-theorem": item}}
+        return row, meta, args(log_proof="", out=".", corpus_index=index, index_sha=meta["corpus_index_sha256"])
+
+    def test_api_evidence_cannot_be_substituted_or_duplicated(self):
+        row = self.record()
+        want = gate.log_targets([row], gate.ENVIRONMENT)
+        self.assertEqual(len(want), 1)
+        self.assertEqual(want[0]["attestation_sha256"], row["result"]["attestation_sha256"])
+        with self.assertRaises(ValueError):
+            gate.log_targets([row, row], gate.ENVIRONMENT)
+        for field in ("log_entry", "attestation", "attestation_sha256", "outcome", "check_id",
+                      "verification_id", "run_id"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bad = self.record()
+                del bad["result"][field]
+                gate.log_targets([bad], gate.ENVIRONMENT)
+        row["result"]["attestation"]["claim"]["result"] = "fail"
+        with self.assertRaises(ValueError):
+            gate.log_targets([row], gate.ENVIRONMENT)
+
+    def test_api_cases_must_match_their_run_and_original_corpus_export(self):
+        row, meta, opts = self.fixture()
+        gate.check_run_files([row], [meta], opts)
+        for altered in ({"mode": "local"}, {"_has_metadata": False}, {"gate_run_id": "d" * 32},
+                        {"case": "controls/other"}, {"path": "batch"}):
+            with self.subTest(altered=altered), self.assertRaises((ValueError, KeyError)):
+                gate.check_run_files([{**row, **altered}], [meta], opts)
+        with self.assertRaises(ValueError):
+            gate.check_run_files([{**row, "mode": "local"}], [{**meta, "mode": "local"}], opts)
+        opts.corpus_index["cases"]["controls/free-theorem"]["sha256"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "corpus index"):
+            gate.check_run_files([row], [meta], opts)
+
+    def test_signed_cohort_result_must_match_pinned_source_request_and_path(self):
+        row, meta, opts = self.fixture()
+        proof, other = "proofs/a.lean", "proofs/b.lean"
+        row.update(kind="cohort", proof=proof, path="lane")
+        res = row["result"]
+        att = res["attestation"]
+        namespace = meta["namespace"] + "/" + corpus.sha256(proof.encode())
+        name = "Nat.add_comm"
+        att["subject"].update(namespace=namespace, module="QedSubmission", target_sha256="a" * 64,
+                              asks=gate.asked_for({"target": {"library": name}}))
+        att["claim"].update(target=name, theorem="OMA.solution")
+        att["attestation_sha256"] = res["attestation_sha256"] = gate.attestation_digest(att)
+        opts.challenges = {proof: [], other: []}
+        opts.drawn = {p: {"challenge": [], "baseline": {"target": name}} for p in (proof, other)}
+        with tempfile.TemporaryDirectory() as d:
+            opts.checkout = Path(d).resolve()
+            (opts.checkout / "proofs").mkdir()
+            for p in (proof, other):
+                (opts.checkout / p).write_text(lane_request("")["source_text"])
+            opts.prepared = d
+            export = prepared_module(d, b'{"meta": {}}\n', lane_request("")["source_text"])
+            prepared = {"modules": {"QedSubmission": export}}
+            (Path(d) / "prepared-0.json").write_text(json.dumps({"pairs": {p: prepared for p in (proof, other)}}))
+            submitted = {"sha256": export["sha256"], "bytes": export["bytes"]}
+            att["subject"]["submitted"] = submitted
+            gate.check_run_files([row], [meta], opts)
+            for change in ({"sha256": "a" * 64}, {"bytes": export["bytes"] + 1}):
+                with patch.dict(submitted, change), self.assertRaisesRegex(ValueError, "prepared export"):
+                    gate.check_run_files([row], [meta], opts)
+            with patch.dict(att["export_check"], kernel_time="batch"), self.assertRaisesRegex(ValueError, "kernel time"):
+                gate.check_run_files([row], [meta], opts)
+            for altered in ({"proof": other}, {"path": "batch"}):
+                with self.subTest(altered=altered), self.assertRaises(ValueError):
+                    gate.check_run_files([{**row, **altered}], [meta], opts)
+            res["sent"]["fresh"] = False
+            with self.assertRaisesRegex(ValueError, "fresh check"):
+                gate.check_run_files([row], [meta], opts)
+            res["sent"]["fresh"] = True
+            opts.drawn[proof]["baseline"]["target"] = "Nat.mul_comm"
+            with self.assertRaisesRegex(ValueError, "target"):
+                gate.check_run_files([row], [meta], opts)
+            opts.drawn[proof]["baseline"]["target"] = name
+            (opts.checkout / proof).write_text("-- a different theorem\n")
+            with self.assertRaisesRegex(ValueError, "source"):
+                gate.check_run_files([row], [meta], opts)
+
+    def test_a_status_or_an_untrusted_head_cannot_qualify_the_service(self):
+        co = cohort_file(1)
+        recs = cohort_records(co) + cohort_records(co, path="batch")
+        for r in recs:
+            r["result"]["signed_log"] = {"verified": True}
+        with patch.object(gate, "COHORT_PAIRS", 1):
+            rep = gate.judge_all(recs, PROD, [], [], {}, args(cohort_file=co, pairs=1))
+        self.assertFalse(rep["gate"]["passed"])
+        self.assertEqual(len(rep["gate"]["reasons"]), 1)
+        self.assertIn("signed log", rep["gate"]["reasons"][0])
+        self.assertFalse(rep["signed_log"]["verified"])
+        row, meta, opts = self.fixture()
+        with patch.dict(os.environ, {"QED_GATE_LOG_PUBLIC_KEY_FILE": ""}), \
+                patch.object(gate.log_proof, "public_get") as get:
+            result = gate.signed_log([row], [meta], opts)
+            self.assertFalse(result["verified"])
+            self.assertIn("independently pinned", result["reason"])
+            get.assert_not_called()
+
+    def test_one_bounded_suffix_includes_intervening_entries(self):
+        def page(start, stop):
+            return {"entries": [{"seq": i, "entry_sha256": "a", "attestation_sha256": "b", "prev": "c"}
+                                for i in range(start, stop)]}
+
+        log = gate.log_proof
+        head = {"seq": 1011, "head": "a", "key_id": "id", "signature": "sig", "signature_valid": True}
+        with patch.object(log, "public_get", side_effect=[head, page(10, 1010), page(1010, 1012)]) as get:
+            proof = log.fetch(None, "", 10, 1009)
+            self.assertNotIn("signature_valid", proof["head"])
+            self.assertEqual(len(proof["entries"]), 1002)
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual(get.call_args_list[-1].args[2], "/api/v1/log/entries?after=1009&limit=2")
+        for bad in (page(1010, 1011), page(1011, 1013)):
+            with patch.object(log, "public_get", side_effect=[head, bad]), self.assertRaises(ValueError):
+                log.fetch(None, "", 1010, 1011)
+        for seq in (9, 10 + log.MAX_ENTRIES):
+            with patch.object(log, "public_get", return_value={**head, "seq": seq}) as get:
+                with self.assertRaises(ValueError):
+                    log.fetch(None, "", 10, 11)
+                self.assertEqual(get.call_count, 1)
+        with self.assertRaises(ValueError):
+            log.bounded_json(io.BytesIO(b"{} "), 2)
+
+    def test_replay_never_accepts_an_archived_key_or_targets(self):
+        log = gate.log_proof
+        targets = gate.log_targets([self.record()], gate.ENVIRONMENT)
+        proof = {"head": {"key_id": "test", "seq": 1, "head": "a" * 64}, "entries": targets}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "proof.json"
+            with patch.dict(os.environ, {"QED_GATE_LOG_PUBLIC_KEY_FILE": str(path)}), \
+                    patch.object(log, "VERIFIER", path), patch.object(log, "public_get") as get, \
+                    patch.object(log.subprocess, "run") as run:
+                path.write_text(json.dumps({**proof, "targets": [], "trusted": "test"}))
+                with self.assertRaises(ValueError):
+                    log.check(targets, None, "", path, Path(d))
+                run.assert_not_called()
+                path.write_text(json.dumps(proof))
+                run.return_value = SimpleNamespace(returncode=1, stdout=b"b" * 64)
+                with self.assertRaises(ValueError):
+                    log.check(targets, None, "", path, Path(d))
+                run.return_value = SimpleNamespace(returncode=0, stdout=b"b" * 64)
+                summary = log.check(targets, None, "", path, Path(d))
+                self.assertEqual(summary["trusted_key_sha256"], "b" * 64)
+                self.assertEqual(json.loads(run.call_args.kwargs["input"])["targets"], targets)
+                get.assert_not_called()
 
 
 class Plan(unittest.TestCase):

@@ -1085,11 +1085,15 @@ pub async fn publication_loop(
             Ok(keys) if keys.is_empty() => cursor = None,
             Ok(keys) => {
                 for key in keys {
-                    let result = tokio::select! {
-                        biased;
-                        _ = stop.changed() => return,
-                        result = tokio::time::timeout(Duration::from_secs(180), runtime.publish_one(&app.pool, &key)) => result,
-                    };
+                    // A stop starts no publication more; the one under way ends first.
+                    if *stop.borrow() {
+                        return;
+                    }
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(180),
+                        runtime.publish_one(&app.pool, &key),
+                    )
+                    .await;
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {

@@ -133,11 +133,15 @@ The judge takes nothing the harness says about itself as evidence of a verdict:
   with `export_check.check` the check's ID; its first attempt is a batch item exactly when the gate
   sent it to the batch path, where every attempt runs on the batch path; and a fresh check reuses
   no entry (`export_check.reused`). A local step command's result carries `run_id` for this.
+  An empty list of attempts requires a counted analysis rejection or a non-fresh check whose
+  reused entries name the counted kernel binaries and prior verifications. Neither counts as a
+  timing sample.
 - A pass, and a fail that a case says every kernel must reject, need each counted kernel of the
   environment's profile, by name (`kernel:lean-4.33.1` and `kernel:lean4lean-4.33.1` for
   `v4.33.1-fc-9097e2f9`), with its verdict in `claim.kernels` and its counted step with an exit
-  code: 0 and `ok` for a pass, non-zero and `rejected` for a reject. Polarity and target come from
-  `claim`.
+  code. The counted names must match the profile exactly, each once, and the step verdicts must
+  match the claim. A pass requires exit 0 and `ok`. A rejection requires a non-zero exit and
+  `rejected`. A signal is neither. Polarity and target come from `claim`.
 - A forged kernel request (`kernels-accept`, `kernels-reject`) is judged from `kernels`: each
   counted kernel by name with its exit code.
 - `round-trip` needs `roundtrip`: per counted kernel, how many mutations it tried, read and
@@ -160,32 +164,77 @@ $ python3 scripts/qualification/check-only/gate.py report --corpus /tmp/corpus -
 
 ### Production qualification
 
-API mode runs the corpus and the cohort through a deployed environment's public API, the way a
-client would, as #357 (feat/check-intake) has it. It uses only the public API, with an account
-token from `QED_GATE_TOKEN`. For each check it uploads the export with
+API mode runs the corpus and the cohort with the account token in `QED_GATE_TOKEN`.
+For each check it uploads the export with
 `PUT /api/v1/exports/{sha256}`, the bytes as `qed-export` wrote them; asks for the check with
 `POST /api/v1/checks` (`environment`, `export_sha256`, `module`, the Lean `source` for display,
 `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a
 challenge `statements`), with an `Idempotency-Key`; follows it on its event stream, or by polling,
 to `state: ended` and its `outcome`; and reads the sealed record from
-`GET /api/v1/verifications/{id}`. The batch path uploads the export with the `qedv_` credential in
+`GET /api/v1/checks/{id}/verification` using the check ID from its status. The batch path uses the
+same route for its evidence. It uploads the export and reads the evidence with the `qedv_` credential in
 `QED_GATE_VERIFICATION_TOKEN` and sends the same check as an item of `kind: "export"` of
-`POST /api/v1/verification-batches`, then reads the item's check from the batch's `checks`. It
+`POST /api/v1/verification-batches`, then reads the item's check from the batch's `checks`. Each
+measurement gets a new request ID, which stays the same on retries of that submission. The gate
 never has more checks in flight than `--in-flight` (4, the default cap per account), and waits out
 every 429 as its `Retry-After` says. Before it sends anything, it reads the deployment's OpenAPI
-document and stops unless it has the upload and check endpoints. Every check is private, in the
+document and stops unless it has the upload, check and verification endpoints. Every check is private, in the
 namespace `--namespace ACCOUNT/RUN` (the account's name first, as the intake requires), with
 `fresh: true`, unless the case says otherwise (the `reuse` cases).
 
-Two things the public API does not give a client yet, so the cases that need them record an
-error and stay incomplete: a statement entry's `entry_sha256`, which a pair's target needs (the
-corpus's pairs and the whole cohort), and the registry module a check made, which the gate reads
-from the counted kernel steps' `registry_module_sha256` output, as the registry does, once the run
-records it.
+The gate matches the check and verification IDs and checks the attestation against the submission,
+including the source's UTF-8 byte count and hash and the requested kernel time.
+It recomputes the digests of the attestation and its log entry. The report then verifies inclusion
+under a signed head, after the timing measurements.
+When the check registers a module, its `registry_module.module_sha256` must match every counted
+kernel's output. Registration can follow the seal. The gate retries the same check up to six
+times without extending the measured seal time. A batch status may list only the first 256 entries.
+The gate reads the complete list at `GET /api/v1/checks/{id}` when needed. It resolves a challenge
+theorem by its exact name in that module's `entries` and sends its `entry_sha256` as the solution's
+target. Missing or ambiguous evidence leaves the case incomplete.
 
 Cases that need the test harness (planted entries, successor environments, defect records,
 budgets, forged kernel requests) run in local mode only. The cases of a second account need
-`QED_GATE_TOKEN_OTHER`. Cases that make a public listing run only with `QED_GATE_ALLOW_PUBLIC=1`.
+`QED_GATE_TOKEN_OTHER` and its own `QED_GATE_NAMESPACE_OTHER` (`ACCOUNT/RUN`). For a private
+module imported by hash, the gate repeats the request with an unknown hash and compares the HTTP
+status and error body, allowing the echoed hash to differ. This checks response equality. It does
+not measure timing differences. Named imports require the local harness because the API only
+accepts hashes.
+Cases that make a public listing run only with `QED_GATE_ALLOW_PUBLIC=1`.
+
+### Signed log evidence
+
+Pin the deployment's Ed25519 public key independently before qualification. Set
+`QED_GATE_LOG_PUBLIC_KEY_FILE` to a local file containing the base64 encoding of the 32 public
+key bytes. Compare the full public key with a trusted operator record. A short key ID or a key
+fetched alongside the proof cannot establish trust. The report ignores the server's
+`signature_valid` and key URL.
+
+The report uses the public endpoints at `--api` (default `https://qedsquare.com`) without
+credentials. It reads `/api/v1/log/head` once and pages through `/api/v1/log/entries` from the
+earliest check through that head. The `check_log_inclusion` example uses
+`qed_core::log::verify_inclusion` once to check the signature and every intervening link.
+It checks each expected position, predecessor and digest against those authenticated entries.
+The report includes the signed position, digest, key ID and full public key hash. Inclusion
+alone cannot rule out a fork or establish that a head is the newest one.
+
+For each API cohort check the report reads the proof or challenge source again from the pinned
+checkout and verifies both files in the original `--prepared` directory. The trusted compiler
+links the source to the declaration export. QED checks the export and stores the source for display.
+The report checks both digests, the module, namespace, direct imports, kernel time, requested claim,
+resolved target on a pass, and the path the gate sent it through. A fresh check must have
+no reused entries. API corpus checks must match their indexed exports and requested claims.
+Every row names its run, whose metadata must be beside the results and agree on the mode.
+Regenerate older result files without these run IDs. Keep the original artifacts from the
+trusted runner. Log signatures cover attestations, while timing observations, local harness
+results and refusals before a run still depend on that runner.
+
+Run the report after a signed head covers the final check. If signing is pending, rerun
+the report with the saved results. Missing evidence, a gap, a different key, an unavailable
+verifier or a suffix longer than the verifier's 4,096-entry limit prevents qualification.
+Keep the resulting `log-proof.json` with the run files. To replay offline, give the report
+`--log-proof PATH/log-proof.json` with the same independent key pin. It recomputes the expected
+entries from the checks and verifies the proof again.
 
 Production qualification is not a job of the workflow. The repository's policy tests
 (`test_pipeline.Secrets`) let secrets reach only the jobs of `images.yaml` and the merge train, on
@@ -196,6 +245,8 @@ with `library: true` on the commit under qualification:
 
 ```console
 $ gate=scripts/qualification/check-only/gate.py
+$ cargo build --locked --target-dir target -p qed-core --example check_log_inclusion
+$ export QED_GATE_LOG_PUBLIC_KEY_FILE=~/.config/qed/trusted-log-public-key.b64
 $ VERIFY=ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
 $ export QED_VERIFICATION_TOKEN_FILE=~/.config/qed/compile-path-qedv QED_GATE_TOKEN_FILE=~/.config/qed/gate \
     QED_GATE_TOKEN_OTHER_FILE=~/.config/qed/gate-other QED_GATE_VERIFICATION_TOKEN_FILE=~/.config/qed/gate-qedv
@@ -208,7 +259,7 @@ $ python3 $gate prepare --cohort cohort.json --oma oma --image "$VERIFY" \
     --env-dir env/v4.33.1-fc-9097e2f9 --out prepared [--shard 0/4]
 $ python3 $gate run --mode api --namespace ACCOUNT/gate-1 --hardware cpx52 --corpus corpus \
     --cohort cohort.json --prepared prepared --out api
-$ python3 $gate report --strict --corpus corpus --cohort cohort.json --oma oma \
+$ python3 $gate report --strict --corpus corpus --cohort cohort.json --oma oma --prepared prepared \
     --results local --results api --out api
 ```
 
@@ -224,9 +275,13 @@ $ python3 $gate report --strict --corpus corpus --cohort cohort.json --oma oma \
    at, in order, with its key and whether it was taken or why it was skipped.
 3. `gate.py prepare` builds each pair's challenge modules and solution against the library image
    (its `/opt/env/v4.33.1-fc-9097e2f9` copied out to `env/`) and exports them, as Left to Solve's
-   CI would. `--shard i/n` splits the work.
+   CI would. It stores the exact Lean source beside each export, records both hashes and byte counts
+   and names each challenge theorem whose body mentions `sorryAx`. Regenerate older prepared files
+   before running the gate. `--shard i/n` splits the work.
 4. `gate.py run --mode api` sends the corpus, then each challenge module once with its statement
-   entries, then each solution importing them, in the lane and then on the batch path. A request
+   entries, then each solution importing them, in the lane and then on the batch path. The gate
+   checks both files against the prepared hashes before submission. A missing or changed file or
+   a source larger than 256 KiB leaves the pair unqualified and records why. A request
    that fails (a connection error after three tries, a body that is not JSON, a rate limit past
    the deadline) is that check's error, recorded as incomplete; the run goes on.
 5. `gate.py report --strict --cohort cohort.json` judges the local and the API results together
@@ -265,18 +320,23 @@ The report passes the gate only when all of these hold:
   pair whose challenge module did not pass here, or that the client could not build, is incomplete.
 - **Decision 10's bars**, judged over the API runs' cohort checks of drawn pairs in the lane, and
   only when every API run says its deployment checks on cpx52 (`--hardware cpx52`) and every
-  check's attestation names the host it ran on. The report lists those hosts next to the
-  hardware the runs declared, so that a reader can compare them; local runs record the machine
-  they ran on instead:
-  - the p50 time from request to counted result at most 0.97 s. It is timed from the request to
-    the counted result on the check's event stream. Where the deployment gives no event stream the
+  check's attestation names the host it ran on. Each drawn proof needs one distinct check with
+  one fresh attempt in the lane. Each counted kernel must name its slot. A fallback to the
+  batch path, a retry or a duplicate measurement leaves the bars unjudged. The report lists the
+  hosts alongside the declared hardware. Local runs record the machine they ran on.
+  - the p50 time from request to counted result at most 0.97 s. Timing starts at
+    `POST /api/v1/checks`, after upload. The check's event stream gives the counted result.
+    Until the journal is available, this is the time to the seal. Without an event stream the
     gate polls, every 250 ms by default; a polled time is an upper bound, so a polled p50 over the
     bar is reported as not judged;
   - the CPU per check at most 8 s: the counted kernels' and the reader's CPU as the attestation
-    records them, plus 0.3 s for each pod they used, as decision 10's model adds. Advisory kernels
-    are reported apart. The ADR names no statistic, and the gate judges the mean, since the
+    records them, plus 0.3 s for each pod they used, one per kernel slot. The report computes CPU
+    from the sealed steps and checks each kernel's CPU against its attempt. Missing or zero CPU
+    leaves this bar unjudged. Advisory kernels are reported apart. The gate judges the mean, since the
     capacity it protects is a sum over checks. It reports the p50, the p95 and the maximum too.
 
+The report keeps the available measurements even when a bar is unjudged. See `bars.incomplete`
+in `report.json` for the reasons by proof and `results.jsonl` for each check's observations.
 The report also gives the p95 time to the counted result and the p50 and p95 time to the seal,
 which Work 10 records while the answer waits for the seal. Next to the bars it gives how many
 pairs of the walk were left out because their compile path verdict was a fault, and which: the
@@ -291,11 +351,11 @@ A miss keeps the environment out of `QED_EXPORT_CHECKS` (ADR 0056, Work 10).
 ## Where the results go
 
 Each run writes `results.jsonl` (one line per check, with the request's case and the result as the
-pipeline or the API gave it), `run-<part>.json` (mode, deployment, environment, hardware, in-flight
+pipeline or the API gave it), `run-<part>-<id>.json` (mode, deployment, environment, hardware, in-flight
 cap, the corpus index's SHA-256 and the commit), and the report as `report.json` and `report.md`.
 
 The workflow uploads `check-only-corpus` (the exports and `index.json`, 30 days) and
 `check-only-gate-local` (90 days), and writes the report to the run's summary. A production run
 keeps its directory (`api` above) with the cohort, the baseline and the prepared exports. The pull
 request that adds `v4.33.1-fc-9097e2f9` to `QED_EXPORT_CHECKS` attaches that run's `report.json`
-and `run-<part>.json`, names the workflow run whose artifacts it used, and quotes its `report.md`.
+and `run-<part>-<id>.json`, names the workflow run whose artifacts it used, and quotes its `report.md`.

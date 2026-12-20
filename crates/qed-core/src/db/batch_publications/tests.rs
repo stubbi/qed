@@ -299,56 +299,6 @@ async fn submitted_in(
     id
 }
 
-/// An item of a new client's batch in `environment` whose publication waits, as one whose run
-/// took its library as given does. Returns the publication's source.
-pub(crate) async fn waiting_item(pool: &PgPool, environment: &str) -> Uuid {
-    let web = as_role(pool, "qed_web_access").await;
-    let owner: Uuid = sqlx::query_scalar(
-        "insert into identities (kind, handle, display_name) values ('agent', 'qed:waiting', 'Waiting') returning id",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let token = format!("qedv_{}", "c".repeat(64));
-    batches::issue(
-        pool,
-        Grant {
-            owner,
-            environments: &[environment.into()],
-            items_per_hour: Some(100),
-            in_flight: Some(100),
-            bytes_per_hour: Some(1 << 20),
-            by: "test",
-        },
-        &crate::sha256_hex(token.as_bytes()),
-    )
-    .await
-    .unwrap();
-    let id = submitted_in(
-        pool,
-        &web,
-        &token,
-        "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-        &["pass"],
-        environment,
-    )
-    .await;
-    assert!(
-        publish(&web, &token, id, &request(Some(&["pass"])))
-            .await
-            .unwrap()
-    );
-    let source: Uuid = sqlx::query_scalar(
-        "update batch_publications set state = 'waiting', reason = 'library_replay_required'
-         where batch_id = $1 returning source_id",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    source
-}
-
 fn request(items: Option<&[&str]>) -> Request {
     Request {
         source: PublicSource {
@@ -1313,6 +1263,92 @@ async fn items_that_did_not_pass_as_requested_are_refused_and_nothing_is_recorde
 }
 
 #[tokio::test]
+async fn publication_and_withdrawal_follow_the_current_environment_grant() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let owner = batches::owner(&s.web, &s.token).await.unwrap();
+    sqlx::query(
+        "insert into environments (id, toolchain) values ('other', 'leanprover/lean4:v4.36.0')",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update verification_clients set environments = array['test', 'other'] where owner_id = $1",
+    )
+    .bind(owner)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let mut batch = batch_in(
+        &Uuid::new_v4().to_string(),
+        &["visible", "hidden", "prior"],
+        "test",
+    );
+    batch.items[0].environment = "other".into();
+    let (id, _) = batches::submit(&s.web, &s.token, &batch).await.unwrap();
+    for item in batches::status(&s.web, &s.token, id).await.unwrap().items {
+        finish_in(
+            &s.pool,
+            item.id,
+            &item.key,
+            RunResult::Pass,
+            "proof",
+            &item.environment,
+        )
+        .await;
+    }
+    assert!(
+        publish(&s.web, &s.token, id, &request(Some(&["prior"])))
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "update verification_clients set environments = array['other'] where owner_id = $1",
+    )
+    .bind(owner)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    // The original batch is entirely hidden. The new one still has one visible item.
+    assert!(matches!(
+        publish(&s.web, &s.token, s.batch, &request(None)).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        publish(&s.web, &s.token, id, &request(Some(&["visible", "hidden"]))).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(publish(&s.web, &s.token, id, &request(None)).await.unwrap());
+    let published: Vec<i32> =
+        sqlx::query_scalar("select ordinal from batch_publications order by ordinal")
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(published, vec![0, 2]);
+
+    // No part of a mixed withdrawal is applied, even if the hidden item was published earlier.
+    let mut withdrawal = Withdrawal {
+        items: vec!["visible".into(), "prior".into()],
+        reason: "Source request".into(),
+    };
+    assert!(matches!(
+        withdraw(&s.web, &s.token, id, &withdrawal).await,
+        Err(Error::Invalid(_))
+    ));
+    withdrawal.items.truncate(1);
+    assert!(withdraw(&s.web, &s.token, id, &withdrawal).await.unwrap());
+    let withdrawn: Vec<i32> = sqlx::query_scalar("select ordinal from publication_withdrawals")
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(withdrawn, vec![0]);
+}
+
+#[tokio::test]
 async fn a_refused_source_refuses_its_items_and_a_failed_check_can_be_asked_again() {
     let Some(s) = setup().await else {
         eprintln!("DATABASE_URL not set; skipped");
@@ -1868,39 +1904,6 @@ fn assert_bounded(plan: &Value) {
     assert!(filtered(plan) < 100 && blocks < 100, "{plan}");
 }
 
-/// A waiting item is decided again once QED can replay its environment's library.
-#[tokio::test]
-async fn waiting_items_are_read_again() {
-    let Some(s) = setup().await else {
-        eprintln!("DATABASE_URL not set; skipped");
-        return;
-    };
-    assert!(
-        publish(&s.web, &s.token, s.batch, &request(Some(&["pass"])))
-            .await
-            .unwrap()
-    );
-    sqlx::query(
-        "update batch_publications set state = 'waiting', reason = 'library_replay_required'",
-    )
-    .execute(&s.pool)
-    .await
-    .unwrap();
-    let mut tx = s.worker.begin().await.unwrap();
-    assert_eq!(requeue_waiting(&mut tx, "another").await.unwrap(), 0);
-    assert_eq!(requeue_waiting(&mut tx, "test").await.unwrap(), 1);
-    tx.commit().await.unwrap();
-    assert_eq!(
-        publication(&s, "pass").await.unwrap().state,
-        "checking_source"
-    );
-    let jobs: i64 = sqlx::query_scalar("select count(*) from publication_source_jobs")
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
-    assert_eq!(jobs, 2);
-}
-
 #[test]
 fn every_state_says_what_happened_and_what_to_do() {
     let base = Shown {
@@ -1942,10 +1945,24 @@ fn every_state_says_what_happened_and_what_to_do() {
     let waiting = shown(Shown {
         row_state: "waiting".into(),
         row_reason: Some("library_replay_required".into()),
-        row_detail: Some(rules::library_replay_required("e")),
+        row_detail: Some(rules::library_replay_required("v4.33.1-fc-9097e2f9")),
         ..base.clone()
     });
     assert_eq!(waiting.reason.as_deref(), Some("library_replay_required"));
+    // In an environment QED takes no library of as given, a new batch does not help (ADR 0058).
+    let stays = shown(Shown {
+        row_state: "waiting".into(),
+        row_reason: Some("library_replay_required".into()),
+        row_detail: Some(rules::library_replay_required("e")),
+        ..base.clone()
+    });
+    assert!(
+        stays
+            .message
+            .ends_with("so a new run of it cannot be listed either."),
+        "{}",
+        stays.message
+    );
     assert!(
         waiting.message.starts_with("Its run took"),
         "{}",

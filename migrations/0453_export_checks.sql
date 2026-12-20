@@ -1,17 +1,7 @@
 -- Checks of submitted exports (docs/decisions/0056-check-submitted-declarations.md, Work 6;
--- docs/verification.md, "Checks of submitted exports"). Additive: three new tables, a trigger, and
+-- docs/verification.md, "Checks of submitted exports"). Additive: two new tables, a trigger, and
 -- `export` added to the kinds of `runs` and `verifications`. Nothing writes a row here while
 -- `QED_EXPORT_CHECKS` names no environment, which is the default.
-
--- What the owner set for an account: its cap on checks in flight (4 without a row) and its monthly
--- kernel-CPU budget for `kernel_time: "batch"` (0 without a row). The owner sets them with
--- `qed-worker export-check-limits`; no other path writes them.
-create table export_check_accounts (
-    account_id          uuid primary key references identities(id),
-    in_flight_cap       integer not null default 4 check (in_flight_cap between 0 and 10000),
-    kernel_budget_secs  bigint not null default 0 check (kernel_budget_secs >= 0),
-    updated_at          timestamptz not null default now()
-);
 
 -- What an account's opt-in attempts hold and spent in one UTC month (`month`, its first day). An
 -- attempt with the opt-in adds its reservation to `reserved_secs` when it starts, only while the
@@ -26,9 +16,11 @@ create table export_check_budgets (
 );
 
 -- One request of the kind `export` and its check. `queued` waits over the account's cap until
--- `deadline`; `started` is in flight, with its job; `ended` says how in `outcome`. A request that
--- the site refused at intake has no row. `request` is `export_check::Request` as the intake gave
--- it; `export_sha256` and `source_sha256` repeat its digests for lookups.
+-- `deadline`, which moves on while one of the account's checks in flight waits for room in the
+-- cluster; `started` is in flight, with its job; `ended` says how in `outcome`. A request that the
+-- site refused at intake has no row. `request` is `export_check::Request` as the intake gave it,
+-- with `visibility` private: every check is private until ADR 0056's Work 9. `export_sha256` and
+-- `source_sha256` repeat its digests for lookups.
 create table export_checks (
     id               uuid primary key default gen_random_uuid(),
     owner_id         uuid not null references identities(id),
@@ -69,8 +61,14 @@ create table export_checks (
     check (state <> 'started' or job_id is not null),
     check ((reserved_secs = 0) = (reserved_month is null))
 );
--- The cap counts an account's checks in flight; the queue promotes its oldest queued one.
-create index export_checks_in_flight on export_checks (owner_id) where state = 'started';
+-- The cap counts an account's checks in flight that try the lane; a batch item is never held by
+-- it, and its rank among the account's batch items reads the second index. The queue promotes its
+-- oldest queued check. The metrics and the end of lost checks read the started ones by job.
+create index export_checks_in_flight on export_checks (owner_id)
+    where state = 'started' and via <> 'batch';
+create index export_checks_batch_started on export_checks (owner_id)
+    where state = 'started' and via = 'batch';
+create index export_checks_started on export_checks (job_id) where state = 'started';
 create index export_checks_queued on export_checks (owner_id, created_at) where state = 'queued';
 create index export_checks_deadline on export_checks (deadline) where state = 'queued';
 create index export_checks_job on export_checks (job_id) where job_id is not null;

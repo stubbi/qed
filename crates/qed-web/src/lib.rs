@@ -20,6 +20,7 @@ pub mod downloads;
 mod filters;
 pub mod identity;
 mod lean_messages;
+pub mod library;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
@@ -137,6 +138,7 @@ pub fn app(st: Shared) -> Router {
                 )),
         )
         .route("/checks/{id}", get(checks::get))
+        .route("/checks/{id}/verification", get(checks::verification))
         .route("/checks/{id}/events", get(checks::events))
         .route("/native/projects/{project}/drafts", post(native::push))
         .route("/native/drafts/{id}", get(native::status))

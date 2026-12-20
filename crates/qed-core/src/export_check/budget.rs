@@ -39,11 +39,13 @@ pub fn renews_at(at: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
-/// The seconds to charge for an attempt whose counted kernels used `cpu_ms` each: every
-/// kernel-second past the first 30 s of each, rounded up, and never more than the reservation.
-pub fn charge_secs(cpu_ms: &[u64]) -> i64 {
+/// The seconds to charge for an attempt whose counted kernels used `used_ms` each, as
+/// `rules::Ended::used_ms` measures it (the larger of CPU and wall time, the whole limit for a
+/// kernel ended at its deadline): every kernel-second past the first 30 s of each, rounded up, and
+/// never more than the reservation.
+pub fn charge_secs(used_ms: &[u64]) -> i64 {
     let free_ms = KERNEL_CPU_SECS * 1000;
-    let past: u64 = cpu_ms
+    let past: u64 = used_ms
         .iter()
         .map(|ms| ms.saturating_sub(free_ms).div_ceil(1000))
         .sum();

@@ -30,10 +30,10 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
 | `GET /api/v1/accounts/{handle}` | A profile: a QED account (`kind: account`) or a GitHub owner with verified results (`github_owner`). The fields the owner wrote (`biography`, `affiliation`, `location`, `website`, `orcid`; their words, not a verdict), `followers`, `following`, the counts `verified`, `conditional` and `uses`, `last_checked`, `pinned` results (each in the shape of a theorem list's items, with `status`, `first_verified_at` and `last_verified_at`), `avatar_url`, `canonical_url`, `joined` (accounts) and `claimed_by` (the account that claimed a GitHub owner, which stays `github_owner`). `404` when there is no such account or owner |
 | `PUT /api/v1/account/profile` | Edit your own profile. Needs a QED access token. Send all five text fields (`biography` up to 160 characters, `affiliation` 100, `location` 60, `website` one https address, `orcid` with a correct check digit); an empty string clears one. `422` names the field and saves nothing. Answers with the saved profile. Access tokens have no scopes: any `qed_` token that can push drafts can also write the profile of its account |
-| `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet). `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
+| `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet, and for the batch limits without batch access). MCP: `get_account_limits`. `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
 | `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
+| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: the record of the replay of each library image QED replayed until ADR 0058 removed it (ADR 0048), with the image's `basis` (`given` or `replayed`), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
@@ -52,7 +52,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | Request | Result |
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
-| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library (`library_replays` in `GET /api/v1/status` shows where that replay stands), and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
+| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists only when QED takes the library image as given (the evidence's `environment.library`, ADR 0058; today `v4.33.1-fc-9097e2f9`, and `library_replays` in `GET /api/v1/status` gives each image's `basis`) or the run was recorded naming a passing replay of the library, which QED no longer runs, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 
@@ -79,7 +79,7 @@ repository and commit that hold their files (ADR 0045):
  "items": ["proof-1", "proof-2"]}
 ```
 
-Without `items`, every item that passed as requested is published. QED then checks the
+Without `items`, QED publishes each item that passed as requested and is still covered by the current grant. QED then checks the
 repository at that commit once, for every item that names it: the commit must be on a branch or
 tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
 show, and each challenge file and the solution file must sit at its path with the same bytes (QED
@@ -105,7 +105,7 @@ commit (`repository_not_found`, `repository_moved`, `commit_not_found`,
 | `checking_source` | QED has not compared the item with the repository yet |
 | `source_unavailable` | QED could not read the repository at that commit; publish again to retry |
 | `source_refused` | `reason` is `repository_not_found`, `repository_moved`, `commit_not_found`, `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`, `repository_too_large`, `file_missing`, `file_differs` or `inputs_differ`, and `message` says which file or why; publish it from another source, or, for the first four, publish it again to have QED check again |
-| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (ADR 0021). Once QED has replayed the library, submit the item again in a new batch and publish the new item |
+| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given, and its record names neither QED's decision to take that library as given nor a replay of it (ADR 0021, ADR 0058). A run recorded before ADR 0058 waits this way, and QED does not run it again. Where QED takes the environment's library as given, submit the item again in a new batch and publish the new item; the `message` says so. In any other library environment nothing ends the wait, since QED no longer replays libraries |
 | `not_listable` | The item's pass lists nothing under the listing rules (`reason` is its status), its run reused a module another private run compiled (`private_module_reused`), or the source asked for its theorem to be withdrawn (`withdrawn`) |
 | `published` | QED lists the theorem at `theorem`; `verification_id` is the public verification |
 | `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
@@ -224,7 +224,7 @@ here is off unless QED takes checks in the environment: until then every request
 
 These endpoints take a QED access token (`qed_…`) or a verification client credential
 (`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
-not list `check_export` and `get_check`.
+not list `check_export`, `get_check` or `get_check_verification`.
 
 Limits per account, in the database (`account_limits`), the same for every account until QED's
 owner raises one account's; `GET /api/v1/account/limits` shows yours:
@@ -232,21 +232,43 @@ owner raises one account's; `GET /api/v1/account/limits` shows yours:
 | Limit | Default |
 | --- | --- |
 | Check requests (`POST /api/v1/checks`, `check_export`): `check_requests_per_minute` | 600 a minute |
-| Every request with a token, reads and uploads included: `api_requests_per_minute` | 600 a minute, counted apart from check requests |
-| Upload bytes: `upload_bytes_per_day` | 1 GiB a day (`upload_budget`) |
-| Uploads at once | one per account, each within 120 s |
+| Every request with a token, reads and uploads included: `api_requests_per_minute` | 600 a minute, counted apart from check requests; an account not raised past it also counts against its address's 600 reads a minute |
+| Upload bytes: `upload_bytes_per_day` | 1 GiB a day (`upload_budget`): exports uploaded, each check's source the first time the account sends it, and uploads QED stopped reading |
+| Uploads at once to one site process: `export_uploads_at_once` | 1 |
 
-A busy upload slot answers `429` `uploads_busy` with `Retry-After`; send it again then
-(`qed push --check` does). An upload that no check used is forgotten after 7 days.
+An upload waits up to 5 s for one of the account's slots and one of the process's; a slot still
+busy then answers `429` `uploads_busy`, with `Retry-After` the seconds until the upload in its way
+likely ends. Send it again then (`qed push --check` waits the longer of that and its own backoff).
+An upload takes at most 120 s and sends at least 256 KiB in every 5 s. Every upload that records
+no export counts against the day's bytes: one QED stops reading because it does not keep that pace
+(`408` `upload_too_slow`, `upload_timeout`) or breaks off counts its `Content-Length`, or 16 MiB
+without one, and one QED reads and refuses (a limit, the budget, a SHA-256 other than its address)
+counts the bytes it read. An upload QED fails to stage, store or record (`503`) counts nothing. An account never streams all of a site process's uploads at once: at most
+one less, whatever its `export_uploads_at_once`. Uploads that start at once each read against what
+was left when they started, so an account can pass its day's bytes by what those hold, at most 16
+MiB for each of its uploads at once on each site process; its next upload then answers
+`upload_budget`. An upload that no check used is forgotten after 7 days.
 
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
 | `GET /api/v1/exports/{sha256}` | Whether this account uploaded the export, and what QED found in it. |
-| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The namespace's first part is your account's name, and no other account may hold it (`namespace_not_owned`). Send an `Idempotency-Key` header (1 to 128 visible characters, kept 7 days) to send a request again safely: the same key and request answer the check it made with `200`; another request with the key answers `idempotency_key_reused`, and one still being made `409` `check_in_progress`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap; one more is `queued` for at most 60 s, then ends with `in_flight_cap`. |
+| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The namespace's first part is your account's name, and no other account may hold it (`namespace_not_owned`). `module` is the module the export's header names (`module_mismatch`). A pair's `target` entry is a statement entry your account may see (`target_unknown`, `target_not_statement`). Send an `Idempotency-Key` header (1 to 128 visible characters, kept 7 days) to send a request again safely: the same key and request answer the check it made with `200`; another request with the key answers `idempotency_key_reused`, and one still being made `409` `check_in_progress`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap (`export_checks_in_flight`); one more is `queued` for 60 s, then ends with `in_flight_cap`, unless QED's cluster has no room for the account's checks, when it keeps its place. A batch item of kind `export` is not held by the cap. Every check is private until ADR 0056's Work 9, whatever `visibility` it names. |
 | `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
-| `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. |
+| `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. Once it ended, `registry_module` is the registry module its run made (`module_sha256`, what a later check names in `imports`, with `lean_module`, `namespace`, `visibility` and `entry_count`), or null when it registered nothing, and `entries` lists that module's entries in order, each with its `entry_sha256` (`qed.entry/v1`, what a pair's `target` names), its `names` (the main one first), `kind` and `statement`. The list of checks and a batch's status list at most 256 entries a check; read the check for the rest. |
 | `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
+| `GET /api/v1/checks/{id}/verification` | Your private check’s own sealed attestation and log entry. Use its check id, including for a batch item. |
+
+The response carries `check_id`, `verification_id`, `attestation`, `attestation_sha256`,
+`log_seq`, `entry_sha256` and `prev`. Check the seal, compare the exact inputs and claim to
+your request and follow the log from that entry to a signed head before relying on the result.
+A successful read can return a failure or a fault. Only a passing claim gives a positive result.
+The credential must cover the check’s account and environment. If the grant narrows, check
+lists and batch status omit items outside it. A stream ends when its grant no longer covers the
+check. Missing, inaccessible and
+unsealed checks all answer 404. A reused answer has no seal of its own. Use `fresh` when you need
+a new run. If QED cannot validate a record it returns 503. Private records stay off the public
+verification route.
 
 Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
@@ -397,8 +419,9 @@ $ curl -s http://127.0.0.1:8791/api/v1/modules/bdd152043304d3b0f45616c988d6368b5
 
 `status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
 of the run accepted the module and they meet the kernel count of QED's listing rule, and
-`unchecked` when they replayed it on top of a library whose replay by the same kernels the run does
-not name (ADR 0021, ADR 0048) or were fewer than the rule needs. A module is
+`unchecked` when they replayed it on top of a library whose record names neither QED's decision to
+take it as given (ADR 0058) nor a replay by the same kernels (ADR 0021, ADR 0048), or were fewer
+than the rule needs. A module is
 a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
 does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
 the record, and `verification.result` that run's own result; its kernels accepted the module
@@ -494,7 +517,8 @@ It gives counts and times only and names no private run.
   so the counts say nothing of how a private batch went. `runs.running` counts the runs under
   way, and `runs.last_finished_at` is when the last run of any visibility ended with a result.
 - `queue.verify` counts the queued verify jobs: `ready` (due now), `held` (put back while the
-  library replay of their environment is pending) and `delayed` (in a backoff), in all and for
+  library replay of their environment was pending; QED no longer replays libraries, and a worker
+  that starts lets them go, ADR 0058) and `delayed` (in a backoff), in all and for
   each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
   been due.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
@@ -541,14 +565,21 @@ ratelimit-reset: 51
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
 - Each client address can send 600 reads a minute and 120 witness runs an hour. A request with a
-  current QED access token or verification credential counts against its account instead, whatever
+  current QED access token or verification credential also counts against its account, whatever
   its method: 600 API requests a minute, 300 MCP requests a minute and 20 new drafts an hour by
   default, the same for every account. QED's operator may raise an account's limits;
-  `GET /api/v1/account/limits` shows yours and what you used. Rate-limited responses carry
+  `GET /api/v1/account/limits` (MCP: `get_account_limits`) shows yours and what you used. A
+  request of an account raised above its plan counts against the account's limits and not
+  against its address's reads or MCP requests; any other also counts against its address, as
+  without a credential. Rate-limited responses carry
   `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, with the account's own limit when
   the request had a credential. A 429 adds `Retry-After`. Each server process counts the limits a
   minute on its own, so with two replicas a client can get up to twice one of those. New drafts and
-  batch items are counted from what QED stored, so those hold across replicas. Failed
-  authentications count against the address, 600 a minute.
+  batch items are counted from what QED stored, so those hold across replicas. Authentications
+  count against the address, 600 a minute: every failed one, and every successful one except a
+  raised account's. Past that, the address's authentications are refused for the rest of the
+  minute, a raised account's too. If QED cannot look up the account for a credential, it
+  returns `429` when the address has reached its authentication limit or `503` when the
+  lookup failed. Retry after the delay in `Retry-After`.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 

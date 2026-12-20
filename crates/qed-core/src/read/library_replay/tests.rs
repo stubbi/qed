@@ -431,26 +431,20 @@ async fn the_status_shows_each_roots_evidence_and_the_workers_plan() {
     let why = "faulted on each of its 3 attempts, the last with 20480 MiB; its one module cannot \
                be split";
     let stuck = serde_json::json!([{"root": "FC.«231»", "modules_sha256": one, "why": why}]);
-    crate::db::library_replay::write_plan(
-        &pool,
-        &crate::db::library_replay::Plan {
-            image_sha256: &a,
-            kernels_sha256: &k,
-            environment_id: ENV_A,
-            mode: "shared",
-            modules_per_root: 64,
-            runs: 2,
-            memory_bytes: vec![10 << 30, 16 << 30, 20 << 30],
-            modules: 4000,
-            roots: 71,
-            split: 1,
-            left_roots: 1,
-            stuck,
-            state: "stuck",
-            started_at: None,
-            progress_at: None,
-        },
+    // The plan the worker wrote while it ran the replay (ADR 0048, decision 10).
+    sqlx::query(
+        "insert into library_replay_plans
+            (image_sha256, kernels_sha256, environment_id, mode, modules_per_root, runs,
+             memory_bytes, modules, roots, split, left_roots, stuck, state, started_at,
+             progress_at, updated_at)
+         values ($1, $2, $3, 'shared', 64, 2, $4, 4000, 71, 1, 1, $5, 'stuck', null, null, now())",
     )
+    .bind(&a)
+    .bind(&k)
+    .bind(ENV_A)
+    .bind(vec![10i64 << 30, 16 << 30, 20 << 30])
+    .bind(&stuck)
+    .execute(&pool)
     .await
     .unwrap();
     // Two verify jobs held for the replay.

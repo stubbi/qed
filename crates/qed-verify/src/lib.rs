@@ -6,9 +6,11 @@
 
 pub mod analysis;
 pub mod batch;
+pub mod canonical;
 pub mod collect;
 pub mod comparator;
 pub mod comparator_derivation;
+pub mod delta;
 pub mod env;
 pub mod export;
 pub mod group;
@@ -17,6 +19,7 @@ pub mod lake_capture;
 pub mod libraries;
 pub mod library_replay;
 pub mod local;
+pub mod name_table;
 pub mod package_build;
 pub mod package_producer;
 pub mod package_view;

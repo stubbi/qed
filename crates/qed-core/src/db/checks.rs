@@ -7,6 +7,8 @@
 //! deadline, and queues the check's job. Intake calls it once it has checked decision 1's limits on
 //! the export, the source and the registry closure.
 
+pub mod evidence;
+
 use chrono::{DateTime, Utc};
 use qed_source::check::{CheckRequest, CheckSpec, ExportSummary, Style, Target};
 use serde::Serialize;
@@ -149,7 +151,7 @@ pub struct Check {
     /// Until when a queued check waits for a place; it then ends with `in_flight_cap`.
     pub deadline: Option<DateTime<Utc>>,
     pub run_id: Option<Uuid>,
-    /// The sealed verification, once the check ended with one: GET /api/v1/verifications/{id}.
+    /// For a check with its own seal, GET /api/v1/checks/{id}/verification with the check id.
     pub verification_id: Option<Uuid>,
     pub export_sha256: String,
     pub source_sha256: Option<String>,
@@ -163,6 +165,123 @@ pub struct Check {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The registry module the check's run made (ADR 0056, decision 6), once it ended with one;
+    /// null when it registered nothing.
+    #[sqlx(skip)]
+    pub registry_module: Option<RegisteredModule>,
+    /// The module's entries in the run's order, each with its `entry_sha256` and its names. The
+    /// check's own answer lists them all; a list of checks or a batch's status lists at most
+    /// [`ENTRIES_LISTED`] a check, and `registry_module.entry_count` says how many there are.
+    #[sqlx(skip)]
+    pub entries: Vec<RegisteredEntry>,
+}
+
+/// A registry module, as `registry_modules` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RegisteredModule {
+    /// Its key: what a later check names in `imports`.
+    pub module_sha256: String,
+    pub lean_module: String,
+    pub namespace: String,
+    pub visibility: String,
+    /// How many entries the module lists.
+    pub entry_count: i64,
+}
+
+/// A registry entry of a module (`qed.entry/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RegisteredEntry {
+    /// Its key: the SHA-256 of its canonical `qed.entry/v1` record, what a pair's `target` names.
+    pub entry_sha256: String,
+    /// The names it adds, the main one first.
+    pub names: Vec<String>,
+    /// `definition`, `theorem`, `opaque` or `inductive`.
+    pub kind: String,
+    /// A theorem from a challenge's `statements` whose value is sorry: a target, never a proof.
+    pub statement: bool,
+}
+
+/// The most entries a check lists in a list of checks or a batch's status.
+pub const ENTRIES_LISTED: i32 = 256;
+
+/// Fill in what each ended check of `owner` registered: the module its run made, with at most
+/// `per_check` of its entries (all of them when `None`). A run's module is the one its `made`
+/// registry check names; only the account's own modules and public ones are read.
+async fn registered(
+    pool: &PgPool,
+    owner: Uuid,
+    checks: &mut [Check],
+    per_check: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    let runs: Vec<Uuid> = checks
+        .iter()
+        .filter(|c| c.state == "ended")
+        .filter_map(|c| c.verification_id)
+        .collect();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let modules = sqlx::query(
+        "select rc.verification_id, m.id, m.module_sha256, m.lean_module, n.name as namespace,
+                m.visibility,
+                (select count(*) from registry_module_entries me where me.module_id = m.id)
+                    as entry_count
+         from registry_checks rc
+         join registry_modules m on m.id = rc.module_id
+         join registry_namespaces n on n.id = m.namespace_id
+         where rc.kind = 'made' and rc.verification_id = any($1)
+           and (m.owner_id = $2 or m.visibility = 'public')",
+    )
+    .bind(&runs)
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = modules.iter().map(|r| r.get("id")).collect();
+    let entries = sqlx::query(
+        "select me.module_id, e.entry_sha256, e.kind, e.statement,
+                array(select c.name from registry_constants c where c.entry_id = e.id
+                      order by c.position) as names
+         from registry_module_entries me
+         join registry_entries e on e.id = me.entry_id
+         where me.module_id = any($1) and ($2::int is null or me.position < $2)
+         order by me.module_id, me.position",
+    )
+    .bind(&ids)
+    .bind(per_check)
+    .fetch_all(pool)
+    .await?;
+    for m in &modules {
+        let run: Uuid = m.get("verification_id");
+        let id: i64 = m.get("id");
+        let module = RegisteredModule {
+            module_sha256: m.get("module_sha256"),
+            lean_module: m.get("lean_module"),
+            namespace: m.get("namespace"),
+            visibility: m.get("visibility"),
+            entry_count: m.get("entry_count"),
+        };
+        let listed: Vec<RegisteredEntry> = entries
+            .iter()
+            .filter(|e| e.get::<i64, _>("module_id") == id)
+            .map(|e| RegisteredEntry {
+                entry_sha256: e.get("entry_sha256"),
+                names: e.get("names"),
+                kind: e.get("kind"),
+                statement: e.get("statement"),
+            })
+            .collect();
+        for c in checks
+            .iter_mut()
+            .filter(|c| c.state == "ended" && c.verification_id == Some(run))
+        {
+            c.registry_module = Some(module.clone());
+            c.entries = listed.clone();
+        }
+    }
+    Ok(())
 }
 
 const COLUMNS: &str = "id, environment_id as environment, state, path, outcome, code, reason, \
@@ -173,13 +292,18 @@ const COLUMNS: &str = "id, environment_id as environment, state, path, outcome, 
 /// The account's check `id`, or `None` when there is none or it is another account's: the same
 /// answer either way.
 pub async fn get(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Option<Check>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let check: Option<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks where owner_id = $1 and id = $2"
     ))
     .bind(owner)
     .bind(id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    let Some(mut check) = check else {
+        return Ok(None);
+    };
+    registered(pool, owner, std::slice::from_mut(&mut check), None).await?;
+    Ok(Some(check))
 }
 
 /// A page of the account's checks, newest first, after the check `after` if given.
@@ -189,19 +313,23 @@ pub async fn list(
     state: Option<&str>,
     after: Option<Uuid>,
     limit: i64,
+    environments: &[String],
 ) -> Result<Vec<Check>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let mut checks: Vec<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks
-         where owner_id = $1 and ($2::text is null or state = $2)
-           and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1))
+         where owner_id = $1 and environment_id = any($5) and ($2::text is null or state = $2)
+           and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1 and environment_id = any($5)))
          order by created_at desc, id desc limit $4"
     ))
     .bind(owner)
     .bind(state)
     .bind(after)
     .bind(limit)
+    .bind(environments)
     .fetch_all(pool)
-    .await
+    .await?;
+    registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;
+    Ok(checks)
 }
 
 /// A check item of a verification batch, recorded with the batch in its transaction.
@@ -326,16 +454,95 @@ pub async fn namespace(
     })
 }
 
-/// The bytes of the exports the account uploaded in the last day.
+/// The bytes `owner` used of its daily upload budget: exports uploaded, sources new to the account
+/// and uploads charged because QED stopped reading them, all in the last day.
 pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
     let bytes: i64 = sqlx::query_scalar(
-        "select coalesce(sum(bytes), 0)::bigint from check_exports
-         where owner_id = $1 and uploaded_at > now() - interval '1 day'",
+        "select (select coalesce(sum(bytes), 0) from check_exports
+                  where owner_id = $1 and uploaded_at > now() - interval '1 day')
+              + (select coalesce(sum(bytes), 0) from check_sources
+                  where owner_id = $1 and created_at > now() - interval '1 day')
+              + (select coalesce(sum(bytes), 0) from check_upload_charges
+                  where owner_id = $1 and created_at > now() - interval '1 day')",
     )
     .bind(owner)
     .fetch_one(pool)
     .await?;
     Ok(bytes.max(0) as u64)
+}
+
+/// Whether `owner` has sent the source `sha256` before, so it adds nothing to the budget.
+pub async fn source_known(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from check_sources where owner_id = $1 and sha256 = $2)",
+    )
+    .bind(owner)
+    .bind(sha256)
+    .fetch_one(pool)
+    .await
+}
+
+/// Record that a check of `owner` stores the source `source`. True when it is new to the account,
+/// so the caller stores its bytes; false when the account sent it before.
+pub async fn record_source(
+    pool: &PgPool,
+    owner: Uuid,
+    source: &Stored,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "insert into check_sources (owner_id, sha256, bytes) values ($1, $2, $3)
+         on conflict (owner_id, sha256) do nothing",
+    )
+    .bind(owner)
+    .bind(&source.sha256)
+    .bind(source.bytes as i64)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Forget a source whose bytes could not be stored, so the next check that sends it stores them.
+pub async fn forget_source(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from check_sources where owner_id = $1 and sha256 = $2")
+        .bind(owner)
+        .bind(sha256)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Charge `owner` `bytes` of its daily upload budget for an upload that recorded no export, and
+/// why: `upload_too_slow`, `upload_timeout` or `upload_broken` (stopped), or `upload_refused`
+/// (read and refused).
+pub async fn charge_upload(
+    pool: &PgPool,
+    owner: Uuid,
+    bytes: u64,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("insert into check_upload_charges (owner_id, bytes, reason) values ($1, $2, $3)")
+        .bind(owner)
+        .bind(bytes.clamp(1, qed_source::check::MAX_EXPORT_BYTES) as i64)
+        .bind(reason)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// How many exports `owner` may upload at once to one site process: its `export_uploads_at_once`
+/// in `account_limits`, else its plan's (1 on `default`).
+pub async fn uploads_at_once(pool: &PgPool, owner: Uuid) -> Result<usize, sqlx::Error> {
+    let n: i32 = sqlx::query_scalar(&format!(
+        "select coalesce(a.export_uploads_at_once, p.export_uploads_at_once)
+         from (select $1::uuid as id) x
+         left join account_limits a on a.account_id = x.id
+         join limit_plans p on p.name = coalesce(a.plan, '{}')",
+        super::account_limits::DEFAULT_PLAN
+    ))
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    Ok(n.max(1) as usize)
 }
 
 /// How long an upload no check used, and a check request's idempotency key, are kept.
@@ -346,6 +553,8 @@ pub const RETENTION_DAYS: i32 = 7;
 pub struct Swept {
     pub exports: u64,
     pub requests: u64,
+    pub sources: u64,
+    pub charges: u64,
 }
 
 /// Remove uploads older than [`RETENTION_DAYS`] that no check and no pending batch item names, and
@@ -373,7 +582,29 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(Swept { exports, requests })
+    // Only the last day counts against the budget, and a source older than the rows counts once
+    // more if sent again. The bytes stay in the blob store, which deletes nothing: a sealed check's
+    // record names its source and its page shows it.
+    let sources = sqlx::query(
+        "delete from check_sources where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let charges = sqlx::query(
+        "delete from check_upload_charges where created_at < now() - make_interval(days => $1)",
+    )
+    .bind(RETENTION_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(Swept {
+        exports,
+        requests,
+        sources,
+        charges,
+    })
 }
 
 /// What an `Idempotency-Key` on `POST /api/v1/checks` found.
@@ -504,27 +735,31 @@ pub async fn of_batch(
     pool: &PgPool,
     owner: Uuid,
     batch: Uuid,
+    environments: &[String],
 ) -> Result<Vec<BatchCheck>, sqlx::Error> {
     let rows = sqlx::query(
         "select c.ordinal, c.client_key, c.environment_id, c.check_id, c.code, c.message, c.next_step, c.settled_at
          from verification_batch_checks c join verification_batches b on b.id = c.batch_id
-         where c.batch_id = $1 and b.owner_id = $2 order by c.ordinal",
+         where c.batch_id = $1 and b.owner_id = $2 and c.environment_id = any($3) order by c.ordinal",
     )
     .bind(batch)
     .bind(owner)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = rows
         .iter()
         .filter_map(|r| r.try_get::<Option<Uuid>, _>("check_id").ok().flatten())
         .collect();
-    let checks: Vec<Check> = sqlx::query_as(&format!(
-        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2)"
+    let mut checks: Vec<Check> = sqlx::query_as(&format!(
+        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2) and environment_id = any($3)"
     ))
     .bind(owner)
     .bind(&ids)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
+    registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let id: Option<Uuid> = r.try_get("check_id")?;

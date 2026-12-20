@@ -3,6 +3,38 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
+
+New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or
+running with `payload->>'via' = 'verification-batch'`: the batch jobs in flight, at most the
+in-flight limits of the granted accounts together. Before it accepts a batch, `submit` counts the
+account's batch items in flight from it (`verification_batches::ACTIVE`), looking up each job's
+item and batch by key. The statement it replaces joined every item the account had ever sent, so
+its read grew with the account's history. No column, row or verdict changes. A plain build in the
+migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
+once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
+
+## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
+
+Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
+column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
+  source counts against the account's upload bytes of the last day; a resend counts nothing. The
+  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
+  store, since a sealed check's record names its source.
+- `check_upload_charges`: an upload that recorded no export, charged against the day's bytes: one
+  the site stopped reading (too slow, past its deadline, broken off) at its declared length or 16
+  MiB, one it read and refused at the bytes read (`upload_refused`). The site inserts; the sweep
+  deletes rows older than 7 days.
+- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
+  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
+  process. Adding a column with a constant default rewrites nothing. The migration sets a
+  `lock_timeout` of 5 s, so it fails rather than queue reads of limits; run it again then.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
@@ -21,15 +53,19 @@ site reads them (`qed_core::db::account_limits::effective`, 30 s in each process
 
 Each row of `verification_clients` gave its `items_per_hour`, `bytes_per_hour` and `in_flight` to
 a new `account_limits` row as overrides, with a change by `migration 0457`, so no client's limit
-changed. Those three columns are read by nothing since, and keep their values for replicas on older
-code during a rollout; their checks now allow 1 to 100,000,000 items an hour, 1 to 1,000,000 in
-flight and 1 byte to 1 TiB an hour, where 0315 capped items at 10,000. `enabled`, `environments`
+changed. Those three columns are read by nothing since; every change to an account's or a plan's
+limits copies the batch limits in force into them, for replicas on older code during a rollout.
+Their checks now allow 0 to 100,000,000 items an hour, 0 to 1,000,000 in flight and 0 to 1 TiB an
+hour, the bounds of `account_limits`, where 0315 capped items at 10,000. `enabled`, `environments`
 and the credentials are unchanged: a grant is access, and a limit is a separate step.
 
 New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
 `source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
 the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
-0448. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
+workers recording states) waits for the build and reads do not. No other lock is taken before
+it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+
 ## 0456_check_intake.sql (engine, 19 Dec 2026)
 
 Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
@@ -51,7 +87,7 @@ compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing
 
 No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
 
-## 0452_export_checks.sql (engine, 19 Dec 2026)
+## 0453_export_checks.sql (engine, 19 Dec 2026)
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
 exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
@@ -60,13 +96,15 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
   with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
   its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
   reservation it holds and what it was charged, when its counted kernels were done, and how it
-  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Partial indexes
-  serve the cap (`export_checks_in_flight`), the queue (`export_checks_queued`,
-  `export_checks_deadline`) and the advisory backlog (`export_checks_counted`). Writers: the site
-  inserts (`export_checks::create`); the worker updates.
-- New table `export_check_accounts`: an account's cap on checks in flight (4 without a row) and its
-  monthly kernel-CPU budget in seconds (0 without a row). Writer: `qed-worker
-  export-check-limits`, run by the owner.
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Every request is
+  stored private until ADR 0056's Work 9. Partial indexes serve the cap
+  (`export_checks_in_flight`: started lane checks), the rank of batch items
+  (`export_checks_batch_started`), the queue (`export_checks_queued`, `export_checks_deadline`),
+  the started checks by job for the waits and the metrics (`export_checks_started`) and the
+  advisory backlog (`export_checks_counted`); each count reads its index, which a test checks with
+  the plan. Writers: the site inserts (`export_checks::create`); the worker updates. An account's
+  cap and budget are `export_checks_in_flight` and `kernel_seconds_past_30s_per_month` of
+  `account_limits` and `limit_plans` (0457).
 - New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
   run and the seconds charged. Writer: worker.
 - New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a
@@ -101,7 +139,8 @@ entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `regist
   entries in order, and a run that repeats an entry its scope holds lists the stored row again.
 - A namespace binds each name, and each display name (a name without its private prefix), once
   whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
-  `(namespace_id, kind, name)` and `(namespace_id, kind, display_name)`.
+  `(namespace_id, kind, name)` and `(display_name, namespace_id, kind)`, which leads with the
+  display name so that a lookup by name reads only the first.
 - A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
   module is found through its `made` check, so a later run of a module the scope holds is recorded
   against it. The module, the environment, the image and the kernels' results are read from the

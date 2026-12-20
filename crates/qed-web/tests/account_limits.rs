@@ -96,7 +96,9 @@ async fn an_accounts_requests_count_against_its_own_limit() {
         json!({"limit": 0, "from": "plan", "used": null})
     );
     assert_eq!(v["limits"]["upload_bytes_per_day"]["limit"], 1_i64 << 30);
-    assert_eq!(v["limits"]["batch_items_per_hour"]["used"], 0);
+    // Without batch access, the batch limits count nothing.
+    assert_eq!(v["batch_access"], false);
+    assert_eq!(v["limits"]["batch_items_per_hour"]["used"], Value::Null);
 
     // Twelve requests in all: whichever minute they fall in, one minute holds six.
     let mut refused = None;
@@ -154,6 +156,64 @@ async fn an_accounts_requests_count_against_its_own_limit() {
     db.drop().await;
 }
 
+async fn fields(site: &App, auth: Option<&str>) -> Resp {
+    let headers: Vec<(&str, &str)> = auth.map(|a| ("authorization", a)).into_iter().collect();
+    let r = site.req("GET", "/api/v1/fields", &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r
+}
+
+/// A read with a credential also counts against its address, as every read did before limits per
+/// account, unless the operator raised the account: a few default accounts on one address get no
+/// more reads from it than before, and a raised one gets what it was given.
+#[tokio::test]
+async fn only_a_raised_account_leaves_its_addresss_read_limit() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = app(&db.pool).await;
+    let dave = format!("Bearer {}", token_for(&db.pool, "dave", 'd').await);
+    let erin = format!("Bearer {}", token_for(&db.pool, "erin", 'e').await);
+    let dave_id = account(&db.pool, "dave").await;
+    raise(&db.pool, dave_id, &[(Limit::ApiRequestsPerMinute, 1000)]).await;
+    let number = |r: &Resp, name: &str| -> i64 {
+        header(r, name)
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: {:?}", r.headers))
+    };
+    // A minute may begin between two reads: then the counts start again, and so does the test.
+    for attempt in 0..3 {
+        let first = fields(&site, None).await;
+        assert_eq!(
+            header(&fields(&site, Some(&dave)).await, "ratelimit-limit"),
+            "1000"
+        );
+        let second = fields(&site, None).await;
+        assert_eq!(
+            header(&fields(&site, Some(&erin)).await, "ratelimit-limit"),
+            "600"
+        );
+        let third = fields(&site, None).await;
+        let same_minute = number(&third, "ratelimit-reset") <= number(&first, "ratelimit-reset");
+        if !same_minute && attempt < 2 {
+            continue;
+        }
+        assert_eq!(
+            number(&first, "ratelimit-remaining") - number(&second, "ratelimit-remaining"),
+            1,
+            "the raised account's read counts against it alone"
+        );
+        assert_eq!(
+            number(&second, "ratelimit-remaining") - number(&third, "ratelimit-remaining"),
+            2,
+            "a default account's read counts against its address too"
+        );
+        break;
+    }
+    db.drop().await;
+}
+
 /// MCP requests with a token count against the account's MCP limit.
 #[tokio::test]
 async fn mcp_requests_with_a_token_count_against_the_account() {
@@ -174,6 +234,19 @@ async fn mcp_requests_with_a_token_count_against_the_account() {
         ("accept", "application/json, text/event-stream"),
         ("authorization", auth.as_str()),
     ];
+    // The tool get_account_limits answers what GET /api/v1/account/limits does.
+    let read = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                      "params": {"name": "get_account_limits", "arguments": {}}})
+    .to_string();
+    let r = site.req("POST", "/mcp", &headers, Some(&read)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let out = &json(&r)["result"]["structuredContent"];
+    assert_eq!(out["account"], bob.to_string(), "{out}");
+    assert_eq!(
+        out["limits"]["mcp_requests_per_minute"]["limit"], 4,
+        "{out}"
+    );
+    assert_eq!(out["limits"]["mcp_requests_per_minute"]["from"], "account");
     // A tool call counts twice, as the request and as the call: ten calls hold a minute of five.
     let mut refused = None;
     for _ in 0..10 {
@@ -195,6 +268,100 @@ async fn mcp_requests_with_a_token_count_against_the_account() {
         refused.body
     );
     db.drop().await;
+}
+
+/// Different projects have different row locks. Their last draft slot belongs to the account.
+#[tokio::test]
+async fn two_replicas_racing_for_one_draft_slot_only_queue_one_job() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let a = app(pool).await;
+    let b = app_seeded(pool, |_| {}).await;
+    let token = token_for(pool, "dana", 'd').await;
+    let owner = account(pool, "dana").await;
+    raise(pool, owner, &[(Limit::DraftsPerHour, 1)]).await;
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let body = serde_json::to_string(&qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem ok : True := trivial".into(),
+        None,
+    )?)?;
+
+    // Let both requests read, but hold the first insert until both transactions are waiting.
+    // Without the account lock both would see an empty window before either insert commits.
+    sqlx::query("insert into sources (id, name, kind) values ('native', 'QED projects', 'submissions') on conflict (id) do nothing")
+        .execute(pool).await?;
+    let mut barrier = pool.begin().await?;
+    sqlx::query("lock table candidates in share mode")
+        .execute(&mut *barrier)
+        .await?;
+    let release = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "select count(distinct pid) from pg_locks join pg_stat_activity using (pid)
+                     where datname = current_database() and not granted",
+                )
+                .fetch_one(pool)
+                .await?;
+                if waiting >= 2 {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        barrier.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (left, right, unlocked) = tokio::join!(
+        a.req(
+            "POST",
+            "/api/v1/native/projects/first/drafts",
+            &headers,
+            Some(&body)
+        ),
+        b.req(
+            "POST",
+            "/api/v1/native/projects/second/drafts",
+            &headers,
+            Some(&body)
+        ),
+        release,
+    );
+    unlocked?;
+    let (accepted, refused) = if left.status == StatusCode::ACCEPTED {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+    assert_eq!(header(&refused, "ratelimit-limit"), "1");
+    assert_eq!(header(&refused, "ratelimit-remaining"), "0");
+    assert!(!header(&refused, "retry-after").is_empty());
+    assert_eq!(limits::drafts_window(pool, owner).await?.0, 1);
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from jobs j join candidates c on j.payload->>'candidate' = c.id::text
+         where c.owner_id = $1 and c.source_id = 'native'",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(jobs, 1);
+    db.drop().await;
+    Ok(())
 }
 
 /// Two server processes, each with its own in-memory windows, on one database: new drafts and

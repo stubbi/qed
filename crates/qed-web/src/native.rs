@@ -123,28 +123,54 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
-/// The account of a request's QED access token. Failed authentications are limited per address,
-/// so that tokens cannot be guessed. A request whose token is current counts against its
-/// account's limits instead (`crate::account_limits`), never against its address.
+/// The account of an API request's QED access token ([`authenticate_for`] its API requests).
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: Option<&HeaderMap>,
     ip: &str,
 ) -> Result<native::Account, ApiError> {
+    authenticate_for(
+        state,
+        headers,
+        ip,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+    )
+    .await
+}
+
+/// The account of a request's QED access token. Authentications are limited per address, so that
+/// tokens cannot be guessed, as before limits per account: a failed one always counts, and so
+/// does a successful one unless the operator raised the account's `limit` (its API requests, or
+/// its MCP requests for a tool) above its plan. Past the address's limit, every authentication
+/// from it is refused, a raised account's too.
+pub(crate) async fn authenticate_for(
+    state: &AppState,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+    limit: qed_core::db::account_limits::Limit,
+) -> Result<native::Account, ApiError> {
     let token = headers.and_then(bearer).ok_or_else(unauthenticated)?;
+    // Looked up for this request's limits a moment ago, found to be no one's, and counted then.
+    if state.callers.refused(token) {
+        return Err(unauthenticated());
+    }
     if !crate::account_limits::failures_allowed(&state.limiter, ip) {
         return Err(ApiError::limited(
             &crate::account_limits::failures_decision(&state.limiter, ip),
-            "failed authentications a minute",
+            "authentication requests a minute",
         ));
     }
     let found = native::authenticate(&state.db, token)
         .await
         .map_err(api_error)?;
-    found.ok_or_else(|| {
+    let Some(account) = found else {
         crate::account_limits::count_failure(&state.limiter, ip);
-        unauthenticated()
-    })
+        return Err(unauthenticated());
+    };
+    if crate::account_limits::counts_per_address(state, account.id, limit).await {
+        crate::account_limits::count_failure(&state.limiter, ip);
+    }
+    Ok(account)
 }
 
 /// The token of an `Authorization: Bearer` header.
@@ -228,6 +254,15 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
         DraftMissing => ApiError::not_found(
             "QED could not find this draft.",
             "Open a draft created by the current account.",
+        ),
+        DraftLimit { limit, reset } => ApiError::account_limited(
+            &crate::ratelimit::Decision {
+                allowed: false,
+                limit,
+                remaining: 0,
+                reset,
+            },
+            qed_core::db::account_limits::Limit::DraftsPerHour.what(),
         ),
         VerificationChanged | AlreadyPublished => ApiError::new(
             StatusCode::CONFLICT,

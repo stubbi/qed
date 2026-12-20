@@ -141,6 +141,7 @@ pub struct Limits {
     pub plan: String,
     values: [i64; 10],
     overridden: [bool; 10],
+    plan_values: [i64; 10],
 }
 
 impl Limits {
@@ -150,6 +151,7 @@ impl Limits {
             plan: DEFAULT_PLAN.into(),
             values: Limit::ALL.map(Limit::default_value),
             overridden: [false; 10],
+            plan_values: Limit::ALL.map(Limit::default_value),
         }
     }
 
@@ -162,19 +164,29 @@ impl Limits {
         self.overridden[limit.index()]
     }
 
+    /// The plan's value of `limit`, whatever the account's own.
+    pub fn plan_value(&self, limit: Limit) -> i64 {
+        self.plan_values[limit.index()]
+    }
+
+    /// Whether the operator raised `limit` for this account above its plan's value.
+    pub fn raised(&self, limit: Limit) -> bool {
+        self.get(limit) > self.plan_value(limit)
+    }
+
     /// `get` as a request count for an in-memory window, which counts in `u32`.
     pub fn per_window(&self, limit: Limit) -> u32 {
         u32::try_from(self.get(limit).max(0)).unwrap_or(u32::MAX)
     }
 }
 
-/// `coalesce(a.x, p.x), a.x is not null` for each limit, in [`Limit::ALL`]'s order.
+/// `coalesce(a.x, p.x), a.x is not null, p.x` for each limit, in [`Limit::ALL`]'s order.
 fn effective_columns() -> String {
     Limit::ALL
         .iter()
         .map(|l| {
             let c = l.name();
-            format!("coalesce(a.{c}, p.{c}), a.{c} is not null")
+            format!("coalesce(a.{c}, p.{c}), a.{c} is not null, p.{c}")
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -196,10 +208,12 @@ fn limits_from(row: &sqlx::postgres::PgRow) -> Result<Limits, sqlx::Error> {
         plan: row.try_get(0)?,
         values: [0; 10],
         overridden: [false; 10],
+        plan_values: [0; 10],
     };
     for i in 0..Limit::ALL.len() {
-        limits.values[i] = row.try_get(1 + 2 * i)?;
-        limits.overridden[i] = row.try_get(2 + 2 * i)?;
+        limits.values[i] = row.try_get(1 + 3 * i)?;
+        limits.overridden[i] = row.try_get(2 + 3 * i)?;
+        limits.plan_values[i] = row.try_get(3 + 3 * i)?;
     }
     Ok(limits)
 }
@@ -253,6 +267,29 @@ impl Cache {
         }
         Ok(limits)
     }
+
+    /// [`Cache::get`], or when the database does not answer, the limits this cache read last for
+    /// `account`, however old: a lowered limit stays lowered. An account this process never read
+    /// gets the `default` plan as migration 0457 made it. A limit check never fails a request on
+    /// its own.
+    pub async fn get_or_last<'e, E>(&self, db: E, account: Uuid) -> Limits
+    where
+        E: sqlx::Executor<'e, Database = Postgres>,
+    {
+        match self.get(db, account).await {
+            Ok(limits) => limits,
+            Err(e) => {
+                let last = self
+                    .read
+                    .lock()
+                    .ok()
+                    .and_then(|read| read.get(&account).map(|(_, limits)| limits.clone()));
+                tracing::warn!(error = %e, %account, last_known = last.is_some(),
+                    "reading an account's limits failed; using the last known");
+                last.unwrap_or_else(Limits::defaults)
+            }
+        }
+    }
 }
 
 static CACHE: LazyLock<Cache> = LazyLock::new(|| Cache::new(CACHE_TTL));
@@ -272,16 +309,10 @@ where
     CACHE.get(db, account).await
 }
 
-/// [`effective`], or the `default` plan as migration 0457 made it when the database does not
-/// answer: a limit check never fails a request on its own.
+/// [`effective`], or the last known limits when the database does not answer
+/// ([`Cache::get_or_last`]).
 pub async fn effective_or_default(pool: &PgPool, account: Uuid) -> Limits {
-    match effective(pool, account).await {
-        Ok(limits) => limits,
-        Err(e) => {
-            tracing::warn!(error = %e, %account, "reading an account's limits failed; using the default plan");
-            Limits::defaults()
-        }
-    }
+    CACHE.get_or_last(pool, account).await
 }
 
 /// How much of its limits an account used, where QED counts it from rows: the same queries the
@@ -297,7 +328,10 @@ pub struct Usage {
 /// How many new drafts `account` made in the last hour, across every web replica (index
 /// `account_limits_native_drafts`), and the seconds until the oldest of them leaves the hour (0 for
 /// none).
-pub async fn drafts_window(pool: &PgPool, account: Uuid) -> Result<(i64, u64), sqlx::Error> {
+pub async fn drafts_window<'e, E>(db: E, account: Uuid) -> Result<(i64, u64), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     let (made, reset): (i64, f64) = sqlx::query_as(
         "select count(*),
                 coalesce(extract(epoch from min(created_at) + interval '1 hour' - now()), 0)::float8
@@ -305,13 +339,23 @@ pub async fn drafts_window(pool: &PgPool, account: Uuid) -> Result<(i64, u64), s
          where source_id = 'native' and owner_id = $1 and created_at > now() - interval '1 hour'",
     )
     .bind(account)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?;
     Ok((made, reset.ceil().max(0.0) as u64))
 }
 
-pub async fn usage(pool: &PgPool, account: Uuid) -> Result<Usage, sqlx::Error> {
+/// What `account` used of the limits counted from rows; the batch counts only with `batch`, for an
+/// account with a grant, and 0 without.
+pub async fn usage(pool: &PgPool, account: Uuid, batch: bool) -> Result<Usage, sqlx::Error> {
     let (drafts_last_hour, _) = drafts_window(pool, account).await?;
+    if !batch {
+        return Ok(Usage {
+            drafts_last_hour,
+            batch_items_last_hour: 0,
+            batch_bytes_last_hour: 0,
+            batch_items_in_flight: 0,
+        });
+    }
     let (batch_items_last_hour, batch_bytes_last_hour): (i64, i64) =
         sqlx::query_as(super::verification_batches::RECENT)
             .bind(account)
@@ -346,6 +390,10 @@ pub enum Error {
     OutOfBounds(Limit, i64),
     #[error("QED has no account {0}: give its id or its handle, such as alice or github:alice")]
     NoAccount(String),
+    #[error(
+        "{0} matches accounts whose handles differ only in case; give the exact handle or the id"
+    )]
+    Ambiguous(String),
     #[error("QED has no plan {0}; plans are added by a migration")]
     NoPlan(String),
     #[error("name who makes the change (--by, or QED_OPERATOR)")]
@@ -400,16 +448,33 @@ pub async fn resolve(pool: &PgPool, text: &str) -> Result<Target, Error> {
             .fetch_optional(pool)
             .await?
     } else {
-        let bare = text.trim_start_matches('@').to_lowercase();
+        let bare = text.trim_start_matches('@');
         let handle = if bare.contains(':') {
-            bare
+            bare.to_string()
         } else {
             format!("qed:{bare}")
         };
-        sqlx::query_as("select id, handle from identities where lower(handle) = $1")
-            .bind(handle)
+        // The handle as given; else the one handle that differs from it only in case. Handles are
+        // unique only as written, so two may differ only in case: then the id decides.
+        let exact = sqlx::query_as("select id, handle from identities where handle = $1")
+            .bind(&handle)
             .fetch_optional(pool)
-            .await?
+            .await?;
+        match exact {
+            Some(found) => Some(found),
+            None => {
+                let mut found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+                    "select id, handle from identities where lower(handle) = lower($1) limit 2",
+                )
+                .bind(&handle)
+                .fetch_all(pool)
+                .await?;
+                if found.len() > 1 {
+                    return Err(Error::Ambiguous(text.into()));
+                }
+                found.pop()
+            }
+        }
     };
     found
         .map(|(id, handle)| Target::Account { id, handle })
@@ -536,6 +601,7 @@ pub async fn set_in(
                     .fetch_one(&mut **tx)
                     .await?;
             record(tx, None, Some(plan), by, Some(&old), &new, None).await?;
+            mirror_clients(tx, None).await?;
             Ok(Changed {
                 old: Some(old),
                 new,
@@ -595,9 +661,35 @@ pub async fn set_in(
                 change.note.as_deref(),
             )
             .await?;
+            mirror_clients(tx, Some(*id)).await?;
             Ok(Changed { old, new })
         }
     }
+}
+
+/// Copy the batch limits in force into the grant's own columns of `verification_clients`, for
+/// `account`'s grant, or for every grant when a plan changed. No current code reads those columns
+/// (migration 0457); a replica on older code does during a rollout, and then enforces the same
+/// limits. An account without a grant has no row, and nothing changes for it.
+pub(crate) async fn mirror_clients(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    account: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update verification_clients v
+         set (items_per_hour, in_flight, bytes_per_hour) = (
+             select coalesce(a.batch_items_per_hour, p.batch_items_per_hour),
+                    coalesce(a.batch_items_in_flight, p.batch_items_in_flight),
+                    coalesce(a.batch_bytes_per_hour, p.batch_bytes_per_hour)
+             from (select v.owner_id as id) x
+             left join account_limits a on a.account_id = x.id
+             join limit_plans p on p.name = coalesce(a.plan, 'default'))
+         where $1::uuid is null or v.owner_id = $1",
+    )
+    .bind(account)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// The account's row as JSON, without `updated_at`; with `lock`, taken for update.
@@ -658,6 +750,7 @@ pub async fn reset(
     .fetch_one(&mut *tx)
     .await?;
     record(&mut tx, Some(account), None, by, old.as_ref(), &new, note).await?;
+    mirror_clients(&mut tx, Some(account)).await?;
     tx.commit().await?;
     Ok(Changed { old, new })
 }
@@ -699,7 +792,7 @@ async fn record(
 pub async fn plan(pool: &PgPool, name: &str) -> Result<Limits, Error> {
     let columns = Limit::ALL
         .iter()
-        .map(|l| format!("{}, false", l.name()))
+        .map(|l| format!("{0}, false, {0}", l.name()))
         .collect::<Vec<_>>()
         .join(", ");
     let row = sqlx::query(&format!(

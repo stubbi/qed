@@ -30,6 +30,10 @@ use crate::net::client_ip;
 use crate::openapi;
 use crate::proof_graph;
 use crate::responses as r;
+
+/// The limit a tool's request counts against, for the per-address count of its authentication.
+const MCP: qed_core::db::account_limits::Limit =
+    qed_core::db::account_limits::Limit::McpRequestsPerMinute;
 use crate::schema_check;
 use crate::state::{AppState, Shared};
 use crate::util;
@@ -285,7 +289,7 @@ pub fn tools_for(st: &AppState) -> Vec<Tool> {
 }
 
 /// The tools of checks of submitted exports, listed only while they are on.
-pub const CHECK_TOOLS: [&str; 2] = ["check_export", "get_check"];
+pub const CHECK_TOOLS: [&str; 3] = ["check_export", "get_check", "get_check_verification"];
 
 pub fn tools() -> Vec<Tool> {
     vec![
@@ -435,7 +439,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Read a private draft")),
         Tool::new(
             "check_export",
-            "Check Lean declarations you compiled yourself: send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_verification with its verification_id.",
+            "Check Lean declarations you compiled yourself: send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_check_verification with the check id if it has its own seal.",
             input::<CheckExportArgs>(),
         )
         .with_title("Check a compiled export")
@@ -449,6 +453,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a check")
         .with_raw_output_schema(output::<checks::CheckReply>())
         .with_annotations(read_only("Read a check")),
+        Tool::new(
+            "get_check_verification",
+            "Read the sealed attestation and log entry of your private export check. Supply the check id. A reused answer has no seal of its own. Requires the account token or a client credential granted this environment.",
+            input::<NativeIdArgs>(),
+        )
+        .with_title("Read a check verification")
+        .with_raw_output_schema(output::<qed_core::db::checks::evidence::Evidence>())
+        .with_annotations(read_only("Read a check verification")),
         Tool::new(
             "get_native_run",
             "Read the steps and verdict of an exact verification run for a draft you own. Requires a QED access token in the HTTP Authorization header.",
@@ -481,6 +493,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a theorem's proof connections")
         .with_raw_output_schema(output::<qed_core::db::native_graph::Graph>())
         .with_annotations(read_only("Read a theorem's proof connections")),
+        Tool::new(
+            "get_account_limits",
+            "The limits of the account in the HTTP Authorization header (a QED access token or a verification credential): requests a minute over the API and MCP, new drafts an hour, batch items for an account with batch access, and what the account used of each where QED counts it. Every account gets the plan default unless QED's operator raised a limit for it.",
+            input::<NoArgs>(),
+        )
+        .with_title("Read your account's limits")
+        .with_raw_output_schema(output::<r::AccountLimits>())
+        .with_annotations(read_only("Read your account's limits")),
     ]
 }
 
@@ -701,7 +721,10 @@ impl QedMcp {
             }
             "get_feed" => {
                 let a: FeedArgs = read_args(name, args)?;
-                done(api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip).await?)
+                done(
+                    api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip, MCP)
+                        .await?,
+                )
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;
@@ -751,14 +774,14 @@ impl QedMcp {
                 done(api::entries_json(st, a.after.unwrap_or(0), a.limit.unwrap_or(100)).await?)
             }
             "push_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeDraftArgs = read_args(name, args)?;
                 let (draft, _) =
                     native::push_reply(st, &owner, &args.project, &args.revision).await?;
                 done(draft)
             }
             "get_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeIdArgs = read_args(name, args)?;
                 done(native::draft_reply(st, owner.id, args.id).await?)
             }
@@ -800,13 +823,18 @@ impl QedMcp {
                 let a: NativeIdArgs = read_args(name, args)?;
                 done(checks::check_reply(st, &owner, a.id).await?)
             }
+            "get_check_verification" => {
+                let owner = checks::authenticate(st, headers, ip).await?;
+                let a: NativeIdArgs = read_args(name, args)?;
+                done(checks::verification_reply(st, &owner, a.id).await?)
+            }
             "get_native_run" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeRunArgs = read_args(name, args)?;
                 done(native::run_reply(st, owner.id, args.draft_id, args.run_id).await?)
             }
             "publish_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativePublishArgs = read_args(name, args)?;
                 done(native::publication(st, owner.id, args.draft_id, args.verification_id).await?)
             }
@@ -817,6 +845,11 @@ impl QedMcp {
             "get_native_proof_graph" => {
                 let args: NativeProofArgs = read_args(name, args)?;
                 done(proof_graph::load(st, args.release_id, &args.name).await?)
+            }
+            "get_account_limits" => {
+                let _: NoArgs = read_args(name, args)?;
+                let headers = headers.ok_or_else(crate::native::unauthenticated)?;
+                done(crate::account_limits::reply(st, headers, ip, MCP).await?)
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),

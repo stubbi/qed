@@ -39,6 +39,14 @@ wait
 """
 
 MUTATIONS = [
+    ("the check-only gate accepts a different submitted cohort export", "scripts/qualification/check-only/gate.py",
+     'or subject["submitted"] != {"sha256": item["sha256"], "bytes": item["bytes"]}', 'or False', "test_check_only_gate.SignedLog"),
+    ("the check-only gate accepts an unexplained missing attempt", "scripts/qualification/check-only/gate.py",
+     '        return no_attempt_reason(att, sent)', '        return ""', "test_check_only_records"),
+    ("the check-only gate qualifies without a signed log", "scripts/qualification/check-only/gate.py",
+     '    if not inclusion["verified"]:\n', '    if False:\n', "test_check_only_gate"),
+    ("the check-only gate accepts a rejected inclusion proof", "scripts/qualification/check-only/log_proof.py",
+     '    if proc.returncode or not re.fullmatch(', '    if not re.fullmatch(', "test_check_only_gate"),
     ("the check-only gate counts a check it could not judge as a pass", "scripts/qualification/check-only/gate.py",
      '        return "incomplete", unjudged\n', '        return "pass", []\n', "test_check_only_gate"),
     ("the check-only gate takes a pass for a pair the compile path failed", "scripts/qualification/check-only/gate.py",

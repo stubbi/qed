@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
@@ -40,6 +41,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import corpus  # noqa: E402
+import log_proof  # noqa: E402
 
 LOCAL_STEPS = HERE / "local-steps.json"
 ENVIRONMENT = "v4.33.1-fc-9097e2f9"
@@ -54,6 +56,8 @@ POD_CPU_MS = 300
 COHORT_PAIRS = 1000
 COHORT_SALT = "adr-0056-qualification"
 COHORT_COMMIT = "44812125158ab5f428fa97e5b8f7c693a711495a"
+# qed_source::check::MAX_SOURCE_BYTES. An over-limit pair cannot qualify.
+MAX_SOURCE_BYTES = 256 << 10
 OUTCOMES = ("pass", "fail", "refused", "fault")
 # The counted kernels of each environment's profile, by step name: "both counted kernels" of ADR
 # 0056, named as the run records them (crates/qed-core/src/db/record.rs on feat/check-run). The
@@ -93,8 +97,9 @@ def ready_needs(mode, steps, env=os.environ):
             ok, why = True, ""
             if need in API_ONLY_LOCAL:
                 ok, why = False, "needs the test harness of local mode"
-            elif need == "accounts" and not token_from("QED_GATE_TOKEN_OTHER", env):
-                ok, why = False, "needs a second account's token in QED_GATE_TOKEN_OTHER(_FILE)"
+            elif need == "accounts" and not (token_from("QED_GATE_TOKEN_OTHER", env)
+                                             and env.get("QED_GATE_NAMESPACE_OTHER")):
+                ok, why = False, "needs QED_GATE_TOKEN_OTHER(_FILE) and QED_GATE_NAMESPACE_OTHER"
             elif need == "public" and env.get("QED_GATE_ALLOW_PUBLIC") != "1":
                 ok, why = False, "makes a public listing; set QED_GATE_ALLOW_PUBLIC=1 to allow it"
             elif not cap.get("deployed", True):
@@ -129,6 +134,8 @@ def plan(cases, index, mode, steps, env=os.environ):
         out = []
         if mode not in c.get("modes", ["local", "api"]):
             out.append(f"runs in {', '.join(c['modes'])} mode only")
+        if mode == "api" and c["id"] == "foreign-private/by-name":
+            out.append("named registry imports need the local harness, the API only takes hashes")
         if c.get("applies"):
             out.append(f"applies {c['applies']}")
         for n in c.get("needs", []):
@@ -434,8 +441,10 @@ def cmd_baseline(args):
                 counts["digest_mismatch"] += 1
                 continue
             claim = att.get("claim") or {}
+            subject = att.get("subject") or {}
             out.append({"proof": proof, "verdict": claim.get("result", it["verdict"]),
-                        "reason": claim.get("reason"), "target": claim.get("target"),
+                        "reason": claim.get("reason"), "target": claim.get("target") or subject.get("target"),
+                        "target_module": subject.get("target_module"),
                         "polarity": claim.get("polarity"), "batch": batch, "item": it["id"],
                         "verification_id": it["verification_id"],
                         "attestation_sha256": ev["attestation_sha256"],
@@ -450,12 +459,30 @@ def cmd_baseline(args):
 # Preparing the pairs' exports, as Left to Solve's CI would make them
 
 
+def challenge_statements(text):
+    """Names of the challenge's own theorems with a sorry in their body. The reader checks them."""
+    delta = corpus.Closure(text)
+    return [corpus.show_name(delta.parts(d["thm"]["name"])) for d in delta.decls
+            if "thm" in d and ("sorryAx",) in corpus.const_refs(delta, d["thm"]["value"])]
+
+
+def cohort_source(repo, relative):
+    """Only send Lean files from the pinned checkout's proof and challenge directories."""
+    path = (repo / relative).resolve()
+    if path.suffix != ".lean" or not path.is_relative_to(repo) or \
+            path.relative_to(repo).parts[0] not in ("proofs", "statements", "reductions"):
+        raise ValueError(f"unexpected cohort file {relative}")
+    return path.read_bytes().decode("utf-8")
+
+
 def cmd_prepare(args):
     """Compile each drawn pair's challenge modules and solution against the library image, as a
     client does, and write each module's delta export. Shard i of n takes every n-th pair."""
     co = json.loads(Path(args.cohort).read_text())
-    repo = Path(args.oma)
-    out = corpus.writable(Path(args.out))
+    repo, _ = oma_at(args.oma, co["commit"])
+    repo = repo.resolve()
+    out = Path(args.out)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     tc = corpus.Toolchain(args.image, Path(args.work), args.env_dir)
     use_delta = tc.has_delta()
     shard, of = (int(x) for x in args.shard.split("/"))
@@ -464,8 +491,8 @@ def cmd_prepare(args):
             else "cut from qed-export's closure export", "pairs": {}, "modules": {}}
 
     def one(p):
-        sources = {m: (repo / co["modules"][m]["path"]).read_text() for m in p["challenge"]}
-        sources["QedSubmission"] = (repo / p["proof"]).read_text()
+        sources = {m: cohort_source(repo, co["modules"][m]["path"]) for m in p["challenge"]}
+        sources["QedSubmission"] = cohort_source(repo, p["proof"])
         root = "p-" + hashlib.sha256(p["proof"].encode()).hexdigest()[:16]
         res = corpus.compile_unit(tc, unit=p["proof"], sources=sources, root=root,
                                   use_delta=use_delta)
@@ -475,9 +502,14 @@ def cmd_prepare(args):
                 rec["modules"][mod] = {"error": err, "why": why}
                 continue
             text = raw if raw is not None else d.text()
-            name = hashlib.sha256(text.encode()).hexdigest()
-            (out / f"{name}.ndjson").write_text(text)
-            rec["modules"][mod] = {"file": f"{name}.ndjson", "sha256": name, "bytes": len(text)}
+            data, source = text.encode(), sources[mod].encode()
+            name, source_sha = corpus.sha256(data), corpus.sha256(source)
+            (out / f"{name}.ndjson").write_bytes(data)
+            (out / f"{source_sha}.lean").write_bytes(source)
+            rec["modules"][mod] = {"file": f"{name}.ndjson", "sha256": name, "bytes": len(data),
+                                   "source_sha256": source_sha, "source_bytes": len(source)}
+            if mod != "QedSubmission":
+                rec["modules"][mod]["statements"] = challenge_statements(text)
         return p["proof"], rec
 
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -612,7 +644,8 @@ class Api:
         if code != 200:
             return False, f"GET /api/openapi.json answered {code}"
         paths = doc.get("paths") or {}
-        for want in ("/api/v1/exports/{sha256}", "/api/v1/checks", "/api/v1/checks/{id}"):
+        for want in ("/api/v1/exports/{sha256}", "/api/v1/checks", "/api/v1/checks/{id}",
+                     "/api/v1/checks/{id}/verification"):
             if want not in paths:
                 return False, f"the deployment's OpenAPI document has no {want} (feat/check-intake)"
         return True, ""
@@ -620,18 +653,20 @@ class Api:
     def follow(self, status_url, events_url, t0):
         """Wait for the counted result and then the end of the run. Returns (status, counted_ms,
         sealed_ms, how the counted time was seen)."""
-        counted_ms, how, last = None, "poll", {}
+        counted_ms, seal_seen, how, last = None, False, "poll", {}
         if events_url:
-            counted_ms = self.events(events_url, t0)
+            counted_ms, seal_seen = self.events(events_url, t0)
             how = "events" if counted_ms is not None else "poll"
         end = time.monotonic() + self.deadline_s
         while time.monotonic() < end:
             code, last, _ = self.request("GET", status_url)
+            if code != 200 or check_path(last) != status_url:
+                raise ValueError(f"no status for the submitted check (HTTP {code})")
             now = int((time.monotonic() - t0) * 1000)
             if counted_ms is None and (counted_of(last) is not None or ended(last)):
                 counted_ms = now
             if ended(last):
-                return last, counted_ms, now, how
+                return last, counted_ms, counted_ms if seal_seen else now, how
             time.sleep(self.poll_ms / 1000)
         return last, counted_ms, None, how
 
@@ -643,7 +678,7 @@ class Api:
             with OPENER.open(req, timeout=self.deadline_s) as r:
                 data = []
                 for raw in r:
-                    line = raw.decode(errors="replace").rstrip("\n")
+                    line = raw.decode(errors="replace").rstrip("\r\n")
                     if line.startswith("data:"):
                         data.append(line[5:].strip())
                     elif line == "" and data:
@@ -653,10 +688,12 @@ class Api:
                             ev = {}
                         data = []
                         if counted_of(ev) is not None or ended(ev):
-                            return int((time.monotonic() - t0) * 1000)
+                            if check_path(ev) + "/events" != url:
+                                raise ValueError("timed another check's event")
+                            return int((time.monotonic() - t0) * 1000), ended(ev)
         except (urllib.error.URLError, OSError):
-            return None
-        return None
+            pass
+        return None, False
 
 
 def retry_after(value):
@@ -706,10 +743,34 @@ def ended(status):
     return status.get("state") == "ended"
 
 
+def check_path(status):
+    """Build the private URL from the check ID. Never follow a link from an API answer."""
+    cid = status.get("id")
+    if not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", cid):
+        raise ValueError("invalid check ID")
+    return f"/api/v1/checks/{cid}"
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def display_source(request):
+    source = request.get("source_text")
+    if source is None:
+        # Some corpus cases are synthetic exports without a corresponding Lean file.
+        if request["case"].startswith(("cohort/", "cohort-module/")):
+            raise ValueError("the prepared module has no Lean source")
+        return "-- Synthetic qualification export without a Lean source.\n"
+    if len(source.encode()) > MAX_SOURCE_BYTES:
+        raise ValueError(f"source_too_large: at most {MAX_SOURCE_BYTES} bytes")
+    return source
+
+
 class ApiBackend:
     """Checks through the public API as #357 (feat/check-intake) has it: the export uploaded with
     `PUT /api/v1/exports/{sha256}`, the check asked for with `POST /api/v1/checks`, followed to
-    `state: ended`, and its sealed record read from `GET /api/v1/verifications/{id}`. The batch
+    `state: ended`, and its sealed record read from `GET /api/v1/checks/{id}/verification`. The batch
     path sends the same check as an item of kind `export` of `POST /api/v1/verification-batches`,
     with the export uploaded by the batch client's account."""
 
@@ -729,19 +790,18 @@ class ApiBackend:
         """The check's fields, as CheckFields in crates/qed-source/src/check.rs names them."""
         s = request["submit"]
         f = {"export_sha256": sha, "module": s.get("module"), "namespace": s.get("namespace"),
-             "source": request.get("source_text") or "-- The client compiled this module.\n"}
+             "source": display_source(request)}
         if s.get("imports"):
             f["imports"] = s["imports"]
         t = s.get("target")
         if t is not None:
             if isinstance(t, dict) and isinstance(t.get("library"), str):
                 f["target"] = {"constant": t["library"]}
-            elif isinstance(t, dict) and isinstance(t.get("entry"), str):
+            elif isinstance(t, dict) and digest(t.get("entry")):
                 f["target"] = {"entry": t["entry"]}
             else:
-                raise LookupError("a statement entry is named by its entry_sha256, which no answer "
-                                  f"of the API gives the gate: {json.dumps(t)}")
-            f["expected_names"] = list(s.get("expected") or [])
+                raise LookupError(f"target needs a library constant or an entry_sha256: {json.dumps(t)}")
+            f["expected_names"] = list(s.get("expected", ["OMA.solution", "OMA.disproof"]))
         if s.get("statements"):
             if not isinstance(s["statements"], list):
                 raise LookupError("a challenge names its statements")
@@ -754,6 +814,15 @@ class ApiBackend:
     def run(self, command, request):
         if command != "check":
             return {"outcome": None, "error": f"API mode has no {command}"}
+        display_source(request)  # Reject over-limit sources before uploading anything.
+        if request.get("account") == "b":
+            other, ns = token_from("QED_GATE_TOKEN_OTHER"), os.getenv("QED_GATE_NAMESPACE_OTHER", "")
+            if (not other or other == self.api.token or "/" not in ns
+                    or ns.split("/")[0] == request["submit"]["namespace"].split("/")[0]
+                    or request.get("path") == "batch"):
+                raise ValueError("the second account needs its own token and ACCOUNT/RUN namespace")
+            return ApiBackend(Api(self.api.base, other), self.environment).run(
+                command, {**request, "account": "a", "submit": {**request["submit"], "namespace": ns}})
         with self.api.slots:
             t0 = time.monotonic()
             if request.get("path") == "batch":
@@ -764,21 +833,94 @@ class ApiBackend:
                         "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
             body = {"environment": request["submit"].get("environment") or self.environment,
                     **self.fields(request, sha)}
+            # Decision 10 times the check request. The client already uploaded the export.
+            t0 = time.monotonic()
             code, reply, _ = self.api.request("POST", "/api/v1/checks", body,
                                               headers={"Idempotency-Key": str(uuid.uuid4())})
             if code >= 400:
-                return {**http_refusal(code, reply),
-                        "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
+                refused = {**http_refusal(code, reply),
+                           "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
+                if request["case"] == "foreign-private/by-hash" and code == 422:
+                    refused["unknown_reference"] = self.unknown_reference(body, reply)
+                return refused
+            path = check_path(reply)
             status, counted_ms, sealed_ms, how = self.api.follow(
-                reply.get("status_url") or f"/api/v1/checks/{reply.get('id')}",
-                reply.get("events_url"), t0)
-            return result_of_status(status, counted_ms, sealed_ms, how, self.verification(self.api, status))
+                path, path + "/events" if reply.get("events_url") else None, t0)
+            if status.get("id") != reply["id"]:
+                raise ValueError("status is for another check")
+            return self.result(self.api, request, status, counted_ms, sealed_ms, how)
 
-    @staticmethod
-    def verification(api, status):
-        """The sealed verification of an ended check: its attestation and digest."""
+    def unknown_reference(self, body, original):
+        """Repeat the refused import with an unknown hash. Only the echoed hash may differ."""
+        imports = body.get("imports") or {}
+        if len(imports) != 1 or not digest(next(iter(imports.values()))):
+            raise ValueError("the private import needs one registry module hash")
+        module, known = next(iter(imports.items()))
+        missing = corpus.sha256(uuid.uuid4().bytes)
+        code, reply, _ = self.api.request("POST", "/api/v1/checks",
+                                         {**body, "imports": {module: missing}},
+                                         headers={"Idempotency-Key": str(uuid.uuid4())})
+        if code >= 500:
+            raise RuntimeError(f"unknown registry control failed with HTTP {code}")
+        err = reply.get("error") or {}
+        message = err.get("message", "").replace(missing, known)
+        normalized = {**reply, "error": {**err, "message": message}}
+        return {"code": err.get("code"), "message": message, "http": code,
+                "same_response": code == 422 and normalized == original}
+
+    def result(self, api, request, status, counted_ms, sealed_ms, how):
+        """Use the submitting credential for the check and its private evidence on either path."""
+        if not ended(status):
+            raise TimeoutError("the check did not end in time")
         vid = status.get("verification_id")
-        return api.get(f"/api/v1/verifications/{vid}") if vid and ended(status) else {}
+        if not vid:
+            if status.get("outcome") in ("pass", "fail") or status.get("registry_module"):
+                raise ValueError("no verification for the ended check")
+            return result_of_status(status, counted_ms, sealed_ms, how)
+        path = check_path(status)
+        v = api.get(path + "/verification")
+        if v.get("check_id") != status["id"] or v.get("verification_id") != vid:
+            raise ValueError("another check's verification")
+        seq, prev, sha = v.get("log_seq"), v.get("prev"), v.get("attestation_sha256")
+        if (type(seq) is not int or seq < 1 or not digest(prev) or not digest(sha)
+                or (seq == 1 and prev != "0" * 64)
+                or v.get("entry_sha256") != corpus.sha256(jcs(
+                    {"seq": seq, "prev": prev, "attestation_sha256": sha}).encode())):
+            raise ValueError("invalid verification log entry")
+        res = result_of_status(status, counted_ms, sealed_ms, how, v)
+        res["sent"] = sent_of(request)
+        source = display_source(request).encode()
+        res["sent"]["source"] = {"bytes": len(source), "sha256": corpus.sha256(source)}
+        att, why = run_record(res)
+        if not att or att.get("attestation_sha256") != sha:
+            raise ValueError(why or "invalid attestation digest")
+        s, subject = request["submit"], att["subject"]
+        env = s.get("environment") or self.environment
+        imports = [{"module": m, "hash": h} for m, h in sorted(s.get("imports", {}).items())]
+        if (att.get("schema") != "qed.attestation/v3"
+                or status.get("environment") != env or att["environment"]["id"] != env
+                or status.get("export_sha256") != res["sent"]["export_sha256"]
+                or status.get("source_sha256") != res["sent"]["source"]["sha256"]
+                or status.get("kernel_time") != s.get("kernel_time", "check")
+                or att["export_check"]["kernel_time"] != status["kernel_time"]
+                or any(status.get(k) != s[k] or subject.get(k) != s[k] for k in ("namespace", "module"))
+                or subject["visibility"] != s.get("visibility", "private")
+                or subject["visibility"] != status.get("visibility") or subject["imports"] != imports
+                or subject["asks"] != asked_for(s)
+                or att["claim"]["result"] != status.get("outcome")
+                or att["export_check"]["via"] != ("batch" if request.get("path") == "batch" else "rest")):
+            raise ValueError("check, request and sealed verification disagree")
+        res["log_entry"] = {k: v[k] for k in ("log_seq", "prev", "entry_sha256")}
+        if status.get("registry_module") is None and not (
+                res["outcome"] == "pass" and res.get("registry_module")):
+            challenge = s.get("statements") or request["case"].startswith("cohort-module/")
+            if res["outcome"] == "pass" and challenge:
+                raise ValueError("the counted kernels name no common registry module")
+            res.pop("registry_module", None)
+            return res
+        status = registered_status(api, status)
+        res["entries"] = registered_entries(status, res, env)
+        return res
 
     def batch(self, request, t0):
         token = token_from("QED_GATE_VERIFICATION_TOKEN")
@@ -792,8 +934,8 @@ class ApiBackend:
         env = request["submit"].get("environment") or self.environment
         item = {"key": hashlib.sha256(request["case"].encode()).hexdigest()[:32],
                 "environment": env, "input": {"kind": "export", **self.fields(request, sha)}}
-        rid = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-        rid = f"{rid[:8]}-{rid[8:12]}-4{rid[13:16]}-8{rid[17:20]}-{rid[20:32]}"
+        # Retry this logical request with the same id, but never time a previous run's answer.
+        rid = str(uuid.uuid4())
         code, body, _ = api.request("POST", "/api/v1/verification-batches",
                                     {"schema": "qed.verification-batch/v1", "request_id": rid,
                                      "items": [item]})
@@ -809,9 +951,72 @@ class ApiBackend:
                 return {"outcome": "refused", "code": it["code"], "message": it.get("message")}
             if ended(check):
                 now = int((time.monotonic() - t0) * 1000)
-                return result_of_status(check, now, now, "poll", self.verification(api, check))
+                return self.result(api, request, check, now, now, "poll")
             time.sleep(2)
         return {"outcome": None, "error": "the batch item did not end in time"}
+
+
+def asked_for(submit):
+    """The request as the sealed subject records it, including which statement it names."""
+    target = submit.get("target")
+    if target is not None:
+        key = ({"kind": "library", "name": target["library"]} if "library" in target else
+               {"kind": "statement", "entry_sha256": target["entry"]})
+        return {"kind": "pair", "target": key, "style": submit.get("style", "statement"),
+                "expected": submit.get("expected", ["OMA.solution", "OMA.disproof"])}
+    if submit.get("statements"):
+        return {"kind": "challenge", "statements": submit["statements"]}
+    return {"kind": "module"}
+
+
+def registered_status(api, status):
+    """The worker registers after sealing. Read only this check, outside the timed interval.
+    A batch status may have truncated the entry list, so check its prefix on the full answer."""
+    module, entries = status.get("registry_module"), status.get("entries", [])
+    if module and module["entry_count"] <= len(entries):
+        return status
+    identity = ("id", "verification_id", "run_id", "outcome", "path", "via", "environment",
+                "namespace", "module", "visibility", "export_sha256", "source_sha256", "kernel_time")
+    deadline = time.monotonic() + api.deadline_s
+    for delay in (0, 0.25, 0.5, 1, 2, 4):
+        if time.monotonic() + delay > deadline:
+            break
+        if delay:
+            time.sleep(delay)
+        full = api.get(check_path(status))
+        if (not ended(full) or any(full.get(k) != status.get(k) for k in identity)
+                or (module is not None and full.get("registry_module") != module)
+                or full.get("entries", [])[:len(entries)] != entries):
+            raise ValueError("the check changed while reading its registry module")
+        if full.get("registry_module") is not None:
+            return full
+    raise TimeoutError("the sealed check's registry module did not appear in time")
+
+
+def registered_entries(status, result, environment):
+    """Resolve names only in the module every counted kernel says it checked."""
+    m = status["registry_module"]
+    verdicts, why = counted_kernels(result, environment)
+    if (result["outcome"] != "pass" or not verdicts or not kernels_accept(verdicts)
+            or not digest(m["module_sha256"]) or m["module_sha256"] != result.get("registry_module")
+            or m["lean_module"] != result["module_name"] or m["namespace"] != result["namespace"]
+            or m["visibility"] != result["attestation"]["subject"]["visibility"]
+            or len(status["entries"]) != m["entry_count"]):
+        raise ValueError(why or "registry module does not match the sealed verification")
+    by_name, statements = {}, set()
+    for entry in status["entries"]:
+        if not digest(entry["entry_sha256"]) or not isinstance(entry["names"], list) or not entry["names"]:
+            raise ValueError("invalid registry entry")
+        for name in entry["names"]:
+            if not isinstance(name, str) or not name or name in by_name:
+                raise ValueError("missing or ambiguous registry name")
+            by_name[name] = entry["entry_sha256"]
+        if entry["statement"]:
+            statements.add(entry["names"][0])
+    if statements != set(result["attestation"]["subject"]["asks"].get("statements", [])):
+        raise ValueError("registered statements differ from the requested challenge")
+    result["statements"] = sorted(statements)
+    return by_name
 
 
 def result_of_status(status, counted_ms, sealed_ms, how, verification=None):
@@ -832,7 +1037,7 @@ def result_of_status(status, counted_ms, sealed_ms, how, verification=None):
         res["kernels"] = [{"name": s.get("name"), "exit": s.get("exit_code"),
                            "cpu_ms": s.get("cpu_ms"), "counts": s.get("counts", True),
                            "sandbox": s.get("sandbox")} for s in steps if s.get("kind") == "kernel"]
-        res["cpu"] = cpu_of_steps(steps)
+        res["cpu"] = cpu_of_steps(steps, slots=status.get("path") == "lane")
     for k in ("names", "left_out", "copies", "printed", "own_definitions", "reused_entries",
               "kernels_ran", "cache_hit", "canonical_sha256", "slot"):
         if k in status:
@@ -864,7 +1069,7 @@ def record_fields(att, sha):
     return out
 
 
-def cpu_of_steps(steps):
+def cpu_of_steps(steps, *, slots=False):
     """CPU per check in decision 10's sense: the counted kernels and the reader and analysis, as
     the attestation records them, plus 0.3 s for each pod they used. Advisory kernels are reported
     apart and are not in the bar."""
@@ -874,13 +1079,17 @@ def cpu_of_steps(steps):
         c = s.get("cpu_ms")
         is_kernel = s.get("kind") == "kernel"
         if is_kernel and s.get("counts") is False:
-            advisory += c or 0
+            if type(c) is int and c >= 0:
+                advisory += c
             continue
         if is_kernel or s.get("kind") in ("analyze", "reader", "read"):
-            if c is None:
+            # A zero can be a placeholder when the executor has no CPU measurement.
+            if type(c) is not int or c <= 0:
                 have = False
-            counted += c or 0
-            if str(s.get("sandbox", "")).startswith("pod"):
+            else:
+                counted += c
+            # Each lane slot uses one pod even if sandbox names only its runtime class.
+            if (slots and is_kernel) or str(s.get("sandbox", "")).startswith("pod"):
                 pods += 1
     return {"check_ms": counted + POD_CPU_MS * pods if have else None, "steps_ms": counted,
             "pods": pods, "advisory_ms": advisory}
@@ -908,6 +1117,10 @@ def resolve(value, results, found):
         if rest == "by-name":
             return {"namespace": r.get("namespace"), "module": r.get("module_name")}
         if rest:
+            if "entries" in r:
+                if rest not in r["entries"]:
+                    raise LookupError(f"{cid} did not register {rest}")
+                return r["entries"][rest]
             return {"registry_module": mod, "name": rest}
         return mod
     return value
@@ -989,8 +1202,9 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
             submit["environment"] = args.off_environment
         elif submit.get("environment") in (None, "@gate"):
             submit["environment"] = args.environment
+        origin_export = next((x["export"] for x in cases if x["id"] == src), e) if src != c["id"] else e
         submit.setdefault("module", ".".join(map(str, corpus.parse_name(
-            e.get("lean") or e.get("module") or "QedGate.Case"))))
+            origin_export.get("lean") or origin_export.get("module") or "QedGate.Case"))))
         export = Path(corpus_dir) / rec["file"] if rec.get("file") else None
         if export and isinstance(submit.get("imports"), dict):
             # Send an import only for a module the export's header imports, as a client would.
@@ -999,6 +1213,8 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                 submit["imports"] = {m: v for m, v in submit["imports"].items() if m in header}
         if mode == "api":
             submit.setdefault("namespace", f"{args.namespace}")
+            if submit["namespace"] == "fresh":
+                submit["namespace"] = f"{args.namespace}/fresh"
             submit.setdefault("visibility", "private")
             submit.setdefault("fresh", True)
         request = {"schema": "qed.gate-check-request/v1", "case": c["id"],
@@ -1014,13 +1230,63 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
-        request["source_text"] = source_of(e)
+        request["source_text"] = source_of(origin_export)
         res = safe_run(backend, command_of(c), request)
-        res["sent"] = sent_of(request)
+        if mode == "local" or "sent" not in res:
+            res["sent"] = sent_of(request)
         results[c["id"]] = res
         write({"kind": "corpus", "case": c["id"], "class": c["class"], "role": c["role"],
                "ran": True, "path": request["path"], "result": res})
     return results
+
+
+def cohort_target(baseline, modules):
+    """A missing catalogue entry must never silently become a library target."""
+    name = name_of(baseline.get("target"))
+    if not name:
+        raise LookupError("the compile path names no target")
+    owner = baseline.get("target_module")
+    if not modules and (not owner or owner.split(".")[0] not in OMA_LIBS):
+        return {"library": name}
+    matches = [r["entries"][name] for mod, r in modules.items()
+               if (not owner or owner == mod) and name in r.get("statements", []) and name in r["entries"]]
+    if len(matches) != 1:
+        raise LookupError(f"no unique statement entry for {name}")
+    return {"entry": matches[0]}
+
+
+def load_prepared(directory):
+    pairs = {}
+    if directory:
+        for shard in sorted(Path(directory).glob("prepared-*.json")):
+            batch = json.loads(shard.read_text())["pairs"]
+            if pairs.keys() & batch.keys():
+                raise ValueError(f"{shard}: duplicate proof across prepared shards")
+            pairs.update(batch)
+    return {"pairs": pairs}
+
+
+def prepared_source(directory, item):
+    """Verify the prepared files before using them. Bound reads even with a bad manifest."""
+    sha, src = item.get("sha256"), item.get("source_sha256")
+    if not digest(sha) or not digest(src) or item.get("file") != f"{sha}.ndjson":
+        raise ValueError("prepare the cohort again with source and export hashes")
+    path = Path(directory) / f"{src}.lean"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("the prepared source file is missing")
+    with path.open("rb") as f:
+        source = f.read(MAX_SOURCE_BYTES + 1)
+    if len(source) > MAX_SOURCE_BYTES:
+        raise ValueError(f"source_too_large: {path.stat().st_size} bytes, limit {MAX_SOURCE_BYTES}")
+    if len(source) != item.get("source_bytes") or corpus.sha256(source) != src:
+        raise ValueError("prepared source changed since compilation")
+    export = Path(directory) / item["file"]
+    if export.is_symlink() or not export.is_file() or export.stat().st_size != item.get("bytes"):
+        raise ValueError("missing or changed prepared export")
+    with export.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != sha:
+            raise ValueError("prepared export changed since compilation")
+    return source.decode("utf-8")
 
 
 def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
@@ -1029,19 +1295,27 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
     registry, locks = {}, {}
     lock = threading.Lock()
 
-    def module(mod, file):
+    def module(mod, item, imports, source):
+        export = Path(prepared_dir) / item["file"]
+        header = header_imports(export)
+        if header is None:
+            return {"outcome": None, "error": "missing challenge import header"}
+        deps = {m: h for m, h in imports.items() if m in header}
+        key = mod, item["file"], item.get("source_sha256"), tuple(sorted(deps.items()))
         with lock:
-            mine = locks.setdefault(mod, threading.Lock())
+            mine = locks.setdefault(key, threading.Lock())
         with mine:
-            if mod in registry:
-                return registry[mod]
+            if key in registry:
+                return registry[key]
             req = {"schema": "qed.gate-check-request/v1", "case": f"cohort-module/{mod}",
-                   "export": str(Path(prepared_dir) / file), "path": "lane",
-                   "submit": {"module": mod, "environment": args.environment, "statements": "all",
+                   "export": str(export), "path": "lane", "source_text": source,
+                   "submit": {"module": mod, "environment": args.environment, "imports": deps,
+                              "statements": item.get("statements", []), "fresh": True,
                               "namespace": args.namespace, "visibility": "private"}}
             res = safe_run(backend, "check", req)
-            res["sent"] = sent_of(req)
-            registry[mod] = res
+            if args.mode == "local" or "sent" not in res:
+                res["sent"] = sent_of(req)
+            registry[key] = res
         write({"kind": "cohort-module", "module": mod, "result": res})
         return res
 
@@ -1055,24 +1329,46 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
             return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": True,
                     "result": {"outcome": None, "error": "the client's build failed: "
                                + json.dumps(bad)[:600]}, "baseline": pair["baseline"]}
-        imports = {}
+        sources = {}
+        if args.mode == "api":
+            try:
+                for mod in [*pair["challenge"], "QedSubmission"]:
+                    sources[mod] = prepared_source(prepared_dir, rec["modules"][mod])
+            except (KeyError, OSError, ValueError) as err:
+                return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
+                        "why_not": [f"{mod}: {err}"], "baseline": pair["baseline"]}
+        imports, modules = {}, {}
         for m in pair["challenge"]:
-            r = module(m, rec["modules"][m]["file"])
+            r = module(m, rec["modules"][m], imports, sources.get(m))
             if r.get("outcome") != "pass" or not r.get("registry_module"):
                 return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": True,
                         "result": {"outcome": None, "error": f"challenge module {m} did not pass: "
-                                   f"{r.get('outcome')} {r.get('code')}"}, "baseline": pair["baseline"]}
+                                   f"{r.get('error') or r.get('code')}"}, "baseline": pair["baseline"]}
+            modules[m] = r
             imports[m] = r["registry_module"]
         target = pair["baseline"].get("target")
+        export = Path(prepared_dir) / rec["modules"]["QedSubmission"]["file"]
+        if args.mode == "api":
+            header = header_imports(export)
+            try:
+                if header is None:
+                    raise LookupError("missing solution import header")
+                imports = {m: h for m, h in imports.items() if m in header}
+                target = cohort_target(pair["baseline"], modules)
+            except LookupError as err:
+                return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
+                        "why_not": [str(err)], "baseline": pair["baseline"]}
         req = {"schema": "qed.gate-check-request/v1", "case": f"cohort/{pair['proof']}",
-               "export": str(Path(prepared_dir) / rec["modules"]["QedSubmission"]["file"]),
+               "export": str(export), "source_text": sources.get("QedSubmission"),
                "path": path,
                "submit": {"module": "QedSubmission", "environment": args.environment,
                           "imports": imports, "target": target,
                           "expected": ["OMA.solution", "OMA.disproof"],
-                          "namespace": args.namespace, "visibility": "private", "fresh": True}}
+                          "namespace": f"{args.namespace}/{corpus.sha256(pair['proof'].encode())}",
+                          "visibility": "private", "fresh": True}}
         res = safe_run(backend, "check", req)
-        res["sent"] = sent_of(req)
+        if args.mode == "local" or "sent" not in res:
+            res["sent"] = sent_of(req)
         return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": True, "result": res,
                 "baseline": pair["baseline"]}
 
@@ -1102,7 +1398,8 @@ def machine():
 
 
 def cmd_run(args):
-    out = corpus.writable(Path(args.out))
+    out = Path(args.out)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     steps = load_steps(args.steps)
     cases = corpus.load_cases()
     index = load_index(args.corpus)
@@ -1123,9 +1420,11 @@ def cmd_run(args):
         backend = ApiBackend(api, args.environment)
     f = open(out / "results.jsonl", "a")
     lock = threading.Lock()
+    gate_run_id = uuid.uuid4().hex
 
     def write(rec):
-        rec = {**rec, "mode": args.mode, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        rec = {**rec, "mode": args.mode, "gate_run_id": gate_run_id,
+               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         with lock:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
             f.flush()
@@ -1133,13 +1432,14 @@ def cmd_run(args):
     meta = {"schema": "qed.check-only-gate-run/v1", "mode": args.mode, "api": args.api if
             args.mode == "api" else None, "environment": args.environment,
             "hardware": args.hardware if args.mode == "api" else machine().get("cpu"),
-            "in_flight": args.in_flight, "namespace": args.namespace,
+            "in_flight": args.in_flight, "namespace": args.namespace, "gate_run_id": gate_run_id,
+            "namespace_other": os.getenv("QED_GATE_NAMESPACE_OTHER") if args.mode == "api" else None,
             "corpus_index_sha256": corpus.sha256((Path(args.corpus) / "index.json").read_bytes())
             if args.corpus and (Path(args.corpus) / "index.json").exists() else None,
             "machine": machine(),
             "git": os.environ.get("GITHUB_SHA"), "started": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                                          time.gmtime())}
-    (out / f"run-{args.part}.json").write_text(json.dumps(meta, indent=1) + "\n")
+    (out / f"run-{args.part}-{gate_run_id}.json").write_text(json.dumps(meta, indent=1) + "\n")
     if not args.skip_corpus:
         if args.classes:
             want = set(args.classes.split(","))
@@ -1148,9 +1448,7 @@ def cmd_run(args):
         run_corpus(backend, cases, index, args.corpus, args.mode, steps, args, write)
     if args.cohort:
         cohort = json.loads(Path(args.cohort).read_text())
-        prepared = {"pairs": {}}
-        for p in Path(args.prepared).glob("prepared-*.json"):
-            prepared["pairs"].update(json.loads(p.read_text())["pairs"])
+        prepared = load_prepared(args.prepared)
         run_cohort(backend, prepared, cohort, args.prepared, args, write)
     f.close()
     return 0
@@ -1195,15 +1493,20 @@ def judge_check(name, want, result, others, found, environment=ENVIRONMENT):
     if name in ("left_out", "copies", "own_definitions"):
         have = check_field(result, name)
         return None if have is None else all(x in have for x in want)
-    if name in ("cache_hit", "kernels_ran", "charged", "no_run", "no_entry", "canonical_differs",
+    if name in ("cache_hit", "kernels_ran", "reused_entries"):
+        att, _ = run_record(result)
+        if not att:
+            return None
+        # A whole-check cache hit has no run of its own. A known-declarations run does.
+        ec = att["export_check"]
+        return {"cache_hit": False, "kernels_ran": bool(ec["attempts"]),
+                "reused_entries": bool(ec.get("reused"))}[name] == want
+    if name in ("charged", "no_run", "no_entry", "canonical_differs",
                 "advisory_fault_only", "message_has_date", "message_has_queue_place",
-                "message_names_entry", "reused_entries"):
+                "message_names_entry"):
         if name == "canonical_differs":
             a, b = result.get("export_sha256"), result.get("canonical_sha256")
             return None if not a or not b else (a != b) == want
-        if name == "reused_entries":
-            have = check_field(result, name)
-            return None if have is None else bool(have) == want
         have = check_field(result, name)
         return None if have is None else bool(have) == want
     if name == "canonical_same_as":
@@ -1235,6 +1538,8 @@ def judge_check(name, want, result, others, found, environment=ENVIRONMENT):
         unknown = result.get("unknown_reference")
         if not unknown:
             return None
+        if "http" in result and unknown.get("same_response") is not True:
+            return False
         return (result.get("code"), result.get("message")) == (unknown.get("code"), unknown.get("message"))
     return None
 
@@ -1274,19 +1579,68 @@ def record_tie(att, result):
     got = (subject.get("submitted") or {}).get("sha256")
     if subject.get("kind") != "export" or got != sent["export_sha256"]:
         return f"it checked export {got}, the gate sent {sent['export_sha256']}"
+    if "source" in sent and subject.get("source") != sent["source"]:
+        return "the attestation names a different source file"
     ec = att.get("export_check") or {}
     if result.get("check_id") and ec.get("check") != result.get("check_id"):
         return f"check {ec.get('check')}, the gate's is {result.get('check_id')}"
-    attempts = ec.get("attempts") or []
+    attempts = ec.get("attempts")
+    if not isinstance(attempts, list):
+        return "the list of attempts is missing"
     if not attempts:
-        return "it records no attempt of the counted kernels"
+        via = {"lane": "rest", "batch": "batch"}.get(sent.get("path"))
+        if not result.get("check_id") or not via or ec.get("via") != via:
+            return "the check without an attempt does not match the request"
+        return no_attempt_reason(att, sent)
+    if ec.get("reused"):
+        return "it records both an attempt and reused entries"
     batch = sent.get("path") == "batch"
     as_item = attempts[0].get("why") == "batch_item"
     if as_item != batch or (batch and any(a.get("path") != "batch" for a in attempts)):
         return f"it ran as {attempts[0].get('why')} on {[a.get('path') for a in attempts]}, " \
                f"the gate sent it to the {sent.get('path')} path"
-    if sent.get("fresh") and ec.get("reused"):
-        return "the gate asked for a fresh run, and it reused entries"
+    return ""
+
+
+def no_attempt_reason(att, sent):
+    """Only an analysis rejection or a known-declarations run can end without an attempt."""
+    claim = att.get("claim") or {}
+    steps = att.get("steps") or []
+    counted = [s for s in steps if s.get("counts") is True]
+    analysis = [s for s in counted if s.get("kind") == "analyze"]
+    if len(analysis) != 1 or any(type(s.get("counts")) is not bool for s in steps):
+        return "no unique counted analysis"
+    entries = att["export_check"].get("reused", [])
+    if (claim.get("result") == "fail" and analysis[0].get("verdict") == "rejected"
+            and counted == analysis and entries == []):
+        advisory = {s.get("name"): s.get("verdict") for s in steps if s.get("kind") == "kernel"}
+        return "" if claim.get("kernels") == advisory else "the analysis rejection claims other kernels"
+    if (claim.get("result") != "pass" or analysis[0].get("verdict") != "ok"
+            or sent.get("fresh") is not False or not isinstance(entries, list) or not entries):
+        return "no analysis rejection or allowed reuse accounts for the missing attempt"
+    # check_run::reused_steps names the earlier verifications per counted kernel.
+    env = att.get("environment") or {}
+    names = COUNTED_KERNELS.get(env.get("id"), ())
+    binaries = {t.get("name"): t.get("sha256") for t in env.get("tools", [])}
+    expected = {n.removeprefix("kernel:"): binaries.get(n.removeprefix("kernel:")) for n in names}
+    if not names or not all(map(digest, expected.values())):
+        return "the counted kernel binaries are unknown"
+    runs = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return "invalid reused entry"
+        kernels = entry.get("kernels") or []
+        if (not digest(entry.get("entry_sha256")) or not isinstance(entry.get("verification"), str)
+                or not entry["verification"] or not isinstance(kernels, list) or len(kernels) != len(names)
+                or any(not isinstance(k, dict) or not digest(k.get("kernel_build_sha256")) for k in kernels)
+                or {k.get("kernel"): k.get("binary_sha256") for k in kernels} != expected):
+            return "a reused entry lacks the environment's counted kernel results"
+        runs.add(entry["verification"])
+    kernels = [s for s in counted if s.get("kind") == "kernel"]
+    if (len(counted) != len(names) + 1 or {s.get("name") for s in kernels} != set(names)
+            or any((s.get("outputs") or {}).get("reused") is not True
+                   or s["outputs"].get("verifications") != sorted(runs) for s in kernels)):
+        return "the counted steps do not name the reused verifications"
     return ""
 
 
@@ -1325,7 +1679,20 @@ def counted_kernels(result, environment):
     if att is None:
         return None, why
     claim = (att.get("claim") or {}).get("kernels") or {}
-    steps = {x.get("name"): x for x in att.get("steps") or [] if x.get("kind") == "kernel"}
+    steps = {}
+    for step in att.get("steps") or []:
+        if step.get("kind") != "kernel":
+            continue
+        name = step.get("name")
+        if not isinstance(name, str) or name in steps or name not in claim:
+            return None, f"invalid, repeated or unclaimed kernel {name}"
+        if claim[name] != step.get("verdict"):
+            return None, f"step and claim disagree on {name}"
+        if step.get("counts") is not False and name not in names:
+            return None, f"unexpected counted kernel {name}"
+        steps[name] = step
+    if set(steps) != set(claim):
+        return None, "the claim names a kernel without its step"
     out = {}
     for n in names:
         st = steps.get(n)
@@ -1333,7 +1700,10 @@ def counted_kernels(result, environment):
             return None, f"the run's record has no {n}"
         if st.get("counts") is not True:
             return None, f"{n} does not count in the run's record"
-        out[n] = (claim[n], st.get("exit_code"))
+        code = st.get("exit_code")
+        if type(code) is not int or st.get("signal") is not None:
+            return None, f"{n} has no normal exit"
+        out[n] = (claim[n], code)
     return out, ""
 
 
@@ -1612,28 +1982,262 @@ def check_cohort(cohort, need, candidates=None):
     return bad
 
 
+def log_targets(recs, environment):
+    """Recompute the check-to-attestation binding before checking log inclusion."""
+    targets = []
+    seen = set()
+    for row in recs:
+        if row.get("mode") != "api":
+            continue
+        res = row.get("result") or {}
+        if res.get("outcome") not in ("pass", "fail") and not any(
+                res.get(k) for k in ("attestation", "attestation_sha256", "log_entry", "verification_id")):
+            continue  # Refusals before a run have no seal.
+        att, why = run_record(res)
+        if not att:
+            raise ValueError(why)
+        if (not res.get("check_id") or not res.get("verification_id")
+                or att.get("schema") != "qed.attestation/v3"
+                or att["environment"]["id"] != environment
+                or att["claim"]["result"] != res.get("outcome")
+                or not res["sent"].get("source")
+                or not digest(res["sent"]["source"].get("sha256"))
+                or att.get("attestation_sha256") != res.get("attestation_sha256")):
+            raise ValueError("the API check and its sealed evidence disagree")
+        entry = res.get("log_entry") or {}
+        seq = entry.get("log_seq")
+        if (type(seq) is not int or seq <= 0 or seq in seen
+                or not digest(entry.get("prev")) or not digest(entry.get("entry_sha256"))):
+            raise ValueError("missing, invalid or repeated check log entry")
+        seen.add(seq)
+        targets.append({"seq": seq, "prev": entry["prev"], "entry_sha256": entry["entry_sha256"],
+                        "attestation_sha256": res["attestation_sha256"]})
+        if len(targets) > log_proof.MAX_ENTRIES:
+            raise ValueError("too many check records for a single inclusion proof")
+    if not targets:
+        raise ValueError("no sealed API checks to verify")
+    return sorted(targets, key=lambda e: e["seq"])
+
+
+def check_cohort_record(row, meta, subject, modules, args, prepared):
+    """Derive the submission identity from the pinned checkout and draw, never result.sent."""
+    namespace = meta["namespace"]
+    if row["kind"] == "cohort":
+        proof = row["proof"]
+        pair = args.drawn[proof]
+        if pair["challenge"] != args.challenges[proof]:
+            raise ValueError(f"{proof}: challenge list differs from the checkout")
+        source = cohort_source(args.checkout, proof)
+        name = "QedSubmission"
+        namespace += "/" + corpus.sha256(proof.encode())
+        dependencies = {m: modules[m] for m in pair["challenge"]}
+        target = cohort_target(pair["baseline"], dependencies)
+        if subject["asks"] != asked_for({"target": target}):
+            raise ValueError(f"{proof}: different expected theorem or target")
+        if row["result"]["outcome"] == "pass":
+            claim = row["result"]["attestation"]["claim"]
+            if (claim.get("theorem") not in subject["asks"]["expected"]
+                    or claim.get("target") != name_of(pair["baseline"]["target"])
+                    or not digest(subject.get("target_sha256"))
+                    or ("entry" in target and target["entry"] != subject["target_sha256"])):
+                raise ValueError(f"{proof}: different resolved proof or target")
+    else:
+        name = row["module"]
+        source = cohort_source(args.checkout, args.module_paths[name])
+        stated = subject["asks"].get("statements", [])
+        if (subject["asks"] != asked_for({"statements": stated})
+                or sorted(stated) != modules[name]["statements"]):
+            raise ValueError(f"{name}: challenge statements differ from the signed check")
+    data = source.encode()
+    if (subject["source"] != {"sha256": corpus.sha256(data), "bytes": len(data)}
+            or subject["module"] != name or subject["namespace"] != namespace
+            or subject["visibility"] != "private"):
+        raise ValueError(f"{name}: another source, module or namespace")
+    # A submitted source is display text. What QED checked is the separate declaration export.
+    item = prepared.get((row.get("proof"), name))
+    if (not item or subject["submitted"] != {"sha256": item["sha256"], "bytes": item["bytes"]}
+            or prepared_source(args.prepared, item) != source
+            or sorted(item.get("statements", [])) != sorted(subject["asks"].get("statements", []))):
+        raise ValueError(f"{name}: no matching prepared export for this source")
+    direct = {m for m in lean_header_imports(source) if m.split(".")[0] in OMA_LIBS}
+    expected = [{"module": m, "hash": modules[m]["registry_module"]} for m in sorted(direct)]
+    if subject["imports"] != expected:
+        raise ValueError(f"{name}: the run imported other registry modules")
+
+
+def check_run_files(recs, metas, args):
+    """Match rows to adjacent run metadata and recompute each signed check's expected inputs."""
+    by_id, modules, results = {}, {}, {}
+    prepared = {}
+    for proof, pair in load_prepared(getattr(args, "prepared", ""))["pairs"].items():
+        for name, item in pair["modules"].items():
+            # A shared challenge module is sent once, whatever proof needed it first.
+            key = (proof if name == "QedSubmission" else None, name)
+            if prepared.setdefault(key, item) != item:
+                raise ValueError(f"{name}: inconsistent prepared exports")
+    for meta in metas:
+        rid = meta["gate_run_id"]
+        if (not re.fullmatch("[0-9a-f]{32}", rid) or rid in by_id or meta["mode"] not in ("api", "local")
+                or meta["environment"] != args.environment):
+            raise ValueError("invalid or duplicate run metadata")
+        by_id[rid] = meta
+        modules[rid] = {}
+        results[rid] = {}
+    cases = {case["id"]: case for case in corpus.load_cases()}
+    for row in recs:
+        rid = row["gate_run_id"]
+        meta = by_id[rid]
+        res = row.get("result") or {}
+        if (not row.get("_has_metadata") or row["mode"] != meta["mode"]
+                or (row["mode"] == "local" and res.get("log_entry"))):
+            raise ValueError("a result has no matching run or changes its mode")
+        if row["mode"] == "api" and row["kind"] == "corpus" and row.get("ran"):
+            if row["case"] in results[rid]:
+                raise ValueError("a corpus case appears twice in one run")
+            results[rid][row["case"]] = res
+        if row["mode"] == "api" and row["kind"] == "cohort-module" and res.get("outcome") == "pass":
+            name = row["module"]
+            signed = record_fields(res["attestation"], res["attestation_sha256"]).get("registry_module")
+            if not digest(signed) or signed != res.get("registry_module") or name in modules[rid]:
+                raise ValueError(f"{name}: missing, ambiguous or different registry module")
+            modules[rid][name] = res
+    for row in recs:
+        rid = row["gate_run_id"]
+        meta = by_id[rid]
+        res = row.get("result") or {}
+        if row["mode"] != "api" or not res.get("attestation"):
+            continue
+        att, sent = res["attestation"], res["sent"]
+        ec, subject = att["export_check"], att["subject"]
+        path, fresh, kernel_time = row.get("path", "lane"), True, "check"
+        if row["kind"] == "corpus":
+            case = cases[row["case"]]
+            src = case.get("export", {}).get("same_as", row["case"])
+            item = args.corpus_index["cases"][src]
+            if (not args.index_sha or meta["corpus_index_sha256"] != args.index_sha
+                    or item["status"] != "made" or subject["submitted"] !=
+                    {"sha256": item["sha256"], "bytes": item["bytes"]}):
+                raise ValueError(f"{src}: the signed export differs from the corpus index")
+            expected_ns = meta["namespace_other"] if case.get("account") == "b" else meta["namespace"]
+            spec = resolve(case.get("submit", {}), results[rid], args.corpus_index.get("found", {}))
+            if subject["asks"] != asked_for(spec):
+                raise ValueError(f"{src}: the check requested a different claim")
+            if spec.get("namespace") == "fresh":
+                expected_ns += "/fresh"
+            if subject["namespace"] != expected_ns or path != case.get("path", "lane"):
+                raise ValueError(f"{src}: wrong namespace or path")
+            fresh = spec.get("fresh", True)
+            kernel_time = spec.get("kernel_time", "check")
+        elif row["kind"] in ("cohort", "cohort-module"):
+            check_cohort_record(row, meta, subject, modules[rid], args, prepared)
+        else:
+            raise ValueError("unrecognized check record")
+        if ec.get("kernel_time") != kernel_time:
+            raise ValueError("the check requested a different kernel time")
+        if (path not in ("lane", "batch") or sent["path"] != path or sent["fresh"] is not fresh
+                or (fresh and ec.get("reused")) or ec["via"] != ("batch" if path == "batch" else "rest")):
+            raise ValueError("wrong check path or reuse in a fresh check")
+
+
+def signed_log(recs, metas, args):
+    """Only operator settings choose the public log and trust root, never the run files."""
+    try:
+        base = getattr(args, "api", "https://qedsquare.com").rstrip("/")
+        if origin(base)[0] != "https" and origin(base)[1] not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("use HTTPS for the public log")
+        api_runs = [m for m in metas if m.get("mode") == "api"]
+        if not api_runs or any((m.get("api") or "").rstrip("/") != base or
+                               m.get("environment") != args.environment for m in api_runs):
+            raise ValueError("the API runs must name the report's deployment and environment")
+        targets = log_targets(recs, args.environment)
+        check_run_files(recs, metas, args)
+        return log_proof.check(targets, OPENER, base, args.log_proof, Path(args.out))
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError,
+            subprocess.SubprocessError) as err:
+        return {"verified": False, "reason": str(err)[:300]}
+
+
 def cmd_report(args):
     recs = []
     metas = []
     for d in args.results:
         d = Path(d)
         for f in sorted(d.glob("results.jsonl")) + sorted(d.glob("*/results.jsonl")):
-            recs += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
-        for f in sorted(d.glob("run-*.json")) + sorted(d.glob("*/run-*.json")):
-            metas.append(json.loads(f.read_text()))
+            adjacent = [json.loads(p.read_text()) for p in sorted(f.parent.glob("run-*.json"))]
+            ids = {m.get("gate_run_id") for m in adjacent}
+            metas += adjacent
+            with f.open() as records:
+                for line in records:
+                    if line.strip():
+                        row = json.loads(line)
+                        row["_has_metadata"] = row.get("gate_run_id") in ids
+                        recs.append(row)
     args.cohort_file = json.loads(Path(args.cohort).read_text()) if args.cohort else None
+    args.drawn = {p["proof"]: p for p in (args.cohort_file or {}).get("pairs", [])}
+    args.corpus_index = load_index(args.corpus)
+    index_file = Path(args.corpus) / "index.json"
+    args.index_sha = corpus.sha256(index_file.read_bytes()) if args.corpus and index_file.is_file() else None
     args.candidates = None
     if args.oma:
         repo, _ = oma_at(args.oma, COHORT_COMMIT)
-        args.candidates = [p["proof"] for p in oma_pairs(repo)[0]]
+        pairs, args.module_paths = oma_pairs(repo)
+        args.checkout = repo.resolve()
+        args.challenges = {p["proof"]: p["challenge"] for p in pairs}
+        args.candidates = list(args.challenges)
     report = judge_all(recs, metas, corpus.load_cases(), corpus.load_classes(),
-                       load_index(args.corpus), args)
+                       args.corpus_index, args)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
     (out / "report.md").write_text(render(report))
     print(render(report))
     return 0 if report["gate"]["passed"] else (1 if args.strict else 0)
+
+
+def lane_measurement(result, environment):
+    """Keep the observed times for inspection. Only a fresh check in ready slots qualifies.
+    A fallback's final steps omit the cost of the earlier attempt."""
+    att, why = run_record(result)
+    if att is None:
+        return {"why": why}
+    ec = att["export_check"]
+    attempts = ec["attempts"]
+    if (len(attempts) != 1 or attempts[0].get("number") != 1
+            or attempts[0].get("path") != "lane" or attempts[0].get("why") != "request"
+            or ec.get("via") != "rest" or result.get("path_ran") != "lane"
+            or result["sent"].get("path") != "lane" or result["sent"].get("fresh") is not True):
+        return {"why": "not a single fresh attempt in the lane"}
+    verdicts, why = counted_kernels(result, environment)
+    if not verdicts:
+        return {"why": why}
+    kernels = attempts[0].get("kernels") or []
+    if len(kernels) != len(verdicts) or {k.get("name") for k in kernels} != set(verdicts):
+        return {"why": "the attempt lacks the counted kernels"}
+    if any(not isinstance(k.get("slot"), str) or not k["slot"].strip() for k in kernels):
+        return {"why": "the attempt names no slot for a counted kernel"}
+    for kernel in kernels:
+        verdict, code = verdicts[kernel["name"]]
+        if (verdict, kernel.get("end"), code == 0) not in (
+                ("ok", "accepted", True), ("rejected", "rejected", False)):
+            return {"why": "a counted kernel's attempt and step disagree"}
+    timing = result.get("timing") or {}
+    counted, sealed = timing.get("counted_ms"), timing.get("sealed_ms")
+    how = timing.get("counted_seen_by")
+    sample = {}
+    delivery = ec.get("counted_result")
+    if (type(counted) is int and type(sealed) is int and 0 < counted <= sealed
+            and how in ("events", "poll")
+            and (delivery == "journaled" or (delivery == "at_seal" and counted == sealed))):
+        sample.update(counted_ms=counted, sealed_ms=sealed, seen_by=how)
+    # Recompute from the sealed record. The summary beside the record is for inspection only.
+    steps = att["steps"]
+    measured = {s["name"]: s.get("cpu_ms") for s in steps
+                if s.get("kind") == "kernel" and s.get("counts") is True}
+    if (any(s.get("kind") == "analyze" and s.get("counts") is True for s in steps)
+            and all(type(k.get("cpu_ms")) is int and k["cpu_ms"] == measured[k["name"]]
+                    for k in kernels)):
+        sample["cpu_ms"] = cpu_of_steps(steps, slots=True)["check_ms"]
+    return sample
 
 
 def judge_all(recs, metas, cases, classes, index, args):
@@ -1738,10 +2342,29 @@ def judge_all(recs, metas, cases, classes, index, args):
         paths[path] = p
     lane = [r for r in every if r.get("mode") == "api" and r["path"] == "lane" and r.get("ran")
             and r["proof"] in drawn]
-    counted = [(r["result"].get("timing") or {}).get("counted_ms") for r in lane]
-    sealed = [(r["result"].get("timing") or {}).get("sealed_ms") for r in lane]
-    cpu = [((r["result"].get("cpu") or {}).get("check_ms")) for r in lane]
-    seen_by = sorted({(r["result"].get("timing") or {}).get("counted_seen_by") for r in lane} - {None})
+    # Repeated measurements must never give a fast proof extra weight or replace a missing one.
+    proofs = Counter(r["proof"] for r in lane)
+    checks = Counter(r["result"].get("check_id") for r in lane)
+    runs = Counter(r["result"].get("run_id") for r in lane)
+    samples, excluded = [], {}
+    for r in lane:
+        proof, result = r["proof"], r["result"]
+        check, run = result.get("check_id"), result.get("run_id")
+        if proofs[proof] != 1 or not check or not run or checks[check] != 1 or runs[run] != 1:
+            excluded[proof] = "missing ID or repeated proof, check or run"
+            continue
+        sample = lane_measurement(result, environment)
+        if sample.get("why"):
+            excluded[proof] = sample["why"]
+            continue
+        samples.append(sample)
+        missing = [k for k in ("counted_ms", "cpu_ms") if sample.get(k) is None]
+        if missing:
+            excluded[proof] = "missing or inconsistent " + ", ".join(missing)
+    counted = [s.get("counted_ms") for s in samples]
+    sealed = [s.get("sealed_ms") for s in samples]
+    cpu = [s.get("cpu_ms") for s in samples]
+    seen_by = sorted({s["seen_by"] for s in samples if "seen_by" in s})
     hosts = [((run_record(r["result"])[0] or {}).get("run") or {}).get("host") for r in lane]
     cpu_known = [x for x in cpu if x is not None]
     faults = [w["proof"] for w in (cohort or {}).get("walk") or [] if w.get("skipped") == "fault"]
@@ -1752,7 +2375,7 @@ def judge_all(recs, metas, cases, classes, index, args):
         "cpu_p50_ms": pct(cpu, 50), "cpu_p95_ms": pct(cpu, 95),
         "cpu_max_ms": max(cpu_known) if cpu_known else None,
         "checks_timed": sum(1 for x in counted if x is not None),
-        "checks_with_cpu": len(cpu_known), "counted_seen_by": seen_by,
+        "checks_with_cpu": len(cpu_known), "counted_seen_by": seen_by, "incomplete": excluded,
         "bar_p50_counted_ms": BAR_P50_COUNTED_MS, "bar_cpu_per_check_ms": BAR_CPU_PER_CHECK_MS,
         "hardware": api_hw, "hosts": sorted({h for h in hosts if h}),
         "checks_without_host": sum(1 for h in hosts if not h),
@@ -1765,7 +2388,7 @@ def judge_all(recs, metas, cases, classes, index, args):
         bars["latency_bar"] = bars["cpu_bar"] = "not judged: a lane check's record names no host"
     else:
         p50 = bars["p50_counted_ms"]
-        if p50 is None or bars["checks_timed"] < need:
+        if p50 is None or bars["checks_timed"] < max(need, len(drawn)):
             bars["latency_bar"] = "not judged: too few timed checks"
         elif p50 <= BAR_P50_COUNTED_MS:
             bars["latency_bar"] = "pass"
@@ -1773,11 +2396,14 @@ def judge_all(recs, metas, cases, classes, index, args):
             bars["latency_bar"] = "not judged: polled times are upper bounds over the bar"
         else:
             bars["latency_bar"] = "miss"
-        if bars["cpu_mean_ms"] is None or bars["checks_with_cpu"] < need:
+        if bars["cpu_mean_ms"] is None or bars["checks_with_cpu"] < max(need, len(drawn)):
             bars["cpu_bar"] = "not judged: too few checks with CPU times"
         else:
             bars["cpu_bar"] = "pass" if bars["cpu_mean_ms"] <= BAR_CPU_PER_CHECK_MS else "miss"
     reasons = []
+    inclusion = signed_log(recs, metas, args)
+    if not inclusion["verified"]:
+        reasons.append(f"signed log: {inclusion['reason']}")
     for c in out_classes:
         if c["status"] != "pass":
             reasons.append(f"class {c['class']}: {c['status']}")
@@ -1792,7 +2418,7 @@ def judge_all(recs, metas, cases, classes, index, args):
         if bars[k] != "pass":
             reasons.append(f"{k.replace('_', ' ')}: {bars[k]}")
     return {"schema": "qed.check-only-gate-report/v1", "environment": args.environment,
-            "modes": modes, "runs": metas,
+            "modes": modes, "runs": metas, "signed_log": inclusion,
             "cohort_mode": "api" if any(r.get("mode") == "api" for r in every) else
             ("local" if every else None),
             "gate": {"passed": not reasons, "reasons": reasons,
@@ -1812,6 +2438,11 @@ def render(rep):
              f"Gate: {'PASSED' if g['passed'] else 'NOT PASSED'}.", ""]
     if g["reasons"]:
         lines += ["Not passed because:", ""] + [f"- {r}" for r in g["reasons"]] + [""]
+    included = rep["signed_log"]
+    if included["verified"]:
+        lines += [f"{included['checks']} checks covered by signed log head {included['seq']} "
+                  f"(`{included['head']}`). Pinned public key SHA-256 "
+                  f"`{included['trusted_key_sha256']}`.", ""]
     lines += ["| Class | Steps | Status | Cases passed |", "| --- | --- | --- | ---: |"]
     for c in rep["classes"]:
         n = sum(1 for x in c["cases"] if x["status"] == "pass")
@@ -1829,6 +2460,8 @@ def render(rep):
         return "-" if x is None else f"{x / 1000:.3f} s"
 
     lines += ["", "Decision 10's bars (lane, cohort pairs):", "",
+              f"- measurements: {b['checks_timed']} timed, {b['checks_with_cpu']} with CPU, "
+              f"{len(b['incomplete'])} incomplete (reasons in report.json)",
               f"- request to counted result: p50 {ms(b['p50_counted_ms'])}, p95 "
               f"{ms(b['p95_counted_ms'])} (bar: p50 at most {ms(b['bar_p50_counted_ms'])}): "
               f"{b['latency_bar']}",
@@ -1916,6 +2549,9 @@ def main(argv=None):
 
     s = sub.add_parser("report")
     common(s)
+    s.add_argument("--api", default="https://qedsquare.com", help="the deployment whose log to verify")
+    s.add_argument("--log-proof", default="", help="recheck an archived log-proof.json offline")
+    s.add_argument("--prepared", default="", help="the original prepared exports for the API cohort")
     s.add_argument("--results", action="append", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--cohort", default="", help="the cohort file the pairs were drawn into")
