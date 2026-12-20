@@ -406,6 +406,20 @@ impl Export {
         limits: Limits,
         delta_limits: Option<DeltaLimits>,
     ) -> Result<Export, ExportError> {
+        let mut e = Self::decode(r, limits, delta_limits)?;
+        let budget = delta_limits.map_or(u64::MAX, |d| d.max_walk);
+        e.find_refs(budget)?;
+        e.hash_closures();
+        Ok(e)
+    }
+
+    // A stored canonical unit can mention declarations outside its own lines. It has no
+    // externs. Only parse_with can return an Export to a caller, after reference analysis.
+    fn decode<R: Read>(
+        r: R,
+        limits: Limits,
+        delta_limits: Option<DeltaLimits>,
+    ) -> Result<Export, ExportError> {
         let mut reader = BufReader::with_capacity(1 << 20, r);
         let mut file_hash = Sha256::new();
         let mut total: u64 = 0;
@@ -780,7 +794,7 @@ impl Export {
                 msg: "empty export".into(),
             });
         };
-        let mut e = Export {
+        let e = Export {
             meta,
             names,
             name_parts,
@@ -800,10 +814,46 @@ impl Export {
             name_ids: std::sync::OnceLock::new(),
             walked: 0,
         };
-        let budget = delta_limits.map_or(u64::MAX, |d| d.max_walk);
-        e.find_refs(budget)?;
-        e.hash_closures();
         Ok(e)
+    }
+
+    /// Recover binder kinds for one sealed theorem. Never return an unanalyzed export.
+    pub(crate) fn theorem_binders(
+        entry: &qed_core::registry_entries::Entry,
+        version: &str,
+        githash: &str,
+    ) -> Result<String, String> {
+        use crate::{canonical, delta};
+        let [constant] = entry.constants.as_slice() else {
+            return Err("expected one theorem constant".into());
+        };
+        let x = Self::decode(
+            entry.lines.as_bytes(),
+            Limits {
+                max_bytes: delta::MAX_EXPORT_BYTES,
+                max_line_bytes: delta::MAX_LINE_BYTES,
+            },
+            Some(DeltaLimits {
+                max_name_bytes: delta::MAX_NAME_BYTES,
+                max_walk: delta::MAX_WALK,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+        let [c] = x.consts.as_slice() else {
+            return Err("expected one canonical declaration".into());
+        };
+        if c.kind != Kind::Thm
+            || c.name != constant.name
+            || c.level_params != entry.levels
+            || hx(&x.type_hash(c)) != constant.type_sha256
+            || x.value_hash(c).map(|v| hx(&v)) != constant.value_sha256
+            || x.max_depth() > delta::MAX_DEPTH
+            || canonical::write(&x, &[canonical::Unit::Decl(0)], version, githash).bytes
+                != entry.lines.as_bytes()
+        {
+            return Err("canonical theorem differs from registry or toolchain".into());
+        }
+        Ok(x.binder_kinds(0))
     }
 
     /// How many expression nodes the walks for references visited, over all constants.
