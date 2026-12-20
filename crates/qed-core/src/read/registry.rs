@@ -241,8 +241,9 @@ pub struct VerifyClass {
     pub cost_class: String,
     /// Due now: their `run_after` has passed.
     pub ready: i64,
-    /// Put back while the library replay of their environment is pending: a row in
-    /// `library_replay_holds` whose `until` is still the job's `run_after`.
+    /// Put back while the library replay of their environment was pending (ADR 0048): a row in
+    /// `library_replay_holds` whose `until` is still the job's `run_after`. QED holds no new job
+    /// (ADR 0058), and a worker that starts makes these due.
     pub held: i64,
     /// Due later for another reason: the backoff after a fault, a failed attempt or a wait for room.
     pub delayed: i64,
@@ -296,8 +297,9 @@ pub struct WorkerStarts {
     pub first_seen: Vec<DateTime<Utc>>,
 }
 
-/// Queued verify jobs by cost class. A job is held while the hold set its `run_after`
-/// (`db::library_replay::hold_job`); a job claimed or put back since keeps the row but not the hold.
+/// Queued verify jobs by cost class. A job is held while the hold set its `run_after` (the
+/// worker's replay loop did until ADR 0058); a job claimed or put back since keeps the row but not
+/// the hold.
 const VERIFY_SQL: &str = "select j.cost_class,
             count(*) filter (where j.run_after <= now()) as ready,
             count(*) filter (where j.run_after > now() and h.job_id is not null) as held,

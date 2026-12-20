@@ -1,10 +1,11 @@
 //! The state of each library image's replay (ADR 0048), for `GET /api/v1/status`: why a replay
-//! ended or what it waits for, without the worker's logs.
+//! ended or what it waited for, without the worker's logs. QED no longer replays library images
+//! (ADR 0058), so this is the record of the replays that ran.
 //!
 //! A replay is keyed by the image and `kernels_sha256`. The current key of an image is the one
-//! whose newest root started last: the worker claims roots only under its own kernels, while it
-//! may still touch rows of other keys (`db::library_replay::end_abandoned`), so the time of the
-//! last update would not say which key the worker replays. Rows are never removed, so the reads
+//! whose newest root started last: the worker claimed roots only under its own kernels, while it
+//! could still touch rows of other keys when it ended roots it had abandoned, so the time of the
+//! last update would not say which key the worker replayed. Rows are never removed, so the reads
 //! here find the keys with one probe each of `library_replays_status` and count only the newest
 //! [`OLDER_KEYS`] + 1 keys of each image, from that index alone
 //! (`migrations/0423_library_replays_status.sql`).

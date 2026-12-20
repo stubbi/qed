@@ -74,6 +74,9 @@
         <pre class="rc-code rc-lean" id="stmt" tabindex="0" aria-label="Lean statement">{{ statement_html|safe }}</pre>
       </div>
       <p class="rc-caption">QED checks the Lean statement. What it means in words is for the reader to judge.</p>
+      {%- if let Some(l) = library_note %}
+      <p class="rc-caption">{{ l }}</p>
+      {%- endif %}
       {%- if let Some(d) = doc_html %}
       <div class="th-doc" title="From the docstring in the source"><span class="sr-only">Docstring: </span>{{ d|safe }}</div>
       {%- endif %}

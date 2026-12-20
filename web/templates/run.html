@@ -96,6 +96,7 @@
           {%- if !subject_detail.is_empty() %}<dt>Commit</dt><dd><code>{{ subject_detail }}</code></dd>{% endif %}
           {%- if !toolchain.is_empty() %}<dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>{% endif %}
           {%- if !environment.is_empty() %}<dt>Environment</dt><dd><code>{{ environment }}</code></dd>{% endif %}
+          {%- if let Some(l) = library %}<dt>Library</dt><dd>{{ l }}</dd>{% endif %}
           {%- if !verifier.is_empty() %}<dt>Verifier</dt><dd>{{ verifier }}</dd>{% endif %}
           {%- for a in artifacts %}
           <dt>{{ a.0 }}</dt><dd><code>{{ a.1 }}</code>{% if let Some(h) = a.2 %} <a href="{{ h }}">JSON</a>{% endif %}</dd>

@@ -10,7 +10,6 @@ pub mod health;
 pub mod ingest;
 pub mod kube;
 pub mod lane;
-pub mod library_replay;
 pub mod metrics;
 pub mod modules;
 pub mod pair_group;
