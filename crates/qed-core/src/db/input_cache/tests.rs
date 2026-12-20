@@ -1074,6 +1074,23 @@ async fn latency_of_a_repeated_draft() {
         return;
     };
     let alice = account(&pool, "alice").await;
+    // The isolated benchmark creates one seed and two drafts per round.
+    use crate::db::account_limits::{self, Change, Limit, Target};
+    account_limits::set(
+        &pool,
+        &Target::Account {
+            id: alice.id,
+            handle: None,
+        },
+        &Change {
+            values: vec![(Limit::DraftsPerHour, 121)],
+            plan: None,
+            note: None,
+        },
+        "cache-benchmark",
+    )
+    .await
+    .unwrap();
     let p = worker(&pool, "w1", "v1").await;
     let proof = revision("theorem proof : True := trivial");
     let first = push(&pool, &alice, "research", &proof).await;
