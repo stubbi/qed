@@ -565,7 +565,12 @@ fn unhex(s: &str) -> Result<[u8; 32], String> {
 
 /// Whether a new theorem is the same as every library theorem of its name: the same universe
 /// parameters, type hash and value hash (decision 2).
-fn same_as_library(decls: &[Decl], lps: &[String], ty: &str, value: Option<&str>) -> bool {
+pub(crate) fn same_as_library(
+    decls: &[Decl],
+    lps: &[String],
+    ty: &str,
+    value: Option<&str>,
+) -> bool {
     !decls.is_empty()
         && decls.iter().all(|d| {
             d.kind == Kind::Thm.as_str()
