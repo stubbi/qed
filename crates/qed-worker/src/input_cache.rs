@@ -311,7 +311,7 @@ pub async fn publish(app: &App) -> anyhow::Result<()> {
     }
     cache::publish_routes(&app.pool, &app.config.worker_id, &binary_sha256(), &routes).await?;
     if let Some(lease) = &app.route_lease {
-        *lease.lock().expect("route lease") = (!denied).then_some(deadline);
+        *lease.lock().unwrap_or_else(|e| e.into_inner()) = (!denied).then_some(deadline);
     }
     Ok(())
 }

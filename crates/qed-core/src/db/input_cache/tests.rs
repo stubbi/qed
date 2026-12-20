@@ -964,6 +964,25 @@ async fn a_course_draft_runs_again_under_a_new_verifier() {
     .await
     .unwrap();
     assert_eq!((queued.as_str(), course_flag), ("queued", Some(true)));
+    // A rollback worker actually ran v1 despite the queued request for v2.
+    sqlx::query("update jobs set state = 'done' where idempotency_key = $1")
+        .bind(&job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    verdict(&pool, draft, "pass", Some(&course_key("v1"))).await;
+    assert!(
+        recheck_course_draft(
+            &pool,
+            draft,
+            &proof,
+            &job,
+            crate::db::jobs::INTERACTIVE_PRIORITY
+        )
+        .await
+        .unwrap()
+    );
+
     // Its run ends without a cache row (it could not be keyed): it is not queued again.
     sqlx::query("update jobs set state = 'done' where idempotency_key = $1")
         .bind(&job)

@@ -464,6 +464,7 @@ pub async fn recheck_course_draft(
         return Ok(false);
     };
     let prefixes = live_prefixes(&mut tx, &source_route(revision.toolchain(), true)).await?;
+    let agreed = matches!(prefixes.as_slice(), [one] if !one.is_empty());
     let wanted = match prefixes.as_slice() {
         [] => return Ok(false),
         [one] if !one.is_empty() => source_input(revision.id())
@@ -490,11 +491,15 @@ pub async fn recheck_course_draft(
                          priority = $3,
                          payload = payload || jsonb_build_object('course', true, 'cache_key', $2::text)
          where idempotency_key = $1 and state in ('done', 'failed')
-           and payload->>'cache_key' is distinct from $2",
+           and (payload->>'cache_key' is distinct from $2
+                or ($4 and exists (select 1 from input_cache
+                    where verification_id = $5 and key_sha256 <> $2)))",
     )
     .bind(job_key)
     .bind(&wanted)
     .bind(priority)
+    .bind(agreed)
+    .bind(latest)
     .execute(&mut *tx)
     .await?
     .rows_affected();

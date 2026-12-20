@@ -44,7 +44,7 @@ impl App {
             || self.route_lease.as_ref().is_some_and(|lease| {
                 lease
                     .lock()
-                    .expect("route lease")
+                    .unwrap_or_else(|e| e.into_inner())
                     .is_none_or(|deadline| std::time::Instant::now() >= deadline)
             })
     }
