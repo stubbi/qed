@@ -63,6 +63,10 @@ pub const NAME_PREFIX: &str = "qed-slot-";
 /// The longest `activeDeadlineSeconds` the admission policy admits for a slot pod.
 pub const MAX_DEADLINE_SECS: u64 = 3600;
 
+/// The longest a worker may wait for a slot to start. A different worker can have a longer
+/// pending timeout than ours during a rollout.
+const MAX_PENDING_SECS: u64 = 600;
+
 /// What a slot pod's deadline allows beyond its age limit and one command.
 const DEADLINE_MARGIN_SECS: u64 = 120;
 
@@ -174,7 +178,8 @@ impl Settings {
             cpu_secs: number("QED_SLOT_CPU_SECS", d.cpu_secs, 3600)?.max(1),
             max_age_secs: number("QED_SLOT_MAX_AGE_SECS", d.max_age_secs, 86_400)?.max(60),
             idle_secs: number("QED_SLOT_IDLE_SECS", d.idle_secs, 86_400)?,
-            pending_secs: number("QED_SLOT_PENDING_SECS", d.pending_secs, 600)?.max(10),
+            pending_secs: number("QED_SLOT_PENDING_SECS", d.pending_secs, MAX_PENDING_SECS)?
+                .max(10),
             input_bytes: number("QED_SLOT_INPUT_MIB", d.input_bytes >> 20, 256)?.max(1) << 20,
         };
         anyhow::ensure!(
@@ -559,10 +564,6 @@ pub struct Slots {
     input_wait: Duration,
     /// Slots in a row that did not become ready, and until when the refill makes none.
     backoff: Mutex<(u32, Option<Instant>)>,
-    /// Whether a refill listed the slot pods since this process started. The first deletes every
-    /// slot of another worker process: one worker pod runs at a time (Recreate), so they are an
-    /// earlier process's, and serve nothing.
-    swept: std::sync::atomic::AtomicBool,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
 }
@@ -603,7 +604,6 @@ impl Slots {
             )),
             input_wait: INPUT_WAIT,
             backoff: Mutex::new((0, None)),
-            swept: std::sync::atomic::AtomicBool::new(false),
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
@@ -722,7 +722,7 @@ impl Slots {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            me.delete(&pod).await;
+            me.delete(&pod, None).await;
             me.wake.notify_one();
         });
     }
@@ -1054,7 +1054,7 @@ impl Slots {
 
     /// Keep the pools at their targets until `stop`: replace slots past their age, retire ready
     /// slots when runs need the room, make new ones where the quotas leave a run's room besides,
-    /// and delete slot pods that ended or that no live worker process of this worker made.
+    /// and delete abandoned slot pods once their owner can no longer use them.
     pub async fn refill_loop(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
         if !self.settings.on() {
             return;
@@ -1075,8 +1075,8 @@ impl Slots {
     }
 
     /// Delete every slot pod this process made, for a worker that stops once its steps ended:
-    /// ready slots would otherwise hold quota until their deadline. Best effort and bounded; the
-    /// next worker process deletes what is left at its first refill.
+    /// ready slots would otherwise hold quota until their deadline. A later refill deletes
+    /// any left behind once their deadline passes.
     pub async fn clear(&self) {
         for pool in self.pools().values_mut() {
             pool.ready.clear();
@@ -1090,7 +1090,7 @@ impl Slots {
         };
         for p in listed {
             if p.owner.as_deref() == Some(self.owner.as_str()) {
-                self.delete(&p.name).await;
+                self.delete(&p.name, None).await;
             }
         }
     }
@@ -1099,25 +1099,31 @@ impl Slots {
     pub async fn refill_once(self: &Arc<Self>) -> anyhow::Result<()> {
         let now = Instant::now();
         let max_age = Duration::from_secs(self.settings.max_age_secs);
-        // Pods that ended, and pods of another worker process past any use.
         let listed = self.cluster.list().await?;
-        let first = !self.swept.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let stale_secs = self.settings.max_age_secs + self.settings.wall_secs;
         let mut gone = Vec::new();
         let mut ended_here = std::collections::HashSet::new();
         for p in &listed {
-            let ended = p.phase == "Succeeded" || p.phase == "Failed";
-            let foreign = p.owner.as_deref() != Some(self.owner.as_str());
-            // This process deletes its own slots once it read their end; what it could not delete
-            // goes once no step can still be reading it.
-            // A pod not running by then may never be: its deadline counts from its start only.
-            let unstarted = p.phase == "Pending" && p.age_secs > self.settings.pending_secs;
-            if unstarted
-                || (foreign && (first || ended || p.age_secs > stale_secs))
-                || (!foreign && p.age_secs > stale_secs + DEADLINE_MARGIN_SECS)
-            {
-                gone.push(p.name.clone());
-            } else if ended {
+            // A draining worker can still be reading the exit even of a terminal pod. Its
+            // pending timeout is unknown, and the pod's own deadline counts from start, not
+            // creation. A slot that never starts still needs a bound.
+            let ours = p.owner.as_deref() == Some(self.owner.as_str());
+            let pending = if ours {
+                self.settings.pending_secs
+            } else {
+                MAX_PENDING_SECS
+            };
+            let expired = if p.phase == "Pending" {
+                p.age_secs > pending
+            } else {
+                // A late start moves the deadline out even if the create reply was delayed.
+                let active = p
+                    .active_secs
+                    .unwrap_or_else(|| p.age_secs.saturating_sub(pending));
+                active > p.deadline_secs
+            };
+            if expired {
+                gone.push(p);
+            } else if ours && matches!(p.phase.as_str(), "Succeeded" | "Failed") {
                 ended_here.insert(p.name.clone());
             }
         }
@@ -1172,8 +1178,12 @@ impl Slots {
                 retire.push(r.pod);
             }
         }
-        for pod in retire.into_iter().chain(gone) {
-            self.delete(&pod).await;
+        for pod in retire {
+            self.delete(&pod, None).await;
+        }
+        for pod in gone {
+            // A pending pod may have started since the list. Reconsider a changed pod next round.
+            self.delete(&pod.name, Some(&pod.version)).await;
         }
         if pressed {
             return Ok(());
@@ -1265,7 +1275,7 @@ impl Slots {
             if let Some(why) = failed {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
-                me.delete(&name).await;
+                me.delete(&name, None).await;
             }
         });
     }
@@ -1300,8 +1310,8 @@ impl Slots {
 
     /// Delete slot pod `pod`. Once it is gone it can be attached to by no one, and this process
     /// forgets that it attached to it.
-    async fn delete(&self, pod: &str) {
-        match self.cluster.delete(pod).await {
+    async fn delete(&self, pod: &str, version: Option<&str>) {
+        match self.cluster.delete(pod, version).await {
             Ok(()) => {
                 self.attached
                     .lock()

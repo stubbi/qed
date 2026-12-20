@@ -21,12 +21,18 @@ use crate::kube::Quota;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotPod {
     pub name: String,
+    /// The listed revision. A pod still pending in the list can start before a delete reaches it.
+    pub version: String,
     /// `qed.so/slot-owner`: the worker process that made it.
     pub owner: Option<String>,
     /// The pod's phase; empty when the cluster did not say.
     pub phase: String,
     /// Seconds since the pod was made.
     pub age_secs: u64,
+    /// Seconds since the kubelet started its clock, if it reported a start.
+    pub active_secs: Option<u64>,
+    /// This pod's activeDeadlineSeconds, including its owner's margin to read the exit.
+    pub deadline_secs: u64,
 }
 
 /// How a slot's container ended, as the API server reports it.
@@ -57,7 +63,8 @@ pub trait SlotCluster: Send + Sync {
     async fn attach(&self, name: &str) -> anyhow::Result<Attached>;
     /// Wait, by a watch, until the pod's container ended, and say how.
     async fn ended(&self, name: &str, within: Duration) -> anyhow::Result<Exit>;
-    async fn delete(&self, name: &str) -> anyhow::Result<()>;
+    /// When a refill found an abandoned pod, delete only the revision it inspected.
+    async fn delete(&self, name: &str, version: Option<&str>) -> anyhow::Result<()>;
     /// The pods labelled `qed.so/step: slot`.
     async fn list(&self) -> anyhow::Result<Vec<SlotPod>>;
     async fn quotas(&self) -> anyhow::Result<Vec<Quota>>;
@@ -209,9 +216,13 @@ impl SlotCluster for KubeSlotCluster {
             .await
     }
 
-    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+    async fn delete(&self, name: &str, version: Option<&str>) -> anyhow::Result<()> {
         let dp = DeleteParams {
             grace_period_seconds: Some(0),
+            preconditions: version.map(|v| kube::api::Preconditions {
+                resource_version: Some(v.to_owned()),
+                ..Default::default()
+            }),
             ..DeleteParams::default()
         };
         match self.pods.delete(name, &dp).await {
@@ -239,6 +250,11 @@ impl SlotCluster for KubeSlotCluster {
                     .map(|t| t.0.as_second());
                 Some(SlotPod {
                     name,
+                    version: p
+                        .metadata
+                        .resource_version
+                        .clone()
+                        .filter(|v| !v.is_empty())?,
                     owner: p
                         .metadata
                         .labels
@@ -246,6 +262,18 @@ impl SlotCluster for KubeSlotCluster {
                         .and_then(|l| l.get(super::OWNER_LABEL).cloned()),
                     phase: phase(p),
                     age_secs: made.map(|m| (now - m).max(0) as u64).unwrap_or(0),
+                    active_secs: p
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.start_time.as_ref())
+                        .map(|t| (now - t.0.as_second()).max(0) as u64),
+                    deadline_secs: p
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.active_deadline_seconds)
+                        .and_then(|seconds| u64::try_from(seconds).ok())
+                        .filter(|seconds| *seconds > 0)
+                        .unwrap_or(super::MAX_DEADLINE_SECS),
                 })
             })
             .collect())
