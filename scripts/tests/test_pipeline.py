@@ -148,10 +148,20 @@ def commands(path):
 TREE_JOBS = {"tree", "tested"}
 
 
+def needs(job):
+    value = job.get("needs", [])
+    return [value] if isinstance(value, str) else value
+
+
 def ci_job_names():
+    """The names of the jobs of CI that the gates require: every checking job that no other checking
+    job needs. A job that another needs is covered by it: when the needed job fails, the other is
+    skipped, and a skipped job is not successful (no job of CI has an `if`)."""
+    jobs = WORKFLOWS["ci.yaml"]["jobs"]
+    needed = {need for key, job in jobs.items() if key not in TREE_JOBS for need in needs(job)}
     names = set()
-    for key, job in WORKFLOWS["ci.yaml"]["jobs"].items():
-        if key in TREE_JOBS:
+    for key, job in jobs.items():
+        if key in TREE_JOBS or key in needed:
             continue
         matrix = job.get("strategy", {}).get("matrix", {})
         if matrix:
@@ -275,22 +285,59 @@ class Actions(unittest.TestCase):
                     self.assertIn("github.event_name == 'push'", step["if"])
 
     def test_cargo_cache_contains_compilation_and_is_bound_to_the_toolchain(self):
+        # Every Rust job restores the compilation that `rust checks` alone saves on main, after it
+        # compiled the test binaries that the shards build as well.
+        jobs = WORKFLOWS["ci.yaml"]["jobs"]
+        found = {"restore": [], "save": []}
+        for key, job in jobs.items():
+            for step in steps(job):
+                for operation in found:
+                    if not step.get("uses", "").startswith(f"actions/cache/{operation}@"):
+                        continue
+                    found[operation].append(key)
+                    self.assertEqual(
+                        set(step["with"]["path"].splitlines()),
+                        {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "target"},
+                        f"{key} {operation}",
+                    )
+                    if operation == "restore":
+                        for part in ("env.RUST_VERSION", "'Cargo.lock'", "'**/Cargo.toml'"):
+                            self.assertIn(part, step["with"]["key"], key)
+        self.assertEqual(sorted(found["restore"]), ["rust-checks", "rust-test"])
+        self.assertEqual(found["save"], ["rust-checks"])
+        checks = steps(jobs["rust-checks"])
+        save = next(i for i, s in enumerate(checks) if s.get("uses", "").startswith("actions/cache/save@"))
+        built = next(i for i, s in enumerate(checks) if s.get("run") == "cargo test --workspace --locked --no-run")
+        self.assertLess(built, save)
+
+    def test_the_rust_test_shards_run_every_test_once(self):
+        # cargo-nextest deals the tests into the shards round-robin; each shard runs its own slice,
+        # and the matrix holds every slice. The documentation tests, which nextest does not run,
+        # run in one shard.
+        job = WORKFLOWS["ci.yaml"]["jobs"]["rust-test"]
+        shards = job["strategy"]["matrix"]["shard"]
+        self.assertEqual(shards, list(range(1, len(shards) + 1)))
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(job["name"], f"rust test (${{{{ matrix.shard }}}}/{len(shards)})")
+        test = next(s for s in steps(job) if "cargo nextest run" in s.get("run", ""))
+        self.assertEqual(test["env"]["SHARD"], "${{ matrix.shard }}")
+        self.assertEqual(test["run"], f'cargo nextest run --workspace --locked --profile ci --partition "slice:$SHARD/{len(shards)}"')
+        self.assertNotIn("if", test)
+        doc = [s for s in steps(job) if s.get("run") == "cargo test --workspace --locked --doc"]
+        self.assertEqual(len(doc), 1)
+        self.assertEqual(expression(doc[0]["if"]), "!cancelled() && matrix.shard == 1")
+        # A failing test stops no other test: nextest runs the rest of the shard.
+        nextest = tomllib.loads((ROOT / ".config" / "nextest.toml").read_text())
+        self.assertIs(nextest["profile"]["ci"]["fail-fast"], False)
+        self.assertEqual(job["env"]["DATABASE_URL"], "postgres://qed:qed@localhost:5432/qed")
+        self.assertIn("postgres", job["services"])
+
+    def test_rust_requires_its_checks_and_every_test_shard(self):
         rust = WORKFLOWS["ci.yaml"]["jobs"]["rust"]
-        for operation in ("restore", "save"):
-            cache_steps = [
-                step for step in steps(rust)
-                if step.get("uses", "").startswith(f"actions/cache/{operation}@")
-            ]
-            self.assertEqual(len(cache_steps), 1, operation)
-            self.assertEqual(
-                set(cache_steps[0]["with"]["path"].splitlines()),
-                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "target"},
-                operation,
-            )
-        restore = next(s for s in steps(rust) if s.get("uses", "").startswith("actions/cache/restore@"))
-        self.assertIn("env.RUST_VERSION", restore["with"]["key"])
-        self.assertIn("'Cargo.lock'", restore["with"]["key"])
-        self.assertIn("'**/Cargo.toml'", restore["with"]["key"])
+        self.assertEqual(rust["name"], "rust")
+        self.assertEqual(set(needs(rust)), {"rust-checks", "rust-test"})
+        self.assertNotIn("if", rust)
+
 
 class Secrets(unittest.TestCase):
     def test_secrets_reach_only_jobs_on_main_in_their_environment(self):
@@ -860,7 +907,7 @@ class Tools(unittest.TestCase):
         self.assertIn('dpkg -i "bubblewrap_${BUBBLEWRAP_VERSION}_amd64.deb"', dockerfile[final:])
 
     def test_ci_requires_the_batch_sandbox_tests_as_a_user_other_than_root(self):
-        steps = WORKFLOWS["ci.yaml"]["jobs"]["rust"]["steps"]
+        steps = WORKFLOWS["ci.yaml"]["jobs"]["rust-checks"]["steps"]
         runs = [step.get("run", "") for step in steps]
         install = runs.index("scripts/install-ci-tools.sh bubblewrap")
         tests = [i for i, run in enumerate(runs) if "cargo test -p qed-verify --test batch --locked" in run]

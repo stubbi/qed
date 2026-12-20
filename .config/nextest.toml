@@ -1,0 +1,31 @@
+# cargo-nextest, as CI runs the workspace's tests (.github/workflows/ci.yaml, `rust test`):
+#
+#   cargo nextest run --workspace --locked --profile ci
+#
+# Unlike cargo test, nextest runs each test in a process of its own and tests of different binaries
+# at the same time. A binary that ran its tests one at a time under a lock of its own gets the same
+# here, as the lock no longer spans the binary's tests.
+
+[test-groups]
+attacks = { max-threads = 1 }
+
+[profile.ci]
+# Report every failing test, not only the first.
+fail-fast = false
+
+# The longest test, about three minutes alone: start it first.
+[[profile.default.overrides]]
+filter = 'binary_id(qed-verify::analyze_memory)'
+priority = 100
+
+# crates/qed-verify/tests/attacks.rs runs its cases one at a time (ONE_AT_A_TIME): some leave
+# markers at fixed paths.
+[[profile.default.overrides]]
+filter = 'binary_id(qed-verify::attacks)'
+test-group = 'attacks'
+
+# crates/qed-worker/tests/lease_and_cache.rs runs one at a time (ONE_AT_A_TIME): a short lease
+# must not wait on other work for its heartbeat. cargo test ran the binary alone; so does this.
+[[profile.default.overrides]]
+filter = 'binary_id(qed-worker::lease_and_cache)'
+threads-required = 'num-test-threads'
