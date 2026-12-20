@@ -968,6 +968,8 @@ class ProductionCheck(unittest.TestCase):
             {
                 ".github/workflows/production-check.yaml",
                 "scripts/check-production.sh",
+                "scripts/check-log-head.py",
+                "scripts/production-log-key.pub",
                 "scripts/last-deploy.sh",
                 "scripts/workflow-runs.sh",
             },

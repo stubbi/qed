@@ -134,7 +134,24 @@ login; switch the Deployments back to the owner first.
 | Workflow and release rules | CI, on pull requests and pushes to `main` |
 | Container startup, version, and verifier smoke checks | CI and Images |
 | Image signatures and immutable digest pins | Images and deployment CI |
-| Live version and availability; runs that stopped ending | Production check |
+| Live version, availability, queue progress and the signed log head | Production check |
+
+### Checking the live log
+
+The production check takes the signed head in `GET /api/v1/status`, reconstructs the signed
+message and verifies it with OpenSSL against [the pinned key](../scripts/production-log-key.pub).
+It fetches the public entry at that exact sequence and hashes its fields again. It rejects a
+sequence below 4420, the checkpoint witnessed when this check was added. A valid signature
+alone cannot detect a stalled signer or a replay of a later checkpoint. Keep the signing
+and anchoring alerts enabled and check the full chain for any particular run.
+
+The key file holds the base64 encoding of the 32 public bytes. Its SHA-256 is
+`4a2395b2f07a75614bf4eda560ff9e15d7dd77cc00e2f5cbb796b093dd75df68`.
+The same key appears in [Rekor 4333678423](https://rekor.sigstore.dev/api/v1/log/entries?logIndex=4333678423)
+and [Rekor 4500476602](https://rekor.sigstore.dev/api/v1/log/entries?logIndex=4500476602).
+For a planned rotation, verify the replacement key with the operator outside the service,
+record its public witness and update the pin and test vector in a reviewed change.
+An unexpected key change needs investigation before changing the pin.
 
 ## The image contract
 
