@@ -1120,9 +1120,12 @@ is ended, again under the job's claim. `record_run` records a run only if every 
 is this claim's, made for the step and pod the record names it with, and ended, in the transaction
 that writes the record, and marks them recorded. A lease of an earlier claim, of another
 generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
-deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
-once its steps ended, and the next worker process deletes every slot pod an earlier one left at
-its first refill (the worker runs one pod at a time, Recreate).
+deletes leases older than 7 days. Each worker deletes its own slots once its steps end. A new
+worker can start while another drains. A refill gives the other worker's pending slots the longest
+allowed wait for a start (600 s). For other slots it uses each pod's own `activeDeadlineSeconds`
+from the reported start, allowing 600 s to start if the start time is missing. Even a finished pod
+can still be needed for its exit code. The refill deletes an expired pod only if its Kubernetes
+resource version still matches the listing. It never reuses another worker's slots.
 
 **The worker's side.** It takes a ready slot before it reads any input, then hashes each file
 input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
