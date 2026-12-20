@@ -2,7 +2,7 @@
 //! of their end (docs/verification.md, "Slots").
 //!
 //! The worker's Role there allows `pods` `create`, `get`, `list`, `watch` and `delete`, and
-//! `pods/attach` `create` and `get` (the API server authorizes a WebSocket attach as `get`). The
+//! `pods/log` `get` and `pods/attach` `create` and `get` (the API server authorizes a WebSocket attach as `get`). The
 //! admission policy `qed-verify-sandboxed` admits a slot pod (label `qed.so/step: slot`, name
 //! `qed-slot-…`) only with the rules of [`super::pod`].
 
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::{Pod, ResourceQuota};
-use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
+use kube::api::{AttachParams, DeleteParams, ListParams, LogParams, PostParams};
 use kube::{Api, Client};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -57,7 +57,7 @@ pub struct Attached {
 #[async_trait]
 pub trait SlotCluster: Send + Sync {
     async fn create(&self, pod: &Pod) -> anyhow::Result<()>;
-    /// Wait until the pod's container runs. An error when it ended or `within` passed first.
+    /// Wait until the role finishes preparation. An error when it ended or `within` passed first.
     async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()>;
     /// Attach to the pod's container with standard input, output and error.
     async fn attach(&self, name: &str) -> anyhow::Result<Attached>;
@@ -120,20 +120,37 @@ impl SlotCluster for KubeSlotCluster {
     }
 
     async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
-        until(&self.pods, name, within, |pod| {
-            let (running, ended) = container_state(pod);
-            if running {
-                return Some(Ok(()));
-            }
-            let p = phase(pod);
-            if ended.is_some() || p == "Succeeded" || p == "Failed" {
-                return Some(Err(anyhow::anyhow!(
-                    "slot {name} ended before it was ready ({p})"
-                )));
-            }
-            None
+        tokio::time::timeout(within, async {
+            until(&self.pods, name, within, |pod| {
+                let (running, ended) = container_state(pod);
+                if running {
+                    return Some(Ok(()));
+                }
+                let p = phase(pod);
+                if ended.is_some() || p == "Succeeded" || p == "Failed" {
+                    return Some(Err(anyhow::anyhow!(
+                        "slot {name} ended before it was ready ({p})"
+                    )));
+                }
+                None
+            })
+            .await?;
+            // No request has been attached. Read only the bounded startup log and
+            // discard it without forwarding its contents.
+            let stream = self
+                .pods
+                .log_stream(
+                    name,
+                    &LogParams {
+                        container: Some("slot".into()),
+                        follow: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            prepared(stream).await
         })
-        .await
+        .await?
     }
 
     async fn attach(&self, name: &str) -> anyhow::Result<Attached> {
@@ -258,4 +275,26 @@ pub(super) async fn read_capped(
         anyhow::ensure!(total <= cap, "the stream is longer than {cap} bytes");
         each(&buf[..n])?;
     }
+}
+
+/// A running container may still fail while loading trusted state. The slot writes this
+/// complete line only after role preparation, before reading its first request.
+pub(super) async fn prepared(log: impl futures::io::AsyncRead) -> anyhow::Result<()> {
+    use futures::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let reader = BufReader::new(log.take(64 * 1024));
+    futures::pin_mut!(reader);
+    let mut line = String::new();
+    while reader.read_line(&mut line).await? != 0 {
+        if let Some(fields) = line
+            .strip_prefix("qed-slot: ready as ")
+            .and_then(|s| s.strip_suffix(" ms\n"))
+            .and_then(|s| s.split_once(" after "))
+            && qed_verify::slot::RoleKind::parse(fields.0).is_some()
+            && fields.1.parse::<u64>().is_ok()
+        {
+            return Ok(());
+        }
+        line.clear();
+    }
+    anyhow::bail!("slot startup log ended or exceeded its limit before preparation")
 }
