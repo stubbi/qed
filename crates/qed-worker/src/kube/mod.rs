@@ -251,7 +251,8 @@ impl KubeExecutor {
             );
         }
         let client = kube::Client::try_default().await?;
-        let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
+        let cluster =
+            Arc::new(KubeCluster::new(client, &settings.namespace).with_verifier(&settings.image));
         let mut executor = KubeExecutor::with(cluster.clone(), staging, settings)?;
         executor.kernel_pods = cluster;
         Ok(executor)
@@ -332,6 +333,10 @@ impl KubeExecutor {
     pub fn with_slots(mut self, slots: Arc<crate::slots::Slots>) -> Self {
         self.slots = Some(slots);
         self
+    }
+
+    pub(crate) fn verifier_paused(&self) -> bool {
+        self.cluster.verifier_paused()
     }
 
     /// The slots, when they are on.

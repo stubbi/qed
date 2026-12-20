@@ -115,6 +115,10 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
     let Some(pair) = pair else {
         return alone(app, lead, &prepared).await;
     };
+    // The lead was already claimed. Do not claim followers after a verifier pin denial.
+    if app.verifier_paused() {
+        return alone(app, lead, &prepared).await;
+    }
     let group = Uuid::new_v4();
     let s = &app.config.pair_groups;
     let followers = match jobs::claim_group(
