@@ -969,6 +969,79 @@ async fn a_rejected_recheck_takes_a_published_listing_back() {
     );
 }
 
+/// The worker rechecks the exact private attempt even if the request was already accepted.
+#[tokio::test]
+async fn settlement_rejects_damaged_evidence_without_blocking_a_valid_pass() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let batch = batch_in(
+        &Uuid::new_v4().to_string(),
+        &["pass", "fail", "disproof", "second", "running"],
+        "test",
+    );
+    let (id, _) = batches::submit(&s.web, &s.token, &batch).await.unwrap();
+    for item in batches::status(&s.web, &s.token, id).await.unwrap().items {
+        finish_in(
+            &s.pool,
+            item.id,
+            &item.key,
+            RunResult::Pass,
+            "proof",
+            "test",
+        )
+        .await;
+        if item.key == "running" {
+            // Damage only the latest attempt below. An older pass must not rescue it.
+            finish_in(
+                &s.pool,
+                item.id,
+                &item.key,
+                RunResult::Pass,
+                "proof",
+                "test",
+            )
+            .await;
+        }
+    }
+    assert!(publish(&s.web, &s.token, id, &request(None)).await.unwrap());
+    let source = confirm_source(&s).await;
+    for item in batches::status(&s.web, &s.token, id).await.unwrap().items {
+        let damage = match item.key.as_str() {
+            "pass" => continue,
+            "fail" => {
+                "update verifications set attestation = jsonb_set(attestation, '{extra}', 'true') where id = $1"
+            }
+            "disproof" => "update log_entries set prev = repeat('a',64) where verification_id = $1",
+            "second" => {
+                "update verifications set attestation_sha256 = repeat('a',64) where id = $1"
+            }
+            "running" => "update verifications set run_id = null where id = $1",
+            _ => unreachable!(),
+        };
+        let changed = sqlx::query(damage)
+            .bind(item.verification_id.unwrap())
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+    let settled = settle(&s.worker, &source, 10).await.unwrap();
+    assert_eq!(settled.get("published"), Some(&1));
+    assert_eq!(settled.get("not_listable"), Some(&4));
+    for item in batches::status(&s.web, &s.token, id).await.unwrap().items {
+        let publication = item.publication.unwrap();
+        if item.key == "pass" {
+            assert_eq!(publication.state, "published");
+        } else {
+            assert_eq!(publication.state, "not_listable");
+            assert_eq!(publication.reason.as_deref(), Some("not_passed"));
+            assert!(publication.verification_id.is_none());
+        }
+    }
+}
+
 /// A withdrawal that arrives while a settle publishes the item waits for it, and takes the
 /// theorem off the site once it is published.
 #[tokio::test]
@@ -985,28 +1058,11 @@ async fn a_withdrawal_during_a_settle_is_applied_to_what_it_published() {
     let source = confirm_source(&s).await;
     // A settle that has taken the item and publishes it, not yet committed.
     let mut tx = s.worker.begin().await.unwrap();
-    let pending: Vec<Pending> = sqlx::query_as(
-        "select bp.batch_id, bp.ordinal, b.owner_id, i.contributors, c.payload,
-                pv.id as private_verification_id, pv.run_id as private_run_id, pv.attestation
-         from batch_publications bp
-         join verification_batch_items i on i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
-         join verification_batches b on b.id = bp.batch_id
-         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
-         left join lateral (select v.id, r.id as run_id, v.attestation
-                            from runs r join verifications v on v.id = r.verification_id
-                            where r.job_id = i.job_id and r.candidate_id = c.id and r.visibility = 'private'
-                              and r.state = 'finished' and v.visibility = 'private' and v.runner = 'qed'
-                            order by r.finished_at desc, r.id desc limit 1) pv on true
-         where bp.source_id = $1 and bp.state = 'checking_source'
-         for update of bp",
-    )
-    .bind(source.id)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let mut pending = pending_items(&mut tx, source.id, 1).await.unwrap();
     assert_eq!(pending.len(), 1);
+    let (item, attempt) = pending.pop().unwrap();
     assert_eq!(
-        settle_one(&mut tx, &source, &pending[0]).await.unwrap(),
+        settle_one(&mut tx, &source, &item, attempt).await.unwrap(),
         "published"
     );
     let w = Withdrawal {
@@ -1260,6 +1316,92 @@ async fn items_that_did_not_pass_as_requested_are_refused_and_nothing_is_recorde
             .await
             .unwrap();
     assert_eq!(public, 0);
+}
+
+#[tokio::test]
+async fn publication_and_withdrawal_follow_the_current_environment_grant() {
+    let Some(s) = setup().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let owner = batches::owner(&s.web, &s.token).await.unwrap();
+    sqlx::query(
+        "insert into environments (id, toolchain) values ('other', 'leanprover/lean4:v4.36.0')",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update verification_clients set environments = array['test', 'other'] where owner_id = $1",
+    )
+    .bind(owner)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let mut batch = batch_in(
+        &Uuid::new_v4().to_string(),
+        &["visible", "hidden", "prior"],
+        "test",
+    );
+    batch.items[0].environment = "other".into();
+    let (id, _) = batches::submit(&s.web, &s.token, &batch).await.unwrap();
+    for item in batches::status(&s.web, &s.token, id).await.unwrap().items {
+        finish_in(
+            &s.pool,
+            item.id,
+            &item.key,
+            RunResult::Pass,
+            "proof",
+            &item.environment,
+        )
+        .await;
+    }
+    assert!(
+        publish(&s.web, &s.token, id, &request(Some(&["prior"])))
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "update verification_clients set environments = array['other'] where owner_id = $1",
+    )
+    .bind(owner)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    // The original batch is entirely hidden. The new one still has one visible item.
+    assert!(matches!(
+        publish(&s.web, &s.token, s.batch, &request(None)).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        publish(&s.web, &s.token, id, &request(Some(&["visible", "hidden"]))).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(publish(&s.web, &s.token, id, &request(None)).await.unwrap());
+    let published: Vec<i32> =
+        sqlx::query_scalar("select ordinal from batch_publications order by ordinal")
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(published, vec![0, 2]);
+
+    // No part of a mixed withdrawal is applied, even if the hidden item was published earlier.
+    let mut withdrawal = Withdrawal {
+        items: vec!["visible".into(), "prior".into()],
+        reason: "Source request".into(),
+    };
+    assert!(matches!(
+        withdraw(&s.web, &s.token, id, &withdrawal).await,
+        Err(Error::Invalid(_))
+    ));
+    withdrawal.items.truncate(1);
+    assert!(withdraw(&s.web, &s.token, id, &withdrawal).await.unwrap());
+    let withdrawn: Vec<i32> = sqlx::query_scalar("select ordinal from publication_withdrawals")
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(withdrawn, vec![0]);
 }
 
 #[tokio::test]

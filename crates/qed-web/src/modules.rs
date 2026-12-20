@@ -58,10 +58,27 @@ pub struct FindModuleBody {
 const NOTE_ACCEPTED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it and accepted it, as many kernels as QED's listing rule needs. The status says what the kernels did, and nothing of what the module proves: it may declare axioms or contain sorry, as a statement module does. Later checks use the reused module if they run. That run shows their results.";
 const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose record names neither QED's decision to take it as given nor a replay of it by the same kernels, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md, docs/decisions/0058-library-images-taken-as-given.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
 
-/// The identity a request reads modules as. A verification client's credential
-/// (`Authorization: Bearer qedv_…`) adds its own private modules; without one, or with any other
-/// credential, a request reads public modules, since only verification clients have private ones.
-pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Option<Uuid>, ApiError> {
+/// A verification credential adds its owner's private modules in the environments the current
+/// grant names. Other requests can read only public modules.
+pub struct Viewer(Option<(Uuid, Vec<String>)>);
+
+impl Viewer {
+    async fn lookup(self, st: &AppState, lookup: &Lookup<'_>) -> Result<Option<Record>, ApiError> {
+        // The shared lookup always prefers a public record. The key binds the environment,
+        // so hiding a private result can never hide a public or differently granted match.
+        let owner = self.0.as_ref().map(|(id, _)| *id);
+        let found = modules::find(&st.db, lookup, owner).await?;
+        Ok(found.filter(|m| {
+            m.visibility == "public"
+                || self
+                    .0
+                    .as_ref()
+                    .is_some_and(|(_, envs)| envs.contains(&m.environment_id))
+        }))
+    }
+}
+
+pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Viewer, ApiError> {
     let token = headers
         .and_then(|h| h.get(header::AUTHORIZATION))
         .and_then(|v| v.to_str().ok())
@@ -70,15 +87,15 @@ pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Option
         .map(|(_, t)| t.trim())
         .filter(|t| t.starts_with("qedv_"));
     let Some(token) = token else {
-        return Ok(None);
+        return Ok(Viewer(None));
     };
     let owner = if st.callers.refused(token) {
         Err(qed_core::db::verification_batches::Error::Unauthorized)
     } else {
-        qed_core::db::verification_batches::owner(&st.db, token).await
+        qed_core::db::verification_batches::client(&st.db, token).await
     };
     match owner {
-        Ok(owner) => Ok(Some(owner)),
+        Ok(client) => Ok(Viewer(Some(client))),
         Err(qed_core::db::verification_batches::Error::Database(e)) => Err(e.into()),
         Err(_) => {
             let mut e = ApiError::new(
@@ -162,7 +179,7 @@ fn bad_key(key: &str) -> Option<ApiError> {
 pub async fn module_json(
     st: &AppState,
     key: &str,
-    viewer: Option<Uuid>,
+    viewer: Viewer,
 ) -> Result<r::ModuleRecord, ApiError> {
     module_json_for_verification(st, key, viewer, None).await
 }
@@ -171,7 +188,7 @@ pub async fn module_json(
 async fn module_json_for_verification(
     st: &AppState,
     key: &str,
-    viewer: Option<Uuid>,
+    viewer: Viewer,
     verification_id: Option<Uuid>,
 ) -> Result<r::ModuleRecord, ApiError> {
     let key = &key.trim().to_ascii_lowercase();
@@ -185,7 +202,7 @@ async fn module_json_for_verification(
         },
         None => Lookup::Key(key),
     };
-    match modules::find(&st.db, &lookup, viewer).await? {
+    match viewer.lookup(st, &lookup).await? {
         Some(m) => Ok(record_json(st, m)),
         None => Err(ApiError::not_found(
             match verification_id {
@@ -203,7 +220,7 @@ async fn module_json_for_verification(
 pub async fn find_json(
     st: &AppState,
     b: &FindModuleBody,
-    viewer: Option<Uuid>,
+    viewer: Viewer,
 ) -> Result<r::ModuleMatch, ApiError> {
     let lower = |s: &str| s.trim().to_ascii_lowercase();
     let lean = b.lean_sha256.as_deref().map(lower);
@@ -223,19 +240,19 @@ pub async fn find_json(
             "Send environment, module and source_sha256, the compiled SHA-256 of each module compiled before it in imports, and lean_sha256 and environment_image if you know them.",
         ));
     }
-    let found = modules::find(
-        &st.db,
-        &Lookup::Inputs {
-            environment: &inputs.environment,
-            module: &inputs.module,
-            source_sha256: &inputs.source_sha256,
-            imports: &inputs.imports,
-            lean_sha256: lean.as_deref(),
-            environment_image: image,
-        },
-        viewer,
-    )
-    .await?;
+    let found = viewer
+        .lookup(
+            st,
+            &Lookup::Inputs {
+                environment: &inputs.environment,
+                module: &inputs.module,
+                source_sha256: &inputs.source_sha256,
+                imports: &inputs.imports,
+                lean_sha256: lean.as_deref(),
+                environment_image: image,
+            },
+        )
+        .await?;
     Ok(match found {
         Some(m) => r::ModuleMatch {
             answer: format!(
