@@ -63,6 +63,27 @@ missing, unreadable or inconsistent with the sealed evidence returns `404`. A co
 incomplete trial report is evidence of that attempt, not a new verdict. The default evidence
 response remains JSON. One report download at a time is permitted per web process.
 
+### Check a private batch
+
+With a verification-client token for `v4.33.1-fc-9097e2f9` in a private file, run this from a QED checkout.
+
+```sh
+umask 077
+python3 scripts/benchmark-verification-batch.py --smoke --token-file "$TOKEN_FILE" --out smoke.json
+```
+
+This submits two private fixtures and publishes neither. The good proof must pass both counted kernels.
+The other must fail the statement comparison. The script checks the exact attempt's seal, source hashes,
+Lean and package revisions and library image. A smoke run measures neither capacity nor signed log inclusion.
+
+For a benchmark, replace `--smoke` with `--baseline attempts.json --batch pairs.json` and use a new
+output file. The baseline must describe 100 independently observed attempts, including every exclusion.
+Both modes read `GET /api/v1/account/limits` before submitting, check the remaining hourly item and byte
+budgets and split requests to fit the free in-flight allowance. Another client may consume it in the meantime.
+The output file holds the complete attestations with owner-only permissions. Console output contains only
+aggregate counts, timings and smoke verdicts. A timeout or failure after submission leaves a private
+`.incomplete.json` report beside the intended output.
+
 ### Publishing batch items
 
 A client publishes the pairs of its batch that passed as requested, from the public GitHub
