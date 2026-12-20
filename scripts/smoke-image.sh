@@ -91,6 +91,7 @@ done
 # shellcheck disable=SC2016 # the image's shell expands these
 checks='set -e
 git --version
+test "$(cat /opt/qed/environments/qed-verify.sha256)" = "$(sha256sum /usr/local/bin/qed-verify)"
 test "$(dpkg-query -W -f "\${Version}" bubblewrap)" = "$BUBBLEWRAP_VERSION"
 test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION%%-*}"
 test ! -u /usr/bin/bwrap && test ! -g /usr/bin/bwrap
@@ -105,6 +106,8 @@ for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron
   test -x /opt/lean/v4.36.0/bin/$k
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
+test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
+test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report

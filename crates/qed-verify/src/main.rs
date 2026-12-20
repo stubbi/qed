@@ -187,6 +187,12 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
+    /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
+    /// command of ADR 0056 (decisions 5 and 12). Only 0 (accepted) and 1 (rejected) are verdicts.
+    /// Other exits mean refusal (2), disabled (3), malformed input (4), a kernel crash (5),
+    /// a command error (64) or a CPU timeout (124).
+    ExportCheck(qed_verify::kernel_export::CheckCommand),
     /// Build the library name table of a pinned image (docs/export-format.md) from the output of
     /// `qed-export --library` on standard input. Trusted: run it on the image's own library.
     NameTable {
@@ -454,6 +460,16 @@ fn main() -> anyhow::Result<()> {
         // Single-threaded, without the runtime: all its address space is for the parse.
         pipeline::analyze::child_main();
     }
+    if let Cmd::ExportCheck(command) = &cli.cmd {
+        let code = match export_check(command) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("export-check: {e:#}");
+                64
+            }
+        };
+        std::process::exit(code);
+    }
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
@@ -493,9 +509,67 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
+/// `qed-verify export-check`: see [`Cmd::ExportCheck`].
+fn export_check(command: &qed_verify::kernel_export::CheckCommand) -> anyhow::Result<i32> {
+    use qed_verify::kernel_export as ke;
+    let env = command.environment()?;
+    if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "code": "export_checks_off",
+                "message": format!(
+                    "checks of submitted exports are off for {}: {} does not name it",
+                    env.id,
+                    ke::SWITCH
+                ),
+            })
+        );
+        return Ok(3);
+    }
+    let spec = env
+        .kernels
+        .iter()
+        .find(|k| k.name == command.kernel && k.counts)
+        .ok_or_else(|| anyhow::anyhow!("{} has no counted kernel {}", env.id, command.kernel))?;
+    // A pod can read its inherited stdin even when its uid cannot reopen the runtime's pipe.
+    use std::io::Read;
+    let reader: Box<dyn Read> = if command.request == std::path::Path::new("/dev/stdin") {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(&command.request)?)
+    };
+    const MAX_REQUEST_BYTES: u64 = ke::MAX_REQUEST_BYTES as u64;
+    let mut bytes = Vec::new();
+    reader.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_REQUEST_BYTES,
+        "kernel request exceeds 64 MiB"
+    );
+    let request: ke::KernelRequest = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    command.check_imports(&request)?;
+    let pool = ke::Pool {
+        environment: env.id.clone(),
+        image_digest: command.image_digest.clone(),
+        name_table_sha256: command.name_table_sha256.clone(),
+    };
+    let limits = ke::Limits {
+        cpu_seconds: command.cpu_seconds,
+        wall_seconds: command.cpu_seconds.saturating_mul(4),
+    };
+    let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(outcome.verdict.command_exit())
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) | Cmd::Slot { .. } => {
+        Cmd::Analyze
+        | Cmd::Measure { .. }
+        | Cmd::ComparatorDerive(_)
+        | Cmd::ExportCheck(_)
+        | Cmd::Slot { .. } => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {
@@ -990,4 +1064,27 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod export_check_tests {
+    use super::*;
+    use qed_verify::kernel_export::CheckCommand;
+
+    #[test]
+    fn export_check_accepts_the_workers_exact_argv() {
+        let command = CheckCommand {
+            env: "/opt/qed/environments/env-v4.33.1-core.json".into(),
+            library_id: Some("v4.33.1-fc-9097e2f9".into()),
+            kernel: "lean-4.33.1".into(),
+            request: "/dev/stdin".into(),
+            image_digest: format!("sha256:{}", "ab".repeat(32)),
+            name_table_sha256: "cd".repeat(32),
+            cpu_seconds: 1800,
+        };
+        let Cmd::ExportCheck(parsed) = Cli::try_parse_from(command.argv()).unwrap().cmd else {
+            panic!("different verifier command");
+        };
+        assert_eq!(parsed, command);
+    }
 }

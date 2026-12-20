@@ -1798,6 +1798,22 @@ kernels in module replay, `v4.33-module-replay+v4.36-advisory`, with the module 
 `fresh` replays the library in every run, and on the Formal Conjectures library `leanchecker --fresh`
 did not finish within a step's 30 minutes.
 
+### Checks of submitted exports
+
+A check of a submitted export (ADR 0056) gives each counted kernel the reader's canonical export and
+the entries of the registry modules it imports, through the kernel's export input: a binary of its
+own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`)
+with a parser that shares no code with any other.
+It imports the exact library closure the export names, adds the entries, has the kernel check every
+new declaration, and fails unless its own writer writes the lines it read back byte for byte.
+`deploy/lean/export-input/README.md` gives the formats and the rules; `qed-verify export-check` is
+the one-shot step command. Only exit 0 (accepted) and 1 (rejected) decide a proof. A refused
+request (2), disabled checks (3), malformed input (4), a crashed kernel (5), a command error
+(64) or a CPU timeout (124) gives no verdict. Each kernel process has 30 s of CPU from the moment it gets its input
+(`kernel_time_limit`, decision 4). The image build stops unless both export inputs give every case
+of `export-verdicts.sh` the module path's verdict and agree on every mutant of `differential.sh`.
+Nothing runs them until `QED_EXPORT_CHECKS` names an environment.
+
 ## Mathlib cache safety
 
 Ordinary runs build fetched packages from source ([Dependencies](#a-project-at-a-commit)).
@@ -1827,7 +1843,9 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless QED takes its library image as given (`environment.library`, ADR 0058) or it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
-con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
+con-leche and con-ron another. Two kernels that read a submitted export with one parser are one
+family too (ADR 0056, decision 5, rule 2): a check of that kind names each kernel's `parser` in its
+step outputs. Each environment file names every kernel's `family` and marks the
 toolchain's own checker (`own`). Every declaration row stores which counting kernels accepted or
 declined it (`declarations.kernels`), and the page and API show exactly that. A run that took a
 library's compiled modules as given with no basis counts none; its page and the API's `note` say
@@ -2474,10 +2492,27 @@ input (`qed-verify export-check --request /dev/stdin`) with:
 - the request (`qed.kernel-request/v1`) on standard input, which the worker writes through the
   pod's attach stream and closes; at most 64 MiB, twice decision 1's 32 MiB of canonical lines for
   an export and its registry closure, since JSON escaping at most doubles a canonical line;
-- the library image as an image volume at the environment's root, read only, with its name table;
+- the library image as an image volume at the environment's root, read only;
 - `/tmp`, an `emptyDir` of 128 MiB: the request and the kernel input written from it;
 - one CPU, its request and its limit, a read-only root, no token, no restart, and the label
   `qed.so/step: kernel`.
+
+For a library check, the worker and the verifier share the command definition and the image
+loader. The pod reads the core profile from the verifier image (`--env`) and the mounted library
+descriptor from `/opt/env/<id>/library.json` (`--library-id`). The descriptor supplies paths and
+package pins. Only the core profile supplies executable paths. Both sides check the Lean build
+and library identity. Each counted step names its parser, family and own-checker flag. The
+attestation hashes the export-input binaries run for this check. The signed verifier image
+includes the checksum of its own `/usr/local/bin/qed-verify` in
+`/opt/qed/environments/qed-verify.sha256`. The image smoke test checks it against the installed
+binary. The worker reads it from the image mount for both the attestation and the reuse key.
+Missing or malformed checksums and other profile registration failures fault the check before
+the reader runs. Reuse, known declarations and warm slots require the same registered profile.
+
+This path accepts direct library imports only. It passes the reader's ordered library imports,
+canonical lines and name-table digest to each kernel, after checking the canonical length, hash
+and form. The reader must authenticate the table independently. Registry imports and statement
+entry targets are unavailable until a qualified resolver checks visibility and the closure.
 
 The Kubernetes executor waits for the named container to run and sends the request once. Attach
 must report success after standard input closes. The worker watches the API server for the pod's
@@ -2491,8 +2526,7 @@ log and never reads a verdict from it. It deletes the pod with a UID preconditio
 or failure. Each housekeeping pass also spends at most five seconds removing up to 32 kernel
 pods of ended runs. It keeps each pod for the whole startup and execution window plus two minutes
 before treating it as abandoned. The cluster must allow attach and admit this exact pod in
-stubbi/cloud. Keep
-`QED_EXPORT_CHECKS` unset until the command, admission policy and environment pass qualification.
+stubbi/cloud. Keep `QED_EXPORT_CHECKS` unset until the command, admission policy and environment pass qualification.
 
 **The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
 ends the check without a run. So does a claim that is conditional or rests on an axiom besides
@@ -2543,13 +2577,10 @@ own and abandons the earlier one. No kernel pod is made once the lease may have 
   `qed_export_check_budget_short_total`, `qed_export_check_counted_backlog_seconds`,
   `qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
 
-**Not yet in the build.** The delta reader, slots, the kernels' export input, registry entries,
-#325's table, closure exports for the advisory steps and the journal each come from their own
-work. The worker codes against a trait for each (`check_run::seams`), and until each lands
-production has none: no reader (every check faults), no slot (every check takes the batch path),
-no export input (every kernel step faults before its pod can be made),
-no entries, no table, no advisory step, no table of images taken as given (every check is refused
-with `library_not_given`), and the answer at the seal.
+**Production wiring.** The one-shot command and pod adapter are available for qualification.
+The worker still uses `NoneGiven` and `NoReader` in `check_run::seams`, so it cannot start a real
+kernel check. Its lane, registry, identical-input cache and advisory adapters are also pending.
+The answer waits for the seal. Keep `QED_EXPORT_CHECKS` unset.
 
 ## Attacks
 
