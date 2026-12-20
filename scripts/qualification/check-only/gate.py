@@ -1231,6 +1231,14 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
+        if request["fuzz"] and mode == "local":
+            exports = {}
+            for name in request["fuzz"]["from"]:
+                item = index["cases"].get(name, {})
+                if item.get("status") == "made":
+                    exports[name] = {"file": str(Path(corpus_dir) / item["file"]),
+                                     "sha256": item["sha256"]}
+            request["fuzz"] = {**request["fuzz"], "exports": exports}
         request["source_text"] = source_of(origin_export)
         res = safe_run(backend, command_of(c), request)
         if mode == "local" or "sent" not in res:
