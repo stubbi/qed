@@ -27,6 +27,7 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+mod entries;
 mod input;
 mod reader;
 pub mod seams;
@@ -377,6 +378,19 @@ impl Checker {
             let refusal = Refusal::axiom_not_allowed(&beyond);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
+        if !read.entries.is_empty() {
+            use qed_core::registry_entries::{Limits, Sizes};
+            if let Err(limit) = Limits::INITIAL.check(Sizes::of_entries(&read.entries))
+                && let Some(end) = entries::refusal(&limit.into())
+            {
+                return self.end(claim, check, first, end).await;
+            }
+        }
+        if !read.entries.is_empty()
+            && let Some(end) = entries::preflight(&self.pool, req, &read).await?
+        {
+            return self.end(claim, check, first, end).await;
+        }
         // A repeated private request.
         let basis = reuse::Basis {
             library_modules: &read.library_modules,
@@ -505,6 +519,7 @@ impl Checker {
         BACKLOG.set(backlog.map_or(0, |b| b.as_secs() as i64));
         let mode = rules::advisory_mode(backlog, self.trimmed_qualified);
         ADVISORY_TRIMMED.set(i64::from(mode == rules::AdvisoryMode::Trimmed));
+        entries::bind(req, &read, &mut kernels, &expected)?;
         let mut steps = vec![read.step.clone()];
         steps.extend(kernels.iter().map(|k| k.step.clone()));
         steps.extend(reused_steps(&reused));
@@ -664,9 +679,27 @@ impl Checker {
             run_id: Some(run),
             verification_id: None,
         };
-        let Some(verification) = db::record(&self.pool, claim, check.id, run, &att, &end).await?
-        else {
-            return Ok(None);
+        let registration = (result == RunResult::Pass && !read.entries.is_empty())
+            .then(|| (&self.serving, std::mem::take(&mut read.entries)));
+        let verification = match db::record_with_entries(
+            &self.pool,
+            claim,
+            check.id,
+            run,
+            &att,
+            &end,
+            registration,
+        )
+        .await
+        {
+            Ok(Some(vid)) => vid,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if let Some(end) = error.downcast_ref().and_then(entries::refusal) {
+                    return self.end(claim, check, path, end).await;
+                }
+                return Err(error);
+            }
         };
         // After the seal: entries and the table. Neither changes the verdict.
         if result == RunResult::Pass

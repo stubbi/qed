@@ -101,6 +101,7 @@ pub(crate) fn read_of(work: &Path) -> Read {
     let canonical = work.join("canonical");
     std::fs::write(&canonical, b"canonical lines\n").unwrap();
     Read {
+        entries: Vec::new(),
         canonical,
         canonical_sha256: qed_core::sha256_hex(b"canonical lines\n"),
         canonical_bytes: 16,
@@ -225,6 +226,10 @@ impl Kernels for FakeKernels {
                     .map_or(["leanchecker", "lean4lean"][i % 2], |n| n[i]);
                 step.name = format!("kernel:{name}");
                 step.kind = StepKind::Kernel;
+                if !job.read.entries.is_empty() {
+                    step.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a1".repeat(32));
+                    step.outputs.insert("parser".into(), name.into());
+                }
                 step.cpu_ms = ended.cpu_ms;
                 step.exit_code = ended.exit_code;
                 step.reason = String::new();
@@ -1479,4 +1484,75 @@ async fn a_worker_without_a_cluster_does_not_spin_waiting_for_room() {
     tokio::time::timeout(Duration::from_millis(200), room_read(&mut rooms))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
+    use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind, Scope};
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
+    );
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        let c = &r.declarations[0];
+        let e = Entry {
+            environment: ENV.into(),
+            kind: EntryKind::Theorem,
+            levels: vec![],
+            constants: vec![Constant {
+                name: c.name.clone(),
+                kind: ConstantKind::Theorem,
+                type_sha256: "42".repeat(32),
+                value_sha256: Some("43".repeat(32)),
+                statement_sha256: Some(c.statement_sha256.clone()),
+            }],
+            lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
+            form: r.form.clone(),
+            library: vec![],
+            entries: vec![],
+            closure_sha256: c.closure_sha256.clone(),
+            axioms: c.axioms.clone(),
+            statement: false,
+            copy: false,
+        };
+        r.declarations[0].entry_sha256 = e.key();
+        r.entries.push(e);
+    });
+    let r = s.request().await;
+    assert!(r.candidate.is_none());
+    let id = s.check(&r).await;
+    let (a, _) = s.attestation(id).await;
+    let facts = qed_core::registry_entries::RunFacts::of(&a).unwrap();
+    assert_eq!(facts.kernels.len(), 2);
+    for (scope, visible) in [
+        (Scope::Owner(s.owner), true),
+        (Scope::Owner(Uuid::new_v4()), false),
+        (Scope::Public, false),
+    ] {
+        let found =
+            qed_core::db::registry_entries::find_module(&s.pool, scope, &facts.module_sha256)
+                .await
+                .unwrap();
+        assert_eq!(found.is_some(), visible);
+    }
+
+    let conflict = s.check(&s.request().await).await;
+    let end = s.ended(conflict).await;
+    assert_eq!(end.outcome.as_deref(), Some("refused"));
+    assert_eq!(end.code.as_deref(), Some("name_taken"));
+    assert_eq!(s.steps.limits().len(), 1);
+    assert!(end.verification_id.is_none());
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        1
+    );
+    assert_eq!(
+        count(&s.pool, "select count(*) from registry_modules").await,
+        1
+    );
 }

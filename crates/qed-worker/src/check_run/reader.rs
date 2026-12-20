@@ -178,7 +178,10 @@ fn request(
         target,
         namespace: BTreeMap::new(),
         canonical_out: Some(work.join("canonical.export")),
-        entries_out: None,
+        entries_out: (req.environment == super::entries::FC
+            && req.visibility == qed_core::export_check::Visibility::Private
+            && !req.namespace.is_empty())
+        .then(|| work.join("entries.ndjson")),
     })
 }
 
@@ -257,6 +260,7 @@ fn checked(
 }
 
 fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> anyhow::Result<Read> {
+    let entries = super::entries::verified(&ask, &r)?;
     let canonical = ask.canonical_out.context("missing canonical output")?;
     ensure!(
         r.canonical.form == qed_verify::canonical::FORM
@@ -308,12 +312,20 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
         }
         _ => anyhow::bail!("unresolved or unexpected target"),
     }
+    // Native exports may name Init twice. Preserve the order used by kernel_input.
+    let mut seen = BTreeSet::new();
+    let library_modules = r
+        .library_imports
+        .into_iter()
+        .filter(|m| seen.insert(m.clone()))
+        .collect();
     Ok(Read {
+        entries,
         canonical,
         canonical_sha256: r.canonical.sha256,
         canonical_bytes: r.canonical.bytes,
         form: r.canonical.form,
-        library_modules: r.library_imports,
+        library_modules,
         image: ask.image,
         name_table_sha256: r.name_table_sha256,
         target_sha256: r.target_sha256,
