@@ -123,7 +123,7 @@ for k in 0 1; do
     fi
     for sample in control changed; do
         rc=0
-        "${cmd[@]}" --pool Init < "/in/$sample" > "$sample.$k.log" || rc=$?
+        "${cmd[@]}" --pool Init < "/in/$sample" > "$sample.$k.log" 2> "$sample.$k.err" || rc=$?
         echo "$rc" > "$sample.$k.exit"
     done
 done
@@ -168,6 +168,9 @@ def rule_one(req, inputs, results, frames, outputs, table, deadline):
                 raise ValueError("unexpected kernel termination")
             if sample == "control" and (rc != 0 or b"checked " not in log):
                 raise ValueError("kernel did not accept the unmodified projection")
+        if rc != 0 and (rc != 10 or b"unit 1: rule 1: line " not in
+                        read_file(outputs / f"changed.{j}.err")):
+            raise ValueError("the kernel did not report a rule 1 byte mismatch")
         kernels.append({"name": name, "exit": rc, "input_sha256": hashlib.sha256(changed).hexdigest()})
     return {"kernels": kernels}
 
@@ -175,6 +178,8 @@ def rule_one(req, inputs, results, frames, outputs, table, deadline):
 def exercise(req, table, root):
     deadline = time.monotonic() + min(int(req["timeout_s"]), 4200) - 35
     f = req["fuzz"]
+    if req["image"] != IMAGE:
+        raise ValueError("the parser image differs from the corpus image")
     if req["schema"] != "qed.gate-check-request/v1" or req["submit"]["environment"] != ENV:
         raise ValueError("wrong request or environment")
     with table.open("rb") as file:
@@ -220,5 +225,5 @@ def exercise(req, table, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
-        print(json.dumps(exercise(json.load(sys.stdin), Path(os.environ["QED_GATE_TABLE"]).resolve(),
-                                  Path(work))))
+        result = exercise(json.load(sys.stdin), Path(os.environ["QED_GATE_TABLE"]).resolve(), Path(work))
+        print(json.dumps({**result, "image": IMAGE, "name_table_sha256": TABLE}))

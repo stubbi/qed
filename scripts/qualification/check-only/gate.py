@@ -1241,6 +1241,8 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                    "kernel_request": c.get("kernel_request"), "fuzz": c.get("fuzz"),
                    "world": c.get("world") or e.get("world"), "load": c.get("load"),
                    "source": c.get("source"), "expect": c["expect"]}
+        if mode == "local" and (request["kernel_request"] or request["fuzz"]):
+            request["image"] = index.get("image")
         if request["kernel_request"]:
             request["kernel_request"] = {
                 **request["kernel_request"],

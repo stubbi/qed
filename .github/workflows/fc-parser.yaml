@@ -48,7 +48,7 @@ jobs:
           python3 "$dir/gate.py" report --corpus "$corpus" --results "$RUNNER_TEMP/results" --out "$RUNNER_TEMP/results" >/dev/null
           jq -c 'select(.ran)' "$RUNNER_TEMP/results/results.jsonl"
           jq -se 'map(select(.case=="parser/differential-fuzz" and .ran)) | length == 1 and (.[0].result.roundtrip | length==2 and all(.[]; .tried==2000 and .read>0 and .read==.reproduced))' "$RUNNER_TEMP/results/results.jsonl"
-          jq -se 'map(select(.case=="parser/rule-1-respelled-line" and .ran)) | length == 1 and (.[0].result.kernels | length==2 and all(.[]; .exit==2 or .exit==10))' "$RUNNER_TEMP/results/results.jsonl"
+          jq -se 'map(select(.case=="parser/rule-1-respelled-line" and .ran)) | length == 1 and (.[0].result.kernels | length==2 and all(.[]; .exit==10))' "$RUNNER_TEMP/results/results.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
