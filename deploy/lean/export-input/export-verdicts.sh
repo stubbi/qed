@@ -143,7 +143,9 @@ check fails QedBad.t QedBad
 check fails QedTwice.same QedT1
 # A name outside the exact closure: QedO1.w names Lean.Json, which its imports do not reach.
 check fails QedO1.w QedO1
-check fails QedDup.x QedR
+# QedR's module file forged to import QedY too: two modules of the closure declare QedDup.x, so the
+# library cannot be imported. A broken library image is a fault of the run, never a verdict.
+check crashed "a closure whose modules declare one name twice" QedR
 check refused QedDup.x QedR QedX QedY
 check refused QedTwice.same QedDupT
 check refused QedTwice.same QedDupT QedT2
