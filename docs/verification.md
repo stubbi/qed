@@ -2011,6 +2011,15 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
   modules (ADR 0048). It is left out otherwise, so earlier attestations keep their digests. A run
   recorded since names no set.
 
+- `export_check`, only in a check of a submitted export (subject kind `export`): the check's id,
+  where the request came from, the kernel time it asked for, every attempt of its counted kernels
+  (path, why, the CPU limit, how each kernel ended and its CPU), the advisory mode, when the
+  requester had the counted result, and for a known-declarations run the entries it reused. Such
+  a subject records the module, the export as submitted and QED's canonical form of it, the
+  imports, what the request asks, its namespace and visibility, and `library`: the image by
+  digest, its name table's SHA-256 and the basis `given` (ADR 0058). It is left out of every other
+  kind, so earlier attestations keep their digests.
+
 `seal()` refuses an attestation whose result does not follow from its steps, whose
 `library_replay` is not well formed, or whose `environment.library` is not `given`, has no digest,
 decision or note, or names another image than the run mounted.
@@ -2322,6 +2331,153 @@ measurement used the same query and fixture with the new combined index removed 
 a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verify and
 26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
 they are not a production throughput result.
+
+## Checks of submitted exports
+
+QED verifies; it does not need to compile. A client compiles its module, writes Lean's export of
+the new declarations (`qed-export --delta`) and sends it with its source, which is shown and never
+read (ADR 0056). QED's reader resolves the export against the pinned library image's name table
+and the registry modules it imports, writes its canonical form, and QED's counted kernels check
+that, each in a sandbox of its own, used once. This is the run kind `export`
+(`crates/qed-worker/src/check_run.rs`, `crates/qed-core/src/db/export_checks.rs`). It is off until
+`QED_EXPORT_CHECKS` names an environment, and it names none by default.
+
+**Intake.** The REST, batch, MCP and CLI surfaces store the export and the source, check decision
+1's limits, and call `export_checks::create`, the one function that makes a check. It refuses,
+without a row, an environment the setting does not name (`export_checks_off`), one under an active
+`may_accept` defect record (`environment_defect`, naming the record and the fix or the compile
+path), and a batch item that asks for `kernel_time: "batch"` while its account's budget cannot hold
+one reservation (`kernel_budget`, with the date the budget renews).
+
+**Private until Work 9.** Every check is private, whatever its request asks: `create` stores the
+request as private, and the run's verification is the owner's alone. No listing shows an `export`
+verification, and no count includes one, until ADR 0056's Work 9 settles what a public one shows.
+
+**In flight.** An account has at most `export_checks_in_flight` checks started at once that try
+the lane: 4 on the `default` plan, or what the owner sets for the account with
+`qed-worker limits set` (docs/operations.md, "Limits per account"). The checker reads the account's
+limits from `account_limits` and `limit_plans` under the account's lock, uncached, so a raise holds
+at once. A request over the cap is `queued`, first come first served, and starts when one of the
+account's checks ends, in the same transaction. Every decision on an account's checks holds its
+advisory lock, so requests at once never pass the cap. A batch item is never held by the cap: it
+starts at once, and never expires.
+
+**Two waits.** A check that is not running waits for one of two things, and its status says which
+(`wait`, with a next step of its own):
+
+- `cap`: the account has its cap of checks in flight, and all of them run. The check is `queued`
+  for 60 s. If none of the account's checks ends in that time it ends with `in_flight_cap`, which
+  names the cap and asks the requester to send it again when one ends, or to ask QED for a higher
+  cap.
+- `room`: QED's cluster has no place for it. That is a started check whose job waits for a place,
+  or a queued check whose account has a check in flight that does. A busy cluster never ends a
+  check with `in_flight_cap`: while one of the account's checks waits for room, the queued ones
+  keep their place, and their deadline moves on by 60 s at each look.
+
+A check whose kernels the cluster refuses for want of room (a quota, or no node) puts its job back
+as every job waits for room (`jobs::wait_for_room_claimed`, "Waiting for room" above): the job is
+queued again after a backoff without using an attempt, its run is abandoned, its reservation is
+settled with what its kernels used, and the check stays `started`. The next claim runs it again
+from the start. A job that waits longer than `QED_ROOM_WAIT_SECS` in all ends the check as a fault
+with `no_room`, which judged nothing. No decision of ADR 0056 covers waiting for room; the batch
+path (decision 12) inherits the executor's, and the lane does the same.
+
+**Places in turn.** A check's job is ranked by how many of its account's checks on the same path
+were in flight before it. An account's first lane check has priority -100, its second -99, up to
+-1; its first batch item has 100, its second 101, up to 1099. Claims take the lowest priority
+first, so each account's first check goes before any account's second, and every lane check before
+any batch item. One account's thousand batch items do not hold back another account's first. A
+check's job counts as a verify run in the room the worker leases (`jobs::claim_counted`): a lane
+check may take the runs held for checks (`QED_INTERACTIVE_RESERVED_RUNS`), and a batch item may not. A
+check with `kernel_time: "batch"` is of cost class `L` and takes at most a quarter of a worker's
+places (`QED_EXPORT_CHECK_RUNS`), at least one, so checks without it always have places left.
+
+**Paths and limits.** A request from REST, MCP or the CLI tries the lane: a warm slot that has the
+library loaded. A batch item, a check no slot can take at once, a check while slots are off, and
+a check whose lane attempt faulted run on the batch path, each counted kernel in a one-shot kernel
+pod of its own. Each counted kernel has 30 s of CPU on every path, and so does each advisory step.
+A kernel is judged, and charged, on the larger of its CPU time and its container's wall time:
+Kubernetes reports no CPU time, and a kernel pod has one CPU, so its wall time bounds its CPU time.
+A kernel pod's deadline is its limit to the second, with no floor. A kernel that reaches its limit,
+or is ended at its deadline, ends the check as a fault with `kernel_time_limit` and is charged its
+whole limit, unless the request asked for `kernel_time: "batch"`: it then runs once more on the
+batch path with the step limit of 1,800 s. A pod whose deadline came before its container started
+is a fault, not a time limit. Each attempt with the step limit reserves 2 x 1,770 s of the
+account's `kernel_seconds_past_30s_per_month` (0 on the `default` plan) when it starts, only while
+what is left holds it, and settles with what each counted kernel used past 30 s. A reservation
+that a stopped worker left is charged in full by the next claim.
+
+**Kernel pods.** A kernel pod is a bare pod with no volume claim, so a check spends no Hetzner
+volume and none of the API calls one costs. It has one container that runs the kernel's export
+input (`qed-verify export-check --request /dev/stdin`) with:
+
+- the request (`qed.kernel-request/v1`) on standard input, which the worker writes through the
+  pod's attach stream and closes; at most 64 MiB, twice decision 1's 32 MiB of canonical lines for
+  an export and its registry closure, since JSON escaping at most doubles a canonical line;
+- the library image as an image volume at the environment's root, read only, with its name table;
+- `/tmp`, an `emptyDir` of 128 MiB: the request and the kernel input written from it;
+- one CPU, its request and its limit, a read-only root, no token, no restart, and the label
+  `qed.so/step: kernel`.
+
+The worker deletes the pod when it ended. The cluster's admission policy must admit such a pod
+(stubbi/cloud): today it gives standard input to slot pods alone.
+
+**The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
+ends the check without a run. So does a claim that is conditional or rests on an axiom besides
+`propext`, `Classical.choice` and `Quot.sound` (`axiom_not_allowed`), and a library image that ADR
+0058's table does not take as given (`library_not_given`). The library image is the mounted
+environment's (`environment` in its images, by digest); a reader that resolved names against
+another fails the check as a fault, and `seal()` refuses an `export` attestation whose image is not
+the mounted library image or whose basis is not `given`. The analysis is a counted step,
+whatever the reader says of it. Otherwise the check opens a run of kind `export`.
+
+A pass needs exactly the environment's counted kernels, each accepting once. The checker matches
+what a path reports to them by name: a kernel it did not report is a step of that name that
+faults, and one it reported twice, or that is not a counted kernel of the environment, faults. A
+run whose counted kernels did not all run is never a pass, and a step `kernel:none` stands for an
+environment that has none.
+
+A private request that repeats an earlier one is answered from #325's table without a run. Its key
+(`export_check::reuse`, `qed.export-check-spec/v2`) is the canonical export, the imports, the
+target, the expected names, the namespace and visibility, the library modules, the library image,
+the verifier and its binary, and the counted kernels with their binaries. Only a pass or a fail is
+recorded there, never a fault. A request whose new declarations are all registry entries already
+runs no kernel, only when the entries cover every declaration by its `entry_sha256`, each with
+exactly the environment's counted kernels by name and binary; the kernels of two entries are never
+put together. The run names the entries and kernel results it reused. The run is sealed and
+recorded with its verification and log entry in the transaction that ends the check. Until the
+journal of decision 5 exists, the requester's answer is that end. No advisory kernel runs yet: the
+run has a step `advisory:none` that faults and does not count, and the attestation's
+`export_check.advisory` is `none`.
+
+**Fences.** Every write of a started check is made under its job's claim, which must still hold
+an unexpired lease; the worker renews it every third of the lease while the check runs. A worker
+whose lease ran out writes nothing, and the next claim starts the check again with a run of its
+own and abandons the earlier one. No kernel pod is made once the lease may have run out.
+
+**Metrics.** On the worker:
+
+- `qed_export_check_seconds` (by path and outcome; its p95 is the latency of a check, from its
+  claim to its end), `qed_export_check_counted_seconds` (by path: from the request to the counted
+  result, every wait included, by the database's clock);
+- `qed_export_checks_running` (by path) and `qed_export_checks_waiting` (by `wait`, `room` or
+  `cap`, and path), read every 5 s;
+- `qed_export_check_refusals_total{at="check", code}`, and on the site
+  `qed_export_check_refusals_total{at="intake", code}`;
+- `qed_export_check_room_waits_total`, `qed_export_check_queue_expired_total` (ended
+  `in_flight_cap`), `qed_export_check_queue_moved_total` (deadlines moved on while the wait was for
+  room), `qed_export_check_finalize_seconds` (a generic slot's `finalizeImport` after its lease),
+  `qed_export_checks_total`, `qed_export_check_fallbacks_total` (by why),
+  `qed_export_check_budget_short_total`, `qed_export_check_counted_backlog_seconds`,
+  `qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
+
+**Not yet in the build.** The delta reader, slots, the kernels' export input, registry entries,
+#325's table, closure exports for the advisory steps and the journal each come from their own
+work. The worker codes against a trait for each (`check_run::seams`), and until each lands
+production has none: no reader (every check faults), no slot (every check takes the batch path),
+no export input and no attach stream to kernel pods (every kernel step faults, and no pod is made),
+no entries, no table, no advisory step, no table of images taken as given (every check is refused
+with `library_not_given`), and the answer at the seal.
 
 ## Attacks
 

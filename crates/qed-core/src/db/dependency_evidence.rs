@@ -504,6 +504,7 @@ fn checked_attestation(
     let subject_kind = match &attestation.subject {
         Subject::Pair(_) => "pair",
         Subject::Project(_) | Subject::Source(_) => "project",
+        Subject::Export(_) => "export",
     };
     // The typed deserializer allows unknown JSON fields. Do not silently discard a field of
     // the stored evidence, even if its typed seal still checks.
