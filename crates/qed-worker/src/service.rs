@@ -116,6 +116,21 @@ async fn serve_until_stopped(
         result = startup => result?,
     };
 
+    // Check table mounts before any queue loop starts. Hashing a full library can take seconds.
+    let checker = if export_checks.is_off() {
+        None
+    } else {
+        let worker = app.clone();
+        let prepare = tokio::task::spawn_blocking(move || {
+            qed_worker::check_run::Checker::of_app(&worker, export_checks)
+        });
+        tokio::select! {
+            biased;
+            signal = shutdown.wait() => return Ok(Stop::Signal(signal)),
+            result = prepare => Some(result??),
+        }
+    };
+
     // The repositories declared in configuration: new or changed ones get a run.
     if serve {
         // A stop while the database is slow must still precede the first claim.
@@ -207,7 +222,7 @@ async fn serve_until_stopped(
     // Checks of submitted exports, only where `QED_EXPORT_CHECKS` names an environment (ADR 0056).
     qed_worker::check_run::start(
         &app,
-        export_checks,
+        checker,
         check_runs,
         rooms,
         claims_stopped,

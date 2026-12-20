@@ -48,14 +48,32 @@ impl Mounted {
     pub fn new(
         analyzer: Arc<Analyzer>,
         environments: &BTreeMap<String, EnvironmentRecord>,
-    ) -> Self {
-        let pins = std::env::var("QED_EXPORT_NAME_TABLES").unwrap_or_default();
-        let tables = tables(&pins, environments).unwrap_or_else(|error| {
-            tracing::error!(error = %format!("{error:#}"), "no usable QED_EXPORT_NAME_TABLES");
-            BTreeMap::new()
-        });
-        Self { analyzer, tables }
+        serving: &qed_core::export_check::Serving,
+    ) -> anyhow::Result<Self> {
+        let pins = std::env::var("QED_EXPORT_NAME_TABLES")
+            .context("export checks need QED_EXPORT_NAME_TABLES")?;
+        let tables = tables(&pins, environments).context("invalid QED_EXPORT_NAME_TABLES")?;
+        check_mounts(&tables, serving)?;
+        Ok(Self { analyzer, tables })
     }
+}
+
+/// Check the operator pin before claiming jobs. The analysis child still verifies its own input.
+fn check_mounts(
+    tables: &BTreeMap<String, Table>,
+    serving: &qed_core::export_check::Serving,
+) -> anyhow::Result<()> {
+    for id in serving.environments() {
+        let table = tables
+            .get(id)
+            .with_context(|| format!("QED_EXPORT_NAME_TABLES lacks a pin for {id}"))?;
+        ensure!(table.path.is_file(), "missing name table for {id}");
+        ensure!(
+            file_sha256(&table.path)? == table.sha256,
+            "name table digest differs for {id}"
+        );
+    }
+    Ok(())
 }
 
 /// A duplicate or malformed pin invalidates the whole setting. Only an ADR 0058 environment

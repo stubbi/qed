@@ -52,6 +52,35 @@ fn the_operator_pins_one_table_to_one_approved_mounted_image() {
     assert!(tables(&pin, &BTreeMap::from([(id, env)])).is_err());
 }
 
+#[test]
+fn check_every_served_table_before_claiming_any_job() {
+    use qed_core::export_check::Serving;
+    let dir = tempfile::tempdir().unwrap();
+    let env = mounted();
+    let id = env.id.clone();
+    let serving = Serving::only([id.clone()]);
+    let mut pins = BTreeMap::new();
+    assert!(check_mounts(&pins, &Serving::default()).is_ok());
+    assert!(check_mounts(&pins, &serving).is_err());
+    let path = dir.path().join("mounted.bin");
+    pins.insert(
+        id.clone(),
+        Table {
+            path: path.clone(),
+            sha256: qed_core::sha256_hex(b"expected"),
+            image: env.images[LIBRARY_ROLE].clone(),
+            version: "4.33.1".into(),
+            githash: GIT.into(),
+        },
+    );
+    assert!(check_mounts(&pins, &serving).is_err());
+    fs::write(&path, b"wrong").unwrap();
+    assert!(check_mounts(&pins, &serving).is_err());
+    fs::write(&path, b"expected").unwrap();
+    assert!(check_mounts(&pins, &serving).is_ok());
+    assert!(check_mounts(&pins, &Serving::only([id, "v4.36.0-core".into()])).is_err());
+}
+
 /// A tiny real name table and delta. The reader compares the statement. Only the counted
 /// kernels would decide whether the proof term type-checks.
 fn sample(dir: &Path) -> (Table, Request, PathBuf) {
