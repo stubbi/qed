@@ -210,7 +210,7 @@ impl Health {
     }
 
     /// A local worker has no quota to read. A Kubernetes worker must reach the cluster once
-    /// before a release can retire its predecessor, even if leasing fell back after a timeout.
+    /// before it can lease verify jobs or a release can retire its predecessor.
     pub(crate) fn quota_ready(&self) {
         let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         if *claims == Claims::WaitingForQuota {
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(probe(&app, "/readyz").await.status(), 503);
         health.housekeeping_done();
         assert_eq!(probe(&app, "/readyz").await.status(), 503);
-        // A quota timeout can allow leasing, but cannot retire a working predecessor.
+        // Polling for other work before the first quota read cannot retire a working predecessor.
         health.claim_result(true);
         assert_eq!(probe(&app, "/readyz").await.status(), 503);
         health.quota_ready();

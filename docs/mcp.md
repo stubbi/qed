@@ -59,6 +59,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
 | `search_native_proofs` | Search published QED proofs | true | Search by Lean name or words in the statement or the account. Use `q`, optional `status`, `limit` and `cursor`. Narrow the query if `capped` is true |
 | `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |
+| `get_account_limits` | Read your account's limits | true | The limits of the account in the HTTP Authorization header and what it used, as `GET /api/v1/account/limits` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
 type, outside its range, not in its list of values, missing, or unknown is refused with code
@@ -106,6 +107,7 @@ get_native_run	true	Read a private verification
 publish_native_draft	false	Publish a verified revision
 get_native_release	true	Read a public QED release
 get_native_proof_graph	true	Read a theorem's proof connections
+get_account_limits	true	Read your account's limits
 ```
 
 A tool answers with `structuredContent` (the same JSON as the REST API) and the same JSON as text:
@@ -158,7 +160,7 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 
 ## Limits
 
-Each client address can send 300 MCP requests and 10 Lean checks a minute. A refused call returns `isError` with code `rate_limited`;
+Each client address can send 300 MCP requests and 10 Lean checks a minute. A request with a QED access token or verification credential also counts against its account, 300 a minute by default; an account QED's operator raised above its plan counts against its account's limit and not its address's. `get_account_limits` shows the account's limits. A refused call returns `isError` with code `rate_limited`;
 a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry

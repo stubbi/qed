@@ -285,8 +285,8 @@ static RUN_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
         IntGauge::new(
             "qed_verify_run_slots",
             "Verify jobs that may run at once across workers: the least the quotas of the \
-             verification namespace leave over the resources a run needs; -1 when not known, \
-             and then leasing is not limited",
+             verification namespace leave over the resources a run needs; -1 when unknown \
+             or no quota applies",
         )
         .expect("valid metric"),
     )
@@ -342,8 +342,8 @@ static LEASE_BUDGET: LazyLock<IntGauge> = LazyLock::new(|| {
     let gauge = register(
         IntGauge::new(
             "qed_verify_lease_budget",
-            "Verify jobs this worker may lease at once: qed_verify_run_slots; -1 when leasing \
-             is not limited",
+            "Verify jobs this worker may lease at once: 0 before its first successful quota \
+             read on Kubernetes, -1 when leasing is not limited",
         )
         .expect("valid metric"),
     );

@@ -32,6 +32,12 @@ qed-worker submit-project --source-id … --repo … --commit … [--path …] [
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
+qed-worker limits show <account|plan:default>
+                                         the limits in force and where each comes from
+qed-worker limits set <account|plan:default> --<limit> <n> [--plan …] [--note …] [--by …]
+                                         raise or lower limits; see "Limits per account"
+qed-worker limits reset <account> [--note …] [--by …]
+                                         clear an account's overrides: it gets its plan's again
 qed-worker prioritize-batch <batch-id> --priority <0 to 1000>
                                          give the queued jobs of one verification batch another
                                          priority; lower runs first, and batch items queue at 120.
@@ -97,6 +103,119 @@ and keeps the minimum fixed across retries of the same version.
 - `QED_ARCHIVE_ACCESS_KEY_ID` and `QED_ARCHIVE_SECRET_ACCESS_KEY` identify a dedicated archive
   writer. It needs exact-key listing under `sha256/`, object creation, object and version reads,
   and retention reads. Keep policy changes, retention writes and deletion outside this role.
+
+## Limits per account
+
+Every account has the same limits: those of the plan `default`. The owner raises one for an
+account by hand, and every change is kept with who made it and why
+(`migrations/0457_account_limits.sql`, `qed_core::db::account_limits`). A later plan, for pricing,
+is a new row of `limit_plans`.
+
+| Limit | `default` | Counted |
+| --- | --- | --- |
+| `api_requests_per_minute` | 600 | requests to `/api/v1` with the account's token or verification credential; each site process counts on its own |
+| `mcp_requests_per_minute` | 300 | MCP requests with a credential; each site process |
+| `drafts_per_hour` | 20 | new drafts in the last hour, from their rows; every upload also counts in each site process's hour |
+| `batch_items_per_hour` | 100 | verification batch items accepted in the last hour, from their rows |
+| `batch_bytes_per_hour` | 104857600 (100 MiB) | bytes of those batches |
+| `batch_items_in_flight` | 10 | batch items queued or running, from their jobs |
+| `check_requests_per_minute` | 600 | not yet: checks of submitted exports (ADR 0056) |
+| `export_checks_in_flight` | 4 | not yet (ADR 0056, owner question 7) |
+| `kernel_seconds_past_30s_per_month` | 0 | not yet (ADR 0056, owner question 6) |
+| `upload_bytes_per_day` | 1073741824 (1 GiB) | not yet: uploaded exports (ADR 0056, Work 7) |
+
+0 refuses the action. The largest value of each is in its column's check; `limits set` refuses a
+value outside it before it writes anything. A request without a credential counts against its
+address, as before: 600 reads a minute, 300 MCP requests a minute, sign-in attempts and witness
+runs. Those protect the site, not an account. A request with a credential counts against its
+account and, as before, against its address too, so that a few accounts on one address get no
+more from it than before. An account whose `api_requests_per_minute` (for the API) or
+`mcp_requests_per_minute` (for MCP) is above its plan's counts against its account and not
+against its address's reads or MCP requests: the way to let one client past an address's 600
+reads a minute is to raise its account. Raising the plan raises no account above it. One
+per-address count stays for every account: authentications, 600 a minute, of which a raised
+account's successful ones do not count; past that, the address's authentications are refused for
+the rest of the minute, the raised account's too.
+
+**Batch access is a grant, and a limit is a separate step.** Only an account with an enabled
+verification client grant can send batches (`issue-verification-token`, `docs/api.md`). Granting
+access never raises a limit by itself, and raising a batch limit gives no access. The three batch
+limits apply to granted accounts only.
+
+Run the commands in the `qed-worker` pod. The site applies a change within 30 s: each process keeps
+an account's limits that long. An account is its id or its handle: `alice` for the QED account
+`qed:alice`, or the whole handle, such as `github:alice`. `--by` names who makes the change; it
+defaults to `$QED_OPERATOR`, and a change without it is refused.
+
+Worked example: the account `qed:verification-run`, which QED's verification run and throughput
+benchmark send batches from, needs 100,000 batch items an hour.
+
+```sh
+kubectl -n qed exec deploy/qed-worker -- qed-worker issue-verification-token \
+  --owner <account-id> --environment <environment-id> --by "the owner" --out - > qedv-token
+kubectl -n qed exec deploy/qed-worker -- qed-worker limits set verification-run \
+  --batch-items-per-hour 100000 --batch-items-in-flight 2000 \
+  --batch-bytes-per-hour 10737418240 --api-requests-per-minute 6000 \
+  --note "verification run and throughput benchmark, 100,000 items an hour" --by "the owner"
+kubectl -n qed exec deploy/qed-worker -- qed-worker limits show verification-run
+```
+
+The first command grants access and leaves the limits alone; the second raises them. Raise the
+items in flight and the bytes with the items: at 100,000 items an hour, 10 in flight or 100 MiB
+an hour would refuse the batches first. Raise the API requests too: every batch post, status poll
+and evidence read with the credential counts against `api_requests_per_minute`, and 100,000 items
+an hour read one by one is about 1,700 a minute. Above its plan's value, the account's requests no
+longer count against its address's reads. `limits set` prints each value before and after.
+`limits reset verification-run --note "run over" --by "the owner"` takes the account back to its
+plan. The account reads its own limits and use at `GET /api/v1/account/limits`.
+
+The same in SQL, as the database owner, when the worker pod is not at hand. Keep the change with
+it:
+
+```sql
+begin;
+insert into account_limits (account_id)
+select id from identities where handle = 'qed:verification-run'
+on conflict (account_id) do nothing;
+with prior as (
+    select a.* from account_limits a join identities i on i.id = a.account_id
+    where i.handle = 'qed:verification-run' for update
+), raised as (
+    update account_limits a
+    set batch_items_per_hour = 100000, note = 'verification run', updated_at = now()
+    from prior where a.account_id = prior.account_id
+    returning a.*
+)
+insert into account_limit_changes (account_id, changed_by, old_values, new_values, note)
+select raised.account_id, 'the owner', to_jsonb(prior) - 'updated_at',
+       to_jsonb(raised) - 'updated_at', raised.note
+from prior join raised using (account_id);
+commit;
+-- Every account on a plan without an override, at once:
+with prior as (select * from limit_plans where name = 'default' for update),
+raised as (
+    update limit_plans p set drafts_per_hour = 30, updated_at = now()
+    from prior where p.name = prior.name returning p.*
+)
+insert into account_limit_changes (plan, changed_by, old_values, new_values)
+select raised.name, 'the owner', to_jsonb(prior), to_jsonb(raised)
+from prior join raised using (name);
+-- What an account gets, and where it comes from (a null override is the plan's):
+select p.name as plan, coalesce(a.batch_items_per_hour, p.batch_items_per_hour) as batch_items_per_hour,
+       a.batch_items_per_hour is not null as overridden
+from (select id from identities where handle = 'qed:verification-run') i
+left join account_limits a on a.account_id = i.id
+join limit_plans p on p.name = coalesce(a.plan, 'default');
+-- Who changed what, newest first:
+select changed_at, changed_by, old_values, new_values, note from account_limit_changes
+order by id desc limit 20;
+```
+
+`verification_clients.items_per_hour`, `in_flight` and `bytes_per_hour` are read by nothing since
+0457; migration 0457 copied each client's values into `account_limits`. `limits set`, `limits
+reset` and `issue-verification-token` copy the batch limits in force back into them, so a replica
+on older code during a rollout enforces the same values. The SQL above does not; while a replica
+on code older than 0457 still serves, update the three columns with it.
 
 ## Configuration of `qed-worker`
 
@@ -165,7 +284,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
 | `QED_SLOT_MAX_AGE_SECS` | `600` | A ready slot older than this, at least 60, is deleted and replaced |
 | `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot |
-| `QED_SLOT_PENDING_SECS` | `120` | A slot pod not running this long after its creation, 10 to 600, is deleted and the refill makes another; also one another worker process left. `activeDeadlineSeconds` counts from the pod's start only, so it never ends a pod that stays unscheduled |
+| `QED_SLOT_PENDING_SECS` | `120` | Seconds the worker waits for its own slot pod to start, 10 to 600. It deletes the pod on timeout and makes another. A different worker waits the full 600 s before deleting a pending pod, since the pod's `activeDeadlineSeconds` only counts from its start |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
 | `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY`, `QED_LIBRARY_REPLAY_RUNS` | unset | Retired with the library replay (ADR 0058): QED no longer replays library images, so they change nothing. A worker that finds one set to anything but empty or `off` logs a warning naming it and starts as usual. Remove them from the deployment. |
 | `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay in the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with a 10Gi full limit. Any unsuccessful 5Gi attempt runs again in full at 10Gi, and only that result decides the check. Leave unset outside reviewed production qualification (ADRs 0026, 0047). |
@@ -217,9 +336,12 @@ the bytes read from its recorded object version.
   `create` and `get`. The admission policy `qed-verify-sandboxed` admits them (stubbi/cloud#494).
   Each slot pod is used once, so drop the per-pod series of `qed-slot-.+` pods from the
   `kube_pod_status_phase` and `kubelet-cadvisor-qed-verify` scrapes before a large share. A worker
-  deletes its own slot pods when it stops, and at its first refill every one an earlier worker
-  process left: the worker runs one pod at a time (Recreate). With a second worker pod, a slot of
-  the other that this deletes faults, and its step runs as a Job.
+  deletes its own slot pods when it stops. During a rollout another worker can still be using its
+  slots, even reading the exit of a finished pod. Each refill gives another worker's pending slots
+  600 s to start. For a started pod the refill waits for its own `activeDeadlineSeconds` to pass,
+  measured from the reported start or, if absent, from 600 s after creation. Install this cleanup
+  on both workers before running slots during overlapping deployments. Older workers delete other
+  workers' slots on startup.
 - **Work volume.** One claim per run. Each step mounts its inputs and outputs by `subPath`.
   The worker exchanges files with it through `collect` Jobs using pre-signed URLs.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
@@ -288,12 +410,12 @@ id: without it every open stream would read its check again on each change of an
 | `qed_elastic_borrowed_slots` | gauge | Global running S jobs above their reservation at the last queue snapshot. -1 while disabled or not yet measured; do not sum across worker replicas |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
 | `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
-| `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
+| `qed_verify_run_slots` | gauge | Verify runs the quotas of `qed-verify` leave room for across workers, or -1 when unknown or no quota applies |
 | `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
-| `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots`, since no library replay keeps a run any more (ADR 0058); 0 before the first reading; -1 when leasing is not limited |
+| `qed_verify_lease_budget` | gauge | Verify runs the job loops may lease across workers, including the cap from `QED_MAX_RUNS`. On Kubernetes this is 0 until the first successful quota read. A value of -1 means no limit |
 | `qed_interactive_notifications_total` | counter | Notifications of a queued interactive verify job the worker's listener received |
 | `qed_interactive_listening` | gauge | 1 while the worker listens for new interactive verify jobs, 0 while its job loops only look every 2 s |
 | `qed_step_memory_sized_total` | counter | `environment`, `role`: steps of a small source run that requested their role's memory from the step memory table |
@@ -431,8 +553,9 @@ Both probes start before the database connection and the environments. During st
 `/healthz` answers 200, for up to five minutes.
 
 Use `/readyz` for readiness. It answers 503 until a job loop successfully polls the queue.
-On Kubernetes the worker must first read the quotas successfully, even when a timeout allowed
-leasing to resume. An empty queue and a full cluster both count as a successful poll.
+On Kubernetes the worker must first read the quotas successfully. Until then it takes only work
+other than verification, even after a timeout. A response with no applicable quota counts as a
+successful read. An empty queue and a full cluster both count as a successful poll.
 A worker with no enabled classes stays unready. A failed poll takes readiness down until
 the next successful poll. The probe also answers 503 whenever liveness fails and from the start
 of shutdown, even if a poll finishes while jobs drain. Keep `/healthz` as the liveness probe.

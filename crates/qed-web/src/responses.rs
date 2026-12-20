@@ -1339,3 +1339,68 @@ pub struct Feed {
     /// Pass as `after` for the next page; null on the last page. The text is opaque.
     pub next_cursor: Option<String>,
 }
+
+/// `GET /api/v1/account/limits`: the limits in force for the account the credential belongs to.
+/// Every account is on the plan `default` and gets the same limits, unless QED's operator raised
+/// one for it.
+#[derive(Serialize, JsonSchema)]
+pub struct AccountLimits {
+    /// The account the credential belongs to.
+    pub account: Uuid,
+    /// The plan the account is on.
+    pub plan: String,
+    /// Whether the account holds a verification client grant. Only such an account can send
+    /// verification batches, so the three batch limits apply to it alone. QED's operator grants
+    /// access; raising a limit is a step of its own.
+    pub batch_access: bool,
+    pub limits: LimitValues,
+}
+
+/// Each limit by its name, whose last words are its unit.
+#[derive(Serialize, JsonSchema)]
+pub struct LimitValues {
+    /// Requests to `/api/v1` with this account's QED access token or verification credential, a
+    /// minute. They do not count against the address's reads.
+    pub api_requests_per_minute: LimitValue,
+    /// MCP requests with this account's credential, a minute.
+    pub mcp_requests_per_minute: LimitValue,
+    /// New drafts in the last hour, from the API, MCP and `/workspace`.
+    pub drafts_per_hour: LimitValue,
+    /// Verification batch items accepted in the last hour.
+    pub batch_items_per_hour: LimitValue,
+    /// Bytes of verification batch requests accepted in the last hour.
+    pub batch_bytes_per_hour: LimitValue,
+    /// Verification batch items queued or running at once.
+    pub batch_items_in_flight: LimitValue,
+    /// Check requests of submitted exports, a minute. Not counted yet.
+    pub check_requests_per_minute: LimitValue,
+    /// Checks of submitted exports in flight at once. Not counted yet.
+    pub export_checks_in_flight: LimitValue,
+    /// Kernel-CPU seconds past each counted kernel's first 30 s, a month, for checks that ask for
+    /// more time. Not counted yet.
+    pub kernel_seconds_past_30s_per_month: LimitValue,
+    /// Bytes of exports uploaded in the last 24 hours. Not counted yet.
+    pub upload_bytes_per_day: LimitValue,
+}
+
+/// One limit and what the account used of it.
+#[derive(Serialize, JsonSchema)]
+pub struct LimitValue {
+    /// The limit in force. 0 means the action is refused for this account.
+    pub limit: i64,
+    /// `account` when QED's operator set this value for the account, `plan` when it is the
+    /// plan's.
+    pub from: LimitFrom,
+    /// What the account used of it now; null where QED does not count it yet. A count a minute is
+    /// that of the server process that answered. The others come from the database and hold across
+    /// processes.
+    pub used: Option<i64>,
+}
+
+/// Where a limit's value comes from.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitFrom {
+    Plan,
+    Account,
+}

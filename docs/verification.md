@@ -958,12 +958,12 @@ limit less what is left behind, divided by what one run needs (`room::room`). Th
 verify job only while fewer verify jobs run, across all workers, than that room
 (`jobs::claim_within`). Each claim of a verify job takes a Postgres advisory lock first, so two
 workers cannot both take the last place. The job loops start at once and take every other kind of
-job, but no verify job until the first measurement has ended, so a worker that starts while an
-earlier one's runs still hold the quota leases only what is left. A read that takes more than 10 s
-counts as failed, so leasing never waits on the API server for longer. When a read fails, the last
-measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
-not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
-more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
+job, but on Kubernetes they take no verify job until the first successful measurement. A worker
+that starts while an earlier one's runs still hold the quota leases only what is left. A read
+that takes more than 10 s counts as failed. After the first success, the last measurement stands
+for a minute. When it expires or no quota limits what a run needs, only `QED_MAX_RUNS` limits the
+room. The wait for room still keeps refused runs from using attempts. When one run needs more than
+a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 `QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
 leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
@@ -1120,9 +1120,12 @@ is ended, again under the job's claim. `record_run` records a run only if every 
 is this claim's, made for the step and pod the record names it with, and ended, in the transaction
 that writes the record, and marks them recorded. A lease of an earlier claim, of another
 generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
-deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
-once its steps ended, and the next worker process deletes every slot pod an earlier one left at
-its first refill (the worker runs one pod at a time, Recreate).
+deletes leases older than 7 days. Each worker deletes its own slots once its steps end. A new
+worker can start while another drains. A refill gives the other worker's pending slots the longest
+allowed wait for a start (600 s). For other slots it uses each pod's own `activeDeadlineSeconds`
+from the reported start, allowing 600 s to start if the start time is missing. Even a finished pod
+can still be needed for its exit code. The refill deletes an expired pod only if its Kubernetes
+resource version still matches the listing. It never reuses another worker's slots.
 
 **The worker's side.** It takes a ready slot before it reads any input, then hashes each file
 input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
@@ -2156,10 +2159,12 @@ its learner's checks, not the owner's. Past the share a job waits behind everyon
 and still before all batch work. It is not queued as batch work: the elastic claim orders batch
 work across classes by ready time, so it would wait behind the older registry backlog. One sender
 can still hold back others' jobs past their share, which are first in, first out; that is the
-trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
-process, bound how fast a sender fills the bands: 20 drafts an hour per account
-(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
-60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+trade-off of two bands over fair queueing per sender. The site's rate limits bound how fast a
+sender fills the bands: an account's new drafts an hour, 20 by default and counted from their rows
+(`drafts_per_hour`, `crate::account_limits::draft`), its MCP requests a minute, 300 by default, or
+300 a minute per address without a token (`ratelimit::MCP`), and per address 60 course checks and
+20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`). An account's limits are in
+`account_limits` (docs/operations.md, "Limits per account").
 
 When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
 raised to the sender's band, its own or one a sweep queued; a course check also marks every
