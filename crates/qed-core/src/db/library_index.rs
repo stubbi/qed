@@ -52,6 +52,11 @@ pub async fn begin(pool: &PgPool, b: &Begin<'_>) -> anyhow::Result<bool> {
     );
     let modules: usize = b.parts.iter().map(|(m, _)| m.len()).sum();
     let mut tx = pool.begin().await?;
+    // Two new digests of the same environment must not both become current.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("qed:library-index:{}", b.environment_id))
+        .execute(&mut *tx)
+        .await?;
     let made = sqlx::query(
         "insert into library_indexes
              (image_sha256, environment_id, image, basis, format, lean_githash, parts, modules)
@@ -70,7 +75,33 @@ pub async fn begin(pool: &PgPool, b: &Begin<'_>) -> anyhow::Result<bool> {
     .await?
     .rows_affected()
         == 1;
-    if made {
+    if !made {
+        // A superseded index can be partly pruned. Never revive it, nor retire
+        // the current one on behalf of a duplicate or conflicting request.
+        let same: bool = sqlx::query_scalar(
+            "select exists (select 1 from library_indexes
+             where image_sha256 = $1 and environment_id = $2 and image = $3
+               and basis = $4 and format = $5 and lean_githash = $6
+               and parts = $7 and modules = $8 and state <> 'superseded')",
+        )
+        .bind(b.image_sha256)
+        .bind(b.environment_id)
+        .bind(b.image)
+        .bind(b.basis)
+        .bind(b.format)
+        .bind(b.lean_githash)
+        .bind(b.parts.len() as i32)
+        .bind(modules as i32)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(
+            same,
+            "conflicting or superseded library index, prune before rebuilding"
+        );
+        tx.commit().await?;
+        return Ok(false);
+    }
+    {
         for (c, chunk) in b.parts.chunks(CHUNK).enumerate() {
             let mut q = QueryBuilder::<Postgres>::new(
                 "insert into library_index_parts (image_sha256, part, modules, olean_bytes) ",
@@ -179,7 +210,7 @@ pub async fn heartbeat(
         "update library_index_parts set lease_expires_at = now() + make_interval(secs => $5),
                 updated_at = now()
          where image_sha256 = $1 and part = $2 and run_id = $3 and worker = $4
-           and state = 'running'",
+           and state = 'running' and lease_expires_at > clock_timestamp()",
     )
     .bind(&claim.image_sha256)
     .bind(claim.part)
@@ -207,7 +238,7 @@ pub async fn fail(
              reason = $6, worker = null, lease_expires_at = null, updated_at = now(),
              run_after = now() + make_interval(secs => least(3600, 30 * power(2, greatest(attempts, 1) - 1)))
          where image_sha256 = $1 and part = $2 and run_id = $3 and worker = $4
-           and state = 'running'",
+           and state = 'running' and lease_expires_at > clock_timestamp()",
     )
     .bind(&claim.image_sha256)
     .bind(claim.part)
@@ -227,7 +258,7 @@ pub async fn put_back(pool: &PgPool, claim: &Claim, worker: &str) -> anyhow::Res
                 lease_expires_at = null, updated_at = now(),
                 attempts = greatest(attempts - 1, 0)
          where image_sha256 = $1 and part = $2 and run_id = $3 and worker = $4
-           and state = 'running'",
+           and state = 'running' and lease_expires_at > clock_timestamp()",
     )
     .bind(&claim.image_sha256)
     .bind(claim.part)
@@ -267,7 +298,7 @@ pub async fn load(
     let held: Option<i32> = sqlx::query_scalar(
         "select part from library_index_parts
          where image_sha256 = $1 and part = $2 and run_id = $3 and worker = $4
-           and state = 'running'
+           and state = 'running' and lease_expires_at > clock_timestamp()
          for update",
     )
     .bind(&claim.image_sha256)
@@ -411,6 +442,12 @@ pub async fn load(
     .bind(decls.len() as i32)
     .execute(&mut *tx)
     .await?;
+    // Serialize the last parts without blocking the foreign keys' KEY SHARE
+    // locks. The following statement gets a fresh READ COMMITTED snapshot.
+    sqlx::query("select 1 from library_indexes where image_sha256 = $1 for no key update")
+        .bind(image)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "update library_indexes set state = 'ready', ready_at = now()
          where image_sha256 = $1 and state = 'building'

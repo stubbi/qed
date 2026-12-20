@@ -78,6 +78,14 @@ fn plan() -> Vec<(Vec<String>, u64)> {
 }
 
 async fn begin_at(pool: &PgPool, image_sha256: &str, parts: &[(Vec<String>, u64)]) -> bool {
+    try_begin(pool, image_sha256, parts).await.unwrap()
+}
+
+async fn try_begin(
+    pool: &PgPool,
+    image_sha256: &str,
+    parts: &[(Vec<String>, u64)],
+) -> anyhow::Result<bool> {
     let image = format!("ghcr.io/stubbi/qed-env@sha256:{image_sha256}");
     begin(
         pool,
@@ -92,7 +100,6 @@ async fn begin_at(pool: &PgPool, image_sha256: &str, parts: &[(Vec<String>, u64)
         },
     )
     .await
-    .unwrap()
 }
 
 /// Claim and load every part of the environment's building index, the modules given by name.
@@ -186,6 +193,14 @@ async fn a_library_proofs_cited_names_give_its_use_counts_once() {
         .execute(&pool)
         .await
         .unwrap();
+    assert!(!heartbeat(&pool, &lost, "old", 60).await.unwrap());
+    assert!(!put_back(&pool, &lost, "old").await.unwrap());
+    assert!(!fail(&pool, &lost, "old", "late").await.unwrap());
+    assert!(
+        !load(&pool, &lost, "old", &rows()[..1], Measured::default())
+            .await
+            .unwrap()
+    );
     let taken = claim(&pool, ENV, "new", Uuid::new_v4(), 60)
         .await
         .unwrap()
@@ -232,6 +247,7 @@ async fn a_new_digest_builds_a_new_index_and_the_old_one_answers_nothing() {
     assert!(ready(&pool, &old).await.unwrap().is_some());
 
     assert!(begin_at(&pool, &new, &plan()).await);
+    assert!(try_begin(&pool, &old, &plan()).await.is_err());
     assert_eq!(
         status(&pool, &old).await.unwrap().unwrap().state,
         "superseded"
@@ -293,4 +309,39 @@ async fn a_part_that_keeps_failing_ends_as_a_fault() {
     );
     let s = status(&pool, &image).await.unwrap().unwrap();
     assert_eq!((s.state.as_str(), s.faults), ("building", 1));
+}
+
+#[tokio::test]
+async fn simultaneous_begins_and_last_parts_leave_one_ready_index() {
+    let Some(pool) = testdb::pool().await else {
+        return;
+    };
+    let (a, b, parts) = (digest('e'), digest('f'), plan());
+    let (x, y) = tokio::join!(begin_at(&pool, &a, &parts), begin_at(&pool, &b, &parts));
+    assert!(x && y);
+    let first = claim(&pool, ENV, "one", Uuid::new_v4(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = claim(&pool, ENV, "two", Uuid::new_v4(), 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.image_sha256, second.image_sha256);
+    let other = if first.image_sha256 == a { &b } else { &a };
+    assert_eq!(
+        status(&pool, other).await.unwrap().unwrap().state,
+        "superseded"
+    );
+    let modules = [
+        module("A", &[], vec![]),
+        module("B", &[], vec![]),
+        module("C", &[], vec![]),
+    ];
+    let (x, y) = tokio::join!(
+        load(&pool, &first, "one", &modules[..1], Measured::default()),
+        load(&pool, &second, "two", &modules[1..], Measured::default())
+    );
+    assert!(x.unwrap() && y.unwrap());
+    assert!(ready(&pool, &first.image_sha256).await.unwrap().is_some());
 }
