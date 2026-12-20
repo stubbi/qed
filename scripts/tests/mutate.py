@@ -28,6 +28,8 @@ LEANCHECKER_FORM = "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean
 LEAN4LEAN_EXPORT = "deploy/lean/export-input/lean4lean/QedLean4leanExport.lean"
 LEAN4LEAN_FORM = "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean"
 DIFFERENTIAL = "deploy/lean/export-input/differential.sh"
+FC_TABLE = "scripts/qualification/name-table/build.py"
+FC_PROBE = "scripts/qualification/name-table/build.sh"
 REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
@@ -45,6 +47,26 @@ wait
 """
 
 MUTATIONS = [
+    ("the table builder trusts a signature from any revision", FC_TABLE,
+     '"--certificate-github-workflow-sha", sha, ref', 'ref', "test_name_table_recipe"),
+    ("the table builder skips the signed SBOM", FC_TABLE,
+     '(["verify"], ["verify-attestation", "--type", "spdxjson"])', '(["verify"],)', "test_name_table_recipe"),
+    ("the table builder runs a different library recipe", FC_TABLE,
+     'check_descriptor(directory / "library.json")', 'pass', "test_name_table_recipe"),
+    ("the table builder accepts a missing module part", FC_TABLE,
+     ', ".ir.sig"):', '):', "test_name_table_recipe"),
+    ("the table builder drops a library root", FC_TABLE,
+     'not seen.issuperset(modules)', 'False', "test_name_table_recipe"),
+    ("the table builder publishes a first build as a worker file", FC_TABLE,
+     '".bin" if expected else ".candidate"', '".bin"', "test_name_table_recipe"),
+    ("the table builder accepts different bytes from the operator pin", FC_TABLE,
+     'expected is not None and digest != expected', 'False', "test_name_table_recipe"),
+    ("the table builder trusts a probe of a different table", FC_TABLE,
+     'result["name_table_sha256"] != digest', 'False', "test_name_table_recipe"),
+    ("the table probe ignores an exporter failure", FC_PROBE,
+     "set -euo pipefail", "set -eu", "test_name_table_recipe"),
+    ("the table probe skips the whole export comparison", FC_PROBE,
+     "qed-verify delta-check", "true delta-check", "test_name_table_recipe"),
     ("the repack ignores the old library signature", "scripts/build-library-image.sh",
      'cosign verify "${source_identity[@]}" "$source_library" >&2',
      'cosign verify "${source_identity[@]}" "$source_library" >&2 || true', "test_library_repack"),

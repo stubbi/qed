@@ -127,7 +127,7 @@ pub fn app(
         rekor: None,
         registry_packages: None,
         sent_alone: Default::default(),
-        analyzer: qed_verify::pipeline::Analyzer::in_process(),
+        analyzer: Arc::new(qed_verify::pipeline::Analyzer::in_process()),
     }
 }
 

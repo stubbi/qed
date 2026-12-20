@@ -313,11 +313,11 @@ impl Harness {
         let app = App {
             registry_packages: None,
             // The worker's own binary parses each pair's exports, as in production.
-            analyzer: qed_verify::pipeline::Analyzer::child(
+            analyzer: Arc::new(qed_verify::pipeline::Analyzer::child(
                 env!("CARGO_BIN_EXE_qed-worker").into(),
                 qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
                 qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
-            ),
+            )),
             sent_alone: Default::default(),
             pool: pool.clone(),
             config: config(

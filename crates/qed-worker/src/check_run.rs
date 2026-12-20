@@ -28,6 +28,7 @@
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
 mod input;
+mod reader;
 pub mod seams;
 pub mod steps;
 #[cfg(test)]
@@ -168,6 +169,7 @@ impl Checker {
             environments.insert(id.clone(), record);
             kernels.insert(id.clone(), these);
         }
+        let reader = reader::Mounted::new(app.analyzer.clone(), &environments);
         Checker {
             pool: app.pool.clone(),
             worker: app.config.worker_id.clone(),
@@ -177,11 +179,11 @@ impl Checker {
             blobs: app.blobs.clone(),
             environments,
             counted,
-            given: Arc::new(seams::NoneGiven),
+            given: Arc::new(reader::Approved),
             room_wait_secs: app.config.room_wait_secs,
             reserved: app.config.interactive.reserved,
             defects: defects::RECORDS,
-            reader: Arc::new(seams::NoReader),
+            reader: Arc::new(reader),
             slots: Arc::new(seams::NoSlots),
             steps: Arc::new(steps::OneShotPods {
                 cluster: app

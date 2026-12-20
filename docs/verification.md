@@ -2577,10 +2577,20 @@ own and abandons the earlier one. No kernel pod is made once the lease may have 
   `qed_export_check_budget_short_total`, `qed_export_check_counted_backlog_seconds`,
   `qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
 
-**Production wiring.** The one-shot command and pod adapter are available for qualification.
-The worker still uses `NoneGiven` and `NoReader` in `check_run::seams`, so it cannot start a real
-kernel check. Its lane, registry, identical-input cache and advisory adapters are also pending.
-The answer waits for the seal. Keep `QED_EXPORT_CHECKS` unset.
+**Production wiring.** Direct library checks are available for qualification. The worker checks
+the mounted image against ADR 0058 and the operator's separate `QED_EXPORT_NAME_TABLES` pin
+(operations.md). The name table must be immutable and mounted read-only for the worker's lifetime.
+The worker verifies its SHA-256, then an analysis child checks its image, environment and Lean
+build. A missing or mismatched table faults the check. The child has 512 MiB of address space,
+5 s of CPU and 15 s of wall time, at most two at a time. In-process analysis cannot read a delta.
+
+This path accepts modules and `statement` pairs against a library constant. The child's comparison
+determines proof or disproof from the theorem's type. An unknown target is refused. A statement
+mismatch fails the run without starting kernels or creating reusable entries. Recording entries
+after a mismatch (ADR 0056, decision 3) still requires the registry adapter. Checks with registry
+imports, statement entries, challenges or `same_name` are refused. The lane, registry,
+identical-input cache and advisory adapters remain pending. The answer waits for the seal.
+Keep `QED_EXPORT_CHECKS` unset.
 
 ## Attacks
 

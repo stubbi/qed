@@ -146,6 +146,10 @@ pub struct Target {
     /// Whether the solution must state `Not` of the target.
     #[serde(default)]
     pub disproof: bool,
+    /// Statement pairs without a requested polarity may also prove the negation (ADR 0056,
+    /// decision 3). An explicit `disproof` still requires the negation.
+    #[serde(default)]
+    pub allow_disproof: bool,
 }
 
 /// What the reader is asked.
@@ -581,6 +585,13 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
             "the name table is for {} ({}), the request for {} ({})",
             table.header.image, table.header.environment, req.image, req.environment
         )));
+    }
+    if table.header.lean.version != req.lean_version
+        || table.header.lean.githash != req.lean_githash
+    {
+        return Err(Stop::Fault(
+            "the name table and the mounted environment use different Lean builds".into(),
+        ));
     }
     let file = std::fs::File::open(&req.export)
         .map_err(|e| Stop::Fault(format!("{}: {e}", req.export.display())))?;
@@ -1459,7 +1470,8 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     let (pin, target_sha256) = match &req.target {
         None => (None, None),
         Some(t) => {
-            let (p, sha) = pin(&x, t, &entries, &table, &closure, &copies).map_err(Stop::Fault)?;
+            let (p, sha) =
+                pin(&x, t, &entries, &table, &closure, &entry_of).map_err(Stop::Fault)?;
             (Some(p), sha)
         }
     };
@@ -1636,7 +1648,7 @@ fn pin(
     entries: &HashMap<String, RegistryEntry>,
     table: &Table,
     closure: &[bool],
-    copies: &HashMap<usize, bool>,
+    entry_of: &HashMap<usize, u32>,
 ) -> Result<(Pin, Option<String>), String> {
     let fail = |declaration: Option<String>, reason: String| Pin {
         target: t.name.clone(),
@@ -1687,7 +1699,7 @@ fn pin(
     let target = Some(target_sha256);
     let Some((name, i)) = t.expected.iter().find_map(|n| {
         x.index_of(n)
-            .filter(|&i| x.consts[i].kind != Kind::Extern && copies.get(&i) != Some(&true))
+            .filter(|i| entry_of.contains_key(i))
             .map(|i| (n.clone(), i))
     }) else {
         return Ok((
@@ -1707,15 +1719,17 @@ fn pin(
             target,
         ));
     }
-    let found = if t.disproof {
-        x.negated_statement_hash_as(i, &lps)
-    } else {
-        x.statement_hash_as(i, &lps)
-    };
-    let holds = found.is_some_and(|h| hx(&h) == statement);
+    let proof = !t.disproof
+        && x.statement_hash_as(i, &lps)
+            .is_some_and(|h| hx(&h) == statement);
+    let disproof = !proof
+        && (t.disproof || t.allow_disproof)
+        && x.negated_statement_hash_as(i, &lps)
+            .is_some_and(|h| hx(&h) == statement);
+    let holds = proof || disproof;
     let pin = Pin {
         target: t.name.clone(),
-        disproof: t.disproof,
+        disproof: t.disproof || disproof,
         declaration: Some(name.clone()),
         holds,
         reason: if holds {
@@ -1892,6 +1906,7 @@ mod tests {
             name: "conj".into(),
             expected: vec!["missing".into(), "sol".into()],
             disproof: false,
+            allow_disproof: false,
         });
         let r = reading(read(&req, &InMemoryRegistry::default()));
         assert_eq!(r.module, "Sub");
@@ -1920,12 +1935,21 @@ mod tests {
             name: "conj".into(),
             expected: vec!["sol".into()],
             disproof: true,
+            allow_disproof: false,
         });
         req.canonical_out = None;
         let pin = reading(read(&req, &InMemoryRegistry::default()))
             .pin
             .unwrap();
         assert!(!pin.holds);
+        // Asking for a disproof always requires the negation.
+        req.target.as_mut().unwrap().allow_disproof = true;
+        assert!(
+            !reading(read(&req, &InMemoryRegistry::default()))
+                .pin
+                .unwrap()
+                .holds
+        );
     }
 
     #[test]
@@ -1946,6 +1970,7 @@ mod tests {
             name: "conj".into(),
             expected: vec!["refute".into()],
             disproof: true,
+            allow_disproof: false,
         });
         let pin = reading(read(&req, &InMemoryRegistry::default()))
             .pin
@@ -1958,6 +1983,11 @@ mod tests {
                 .unwrap()
                 .holds
         );
+        req.target.as_mut().unwrap().allow_disproof = true;
+        let pin = reading(read(&req, &InMemoryRegistry::default()))
+            .pin
+            .unwrap();
+        assert!(pin.holds && pin.disproof, "{pin:?}");
     }
 
     // Attack corpus, ADR 0056 "Qualification", the classes Work 3 covers.
@@ -1985,6 +2015,7 @@ mod tests {
             name: "conj".into(),
             expected: vec!["sol".into()],
             disproof: false,
+            allow_disproof: false,
         });
         let pin = reading(read(&req, &InMemoryRegistry::default()))
             .pin
@@ -2235,6 +2266,20 @@ mod tests {
         assert_eq!(r.left_out_unsafe, vec!["wf._unsafe_rec".to_string()]);
         assert_eq!(r.declarations.len(), 1);
         assert_eq!(r.canonical.declarations, 1);
+        // Only canonical names take part in the statement comparison, even if a request
+        // names an omitted compiler definition first.
+        let mut req = s.request(&text);
+        req.target = Some(Target {
+            name: "conj".into(),
+            expected: vec!["wf._unsafe_rec".into(), "wf".into()],
+            disproof: false,
+            allow_disproof: true,
+        });
+        let pin = reading(read(&req, &InMemoryRegistry::default()))
+            .pin
+            .unwrap();
+        assert_eq!(pin.declaration.as_deref(), Some("wf"));
+        assert!(!pin.holds);
         // Lean 4.33 writes it with `partial` safety.
         let partial = text.replace(r#""safety":"unsafe""#, r#""safety":"partial""#);
         assert_ne!(partial, text);
@@ -2899,6 +2944,7 @@ mod tests {
             name: "open_q".into(),
             expected: vec!["sol".into()],
             disproof: false,
+            allow_disproof: false,
         });
         assert!(reading(read(&req, &reg)).pin.unwrap().holds);
         // A statement entry is never a dependency.
@@ -2937,6 +2983,17 @@ mod tests {
         big.bytes = MAX_EXPORT_BYTES;
         let o = read(&req, &InMemoryRegistry::new([big]));
         assert_eq!(refused(&o).0, "registry_closure_too_large", "{o:?}");
+    }
+
+    #[test]
+    fn a_table_of_another_lean_build_is_a_fault() {
+        let s = setup(&[]);
+        let mut req = s.request(&sub(&[]).finish());
+        req.lean_githash = "def".into();
+        assert!(matches!(
+            read(&req, &InMemoryRegistry::default()),
+            Outcome::Fault { .. }
+        ));
     }
 
     #[test]
