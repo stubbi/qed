@@ -228,7 +228,8 @@ impl Kernels for FakeKernels {
                 step.kind = StepKind::Kernel;
                 if !job.read.entries.is_empty() {
                     step.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a1".repeat(32));
-                    step.outputs.insert("parser".into(), name.into());
+                    step.outputs
+                        .insert("parser".into(), super::builds::fixture(name).1.into());
                 }
                 step.cpu_ms = ended.cpu_ms;
                 step.exit_code = ended.exit_code;
@@ -415,7 +416,18 @@ impl Setup {
             work_root: work,
             serving: self.serving.clone(),
             blobs: self.blobs.clone(),
-            environments: BTreeMap::from([(ENV.to_string(), environment())]),
+            environments: BTreeMap::from([(ENV.to_string(), {
+                let mut record = environment();
+                for (tool, (name, binary)) in record
+                    .tools
+                    .iter_mut()
+                    .zip(self.counted.lock().unwrap().iter())
+                {
+                    tool.name.clone_from(name);
+                    tool.sha256.clone_from(binary);
+                }
+                record
+            })]),
             counted: BTreeMap::from([(ENV.to_string(), self.counted.lock().unwrap().clone())]),
             given: self.given.clone(),
             room_wait_secs: 3600,
@@ -1493,6 +1505,12 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
         FakeKernels::new(false, vec![]),
         FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
     );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
     sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
         .bind(s.owner)
         .execute(&s.pool)
