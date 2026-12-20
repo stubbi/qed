@@ -714,6 +714,7 @@ fn a_slot_pod_is_what_the_admission_policy_admits() {
         kernel: Some("nanoda".into()),
         binary: Some("/opt/lean/v4.36.0/bin/nanoda_bin".into()),
         closure: vec![],
+        resident_table: None,
         image: "ghcr.io/stubbi/qed-verify@sha256:0".into(),
         environment_image: None,
         runtime_class: "gvisor-qed".into(),
@@ -800,6 +801,7 @@ fn pod_name_refused() -> bool {
         kernel: None,
         binary: None,
         closure: vec![],
+        resident_table: None,
         image: "i".into(),
         environment_image: None,
         runtime_class: "gvisor-qed".into(),
@@ -1342,4 +1344,46 @@ async fn failed_preparation_backs_off_and_leaves_the_job_path_available() {
     slots.refill_once().await.unwrap();
     assert_eq!(cluster.made().len(), 1);
     assert_eq!(cluster.attaches(&cluster.deleted()[0]), 0);
+}
+
+#[test]
+fn resident_pool_pins_do_not_mix_with_ordinary_slots() {
+    let mut pods = pod_settings();
+    let env = "v4.33.1-fc-9097e2f9";
+    let image = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+    pods.environment_images.insert(env.into(), image.clone());
+    let mut spec = PoolSpec {
+        environment: env.into(),
+        role: "kernel".into(),
+        kernel: Some("lean-4.33.1".into()),
+        binary: Some("/opt/qed-export/v4.33.1/bin/qed-leanchecker-export".into()),
+        closure: vec!["Init".into(), "Mathlib".into()],
+        resident_table: Some("b".repeat(64)),
+        image: pods.image.clone(),
+        environment_image: Some(image),
+        runtime_class: pods.runtime_class.clone(),
+        cpu: "500m".into(),
+        memory: "1Gi".into(),
+    };
+    let make = |s: &PoolSpec| pod(&settings(), &pods, s, "qed-slot-1234567890", "o");
+    let id = spec.id();
+    let v = serde_json::to_value(make(&spec).unwrap()).unwrap();
+    let c = &v["spec"]["containers"][0];
+    assert_eq!(c["env"], json!([{"name":"QED_EXPORT_CHECKS","value":env}]));
+    let args = c["command"].as_array().unwrap();
+    let settings = args.iter().position(|v| v == "--resident").unwrap();
+    let pinned: serde_json::Value =
+        serde_json::from_str(args[settings + 1].as_str().unwrap()).unwrap();
+    assert_eq!(pinned["imports"], json!(["Init", "Mathlib"]));
+    assert_eq!(pinned["image_digest"], format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(pinned["name_table_sha256"], "b".repeat(64));
+    spec.resident_table = Some("d".repeat(64));
+    assert_ne!(id, spec.id());
+    spec.resident_table = None;
+    assert_ne!(id, spec.id());
+    spec.resident_table = Some("b".repeat(64));
+    spec.closure.reverse();
+    assert_ne!(id, spec.id());
+    spec.closure.clear();
+    assert!(make(&spec).is_err());
 }

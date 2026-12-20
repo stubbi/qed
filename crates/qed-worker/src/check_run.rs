@@ -29,6 +29,7 @@
 
 mod input;
 mod reader;
+mod resident;
 pub mod seams;
 pub mod steps;
 #[cfg(test)]
@@ -170,6 +171,22 @@ impl Checker {
             kernels.insert(id.clone(), these);
         }
         let reader = reader::Mounted::new(app.analyzer.clone(), &environments, &serving)?;
+        let pods = Arc::new(steps::OneShotPods {
+            cluster: app
+                .kube
+                .as_ref()
+                .map(|k| k.kernel_pods.clone())
+                .unwrap_or_else(|| Arc::new(steps::NoPods)),
+            settings: app
+                .kube
+                .as_ref()
+                .map(|k| steps::PodSettings::of(&k.settings))
+                .unwrap_or_default(),
+            kernels,
+            images,
+            input: Arc::new(input),
+        });
+        let slots = resident::configured(app, &serving, pods.clone())?;
         Ok(Checker {
             pool: app.pool.clone(),
             worker: app.config.worker_id.clone(),
@@ -184,22 +201,8 @@ impl Checker {
             reserved: app.config.interactive.reserved,
             defects: defects::RECORDS,
             reader: Arc::new(reader),
-            slots: Arc::new(seams::NoSlots),
-            steps: Arc::new(steps::OneShotPods {
-                cluster: app
-                    .kube
-                    .as_ref()
-                    .map(|k| k.kernel_pods.clone())
-                    .unwrap_or_else(|| Arc::new(steps::NoPods)),
-                settings: app
-                    .kube
-                    .as_ref()
-                    .map(|k| steps::PodSettings::of(&k.settings))
-                    .unwrap_or_default(),
-                kernels,
-                images,
-                input: Arc::new(input),
-            }),
+            slots,
+            steps: pods,
             registry: Arc::new(seams::NoRegistry),
             reuse: Arc::new(seams::NoReuse),
             advisory: Arc::new(seams::NoAdvisory),
@@ -439,7 +442,7 @@ impl Checker {
         } else if let Some(entries) = self.known(req, &read, &expected).await? {
             reused = entries;
         } else {
-            let mut attempt = rules::first(req, self.slots.ready(req).await);
+            let mut attempt = rules::first(req, self.slots.ready_for(req, &read, run).await);
             loop {
                 path = attempt.path;
                 let Some(ran) = self
@@ -473,6 +476,14 @@ impl Checker {
                         break;
                     }
                     Next::Retry(next) => {
+                        // Only the final attempt supplies counted steps to the seal.
+                        for k in &done {
+                            for placement in crate::slots::leases_of(std::slice::from_ref(&k.step))?
+                            {
+                                qed_core::db::slot_leases::void(&self.pool, &placement.lease)
+                                    .await?;
+                            }
+                        }
                         if let Some(why) = next.why {
                             FALLBACKS.with_label_values(&[why.as_str()]).inc();
                         }
@@ -771,6 +782,12 @@ impl Checker {
         let first_idx = 1 + 100 * u32::from(attempt.number - 1);
         let Attempted { runs, no_room } = kernels
             .run(KernelJob {
+                claim: Some(qed_core::db::slot_leases::Claim {
+                    job: claim.job,
+                    worker: claim.worker.to_owned(),
+                    locked_at: claim.locked_at,
+                    run,
+                }),
                 request: &check.request,
                 read,
                 limit: attempt.limit,
@@ -805,21 +822,7 @@ impl Checker {
         let ends: Vec<KernelEnd> = done
             .iter_mut()
             .map(|k| {
-                let end = rules::classify(k.ended, limit);
-                k.step.counts = true;
-                k.step.verdict = match end {
-                    KernelEnd::Accepted => StepVerdict::Ok,
-                    KernelEnd::Rejected => StepVerdict::Rejected,
-                    KernelEnd::TimeLimit | KernelEnd::Fault => StepVerdict::Fault,
-                };
-                if end == KernelEnd::TimeLimit {
-                    k.step.reason = format!("reached its limit of {} s of CPU", limit.as_secs());
-                } else if end == KernelEnd::Rejected && k.step.reason.is_empty() {
-                    k.step.reason = format!(
-                        "the kernel rejected the export (exit {})",
-                        k.ended.exit_code.unwrap_or_default()
-                    );
-                }
+                let end = classify_step(k, limit);
                 if let Some(f) = k.finalize {
                     FINALIZE_SECONDS.observe(f.as_secs_f64());
                 }
@@ -881,6 +884,25 @@ enum Ran {
     Done(Vec<KernelRun>, Vec<KernelEnd>, ExportAttempt),
     /// The budget could not hold the reservation: the check ends with `kernel_budget`.
     Short(Refusal),
+}
+
+fn classify_step(k: &mut KernelRun, limit: Duration) -> KernelEnd {
+    let end = rules::classify(k.ended, limit);
+    k.step.counts = true;
+    k.step.verdict = match end {
+        KernelEnd::Accepted => StepVerdict::Ok,
+        KernelEnd::Rejected => StepVerdict::Rejected,
+        KernelEnd::TimeLimit | KernelEnd::Fault => StepVerdict::Fault,
+    };
+    if end == KernelEnd::TimeLimit {
+        k.step.reason = format!("reached its limit of {} s of CPU", limit.as_secs());
+    } else if end == KernelEnd::Rejected && k.step.reason.is_empty() {
+        k.step.reason = format!(
+            "the kernel rejected the export (exit {})",
+            k.ended.exit_code.unwrap_or_default()
+        );
+    }
+    end
 }
 
 fn end_str(e: KernelEnd) -> &'static str {
