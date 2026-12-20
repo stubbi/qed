@@ -272,7 +272,7 @@ fn library(name: &str, registry: &BTreeSet<&str>) -> anyhow::Result<ke::Import> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind};
 
@@ -287,7 +287,7 @@ mod tests {
         }
     }
 
-    fn module(name: &str, imports: Vec<Import>) -> LoadedModule {
+    pub(in crate::check_run) fn module(name: &str, imports: Vec<Import>) -> LoadedModule {
         let entry = Entry {
             environment: pool().environment,
             kind: EntryKind::Theorem,

@@ -1241,6 +1241,20 @@ async fn target_in_scope(
     let scope = Scope::of(Visibility::Private.as_str(), owner);
     match registry::find_entry(&st.db, scope, hash).await? {
         Some(entry) if entry.statement => Ok(()),
+        Some(entry)
+            if request.fields.visibility == rules::Visibility::Private
+                && request.fields.fresh
+                && request.fields.style.unwrap_or_default() == rules::Style::Statement
+                && !request.fields.imports.is_empty()
+                && entry.module.environment == request.environment
+                && !entry.copy
+                && entry.kind == closure_rules::EntryKind::Definition
+                && entry.constants.len() == 1
+                && kind::reduction_name(&entry.module.lean_module, &entry.constants[0].name)
+                && kind::qualification_owner(owner, &request.environment) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(refused(Refusal {
             code: "target_not_statement",
             message: format!("The entry {hash} is no statement entry."),

@@ -98,7 +98,7 @@ impl Record {
         );
         let challenge = matches!(req.subject, Subject::Challenge { .. });
         ensure!(
-            !challenge || req.direct_challenge().is_some(),
+            !challenge || req.private_challenge().is_some(),
             "invalid challenge scope"
         );
         validate_steps(&a)?;

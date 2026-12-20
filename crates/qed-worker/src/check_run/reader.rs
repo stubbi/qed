@@ -168,7 +168,7 @@ fn request(
     }
     let mut statements = Vec::new();
     let target = match &req.subject {
-        Subject::Challenge { statements: names } if req.direct_challenge().is_some() => {
+        Subject::Challenge { statements: names } if req.private_challenge().is_some() => {
             statements.clone_from(names);
             None
         }

@@ -294,10 +294,70 @@ pub struct Request {
     pub via: Via,
 }
 
+/// Qualification only. Both intake and worker must independently enable
+/// the same private test identities. This never changes the public target rule.
+pub fn qualification_owner(owner: Uuid, environment: &str) -> bool {
+    environment == "v4.33.1-fc-9097e2f9"
+        && std::env::var("QED_FC_QUALIFICATION_OWNERS").is_ok_and(|list| permitted(&list, owner))
+}
+
+fn permitted(list: &str, owner: Uuid) -> bool {
+    let Some(owners) = list
+        .split(',')
+        .map(|s| Uuid::parse_str(s).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    owners.len() <= 2 && !owners.iter().any(Uuid::is_nil) && owners.contains(&owner)
+}
+
+/// Recognize a catalogue name only. The bounded reader must still verify
+/// canonical syntax, safety, Sort 0, the entry key and the sealed closure.
+pub fn reduction_name(module: &str, name: &str) -> bool {
+    let Some(id) = module.strip_prefix("OMAReductions.R_") else {
+        return false;
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    let Some(index) = name.strip_prefix(&format!("OMA.R_{id}.H")) else {
+        return false;
+    };
+    !index.is_empty() && !index.starts_with('0') && index.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[test]
+fn qualification_identities_and_proposition_names_are_exact() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    assert!(permitted(&format!("{a},{b}"), a));
+    for list in [
+        String::new(),
+        b.to_string(),
+        format!("{a},*"),
+        format!("{a},{b},{b}"),
+        format!("{a},{}", Uuid::nil()),
+    ] {
+        assert!(!permitted(&list, a));
+    }
+    let m = "OMAReductions.R_abc_R1";
+    assert!(reduction_name(m, "OMA.R_abc_R1.H23"));
+    for n in [
+        "OMA.R_abc_R1.H",
+        "OMA.R_abc_R1.H0",
+        "OMA.R_abc_R1.H01",
+        "OMA.R_abc_R1.H1.extra",
+        "OMA.R_other.H1",
+    ] {
+        assert!(!reduction_name(m, n));
+    }
+}
+
 impl Request {
     /// Only an owner-scoped, fresh check can register a challenge. No statement
     /// is evidence for a theorem, including another statement in the same file.
-    pub fn direct_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {
+    pub fn private_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {
         let Subject::Challenge { statements } = &self.subject else {
             return None;
         };
@@ -306,7 +366,6 @@ impl Request {
             && self.fresh
             && self.candidate.is_none()
             && self.visibility == Visibility::Private
-            && self.imports.is_empty()
             && !self.namespace.is_empty()
             && !names.is_empty()
             && !names.contains("")

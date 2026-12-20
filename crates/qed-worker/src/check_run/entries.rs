@@ -279,7 +279,7 @@ pub(super) fn refusal(
 }
 
 pub(super) fn statements_match(req: &Request, read: &Read) -> bool {
-    let Some(mut names) = req.direct_challenge() else {
+    let Some(mut names) = req.private_challenge() else {
         return false;
     };
     if !read.claim.conditional

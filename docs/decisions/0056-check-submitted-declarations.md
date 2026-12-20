@@ -328,6 +328,16 @@ A pair names its target. The target is one of:
   well-formed proposition. QED records it as a statement, with its type. It may be a target and is
   never a dependency: a declaration that refers to it rests on `sorryAx` (decision 4).
 
+**Private qualification exception, 20 December 2026.** A fresh private check in
+`v4.33.1-fc-9097e2f9` may also target a named reduction hypothesis such as
+`OMA.R_example.H1` from `OMAReductions.R_example`. The API and worker both require its owner
+in `QED_FC_QUALIFICATION_OWNERS`, a comma-separated list of up to two qualification account
+UUIDs. Leave it unset outside qualification. The name only identifies a candidate. The reader
+requires a sealed, safe definition of type `Prop` in the resolved imports. The proof must state
+that exact constant with the same universe parameters and dependency closure. Proving `Prop`,
+using an unfolded expression or changing the definition does not qualify. Both counted kernels
+must accept the entire input. This exception grants no public listing or proof reuse.
+
 A library constant that rests on `sorryAx` is likewise a target only. Formal Conjectures states open
 problems as theorems proved by `sorry`.
 

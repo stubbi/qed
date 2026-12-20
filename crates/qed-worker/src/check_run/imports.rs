@@ -53,15 +53,15 @@ pub(super) fn bind(
 ) -> anyhow::Result<Resolved> {
     use qed_verify::kernel_export as ke;
     ensure!(
-        allowed(req)
-            && matches!(&req.subject,Subject::Pair{target:Target::Statement{entry_sha256},..} if read.target_sha256.as_ref()==Some(entry_sha256)),
+        allowed(req) && target_matches(req, read),
         "resolved target differs"
     );
-    let sha = read.target_sha256.as_deref().context("missing target")?;
-    ensure!(
-        read.claim.target.as_deref() == Some(statement(modules, sha)?),
-        "wrong statement name"
-    );
+    if let Some(sha) = read.target_sha256.as_deref() {
+        ensure!(
+            read.claim.target.as_deref() == Some(statement(req, modules, sha)?),
+            "wrong target name"
+        );
+    }
     let requested: BTreeSet<_> = req.imports.iter().map(|i| (&i.module, &i.hash)).collect();
     let roots: BTreeSet<_> = header
         .iter()
@@ -105,8 +105,36 @@ pub(super) fn allowed(req: &Request) -> bool {
         && req.candidate.is_none()
         && !req.namespace.is_empty()
         && !req.imports.is_empty()
-        && matches!(&req.subject,Subject::Pair{target:Target::Statement{entry_sha256},expected,style}
-            if qed_core::library_replay::is_sha256(entry_sha256) && style=="statement" && !expected.is_empty())
+        && match &req.subject {
+            Subject::Module => true,
+            Subject::Challenge { .. } => req.private_challenge().is_some(),
+            Subject::Pair {
+                target: Target::Statement { entry_sha256 },
+                expected,
+                style,
+            } => {
+                qed_core::library_replay::is_sha256(entry_sha256)
+                    && style == "statement"
+                    && !expected.is_empty()
+            }
+            _ => false,
+        }
+}
+
+fn target_matches(req: &Request, read: &super::seams::Read) -> bool {
+    match &req.subject {
+        Subject::Pair {
+            target: Target::Statement { entry_sha256 },
+            ..
+        } => read.target_sha256.as_ref() == Some(entry_sha256),
+        Subject::Module | Subject::Challenge { .. } => {
+            read.target_sha256.is_none()
+                && read.claim.target.is_none()
+                && read.claim.theorem.is_none()
+                && read.claim.polarity.is_none()
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn matches(req: &Request, read: &super::seams::Read) -> bool {
@@ -120,9 +148,7 @@ pub(super) fn matches(req: &Request, read: &super::seams::Read) -> bool {
                 }
             );
     };
-    allowed(req)
-        && c.original == *req
-        && matches!(&req.subject,Subject::Pair{target:Target::Statement{entry_sha256},..} if read.target_sha256.as_ref()==Some(entry_sha256))
+    allowed(req) && c.original == *req && target_matches(req, read)
 }
 
 fn refuse(code: &str, message: &str) -> ReadError {
@@ -177,7 +203,7 @@ impl Resolver {
         if !allowed(req) {
             return Err(refuse(
                 "unsupported_export_check",
-                "Only fresh private statement pairs are supported here.",
+                "Use a fresh private module, challenge or statement pair.",
             ));
         }
         let link = Link {
@@ -223,21 +249,24 @@ pub(super) fn prepare(
     work: &Path,
     modules: &[LoadedModule],
 ) -> anyhow::Result<()> {
-    let Subject::Pair {
-        target: Target::Statement { entry_sha256 },
-        expected,
-        ..
-    } = &req.subject
-    else {
-        anyhow::bail!("missing statement")
-    };
     ensure!(allowed(req), "unsupported registry scope");
-    ask.target = Some(delta::Target {
-        name: statement(modules, entry_sha256)?.into(),
-        expected: expected.clone(),
-        disproof: false,
-        allow_disproof: true,
-    });
+    match &req.subject {
+        Subject::Pair {
+            target: Target::Statement { entry_sha256 },
+            expected,
+            ..
+        } => {
+            ask.target = Some(delta::Target {
+                name: statement(req, modules, entry_sha256)?.into(),
+                expected: expected.clone(),
+                disproof: false,
+                allow_disproof: true,
+            });
+        }
+        Subject::Module => {}
+        Subject::Challenge { statements } => ask.statements.clone_from(statements),
+        _ => anyhow::bail!("unsupported registry scope"),
+    }
     ask.registry_imports = req
         .imports
         .iter()
@@ -276,15 +305,87 @@ pub(super) fn prepare(
     Ok(())
 }
 
-fn statement<'a>(modules: &'a [LoadedModule], entry_sha256: &str) -> anyhow::Result<&'a str> {
+fn statement<'a>(
+    req: &Request,
+    modules: &'a [LoadedModule],
+    entry_sha256: &str,
+) -> anyhow::Result<&'a str> {
+    target_name(
+        modules,
+        entry_sha256,
+        qed_core::export_check::qualification_owner(req.owner, &req.environment),
+    )
+}
+
+fn target_name<'a>(
+    modules: &'a [LoadedModule],
+    entry_sha256: &str,
+    qualifying: bool,
+) -> anyhow::Result<&'a str> {
+    use qed_core::export_check::reduction_name;
+    use qed_core::registry_entries::EntryKind;
     let mut found = modules
         .iter()
-        .flat_map(|m| &m.entries)
-        .filter(|e| e.entry_sha256 == entry_sha256);
-    let entry = &found.next().context("missing target")?.entry;
+        .flat_map(|m| m.entries.iter().map(move |e| (m, e)))
+        .filter(|(_, e)| e.entry_sha256 == entry_sha256);
+    let (module, row) = found.next().context("missing target")?;
+    let entry = &row.entry;
     ensure!(
-        found.next().is_none() && entry.statement && !entry.copy && entry.constants.len() == 1,
-        "not a unique statement"
+        found.next().is_none() && !entry.copy && entry.constants.len() == 1,
+        "not a unique target"
     );
-    Ok(entry.constants[0].name.as_str())
+    let name = &entry.constants[0].name;
+    ensure!(
+        (entry.kind == EntryKind::Theorem && entry.statement)
+            || (entry.kind == EntryKind::Definition
+                && !entry.statement
+                && reduction_name(&module.lean_module, name)
+                && qualifying),
+        "not a permitted target"
+    );
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::request_in;
+    use super::*;
+    use qed_core::registry_entries::{ConstantKind, EntryKind};
+
+    #[test]
+    fn only_qualification_can_nominate_a_named_reduction_definition() {
+        let mut m = super::super::closure_input::tests::module("OMAReductions.R_case", vec![]);
+        let row = &mut m.entries[0];
+        row.entry.kind = EntryKind::Definition;
+        let c = &mut row.entry.constants[0];
+        c.kind = ConstantKind::Definition;
+        c.name = "OMA.R_case.H17".into();
+        c.statement_sha256 = None;
+        row.entry_sha256 = row.entry.key();
+        let key = row.entry_sha256.clone();
+        let mut modules = [m];
+        assert!(target_name(&modules, &key, false).is_err());
+        assert_eq!(target_name(&modules, &key, true).unwrap(), "OMA.R_case.H17");
+        modules[0].lean_module.push('x');
+        assert!(target_name(&modules, &key, true).is_err());
+    }
+
+    #[test]
+    fn nested_modules_and_challenges_require_private_fresh_requests() {
+        let mut req = request_in(FC);
+        req.imports.push(qed_core::export_check::Import {
+            module: "Statements".into(),
+            hash: "a".repeat(64),
+        });
+        req.subject = Subject::Module;
+        assert!(!allowed(&req));
+        req.fresh = true;
+        assert!(allowed(&req));
+        req.subject = Subject::Challenge {
+            statements: vec!["Open".into()],
+        };
+        assert!(allowed(&req));
+        req.visibility = Visibility::Public;
+        assert!(!allowed(&req));
+    }
 }
