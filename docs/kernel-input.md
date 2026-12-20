@@ -80,7 +80,9 @@ imports them: the submission's library imports, then those of each registry modu
 `kind` is `entries` for every unit but the last and `submission` for the last. `lines` is the
 number of lines of the unit, a canonical export with its meta line. `copies` are the ordinals, from
 0, of the unit's declaration lines that are marked as copies of a library theorem (decision 2); the
-submission marks none. Every header is spelled exactly as here: keys sorted, no spaces, and the
+submission marks none. In `qed.kernel-request/v1`, a copied registry entry is restricted to its meta
+line and one theorem declaration, so its only possible ordinal is 0. A later request schema may
+carry an authenticated ordinal for a copied theorem with dependency declarations. Every header is spelled exactly as here: keys sorted, no spaces, and the
 kernel refuses another spelling.
 
 Each registry entry is a unit of its own, in the order of the closure: each registry module after
