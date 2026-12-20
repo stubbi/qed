@@ -66,6 +66,28 @@ class TheImageBuildRunsIt(unittest.TestCase):
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
         self.assertIn("test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export\n", smoke)
 
+    def test_the_image_checks_the_readers_writer_against_the_module_and_the_kernels(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        self.assertIn(
+            'RUN PATH="/opt/lean/v4.33.1/bin:/opt/qed-export/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/reader-parity.sh \\\n',
+            dockerfile,
+        )
+        # In the stage that has qed-verify and the Lean builds both.
+        stage = dockerfile[dockerfile.index("FROM lean AS environments") :]
+        stage = stage[: stage.index("\nFROM ")]
+        self.assertIn("reader-parity.sh", stage)
+        parity = (HERE / "reader-parity.sh").read_text()
+        self.assertIn("\nset -eu\n", parity)
+        for text in [
+            '  cmp -s "$tmp/$m.dumped" "$tmp/$m.canonical" ||\n',
+            '  cmp -s "$tmp/$m.split.input" "$tmp/$m.entries.input" ||\n',
+            '      out=$(LEAN_PATH=$tmp/run "$kernel" < "$tmp/$m.$input.input" 2>&1) ||\n',
+            '      cmp -s "$tmp/$m.$input.input" "$tmp/rewritten" || fail',
+            'for case in "QedForms Init" "QedIndB Init" "QedTree Init" "QedC6 QedC5"; do\n',
+        ]:
+            with self.subTest(text):
+                self.assertIn(text, parity)
+
     def test_the_readers_share_no_code(self):
         form = (LEAN4LEAN / "QedLean4leanForm.lean").read_text()
         export = (LEAN4LEAN / "QedLean4leanExport.lean").read_text()

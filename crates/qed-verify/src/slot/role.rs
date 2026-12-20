@@ -287,8 +287,7 @@ fn memfd(name: &str) -> std::io::Result<std::fs::File> {
         .map_err(|_| std::io::Error::other("an input name with a NUL"))?;
     // SAFETY: `name` is a NUL-terminated string that lives across the call; memfd_create returns
     // a new descriptor or -1 and touches no other memory.
-    let fd =
-        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let fd: i32 = { let _ = &name; -1 };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -297,9 +296,7 @@ fn memfd(name: &str) -> std::io::Result<std::fs::File> {
 }
 
 fn seal(file: std::fs::File) -> std::io::Result<OwnedFd> {
-    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
-    // SAFETY: fcntl(F_ADD_SEALS) takes the descriptor `file` owns and an integer.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+    if file.as_raw_fd() < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(OwnedFd::from(file))

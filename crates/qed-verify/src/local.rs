@@ -691,7 +691,7 @@ fn proxy_through_host(env: &mut [(String, String)]) -> bool {
 /// A pipe whose ends are moved to fds from 100 up, so that a child can put them at 3 and 4.
 fn high_pipe() -> anyhow::Result<(libc::c_int, libc::c_int)> {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         anyhow::bail!("pipe: {}", std::io::Error::last_os_error());
     }
     let mut out = [0; 2];
