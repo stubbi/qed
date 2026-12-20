@@ -92,6 +92,49 @@ pub struct RegistryEntry {
     pub not_counted: Option<String>,
 }
 
+impl RegistryEntry {
+    /// Recover an imported challenge target in the bounded analysis child. The caller must
+    /// first resolve the owner-scoped, sealed module and use its authenticated entry key.
+    /// Counting and kernel replay are separate. A statement is never a proof dependency.
+    pub fn from_statement(
+        entry: &qed_core::registry_entries::Entry,
+        sealed_key: &str,
+        request: &DeltaRequest,
+        not_counted: Option<String>,
+    ) -> Result<Self, String> {
+        if entry.environment != request.environment
+            || entry.form != canonical::FORM
+            || !entry.statement
+            || entry.copy
+            || entry.lines.len() as u64 > MAX_EXPORT_BYTES
+            || entry.problem(&Default::default()).is_some()
+            || entry.key() != sealed_key
+        {
+            return Err("invalid or substituted registry statement".into());
+        }
+        let [c] = entry.constants.as_slice() else {
+            return Err("expected one statement constant".into());
+        };
+        let binders =
+            Export::statement_binders(entry, &request.lean_version, &request.lean_githash)?;
+        Ok(Self {
+            name: c.name.clone(),
+            kind: Kind::Thm.as_str().into(),
+            level_params: entry.levels.clone(),
+            type_sha256: c.type_sha256.clone(),
+            closure_sha256: entry.closure_sha256.clone(),
+            statement_sha256: c.statement_sha256.clone().ok_or("missing statement hash")?,
+            value_sha256: c.value_sha256.clone(),
+            binders,
+            axioms: entry.axioms.clone(),
+            entry_sha256: sealed_key.into(),
+            copy: false,
+            statement: true,
+            not_counted,
+        })
+    }
+}
+
 /// A registry module: a run's entries under one Lean module name (`qed.registry-module/v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryModule {
@@ -2548,6 +2591,45 @@ mod tests {
         assert_eq!(second.entries, vec![r.entries[0].entry_sha256.clone()]);
         assert_eq!(second.constants[0].kind, "theorem");
         assert!(second.constants[0].statement_sha256.is_some());
+    }
+
+    #[test]
+    fn registry_statement_recovers_binders_from_the_sealed_unit() {
+        let s = setup(&[]);
+        let mut w = sub(&["sorryAx"]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        let inner = w.pi("y", "instImplicit", prop, p);
+        let ty = w.pi("x", "implicit", prop, inner);
+        let sorry = w.c("sorryAx", &[]);
+        w.thm("open_q", &[], ty, sorry);
+        let mut req = s.request(&w.finish());
+        req.statements = vec!["open_q".into()];
+        let r = reading(read(&req, &InMemoryRegistry::default()));
+        let text = std::fs::read_to_string(req.entries_out.as_ref().unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry: qed_core::registry_entries::Entry =
+            serde_json::from_value(row["entry"].clone()).unwrap();
+        let key = &r.entries[0].entry_sha256;
+        let target =
+            RegistryEntry::from_statement(&entry, key, &req, Some("expired".into())).unwrap();
+        assert_eq!(target.binders, "13");
+        assert_eq!(target.statement_sha256, r.declarations[0].statement_sha256);
+        assert!(target.statement);
+        assert_eq!(target.not_counted.as_deref(), Some("expired"));
+
+        let mut bad = entry.clone();
+        bad.lines = bad.lines.replace("instImplicit", "default");
+        assert_ne!(bad.lines, entry.lines);
+        assert!(RegistryEntry::from_statement(&bad, key, &req, None).is_err());
+        let mut bad = entry.clone();
+        bad.constants[0].name = "other".into();
+        assert!(RegistryEntry::from_statement(&bad, &bad.key(), &req, None).is_err());
+        let mut bad = entry.clone();
+        bad.lines.push_str("{}\n");
+        assert!(RegistryEntry::from_statement(&bad, &bad.key(), &req, None).is_err());
+        req.lean_githash = "different".into();
+        assert!(RegistryEntry::from_statement(&entry, key, &req, None).is_err());
     }
 
     #[test]
