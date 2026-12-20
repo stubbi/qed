@@ -449,6 +449,8 @@ pub struct Reading {
     pub module: String,
     /// The name table it read, as the request gave it.
     pub name_table_sha256: String,
+    /// All direct imports in header order, preserving interleaved registry and library names.
+    pub direct_imports: Vec<String>,
     /// The header's imports that are library modules, and the registry modules of the closure.
     pub library_imports: Vec<String>,
     pub registry_modules: Vec<String>,
@@ -1555,6 +1557,7 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
     Ok(Reading {
         schema: SCHEMA.into(),
         module: header.module.clone(),
+        direct_imports: header.imports.clone(),
         name_table_sha256: req.name_table_sha256.clone(),
         library_imports,
         registry_modules: modules.iter().map(|m| m.hash.clone()).collect(),
@@ -3184,6 +3187,7 @@ mod tests {
         req.registry_imports.insert("R".into(), "h-r".into());
         let r = reading(read(&req, &reg));
         assert_eq!(r.registry_modules, vec!["h-r".to_string()]);
+        assert_eq!(r.direct_imports, ["Lib", "R"]);
         assert_eq!(r.declarations[0].axioms, vec!["propext".to_string()]);
         // Pinned against the statement entry.
         req.target = Some(Target {

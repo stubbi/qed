@@ -339,6 +339,8 @@ The request (`DeltaRequest`, sent as `Ask::Delta`; `Analyzer::delta` in the work
   (decision 2);
 - where to write the canonical export (`canonical_out`) and the run's entries (`entries_out`).
 
+The reading returns `direct_imports` in header order, including repeated names. The worker needs this order to reconstruct interleaved library and registry imports. The registry closure alone does not distinguish a direct import from a transitive one.
+
 The worker looks the registry modules up before it starts the child. The reader takes them through
 the `Registry` trait of `crates/qed-verify/src/delta.rs`, which has one method, `module(hash)`; the
 child uses `InMemoryRegistry` over the request's modules, and the registry (ADR 0056, decision 6)
