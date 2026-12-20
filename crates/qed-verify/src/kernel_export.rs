@@ -318,7 +318,7 @@ fn module_components(name: &str) -> Result<Vec<&str>, RequestError> {
 
 /// Formal Conjectures includes quoted file names such as `ErdosProblems.«1»`. Require
 /// exactly the spelling used by QED's library enumeration. Registry names remain plain.
-fn library_components(name: &str) -> Result<Vec<String>, RequestError> {
+pub(crate) fn library_components(name: &str) -> Result<Vec<String>, RequestError> {
     if name.contains('«') {
         let parts = crate::library_replay::components(name);
         if crate::library_replay::escaped(&parts).as_deref() == Ok(name) {
@@ -696,7 +696,7 @@ pub fn command_of(kernel: &KernelSpec) -> anyhow::Result<&ExportInputSpec> {
 }
 
 /// Start the export input of `kernel` in `mode` and wait until it prints `ready`. `envs` are set
-/// on the process (`LEAN_PATH`, `LEAN_SYSROOT`); everything else is inherited. Until the lease
+/// on the process (`LEAN_PATH`, `LEAN_SYSROOT`); pool processes inherit nothing else. Until the lease
 /// the process has `prepare_cpu_seconds` of CPU for its import.
 pub fn prepare(
     kernel: &KernelSpec,
@@ -709,6 +709,11 @@ pub fn prepare(
         anyhow::anyhow!("kernel {}: the export input has no command", kernel.name)
     })?;
     let mut c = Command::new(program);
+    use std::os::unix::process::CommandExt;
+    c.process_group(0);
+    if matches!(mode, SlotMode::Pool(_)) {
+        c.env_clear();
+    }
     c.args(rest)
         .args(mode.args())
         .envs(envs.iter().map(|(k, v)| (k, v)))
@@ -742,7 +747,7 @@ pub fn prepare(
     });
     let wait = Duration::from_secs(prepare_cpu_seconds.saturating_mul(4).max(1));
     if ready.recv_timeout(wait) != Ok(true) {
-        let _ = child.kill();
+        kill_kernel_group(child.id());
         let _ = child.wait();
         let _ = stdout.join();
         let err = stderr.join().unwrap_or_default();
@@ -770,6 +775,15 @@ impl PreparedKernel {
         self.ready_after
     }
 
+    /// Discard an unused process when a slot expires or rejects its request.
+    pub(crate) fn discard(mut self) {
+        drop(self.stdin.take());
+        kill_kernel_group(self.child.id());
+        let _ = self.child.wait();
+        let _ = self.stdout.join();
+        let _ = self.stderr.join();
+    }
+
     /// After the lease: give the kernel `input`, with `limits.cpu_seconds` of CPU from now, and
     /// wait for its verdict. The process is gone afterwards.
     pub fn check(mut self, input: &KernelInput, limits: Limits) -> Outcome {
@@ -794,7 +808,7 @@ impl PreparedKernel {
                 }
             };
             if writer.is_none() {
-                let _ = self.child.kill();
+                kill_kernel_group(self.child.id());
             }
             let result = wait_with_usage(&mut self.child, started, limits);
             if let Some(writer) = writer {
@@ -900,6 +914,15 @@ struct Usage {
     peak_memory_bytes: u64,
 }
 
+fn kill_kernel_group(pid: u32) {
+    // SAFETY: the command leads a fresh process group. Only positive child ids are used.
+    if let Ok(id @ 2..) = libc::pid_t::try_from(pid) {
+        unsafe {
+            libc::kill(-id, libc::SIGKILL);
+        }
+    }
+}
+
 /// Wait for the child, killing it when it outlives the wall limit, and read its resource use.
 fn wait_with_usage(
     child: &mut Child,
@@ -914,6 +937,8 @@ fn wait_with_usage(
         // SAFETY: wait4 writes only `status` and `ru`, both on this stack frame, for our own child.
         let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
         if r == pid {
+            // A descendant must not keep the input writer or either output reader blocked.
+            kill_kernel_group(child.id());
             let usage = Usage {
                 cpu_ms: (ru.ru_utime.tv_sec as u64 * 1000 + ru.ru_utime.tv_usec as u64 / 1000)
                     + (ru.ru_stime.tv_sec as u64 * 1000 + ru.ru_stime.tv_usec as u64 / 1000),
@@ -927,11 +952,15 @@ fn wait_with_usage(
             return (s, usage, timed_out);
         }
         if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            kill_kernel_group(child.id());
             return (ExitStatus::Code(-1), Usage::default(), timed_out);
         }
         if !timed_out && started.elapsed() > Duration::from_secs(limits.wall_seconds) {
             timed_out = true;
-            let _ = child.kill();
+            kill_kernel_group(child.id());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -959,7 +988,13 @@ fn set_cpu_limit_at_start(c: &mut Command, seconds: u64) {
                 rlim_cur: seconds as libc::rlim_t,
                 rlim_max: libc::RLIM_INFINITY,
             };
-            if libc::setrlimit(libc::RLIMIT_CPU, &l) != 0 {
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0
+                || libc::setrlimit(libc::RLIMIT_CPU, &l) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -1059,4 +1094,4 @@ pub fn check_once(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

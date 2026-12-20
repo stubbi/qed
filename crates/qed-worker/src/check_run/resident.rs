@@ -1,0 +1,291 @@
+//! Opt-in library-only lane. The operator fixes an ordered list of public modules.
+//! No request can cause an arbitrary module name to appear in a pod or create a new pool.
+use super::{
+    Serving,
+    seams::{Attempted, KernelJob, KernelRun, Kernels, NoSlots, Read},
+    steps,
+};
+use crate::slots::{PoolSpec, SlotClaim, Slots};
+use anyhow::{Context, ensure};
+use async_trait::async_trait;
+use qed_core::{
+    export_check::{
+        Request,
+        rules::{Ended, Limit},
+    },
+    run::StepKind,
+};
+use qed_verify::{
+    env::KernelSpec,
+    kernel_export as ke,
+    slot::{Plan, PlanInput, PlanSource, RoleKind},
+};
+use std::{sync::Arc, time::Duration};
+
+const FC: &str = "v4.33.1-fc-9097e2f9";
+
+pub(super) fn configured(
+    app: &crate::app::App,
+    serving: &Serving,
+    pods: Arc<steps::OneShotPods>,
+) -> anyhow::Result<Arc<dyn Kernels>> {
+    let Ok(value) = std::env::var("QED_FC_WARM_IMPORTS") else {
+        return Ok(Arc::new(NoSlots));
+    };
+    ensure!(
+        serving.serves(FC),
+        "resident FC checks require the mounted export profile"
+    );
+    let imports: Vec<String> = serde_json::from_str(&value)?;
+    ensure!(
+        !imports.is_empty()
+            && value.len() <= 16384
+            && imports.len() <= qed_verify::delta::MAX_IMPORTS,
+        "invalid FC import set"
+    );
+    let slots = app
+        .kube
+        .as_ref()
+        .and_then(|k| k.slots())
+        .cloned()
+        .context("missing FC slots")?;
+    ensure!(
+        slots.settings.environments.contains(FC)
+            && slots.settings.cpu_secs == ke::KERNEL_CPU_SECONDS
+            && (30..=120).contains(&slots.settings.wall_secs),
+        "incompatible FC slot settings"
+    );
+    Ok(Arc::new(Lane {
+        pair: Default::default(),
+        slots,
+        pods,
+        imports,
+    }))
+}
+
+struct Lane {
+    // One operator-selected closure. Do not let two attempts split the final ready pair.
+    pair: tokio::sync::Mutex<()>,
+    slots: Arc<Slots>,
+    pods: Arc<steps::OneShotPods>,
+    imports: Vec<String>,
+}
+
+impl Lane {
+    fn plan(&self, k: &KernelSpec, read: &Read) -> anyhow::Result<(Plan, PoolSpec)> {
+        let bin = ke::command_of(k)?
+            .argv
+            .first()
+            .context("missing export binary")?;
+        let plan = Plan {
+            role: RoleKind::Kernel,
+            environment: FC.into(),
+            step: format!("kernel:{}", k.name),
+            kernel: k.name.clone(),
+            argv: vec![bin.clone()],
+            env: vec![],
+            inputs: vec![],
+        };
+        let mut spec = self.slots.pool_of(&plan);
+        ensure!(
+            spec.image == self.pods.settings.image
+                && spec.environment_image.as_ref() == Some(&read.image)
+                && self.pods.images.get(FC) == Some(&read.image),
+            "different resident images"
+        );
+        spec.closure = self.imports.clone();
+        spec.resident_table = Some(read.name_table_sha256.clone());
+        Ok((plan, spec))
+    }
+
+    async fn one(&self, j: &KernelJob<'_>, k: &KernelSpec, idx: u32) -> KernelRun {
+        let name = format!("kernel:{}", k.name);
+        let start = steps::now();
+        j.observer
+            .step_started(idx, &name, StepKind::Kernel, &[])
+            .await;
+        let mut run = steps::faulted(idx, &name, &start, "resident checker unavailable".into());
+        if let Err(e) = self.check(j, k, &mut run).await {
+            tracing::warn!(error=%e,"resident export attempt failed");
+        }
+        super::classify_step(&mut run, Duration::from_secs(j.limit.cpu_secs()));
+        run.step.finished_at = steps::now();
+        j.observer.step_finished(&run.step).await;
+        run
+    }
+
+    async fn check(
+        &self,
+        j: &KernelJob<'_>,
+        k: &KernelSpec,
+        run: &mut KernelRun,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            j.limit == Limit::Check
+                && j.request.environment == FC
+                && self.imports == j.read.library_modules
+                && j.fence.is_some(),
+            "invalid resident lane"
+        );
+        let (mut plan, spec) = self.plan(k, j.read)?;
+        let claim = SlotClaim {
+            claim: j.claim.clone().context("missing job claim")?,
+            fence: j.fence.clone(),
+        };
+        let shot = self
+            .pods
+            .input
+            .one_shot(
+                k,
+                j.request,
+                j.read,
+                Duration::from_secs(j.limit.cpu_secs()),
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        ensure!(shot.stdin.len() <= 4 << 20, "resident request too large");
+        let req: ke::KernelRequest = serde_json::from_slice(&shot.stdin)?;
+        let hash = req
+            .kernel_input(&ke::Pool {
+                environment: FC.into(),
+                image_digest: format!(
+                    "sha256:{}",
+                    qed_core::library_replay::image_sha256(&j.read.image)
+                        .context("library digest")?
+                ),
+                name_table_sha256: j.read.name_table_sha256.clone(),
+            })?
+            .sha256;
+        plan.inputs.push(PlanInput {
+            name: "request".into(),
+            source: PlanSource::Bytes(shot.stdin),
+            template: false,
+        });
+        let served = self
+            .slots
+            .run_in(&claim, &plan, spec)
+            .await
+            .map_err(|_| anyhow::anyhow!("slot unavailable"))?;
+        // Keep the ended lease on the fault step even if parsing fails. The
+        // retry path voids every placement from the discarded attempt.
+        run.step
+            .outputs
+            .insert("slot".into(), serde_json::to_value(&served.placement)?);
+        ensure!(
+            served.outputs.len() == 1 && served.outputs[0].0 == "outcome",
+            "missing outcome"
+        );
+        let out: ke::Outcome = serde_json::from_slice(&served.outputs[0].1)?;
+        ensure!(
+            out.schema == ke::OUTCOME_SCHEMA
+                && out.kernel == k.name
+                && out.parser == ke::command_of(k)?.parser.id()
+                && out.input_sha256.as_ref() == Some(&hash)
+                && out.wall_ms == served.wall_ms
+                && out.cpu_ms == served.cpu_ms
+                && served.exit_code == Some(out.verdict.command_exit())
+                && served.signal.is_none()
+                && (matches!(
+                    (out.verdict, out.exit_code),
+                    (ke::Verdict::Accepted, Some(0)) | (ke::Verdict::Rejected, Some(10))
+                ) && out.signal.is_none()
+                    || out.verdict == ke::Verdict::KernelTimeLimit),
+            "inconsistent kernel outcome"
+        );
+        let mut outputs = steps::outputs(k);
+        outputs.append(&mut run.step.outputs);
+        outputs.insert("input_sha256".into(), hash.into());
+        run.slot = Some(served.placement.pool);
+        let step = &mut run.step;
+        step.command = plan.argv;
+        step.sandbox = served.placement.sandbox;
+        step.image = self.pods.settings.image.clone();
+        step.wall_ms = served.wall_ms;
+        step.cpu_ms = served.cpu_ms;
+        step.exit_code = served.exit_code;
+        step.peak_memory_bytes = out.peak_memory_bytes;
+        step.reason.clear();
+        step.outputs = outputs;
+        run.ended = Ended {
+            exit_code: served.exit_code,
+            cpu_ms: served.cpu_ms,
+            wall_ms: served.wall_ms,
+            timed_out: out.verdict == ke::Verdict::KernelTimeLimit,
+            fault: false,
+        };
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Kernels for Lane {
+    async fn ready(&self, _: &Request) -> bool {
+        false
+    }
+    async fn ready_for(&self, req: &Request, read: &Read, run: uuid::Uuid) -> bool {
+        if self.pair.try_lock().is_err()
+            || req.environment != FC
+            || !req.imports.is_empty()
+            || read.library_modules != self.imports
+            || read.canonical_bytes > 1 << 20
+            || !self.slots.settings.chosen(FC, &run.to_string())
+        {
+            return false;
+        }
+        let Some(kernels) = self.pods.kernels.get(FC) else {
+            return false;
+        };
+        let mut ready = kernels.len() == 2;
+        for k in kernels {
+            let Ok((_, spec)) = self.plan(k, read) else {
+                return false;
+            };
+            ready &= self.slots.demand_resident(&spec);
+        }
+        ready
+    }
+
+    async fn run(&self, j: KernelJob<'_>) -> Attempted {
+        let Some(kernels) = self.pods.kernels.get(FC) else {
+            return Attempted::default();
+        };
+        let Ok(_pair) = self.pair.try_lock() else {
+            return Attempted::default();
+        };
+        if kernels.len() != 2
+            || !kernels.iter().all(|k| {
+                self.plan(k, j.read)
+                    .is_ok_and(|(_, spec)| self.slots.resident_ready(&spec))
+            })
+        {
+            return Attempted::default();
+        }
+        let runs = kernels
+            .iter()
+            .enumerate()
+            .map(|(i, k)| self.one(&j, k, j.first_idx + i as u32));
+        futures::future::join_all(runs).await.into()
+    }
+}
+
+#[test]
+fn live_and_sealed_steps_agree() {
+    use qed_core::run::StepVerdict;
+    for (exit, ms, want) in [
+        (0, 50, StepVerdict::Ok),
+        (1, 50, StepVerdict::Rejected),
+        (0, 30_000, StepVerdict::Fault),
+        (124, 30_000, StepVerdict::Fault),
+    ] {
+        let mut r = steps::faulted(1, "kernel:lean", "", String::new());
+        r.ended = Ended {
+            exit_code: Some(exit),
+            wall_ms: ms,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            super::classify_step(&mut r, Duration::from_secs(30));
+            assert_eq!(r.step.verdict, want);
+        }
+    }
+}

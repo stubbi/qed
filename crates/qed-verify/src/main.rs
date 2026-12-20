@@ -298,6 +298,9 @@ enum Cmd {
         /// For a kernel slot: `one-shot` (the kernel's own binary on a self-contained export).
         #[arg(long, default_value = "one-shot")]
         mode: String,
+        /// Operator-selected export kernel settings. Only for a resident slot.
+        #[arg(long)]
+        resident: Option<String>,
         /// The digest of the import closure the slot loaded before its lease, if any. A request
         /// naming another closure, or none, is refused.
         #[arg(long)]
@@ -505,6 +508,7 @@ fn main() -> anyhow::Result<()> {
         kernel,
         binary,
         mode,
+        resident,
         closure,
     } = &cli.cmd
     {
@@ -513,7 +517,7 @@ fn main() -> anyhow::Result<()> {
             "one-shot" => qed_verify::slot::KernelMode::OneShot,
             "resident" => qed_verify::slot::KernelMode::Resident,
             other => {
-                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot");
+                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot or resident");
                 std::process::exit(qed_verify::slot::frame::FAULT_EXIT);
             }
         };
@@ -522,6 +526,7 @@ fn main() -> anyhow::Result<()> {
             kernel: kernel.clone(),
             binary: binary.clone(),
             mode,
+            resident: resident.clone(),
             closure: closure.clone(),
         }));
     }
