@@ -170,7 +170,7 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 
 ## Limits
 
-Each client address can send 300 MCP requests and 10 Lean checks a minute. A request with a QED access token or verification credential also counts against its account, 300 a minute by default; an account QED's operator raised past that counts against its own limit only. `get_account_limits` shows the account's limits. A refused call returns `isError` with code `rate_limited`;
+Each client address can send 300 MCP requests and 10 Lean checks a minute. A request with a QED access token or verification credential also counts against its account, 300 a minute by default; an account QED's operator raised above its plan counts against its account's limit and not its address's. `get_account_limits` shows the account's limits. A refused call returns `isError` with code `rate_limited`;
 a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry

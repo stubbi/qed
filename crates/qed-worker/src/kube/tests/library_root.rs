@@ -3,6 +3,9 @@
 //! 14 Dec 2026 every kernel step of the replay of v4.33.1-fc-9097e2f9 named none, since a root's
 //! lean path is all the image's, and faulted with "the step names no path under
 //! /var/lib/qed/work".
+//!
+//! QED no longer runs a replay (ADR 0058), but the executor still runs a root that a verifier
+//! asks for, and these cases stay with the attack corpus.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,7 +223,6 @@ async fn replay_on(
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         modules: None,
-        library_replay: None,
         analyzer: &qed_verify::pipeline::IN_PROCESS,
     };
     let record = run_library_root(&ctx, &the_root(), &"0".repeat(64), memory)
@@ -380,7 +382,8 @@ fn memory_of_module_check(setup: &Setup) -> Vec<String> {
 /// attempts with "kernel:lean-4.33.1: the kernel exited with 128, which is no verdict". The
 /// cluster's runsc, release 20261012.0 under the systemd cgroup driver, reports a memory kill as
 /// exit code 128 with no reason (google/gvisor#14905), and its module `«231»` needs 13.2 GiB
-/// natively. Each attempt of a root asks for more memory (`QED_LIBRARY_REPLAY_MEMORY`): every
+/// natively. Each attempt of a root asks for more memory (as `QED_LIBRARY_REPLAY_MEMORY` set it
+/// until ADR 0058): every
 /// step of the attempt asks for it from the start, up to the run's memory.
 #[tokio::test]
 async fn each_step_of_a_library_root_asks_for_its_attempts_memory() {
@@ -590,7 +593,6 @@ fn root_context<'a>(
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
         modules: None,
-        library_replay: None,
     }
 }
 

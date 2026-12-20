@@ -33,7 +33,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/account/limits` | Your account's limits and what it used. Needs a QED access token or a verification credential (`qedv_`). `plan` is `default` for every account unless QED's operator moved it; each limit in `limits` has `limit`, `from` (`plan`, or `account` when the operator set it for you) and `used` (null where QED does not count it yet, and for the batch limits without batch access). MCP: `get_account_limits`. `batch_access` says whether the account holds a verification client grant ([Limits](#paging-limits-and-browsers)) |
 | `GET /api/v1/feed?tab=&after=` | What changed, newest first, 20 events to a page: results first verified (`count` is exact up to 10,000, then `more_than`; `first` holds the newest two in the shape of a theorem list's items, with `status` and run dates), projects checked again, new followers. `tab=all` (default) needs no token; `tab=following` and `tab=you` need a QED access token and answer `401` without one. Pass `next_cursor` as `after` for the next page |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: for each library image QED replays (ADR 0048), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
+| `GET /api/v1/status` | Database, queue, workers, candidates, the newest signed head, and `library_replays`: the record of the replay of each library image QED replayed until ADR 0058 removed it (ADR 0048), with the image's `basis` (`given` or `replayed`), its roots by state under the current kernels, whether a set is sealed, up to ten roots that have not passed with their attempts, reasons and the step evidence of their last record (each step's verdict, exit code, what ended a fault, and the memory limit of each run in the cluster), the worker's plan (`pending`, `stalled`, `stuck`, `failed` or `sealed`, roots planned and split, roots running at once, the memory of each attempt, stuck roots with why), the verify jobs held for it, and up to three earlier keys |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
@@ -52,7 +52,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | Request | Result |
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
-| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists nothing until a run names a passing replay of the library (`library_replays` in `GET /api/v1/status` shows where that replay stands), and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
+| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists only when QED takes the library image as given (the evidence's `environment.library`, ADR 0058; today `v4.33.1-fc-9097e2f9`, and `library_replays` in `GET /api/v1/status` gives each image's `basis`) or the run was recorded naming a passing replay of the library, which QED no longer runs, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 
@@ -105,7 +105,7 @@ commit (`repository_not_found`, `repository_moved`, `commit_not_found`,
 | `checking_source` | QED has not compared the item with the repository yet |
 | `source_unavailable` | QED could not read the repository at that commit; publish again to retry |
 | `source_refused` | `reason` is `repository_not_found`, `repository_moved`, `commit_not_found`, `commit_not_on_branch_or_tag`, `licence_unrecognised`, `notice_unreadable`, `repository_too_large`, `file_missing`, `file_differs` or `inputs_differ`, and `message` says which file or why; publish it from another source, or, for the first four, publish it again to have QED check again |
-| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given and names no replay of them (ADR 0021). Once QED has replayed the library, submit the item again in a new batch and publish the new item |
+| `waiting` | `library_replay_required`: the item's run took the library's compiled modules as given, and its record names neither QED's decision to take that library as given nor a replay of it (ADR 0021, ADR 0058). A run recorded before ADR 0058 waits this way, and QED does not run it again. Where QED takes the environment's library as given, submit the item again in a new batch and publish the new item; the `message` says so. In any other library environment nothing ends the wait, since QED no longer replays libraries |
 | `not_listable` | The item's pass lists nothing under the listing rules (`reason` is its status), its run reused a module another private run compiled (`private_module_reused`), or the source asked for its theorem to be withdrawn (`withdrawn`) |
 | `published` | QED lists the theorem at `theorem`; `verification_id` is the public verification |
 | `not_listed` | QED published the verification, and a later run of the same files took the listing back; `reason` is the theorem's status |
@@ -407,8 +407,9 @@ $ curl -s http://127.0.0.1:8791/api/v1/modules/bdd152043304d3b0f45616c988d6368b5
 
 `status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
 of the run accepted the module and they meet the kernel count of QED's listing rule, and
-`unchecked` when they replayed it on top of a library whose replay by the same kernels the run does
-not name (ADR 0021, ADR 0048) or were fewer than the rule needs. A module is
+`unchecked` when they replayed it on top of a library whose record names neither QED's decision to
+take it as given (ADR 0058) nor a replay by the same kernels (ADR 0021, ADR 0048), or were fewer
+than the rule needs. A module is
 a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
 does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
 the record, and `verification.result` that run's own result; its kernels accepted the module
@@ -504,7 +505,8 @@ It gives counts and times only and names no private run.
   so the counts say nothing of how a private batch went. `runs.running` counts the runs under
   way, and `runs.last_finished_at` is when the last run of any visibility ended with a result.
 - `queue.verify` counts the queued verify jobs: `ready` (due now), `held` (put back while the
-  library replay of their environment is pending) and `delayed` (in a backoff), in all and for
+  library replay of their environment was pending; QED no longer replays libraries, and a worker
+  that starts lets them go, ADR 0058) and `delayed` (in a backoff), in all and for
   each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
   been due.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
@@ -555,12 +557,17 @@ ratelimit-reset: 51
   its method: 600 API requests a minute, 300 MCP requests a minute and 20 new drafts an hour by
   default, the same for every account. QED's operator may raise an account's limits;
   `GET /api/v1/account/limits` (MCP: `get_account_limits`) shows yours and what you used. A
-  request of an account raised past the default counts against its own limits only; any other
-  also counts against its address, as without a credential. Rate-limited responses carry
+  request of an account raised above its plan counts against the account's limits and not
+  against its address's reads or MCP requests; any other also counts against its address, as
+  without a credential. Rate-limited responses carry
   `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, with the account's own limit when
   the request had a credential. A 429 adds `Retry-After`. Each server process counts the limits a
   minute on its own, so with two replicas a client can get up to twice one of those. New drafts and
   batch items are counted from what QED stored, so those hold across replicas. Authentications
-  count against the address, 600 a minute, except those of a raised account.
+  count against the address, 600 a minute: every failed one, and every successful one except a
+  raised account's. Past that, the address's authentications are refused for the rest of the
+  minute, a raised account's too. If QED cannot look up the account for a credential, it
+  returns `429` when the address has reached its authentication limit or `503` when the
+  lookup failed. Retry after the delay in `Retry-After`.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 

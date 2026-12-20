@@ -270,6 +270,100 @@ async fn mcp_requests_with_a_token_count_against_the_account() {
     db.drop().await;
 }
 
+/// Different projects have different row locks. Their last draft slot belongs to the account.
+#[tokio::test]
+async fn two_replicas_racing_for_one_draft_slot_only_queue_one_job() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let a = app(pool).await;
+    let b = app_seeded(pool, |_| {}).await;
+    let token = token_for(pool, "dana", 'd').await;
+    let owner = account(pool, "dana").await;
+    raise(pool, owner, &[(Limit::DraftsPerHour, 1)]).await;
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let body = serde_json::to_string(&qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem ok : True := trivial".into(),
+        None,
+    )?)?;
+
+    // Let both requests read, but hold the first insert until both transactions are waiting.
+    // Without the account lock both would see an empty window before either insert commits.
+    sqlx::query("insert into sources (id, name, kind) values ('native', 'QED projects', 'submissions') on conflict (id) do nothing")
+        .execute(pool).await?;
+    let mut barrier = pool.begin().await?;
+    sqlx::query("lock table candidates in share mode")
+        .execute(&mut *barrier)
+        .await?;
+    let release = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "select count(distinct pid) from pg_locks join pg_stat_activity using (pid)
+                     where datname = current_database() and not granted",
+                )
+                .fetch_one(pool)
+                .await?;
+                if waiting >= 2 {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        barrier.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (left, right, unlocked) = tokio::join!(
+        a.req(
+            "POST",
+            "/api/v1/native/projects/first/drafts",
+            &headers,
+            Some(&body)
+        ),
+        b.req(
+            "POST",
+            "/api/v1/native/projects/second/drafts",
+            &headers,
+            Some(&body)
+        ),
+        release,
+    );
+    unlocked?;
+    let (accepted, refused) = if left.status == StatusCode::ACCEPTED {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+    assert_eq!(header(&refused, "ratelimit-limit"), "1");
+    assert_eq!(header(&refused, "ratelimit-remaining"), "0");
+    assert!(!header(&refused, "retry-after").is_empty());
+    assert_eq!(limits::drafts_window(pool, owner).await?.0, 1);
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from jobs j join candidates c on j.payload->>'candidate' = c.id::text
+         where c.owner_id = $1 and c.source_id = 'native'",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(jobs, 1);
+    db.drop().await;
+    Ok(())
+}
+
 /// Two server processes, each with its own in-memory windows, on one database: new drafts and
 /// batch items are counted from their rows, so the limit holds across both.
 #[tokio::test]

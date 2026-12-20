@@ -2,7 +2,7 @@
 mod dependency_report;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::response::Response;
 use qed_core::db::batch_publications as publications;
 use qed_core::db::verification_batches as db;
@@ -94,13 +94,11 @@ fn api_error_at(origin: &str, error: db::Error) -> ApiError {
     }
 }
 
-fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(s, _)| s.eq_ignore_ascii_case("Bearer"))
-        .map(|(_, t)| t)
+// A credential refused during rate limiting cannot authenticate independently here,
+// even if its grant has since been re-enabled.
+fn token<'a>(state: &Shared, headers: &'a HeaderMap) -> Result<&'a str, ApiError> {
+    crate::native::bearer(headers)
+        .filter(|token| !state.callers.refused(token))
         .ok_or_else(|| api_error(db::Error::Unauthorized))
 }
 
@@ -129,7 +127,7 @@ impl FromRequestParts<Shared> for Admission {
         if !decision.allowed {
             return Err(ApiError::limited(&decision, "batch submissions a minute"));
         }
-        let token = token(&parts.headers)?.to_owned();
+        let token = token(state, &parts.headers)?.to_owned();
         let owner = db::owner(&state.db, &token).await.map_err(api_error)?;
         let permit = SLOTS
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
@@ -204,7 +202,7 @@ pub(crate) async fn get(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let status = db::status(&state.db, token(&headers)?, id)
+    let status = db::status(&state.db, token(&state, &headers)?, id)
         .await
         .map_err(api_error)?;
     Ok(no_store(StatusCode::OK, status))
@@ -274,7 +272,7 @@ pub(crate) async fn evidence(
     Path((batch, item)): Path<(Uuid, Uuid)>,
     ApiQuery(query): ApiQuery<EvidenceQuery>,
 ) -> Result<Response, ApiError> {
-    let token = token(&headers)?;
+    let token = token(&state, &headers)?;
     if let Some(ReportQuery::Dependency) = query.report {
         let verification = query.verification_id.ok_or_else(|| {
             ApiError::bad_request(

@@ -6,9 +6,11 @@
 
 pub mod analysis;
 pub mod batch;
+pub mod canonical;
 pub mod collect;
 pub mod comparator;
 pub mod comparator_derivation;
+pub mod delta;
 pub mod env;
 pub mod export;
 pub mod group;
