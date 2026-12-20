@@ -163,27 +163,56 @@ pub async fn live_prefixes(
     conn: &mut PgConnection,
     route: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let expected = std::env::var("QED_IMAGE_VERIFY").ok();
-    prefixes_for_pin(conn, route, expected.as_deref()).await
+    let verify = std::env::var("QED_IMAGE_VERIFY").ok();
+    let worker = std::env::var("QED_IMAGE_WORKER").ok();
+    let (Some(verify), Some(worker)) = (&verify, &worker) else {
+        return if verify.is_none()
+            && worker.is_none()
+            && crate::build::BuildInfo::current().tag.is_none()
+        {
+            prefixes_for_pin(conn, route, None, None).await
+        } else {
+            Ok(vec![String::new()])
+        };
+    };
+    let Some(tag) = worker
+        .split_once("@sha256:")
+        .and_then(|(image, _)| image.rsplit_once(':'))
+        .map(|(_, tag)| tag)
+        .filter(|tag| tag.starts_with("main-"))
+    else {
+        return Ok(vec![String::new()]);
+    };
+    prefixes_for_pin(conn, route, Some(verify), Some(tag)).await
 }
 
 async fn prefixes_for_pin(
     conn: &mut PgConnection,
     route: &str,
     expected: Option<&str>,
+    worker_tag: Option<&str>,
 ) -> Result<Vec<String>, sqlx::Error> {
     // Keep a mismatching publisher in the set as a veto, even if it is the only one.
     // Unpinned local callers can only use unpinned local publications.
     sqlx::query_scalar(
         "select distinct case when (routes->>'@verify') is not distinct from $3::text
+             and (routes->>'@worker') is not distinct from $4::text
              then coalesce(routes->>$1, '') else '' end as prefix from input_cache_workers
          where seen_at > now() - make_interval(secs => $2) order by 1",
     )
     .bind(route)
     .bind(LIVE_SECS as f64)
     .bind(expected)
+    .bind(worker_tag)
     .fetch_all(conn)
     .await
+    .map(|mut prefixes: Vec<String>| {
+        // With deployment pins, no publisher is also a veto for a course recheck.
+        if expected.is_some() && prefixes.is_empty() {
+            prefixes.push(String::new());
+        }
+        prefixes
+    })
 }
 
 /// The one prefix every live worker names for `route`, or `None` when no worker is live, one of

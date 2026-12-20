@@ -1239,6 +1239,13 @@ async fn stale_or_unpinned_workers_cannot_answer_a_pinned_web_release() {
     let Some(pool) = pool().await else { return };
     let mut conn = pool.acquire().await.unwrap();
     let mut routes = BTreeMap::from([("source:lean".to_string(), "answer".to_string())]);
+    assert_eq!(
+        prefixes_for_pin(&mut conn, "source:lean", Some("new"), Some("release"))
+            .await
+            .unwrap(),
+        vec![""]
+    );
+    routes.insert("@worker".into(), "release".into());
     for (worker, pin, want) in [
         ("a", None, vec![""]),
         ("a", Some("new"), vec!["answer"]),
@@ -1251,15 +1258,21 @@ async fn stale_or_unpinned_workers_cannot_answer_a_pinned_web_release() {
             .await
             .unwrap();
         assert_eq!(
-            prefixes_for_pin(&mut conn, "source:lean", Some("new"))
+            prefixes_for_pin(&mut conn, "source:lean", Some("new"), Some("release"))
                 .await
                 .unwrap(),
             want
         );
     }
+    assert_eq!(
+        prefixes_for_pin(&mut conn, "source:lean", Some("new"), Some("other-release"))
+            .await
+            .unwrap(),
+        vec![""]
+    );
     forget_worker(&pool, "a").await.unwrap();
     assert_eq!(
-        prefixes_for_pin(&mut conn, "source:lean", Some("new"))
+        prefixes_for_pin(&mut conn, "source:lean", Some("new"), Some("release"))
             .await
             .unwrap(),
         vec![""]

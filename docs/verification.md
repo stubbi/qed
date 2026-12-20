@@ -2017,7 +2017,7 @@ by a new kernel or verifier binary, which is a new key.
 (`input_cache_workers`): once before it takes its first job, trying again until that succeeds,
 then every 15 seconds in a loop of its own, and it removes its row when it stops. A draft is
 answered only while every worker seen in the last 60 seconds names the same prefix for its route.
-A web replica accepts only the verifier image it advertises through `QED_IMAGE_VERIFY`.
+A web replica requires its `QED_IMAGE_VERIFY` reference and the release tag of `QED_IMAGE_WORKER`.
 A different or missing pin vetoes reuse, even if that worker is the only publisher. After a
 pin denial the worker withdraws its routes at its next heartbeat for the rest of that process.
 Ordinary claims can resume after the cooldown. A worker stops taking verification work after

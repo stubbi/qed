@@ -310,6 +310,9 @@ pub async fn publish(app: &App) -> anyhow::Result<()> {
         routes.clear();
     } else if app.kube.is_some() {
         routes.insert("@verify".to_owned(), app.config.verify_image.clone());
+        if let Some(tag) = qed_core::build::BuildInfo::current().tag {
+            routes.insert("@worker".to_owned(), tag.to_owned());
+        }
     }
     cache::publish_routes(&app.pool, &app.config.worker_id, &binary_sha256(), &routes).await?;
     if let Some(lease) = &app.route_lease {
