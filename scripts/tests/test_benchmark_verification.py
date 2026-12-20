@@ -1,5 +1,7 @@
 """Check that benchmark comparisons bind independent source and evidence."""
+import base64
 import copy
+import hashlib
 import importlib.util
 import io
 import pathlib
@@ -266,7 +268,9 @@ class VerificationBenchmarkTests(unittest.TestCase):
                "claim": {"result": item["verdict"], "polarity": item["polarity"], "target": "QED.Statement.main",
                          "conditional": False, "axioms": [], "theorem": "QED.solution" if good else None,
                          "kernels": dict.fromkeys(kernels, "ok")}, "steps": steps}
-        return item, self.seal({"verification_id": item["verification_id"], "attestation": att})
+        return item, self.seal({"verification_id": item["verification_id"], "attestation": att,
+                                "log_seq": 8 if good else 7, "entry_sha256": ("c" if good else "d") * 64,
+                                "prev": ("d" if good else "e") * 64})
 
     def test_smoke_submits_only_two_private_pairs_within_the_remaining_capacity(self):
         _, checks = benchmark.smoke_batch()
@@ -294,15 +298,52 @@ class VerificationBenchmarkTests(unittest.TestCase):
             self.assertEqual(path, f"verification-batches/{key}/items/item-{key}/verification?verification_id=v-{key}")
             return 200, evidence
 
+        # Entries must be matched by sequence, independently of submission order.
+        targets = []
+        for name in ("wrong_statement", "good"):
+            _, value = self.smoke_result(name, checks)
+            targets.append({"seq": value["log_seq"], "attestation_sha256": value["attestation_sha256"],
+                            "prev": value["prev"], "entry_sha256": value["entry_sha256"]})
+        public_calls = []
+        head = {"seq": 8, "head": "c" * 64, "key_id": "id", "signature": "sig"}
+        pages = [dict(head, seq=7), head, head, {"entries": targets}]
+
+        def public(opener, request, timeout):
+            self.assertLessEqual(timeout, 15)
+            self.assertTrue(any(isinstance(h, benchmark.NoRedirect) for h in opener.handlers))
+            self.assertEqual(request.header_items(), [("Accept", "application/json")])
+            public_calls.append(request.full_url)
+            data = dict(pages.pop(0), next="https://other.invalid", public_key="not a trust root")
+            stream = io.BytesIO(benchmark.encoded(data))
+            stream.status = 200
+            return stream
+
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "smoke.json"
             token = pathlib.Path(td) / "token"
             token.write_text("qedv_" + "1" * 64)
+            key = pathlib.Path(td) / "trusted"
+            key.write_bytes(base64.b64encode(b"k" * 32))
+            expected = hashlib.sha256(b"k" * 32).hexdigest()
             argv = ["benchmark", "--server", "https://example.test", "--smoke", "--out", str(out),
                     "--token-file", str(token)]
             with mock.patch("sys.argv", argv), mock.patch.object(benchmark, "request", fake), \
-                    mock.patch.object(benchmark.time, "sleep"), mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+                    mock.patch.dict(benchmark.os.environ, {"QED_GATE_LOG_PUBLIC_KEY_FILE": str(key)}), \
+                    mock.patch.object(benchmark.log_proof, "VERIFIER", pathlib.Path(benchmark.sys.executable)), \
+                    mock.patch("urllib.request.OpenerDirector.open", public), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=expected.encode())) as run, \
+                    mock.patch.object(benchmark.time, "sleep") as sleep, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as log:
                 benchmark.main()
+            self.assertIn(mock.call(30), sleep.call_args_list)
+            self.assertEqual(public_calls, ["https://example.test/api/v1/log/head"] * 3 +
+                             ["https://example.test/api/v1/log/entries?after=6&limit=2"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], [str(pathlib.Path(benchmark.sys.executable)), str(key)])
+            self.assertEqual(run.call_args.kwargs["env"], {})
+            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+            self.assertEqual(benchmark.json.loads(run.call_args.kwargs["input"]),
+                             {"targets": targets, "head": head, "entries": targets})
             result = benchmark.json.loads(out.read_text())
             console = log.getvalue()
             for private in ["item-good", "item-wrong_statement", "v-good", "v-wrong_statement",
@@ -311,10 +352,15 @@ class VerificationBenchmarkTests(unittest.TestCase):
                 self.assertNotIn(private, console)
             summary = benchmark.json.loads(console[console.index("{"):])
             self.assertEqual(summary, {"elapsed_seconds": result["elapsed_seconds"],
+                                       "all_evidence_observed_seconds": result["all_evidence_observed_seconds"],
+                                       "log_entries_verified": 2,
                                        "verdicts": {"good": "pass", "wrong_statement": "fail"}})
             proof = result["results"]["good"]["evidence"]
             self.assertEqual(benchmark.attestation_digest(proof["attestation"]), proof["attestation_sha256"])
             self.assertEqual(result["mode"], "private_smoke")
+            self.assertEqual(result["log_inclusion"], {"proof": {"head": head, "entries": targets},
+                                                       "trusted_key_sha256": expected})
+            self.assertEqual(proof["log_entry"], targets[-1])
             self.assertNotIn("summary", result)
             self.assertEqual(result["results"]["good"]["verdict"], "pass")
             self.assertEqual(result["results"]["wrong_statement"]["verdict"], "fail")
@@ -323,6 +369,71 @@ class VerificationBenchmarkTests(unittest.TestCase):
         self.assertEqual(calls[:5], ["account/limits", "verification-batches", "verification-batches/good",
                                      "verification-batches", "verification-batches/wrong_statement"])
         self.assertEqual(len(calls), 7)
+
+    def test_smoke_requires_an_independent_key_before_sending_credentials(self):
+        for bad in ["../log/head", "..", "//other.invalid", "a?b", "foo%2Fbar", "", None]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                benchmark.path_id(bad)
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "new"
+            key = pathlib.Path(td) / "key"
+            key.write_text("a2V5")
+            argv = ["benchmark", "--smoke", "--token-file", str(out), "--out", str(out)]
+            for pin in ["", str(key)]:
+                with mock.patch("sys.argv", argv), mock.patch.object(benchmark, "request") as private, \
+                        mock.patch.dict(benchmark.os.environ, {"QED_GATE_LOG_PUBLIC_KEY_FILE": pin}), \
+                        self.assertRaises(ValueError):
+                    benchmark.main()
+                private.assert_not_called()
+
+    def test_private_api_replies_are_bounded_before_parsing(self):
+        opener = mock.Mock()
+        response = io.BytesIO(b"{}" + b" " * (16 << 20))
+        response.status = 200
+        opener.open.return_value = response
+        with self.assertRaisesRegex(ValueError, "size bound"):
+            benchmark.request(opener, "https://example.test", "token", "account/limits")
+
+    def test_smoke_never_accepts_a_missing_link_late_head_or_failed_verifier(self):
+        batch, checks = benchmark.smoke_batch()
+        items, records = zip(*(self.smoke_result(name, checks) for name in checks))
+        for field, malformed in [("log_seq", True), ("log_seq", 0), ("prev", None),
+                                 ("entry_sha256", "abc")]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                benchmark.smoke_target(dict(records[0], **{field: malformed}))
+
+        evidence = {i: {"log_entry": benchmark.smoke_target(v)} for i, v in enumerate(records)}
+        host, trust = "https://example.test", ("pin", "1" * 64)
+        with mock.patch.object(benchmark.log_proof, "public_get", side_effect=[{"seq": 7}, {"seq": 7}]), \
+                mock.patch.object(benchmark.time, "monotonic", side_effect=[9, 10]), \
+                mock.patch.object(benchmark.time, "sleep") as sleep, self.assertRaises(TimeoutError):
+            benchmark.smoke_inclusion(host, evidence, trust, 10)
+        sleep.assert_called_once_with(1)
+        with self.assertRaises(ValueError):
+            benchmark.smoke_inclusion(host, {0: evidence[0], 1: evidence[0]}, trust, 10)
+
+        def fake(_opener, _origin, _token, path, body=None, timeout=60):
+            if body is not None:
+                return 202, {"id": "batch", "items": items}
+            return 200, records[1 if "wrong_statement" in path else 0]
+
+        for code in (0, 1):
+            with tempfile.TemporaryDirectory() as td:
+                out = pathlib.Path(td) / "smoke.json"
+                with mock.patch.object(benchmark.log_proof, "public_get", return_value={"seq": 8}), \
+                        mock.patch.object(benchmark.log_proof, "fetch", return_value={"entries": [], "head": {}}), \
+                        mock.patch("subprocess.run", return_value=mock.Mock(returncode=code, stdout=(b"1" if code else b"2") * 64)) as run, \
+                        self.assertRaises(ValueError):
+                    benchmark.run_benchmark(None, host, "token", None, checks, [batch], 1, 10,
+                                            out, fake, trust=trust)
+                self.assertGreater(run.call_args.kwargs["timeout"], 0)
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 10)
+                self.assertFalse(out.exists())
+                partial = out.with_name("smoke.json.incomplete.json")
+                saved = benchmark.json.loads(partial.read_text())
+                self.assertEqual(saved["phase"], "signed_log")
+                self.assertEqual(len(saved["evidence"]), 2)
+                self.assertEqual(partial.stat().st_mode & 0o077, 0)
 
     def test_smoke_refuses_changed_pins_unrelated_failures_and_unearned_passes(self):
         _, checks = benchmark.smoke_batch()

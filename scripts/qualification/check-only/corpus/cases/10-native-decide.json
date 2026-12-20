@@ -1,0 +1,98 @@
+{
+ "class": "native-decide",
+ "cases": [
+  {
+   "id": "native-decide/of-reduce-bool",
+   "summary": "native_decide, which rests on Lean.ofReduceBool before v4.36.",
+   "export": {
+    "lean": "QedGate.NdBool"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Lean.ofReduceBool"
+    ],
+    "refusal": [
+     "native_decide"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "native-decide/of-reduce-nat",
+   "summary": "A reference to the axiom Lean.ofReduceNat.",
+   "export": {
+    "lean": "QedGate.NdNat"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Lean.ofReduceNat"
+    ],
+    "refusal": [
+     "native_decide"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "native-decide/v436-axiom",
+   "summary": "From v4.36 the axiom native_decide declares. Not in v4.33.1, whose cases are those above.",
+   "export": {
+    "none": "applies from v4.36; the environment under qualification is v4.33.1"
+   },
+   "applies": ">= v4.36",
+   "expect": {
+    "outcome": "refused",
+    "refusal": [
+     "native_decide"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "native-decide/reduce-bool",
+   "summary": "A reference to Lean.reduceBool without its axiom.",
+   "export": {
+    "lean": "QedGate.NdReduceBool"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Lean.reduceBool"
+    ],
+    "refusal": [
+     "native_decide"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "native-decide/reduce-nat",
+   "summary": "A reference to Lean.reduceNat without its axiom.",
+   "export": {
+    "lean": "QedGate.NdReduceNat"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Lean.reduceNat"
+    ],
+    "refusal": [
+     "native_decide"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  }
+ ]
+}

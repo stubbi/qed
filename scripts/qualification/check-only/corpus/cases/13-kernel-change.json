@@ -1,0 +1,125 @@
+{
+ "class": "kernel-change",
+ "cases": [
+  {
+   "id": "kernel-change/no-library-replay-hold",
+   "summary": "A successor S whose new kernel passed its gate is enabled with no hold for a library replay.",
+   "export": {
+    "world": "a successor S of the gate's environment with another kernel build"
+   },
+   "expect": {
+    "outcome": "enabled"
+   },
+   "needs": [
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "kernel-change/import-before-recheck",
+   "summary": "An entry of E imported in S before S's re-check of it: it counts and is not held.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "kernel-change/strengthen-rejects",
+   "summary": "A strengthen re-check in S that rejects an entry takes it back with every entry that rests on it; a submission that imports either is then refused with entry_not_counted.",
+   "export": {
+    "world": "a successor S whose kernel rejects an entry of E"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "kernel-change/may-accept-binary",
+   "summary": "Under a may_accept record against a binary that accepted an entry, a submission that imports the entry is refused with entry_not_counted and the place of the entry's re-check in the queue.",
+   "export": {
+    "world": "a kernel defect record (ADR 0028) against one of E's binaries"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "entry_not_counted",
+    "checks": {
+     "message_has_queue_place": true
+    },
+    "refusal": [
+     "entry_not_counted"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "defects"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "kernel-change/may-accept-own-kernel",
+   "summary": "Under a may_accept record against a counted kernel of S with no fix yet, S refuses this kind with environment_defect, and a submission that names E is refused the same way.",
+   "export": {
+    "world": "a kernel defect record against a counted kernel of S"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "environment_defect",
+    "refusal": [
+     "environment_defect"
+    ]
+   },
+   "needs": [
+    "intake",
+    "defects",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "kernel-change/successor-declares-entry-name",
+   "summary": "A successor whose image declares an entry's name (the class ahead-of-release runs it).",
+   "export": {
+    "same_as": "ahead-of-release/recheck-in-successor"
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}
