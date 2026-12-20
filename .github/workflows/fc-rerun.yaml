@@ -1,0 +1,51 @@
+name: Candidate FC reader regression
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/fc-parser-rerun]
+    paths: [.github/workflows/fc-rerun.yaml]
+permissions: {}
+jobs:
+  exercise:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: 50573897049
+          artifact-ids: 17344957886
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/table
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: 50677785737
+          artifact-ids: 17387612832
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/exports
+      - name: Pull pinned verifier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          trap 'docker logout ghcr.io' EXIT
+          docker pull -q ghcr.io/stubbi/qed-verify@sha256:50c2afc31b81549751261019fdadb0c141e902e2d928662ce3d2648953fefe13
+      - name: Run local parser adapter
+        run: |
+          set -euo pipefail
+          dir=scripts/qualification/check-only
+          export QED_GATE_TABLE=$(find "$RUNNER_TEMP/table" -name '*.bin' -type f -print -quit)
+          test -f "$QED_GATE_TABLE"
+          corpus=$(dirname "$(find "$RUNNER_TEMP/exports" -name index.json -print -quit)")
+          test -f "$corpus/index.json"
+          export REPLAY_ROOT="$RUNNER_TEMP/replay"
+          export CARGO_PROFILE_TEST_DEBUG=0
+          python3 scripts/fc-repeat.py make "$corpus"
+          cargo test --locked -p qed-verify --test fc_replay -- --nocapture
+          python3 scripts/fc-repeat.py compare
