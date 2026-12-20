@@ -817,15 +817,15 @@ impl Export {
         Ok(e)
     }
 
-    /// Recover binder kinds for one sealed statement. Never return an unanalyzed export.
-    pub(crate) fn statement_binders(
+    /// Recover binder kinds for one sealed theorem. Never return an unanalyzed export.
+    pub(crate) fn theorem_binders(
         entry: &qed_core::registry_entries::Entry,
         version: &str,
         githash: &str,
     ) -> Result<String, String> {
         use crate::{canonical, delta};
         let [constant] = entry.constants.as_slice() else {
-            return Err("expected one statement constant".into());
+            return Err("expected one theorem constant".into());
         };
         let x = Self::decode(
             entry.lines.as_bytes(),
@@ -851,7 +851,7 @@ impl Export {
             || canonical::write(&x, &[canonical::Unit::Decl(0)], version, githash).bytes
                 != entry.lines.as_bytes()
         {
-            return Err("canonical statement differs from registry or toolchain".into());
+            return Err("canonical theorem differs from registry or toolchain".into());
         }
         Ok(x.binder_kinds(0))
     }
