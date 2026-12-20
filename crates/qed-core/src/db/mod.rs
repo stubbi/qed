@@ -20,6 +20,7 @@ pub mod follows;
 pub mod indexnow;
 pub mod jobs;
 pub mod learn;
+pub mod library_index;
 pub mod library_replay;
 pub mod library_requests;
 pub mod log;

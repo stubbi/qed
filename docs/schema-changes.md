@@ -3,6 +3,21 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0470_library_indexes.sql to 0474_library_index_uses.sql (engine, 20 Dec 2026)
+
+The library index of ADR 0057, Work 2 (docs/library-index.md). Six new tables:
+`library_indexes`, `library_index_parts`, `library_index_modules`, `library_index_decls`,
+`library_index_syntax` and `library_index_uses`. Nothing else changes, and nothing is backfilled.
+
+- Lock behaviour: the tables are new and empty and reference only each other, so the migrations
+  take no lock on an existing table.
+- Writer: the worker, which inserts, updates and deletes (the default grants of
+  `0401_access_roles.sql`). The site reads. The signer has no access. No row is written until the
+  worker that builds the index ships, behind a setting that is off by default, and nothing reads
+  the index until ADR 0057's Work 4. The previous binary reads none of these tables.
+- Every table is keyed by the image digest. Rows of a superseded index are deleted in batches of
+  declarations, then the index row, whose deletion cascades to the rest.
+- Size, measured on `v4.33.1-fc-9097e2f9`: see docs/library-index.md, "Measured".
 ## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
 
 New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or

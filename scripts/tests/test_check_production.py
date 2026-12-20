@@ -9,6 +9,9 @@ from support import Scratch
 
 HANDED_OFF = "2026-12-02T10:00:00Z"
 HANDED_OFF_EPOCH = 1796205600
+WORKER_IMAGE = (
+    "ghcr.io/stubbi/qed-worker:main-20261202090000-1111111@sha256:" + "2" * 64
+)
 
 # Public checkpoint at 2026-12-20T01:35:17Z, witnessed by Rekor 4500476602.
 HEAD = {
@@ -50,7 +53,7 @@ def healthy(now):
             "failed_last_day": 0,
             "verify": {"ready": 3, "held": 0, "delayed": 1, "classes": classes},
         },
-        "workers": [{"name": "worker-a", "last_locked_at": iso(now - 60)}],
+        "workers": [{"name": "worker-111111111111-aabbcc", "last_locked_at": iso(now - 60)}],
         "runs": {
             "last_hour": {"ended": 6, "public_pass": 4, "public_fail": 1, "fault": 0, "abandoned": 0},
             "last_day": {"ended": 120, "public_pass": 90, "public_fail": 7, "fault": 2, "abandoned": 3},
@@ -102,7 +105,9 @@ class ProductionCheck(unittest.TestCase):
         }
 
     def serve(self, commit):
-        self.body.write_text(json.dumps({"version": "0.1.0", "commit": commit, "images": {}}))
+        self.body.write_text(
+            json.dumps({"version": "0.1.0", "commit": commit, "images": {"worker": WORKER_IMAGE}})
+        )
 
     def check(self, minutes_later, mode="live", **env):
         now = HANDED_OFF_EPOCH + minutes_later * 60
@@ -319,6 +324,116 @@ class ProductionCheck(unittest.TestCase):
             )
         )
         self.assertPasses(self.check(1), "5 worker starts in the last day")
+
+    def test_requires_the_advertised_worker_to_claim_active_work_after_the_release_grace(self):
+        self.record(self.released)
+        self.assertPasses(self.check(61), "worker revision 1111111 claimed work")
+
+        def wrong_worker(body, now):
+            body["workers"][0]["name"] = "worker-aaaaaaaaaaaa-aabbcc"
+
+        self.with_status(wrong_worker)
+        self.assertFails(self.check(61), "no worker ID for advertised revision 1111111")
+        self.assertPasses(self.check(59), "has until the 60-minute release grace")
+
+    def test_requires_a_recent_worker_claim_while_verification_work_is_active(self):
+        self.record(self.released)
+
+        def stale_worker(body, now):
+            body["workers"][0]["last_locked_at"] = iso(now - 61 * 60)
+
+        self.with_status(stale_worker)
+        self.assertFails(self.check(61), "claimed work in the last 60 minutes")
+
+        def future_worker(body, now):
+            body["workers"][0]["last_locked_at"] = iso(now + 301)
+
+        self.with_status(future_worker)
+        self.assertFails(self.check(61), "claimed work in the last 60 minutes")
+
+    def test_long_running_work_without_new_claims_is_inconclusive(self):
+        self.record(self.released)
+
+        def running(body, now):
+            body["queue"]["verify"]["ready"] = 0
+            body["queue"]["verify"]["classes"] = [verify_class("M")]
+            body["runs"]["running"] = 1
+            body["workers"][0]["last_locked_at"] = iso(now - 61 * 60)
+
+        self.with_status(running)
+        self.assertPasses(self.check(61), "only running work remains")
+
+    def test_running_work_requires_the_advertised_worker_without_ready_jobs(self):
+        self.record(self.released)
+
+        def running(body, now):
+            body["queue"]["verify"]["ready"] = 0
+            body["queue"]["verify"]["classes"] = [verify_class("M")]
+            body["runs"]["running"] = 1
+            body["workers"][0]["name"] = "worker-aaaaaaaaaaaa-aabbcc"
+
+        self.with_status(running)
+        self.assertFails(self.check(61), "no worker ID for advertised revision 1111111")
+
+    def test_reports_a_wrong_active_worker_without_failing_while_qed_is_held(self):
+        self.record(self.released)
+        self.with_status(lambda body, now: body["workers"][0].update(name="worker-aaaaaaaaaaaa-aabbcc"))
+        self.assertPasses(self.check(61, mode="held"), "held: verification work is active")
+
+    def test_rejects_malformed_active_work_counts(self):
+        self.record(self.released)
+        changes = [
+            lambda body: body["runs"].update(running="two"),
+            lambda body: body["runs"].update(running=-1),
+            lambda body: body["queue"]["verify"]["classes"][0].update(ready=-3),
+            lambda body: body["queue"]["verify"].update(ready=4),
+            lambda body: body.update(workers={}),
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                self.with_status(lambda body, now: change(body))
+                self.assertFails(self.check(61), "malformed run or verify-class counts")
+
+    def test_does_not_require_a_worker_claim_while_verification_is_idle(self):
+        self.record(self.released)
+
+        def idle(body, now):
+            body["queue"]["verify"]["ready"] = 0
+            body["queue"]["verify"]["classes"] = [verify_class("M")]
+            body["runs"]["running"] = 0
+            body["workers"] = []
+
+        self.with_status(idle)
+        self.assertPasses(self.check(61), "main's latest release")
+
+    def test_does_not_require_a_worker_claim_for_only_parked_work(self):
+        self.record(self.released)
+
+        def parked(body, now):
+            body["queue"]["verify"] = {
+                "ready": 2,
+                "held": 0,
+                "delayed": 0,
+                "classes": [verify_class("XL", ready=2, oldest_ready_since=iso(now - 3 * 86400))],
+            }
+            body["runs"]["running"] = 0
+            body["workers"] = []
+
+        self.with_status(parked)
+        self.assertPasses(self.check(61), "main's latest release")
+
+    def test_rejects_an_unversioned_advertised_worker_when_work_is_active(self):
+        self.record(self.released)
+        self.body.write_text(
+            json.dumps(
+                {
+                    "version": "0.1.0",
+                    "commit": self.released,
+                    "images": {"worker": "ghcr.io/stubbi/qed-worker@sha256:" + "2" * 64},
+                }
+            )
+        )
+        self.assertFails(self.check(61), "does not advertise a worker image with a source revision")
 
     @staticmethod
     def stalled(body, now):

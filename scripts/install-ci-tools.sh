@@ -5,12 +5,13 @@
 #
 #   scripts/install-ci-tools.sh <tool>...
 #
-# Tools: actionlint, bubblewrap, buildx, cargo-deny, cosign, hadolint, node, shellcheck, syft, and python: a virtual
+# Tools: actionlint, bubblewrap, buildx, cargo-deny, cargo-nextest, cosign, hadolint, node, shellcheck, syft, and python: a virtual
 # environment with the hash-pinned packages of scripts/ci/requirements.txt (PyYAML for the pipeline
 # tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image, from
 # its copy in ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt); log in to ghcr.io first.
 # The SHA-256 of each archive is the one its release publishes, except shellcheck's,
-# whose release publishes none; that one was taken from the download on 2 December 2026. Move a
+# whose release publishes none; that one was taken from the download on 2 December 2026.
+# cargo-nextest's is the digest GitHub lists for the release asset. Move a
 # pin in a commit of its own that says what changed upstream.
 #
 # bubblewrap is the verifier image's (deploy/verify/Dockerfile): the same Debian package from the
@@ -28,6 +29,8 @@ BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
 BUILDKIT_IMAGE=ghcr.io/stubbi/qed-mirror/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 CARGO_DENY=0.22.2
 CARGO_DENY_SHA256=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+CARGO_NEXTEST=0.9.154
+CARGO_NEXTEST_SHA256=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
 COSIGN=3.1.5
 COSIGN_SHA256=912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6
 HADOLINT=2.14.0
@@ -92,6 +95,12 @@ for tool in "$@"; do
       "$CARGO_DENY_SHA256"
     tar -xzf "$work/cargo-deny.tar.gz" -C "$bin" --strip-components=1 \
       "cargo-deny-$CARGO_DENY-x86_64-unknown-linux-musl/cargo-deny"
+    ;;
+  cargo-nextest)
+    fetch cargo-nextest.tar.gz \
+      "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$CARGO_NEXTEST/cargo-nextest-$CARGO_NEXTEST-x86_64-unknown-linux-gnu.tar.gz" \
+      "$CARGO_NEXTEST_SHA256"
+    tar -xzf "$work/cargo-nextest.tar.gz" -C "$bin" cargo-nextest
     ;;
   cosign)
     fetch cosign "https://github.com/sigstore/cosign/releases/download/v$COSIGN/cosign-linux-amd64" "$COSIGN_SHA256"

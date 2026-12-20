@@ -5,12 +5,17 @@
 A test that passes whatever the code does protects nothing. Each mutation below is a change that
 would let something unsafe reach production; the run fails when the tests do not catch one. It
 first checks that the unchanged copy passes. Add a mutation with every new protection.
+
+Each check runs in a scratch copy of its own, so they run side by side, one per processor
+(MUTATE_JOBS overrides); the report keeps the order of MUTATIONS.
 """
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -579,6 +584,10 @@ MUTATIONS = [
     ("CI reruns when an unchanged draft is marked ready", CI,
      "    types: [opened, reopened, synchronize]\n",
      "    types: [opened, reopened, synchronize, ready_for_review]\n", "test_pipeline"),
+    ("the two Images triggers can race to publish one commit", IMAGES,
+     "&& github.sha || github.run_id", "&& github.run_id || github.run_id", "test_pipeline"),
+    ("a new trigger can cancel the release in progress", IMAGES,
+     "  cancel-in-progress: false\n\nenv:", "  cancel-in-progress: true\n\nenv:", "test_pipeline"),
     ("the gate judges the commit CI ran on instead of the certificate's", IMAGES,
      "          SHA: ${{ github.sha }}\n          DEPLOY_WORKFLOW",
      "          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}\n          DEPLOY_WORKFLOW", "test_pipeline"),
@@ -600,7 +609,25 @@ MUTATIONS = [
     ("the gate takes any tested tree for this one", GATE,
      ".name == $name and", '(.name | startswith("tested ")) and', "test_check_merged_pr"),
     ("CI names a tree before every job passed", CI,
-     "    needs: [tree, rust, pipeline, image]\n", "    needs: [tree]\n", "test_pipeline"),
+     "    needs: [tree, rust, rust-checks, rust-test, pipeline, image]\n", "    needs: [tree]\n", "test_pipeline"),
+    ("rust passes without waiting for the test shards", CI,
+     "    needs: [rust-checks, rust-test]\n", "    needs: [rust-checks]\n", "test_pipeline"),
+    ("rust passes without waiting for the checks", CI,
+     "    needs: [rust-checks, rust-test]\n", "    needs: [rust-test]\n", "test_pipeline"),
+    ("the test shards leave a slice of the tests out", CI,
+     "        shard: [1, 2, 3, 4]\n", "        shard: [1, 2, 3]\n", "test_pipeline"),
+    ("every test shard runs the same slice", CI,
+     '--partition "slice:$SHARD/4"', '--partition "slice:1/4"', "test_pipeline"),
+    ("a failing shard cancels the others before they report", CI,
+     "    strategy:\n      fail-fast: false\n      matrix:\n        shard:",
+     "    strategy:\n      matrix:\n        shard:", "test_pipeline"),
+    ("a failing test stops the rest of its shard", ".config/nextest.toml",
+     "fail-fast = false", "fail-fast = true", "test_pipeline"),
+    ("a failing test skips the documentation tests", CI,
+     "        if: ${{ !cancelled() && matrix.shard == 1 }}\n", "        if: matrix.shard == 1\n", "test_pipeline"),
+    ("the documentation tests no longer run", CI,
+     "        run: cargo test --workspace --locked --doc\n", "        run: \"true\"\n",
+     "test_pipeline"),
     ("the gate publishes before CI on the release SHA finishes", GATE,
      'skip "$REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."',
      "publish true", "test_check_merged_pr"),
@@ -727,6 +754,11 @@ MUTATIONS = [
      "$oldest != null and $now - ($oldest | at) > 7200", "true", "test_check_production"),
     ("the production check counts jobs of a parked class as ready", PRODUCTION,
      "select(.cost_class | IN($parked[]) | not)", "select(true)", "test_check_production"),
+    ("the production check accepts an unclaimed worker revision", PRODUCTION,
+     '  if [[ "$recent" =~ ^[1-9][0-9]*$ ]]; then', "  if true; then", "test_check_production"),
+    ("the production check trusts inconsistent ready counts", PRODUCTION,
+     '        | if $all_ready != .queue.verify.ready then "malformed"',
+     '        | if false then "malformed"', "test_check_production"),
     ("the production check passes a status that does not answer", PRODUCTION,
      '  found "$SITE/api/v1/status does not answer.', '  true "$SITE/api/v1/status does not answer.',
      "test_check_production"),
@@ -825,6 +857,7 @@ def copy():
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
+    shutil.copytree(ROOT / ".config", scratch / ".config")
     shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
     for crate in ("qed-core", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)
@@ -838,47 +871,59 @@ def copy():
     return scratch
 
 
-def fails(scratch, module, *, show_failure=False):
+def fails(scratch, module):
+    """Whether `module`'s tests fail in `scratch`, and what they printed."""
     result = subprocess.run(
         [sys.executable, "-m", "unittest", "--failfast", module],
         cwd=scratch / "scripts" / "tests",
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0 and show_failure:
-        print(result.stdout, end="")
-        print(result.stderr, end="", file=sys.stderr)
-    return result.returncode != 0
+    return result.returncode != 0, result.stdout + result.stderr
+
+
+def unchanged(module):
+    """Whether `module` fails in an unchanged copy, and what it printed."""
+    scratch = copy()
+    try:
+        return fails(scratch, module)
+    finally:
+        shutil.rmtree(scratch)
+
+
+def mutated(mutation):
+    """The line that reports `mutation`, and whether a test caught it."""
+    what, file, text, replacement, module = mutation
+    scratch = copy()
+    try:
+        path = scratch / file
+        content = path.read_text()
+        if text not in content:
+            return f"FAIL: {what}: '{text.strip()[:60]}' is not in {file}; update the mutation", False
+        path.write_text(content.replace(text, replacement, 1))
+        if fails(scratch, module)[0]:
+            return f"caught: {what} ({module})", True
+        return f"MISSED: {what}: {module} still passes", False
+    finally:
+        shutil.rmtree(scratch)
 
 
 def main():
-    scratch = copy()
-    try:
+    jobs = int(os.environ.get("MUTATE_JOBS") or os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
         modules = sorted({m[-1] for m in MUTATIONS})
-        broken = [m for m in modules if fails(scratch, m, show_failure=True)]
+        broken = []
+        for module, (failed, output) in zip(modules, pool.map(unchanged, modules)):
+            if failed:
+                print(output, end="")
+                broken.append(module)
         if broken:
             print(f"FAIL: the unchanged copy fails {', '.join(broken)}")
             return 1
-    finally:
-        shutil.rmtree(scratch)
-    missed = 0
-    for what, file, text, replacement, module in MUTATIONS:
-        scratch = copy()
-        try:
-            path = scratch / file
-            content = path.read_text()
-            if text not in content:
-                print(f"FAIL: {what}: '{text.strip()[:60]}' is not in {file}; update the mutation")
-                missed += 1
-                continue
-            path.write_text(content.replace(text, replacement, 1))
-            if fails(scratch, module):
-                print(f"caught: {what} ({module})")
-            else:
-                print(f"MISSED: {what}: {module} still passes")
-                missed += 1
-        finally:
-            shutil.rmtree(scratch)
+        missed = 0
+        for line, caught in pool.map(mutated, MUTATIONS):
+            print(line, flush=True)
+            missed += not caught
     print(f"{len(MUTATIONS) - missed} of {len(MUTATIONS)} mutations caught")
     return 1 if missed else 0
 

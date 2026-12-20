@@ -216,6 +216,9 @@ enum Cmd {
         #[arg(long)]
         whole: Option<PathBuf>,
     },
+    /// The library index of a pinned image (ADR 0057, Work 2; docs/library-index.md).
+    #[command(subcommand)]
+    LibraryIndex(LibraryIndexCmd),
     /// Print the inductive block of a constant of an export, member by member (a diagnostic).
     #[command(hide = true)]
     ExportBlock {
@@ -338,6 +341,30 @@ enum Cmd {
         /// Where temporary files go.
         #[arg(long, default_value = "/tmp")]
         scratch: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum LibraryIndexCmd {
+    /// Print the parts an index of the environment's library is built in, as JSON lines.
+    Plan {
+        #[arg(long)]
+        env: PathBuf,
+        #[arg(long, default_value_t = qed_verify::library_index::PART_BYTES)]
+        max_bytes: u64,
+        #[arg(long, default_value_t = qed_verify::library_index::PART_MODULES)]
+        max_modules: usize,
+    },
+    /// Read the output of `qed-index` for the given modules with QED's bounded reader, and print
+    /// what it holds, per module, as JSON lines.
+    Read {
+        #[arg(long)]
+        index: PathBuf,
+        /// The Lean build the output must name.
+        #[arg(long)]
+        githash: Option<String>,
+        #[arg(required = true)]
+        modules: Vec<String>,
     },
 }
 
@@ -877,6 +904,53 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             for line in x.describe_block(&name).context("no such constant")? {
                 println!("{line}");
             }
+        }
+        Cmd::LibraryIndex(LibraryIndexCmd::Plan {
+            env,
+            max_bytes,
+            max_modules,
+        }) => {
+            use qed_verify::library_index;
+            let env = Environment::read(&env)?;
+            let modules = library_index::library(&env).map_err(|e| anyhow::anyhow!(e))?;
+            for part in library_index::plan(&modules, max_bytes, max_modules) {
+                println!("{}", serde_json::to_string(&part)?);
+            }
+        }
+        Cmd::LibraryIndex(LibraryIndexCmd::Read {
+            index,
+            githash,
+            modules,
+        }) => {
+            use qed_verify::library_index;
+            let t = std::time::Instant::now();
+            let read = library_index::read(&index, &modules, githash.as_deref())?;
+            let uses = qed_core::library_index::use_counts(&read);
+            for m in &read {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "module": m.name,
+                        "imports": m.imports.len(),
+                        "constants": m.constants,
+                        "declarations": m.declarations.len(),
+                        "syntax": m.syntax.len(),
+                        "left_out": m.left_out,
+                        "dropped": m.dropped,
+                        "truncated": m.truncated,
+                        "errors": m.errors,
+                        "bytes": m.bytes,
+                        "longest_line": m.longest_line,
+                    })
+                );
+            }
+            eprintln!(
+                "read {} modules, {} declarations, {} cited names in {:.2}s",
+                read.len(),
+                read.iter().map(|m| m.declarations.len()).sum::<usize>(),
+                uses.len(),
+                t.elapsed().as_secs_f64()
+            );
         }
         Cmd::DeltaCheck {
             table,

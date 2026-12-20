@@ -1223,7 +1223,7 @@ the room (`room::room`, slots counted as left behind) still holds `QED_MAX_RUNS`
 full need, running ones included, with the slot and those made since. The quotas alone could not
 say what a running run will still ask for, so slots need the cap. A ready slot goes each round
 while a reading holds fewer, and none is made before the first reading. After slots in a row that
-did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes. A slot pod not running within `QED_SLOT_PENDING_SECS` (120 s) of
+did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes. The worker waits for the role’s ready line in the first 64 KiB of the startup log. A pod that has not signalled readiness within `QED_SLOT_PENDING_SECS` (120 s) of
 its creation is deleted and made again: its `activeDeadlineSeconds` counts from its start, so it
 would never end a pod that is not scheduled. The slot container has no `restartPolicy` of its own:
 a restarted container would give a used slot a fresh standard input.
