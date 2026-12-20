@@ -970,40 +970,6 @@ impl Config {
     }
 }
 
-/// Library-only metadata. Kernel profiles, reference tables and executable
-/// paths always come from the currently admitted verifier, not the library
-/// image, so updating the verifier cannot leave an older verdict policy active.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LibraryImage {
-    schema: String,
-    id: String,
-    toolchain: String,
-    lean_githash: String,
-    packages: BTreeMap<String, String>,
-    lean_path: Vec<PathBuf>,
-    packages_dir: Option<PathBuf>,
-}
-
-fn library_dir(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-        !relative.as_os_str().is_empty()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "library path {} must be relative to its image",
-        relative.display()
-    );
-    let path = root.join(relative);
-    anyhow::ensure!(
-        path.canonicalize()?.starts_with(root.canonicalize()?),
-        "library path {} leaves its image",
-        path.display()
-    );
-    drop(std::fs::read_dir(&path)?);
-    Ok(path)
-}
-
 /// The environments the worker can verify in, by id, each with its reference table.
 pub struct Environments {
     pub by_id: BTreeMap<String, (Environment, Reference, String)>,
@@ -1067,23 +1033,7 @@ impl Environments {
         for (id, image) in images {
             anyhow::ensure!(!self.by_id.contains_key(id), "duplicate environment {id}");
             let root = base.join(id);
-            let library: LibraryImage =
-                serde_json::from_slice(&std::fs::read(root.join("library.json"))?)?;
-            anyhow::ensure!(
-                library.schema == "qed.library/v1" && &library.id == id,
-                "environment volume {id} has the wrong descriptor"
-            );
-            anyhow::ensure!(
-                !library.lean_path.is_empty() && !library.packages.is_empty(),
-                "environment {id} must contain a pinned compiled library"
-            );
-            anyhow::ensure!(
-                library.packages.values().all(|rev| rev.len() == 40
-                    && rev
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
-                "environment {id} contains an unpinned package"
-            );
+            let library = qed_verify::env::LibraryImage::read(&root, id)?;
             let (core, reference, hash) = self
                 .by_id
                 .values()
@@ -1091,28 +1041,7 @@ impl Environments {
                 .ok_or_else(|| {
                     anyhow::anyhow!("no core verifier for library {id} ({})", library.toolchain)
                 })?;
-            anyhow::ensure!(
-                !reference.lean_githash.is_empty()
-                    && reference.lean_githash == library.lean_githash,
-                "environment {id} was built with a different Lean build"
-            );
-            let mut env = core.clone();
-            (env.kernel_profile, env.kernels) = core.library_profile()?;
-            env.id = id.clone();
-            env.lean_path = library
-                .lean_path
-                .iter()
-                .map(|p| library_dir(&root, p))
-                .collect::<anyhow::Result<_>>()?;
-            env.packages_dir = library
-                .packages_dir
-                .as_ref()
-                .map(|p| library_dir(&root, p))
-                .transpose()?;
-            env.check_one_dir_per_root()?;
-            env.read_only.push(root);
-            env.packages = library.packages;
-            env.roots = env.module_roots(&[])?.into_iter().collect();
+            let mut env = library.bind(root, core, &reference.lean_githash)?;
             env.images.insert("environment".into(), image.clone());
             let reference = reference.clone();
             let hash = hash.clone();

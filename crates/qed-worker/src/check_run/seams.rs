@@ -5,7 +5,7 @@
 //! | --- | --- | --- |
 //! | [`Reader`] | the reader's delta mode and the name table (Work 3, `feat/export-delta`) | [`NoReader`]: every check ends `fault` |
 //! | [`Kernels`] on the lane | slots (Work 4, `feat/kernel-slots`) | [`NoSlots`]: every check takes the batch path |
-//! | [`super::steps::ExportInput`] | the kernels' export input (Work 4, `feat/kernel-export-input`) | `NoExportInput`: every kernel faults |
+//! | [`super::steps::ExportInput`] | the kernels' export input (Work 4, `feat/kernel-export-input`) | one-shot checks with direct library imports on Kubernetes |
 //! | [`super::steps::PodCluster`] | one-shot kernel pods and an admission rule in stubbi/cloud | `KubeCluster` on Kubernetes, `NoPods` locally |
 //! | [`Registry`] | registry entries (Work 5, `feat/registry-entries`) | [`NoRegistry`]: nothing is known, nothing recorded |
 //! | [`Reuse`] | #325's table (`feat/identical-input-cache`) | [`NoReuse`]: nothing is answered from it |

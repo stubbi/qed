@@ -91,6 +91,7 @@ done
 # shellcheck disable=SC2016 # the image's shell expands these
 checks='set -e
 git --version
+test "$(cat /opt/qed/environments/qed-verify.sha256)" = "$(sha256sum /usr/local/bin/qed-verify)"
 test "$(dpkg-query -W -f "\${Version}" bubblewrap)" = "$BUBBLEWRAP_VERSION"
 test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION%%-*}"
 test ! -u /usr/bin/bwrap && test ! -g /usr/bin/bwrap

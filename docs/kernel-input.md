@@ -90,6 +90,14 @@ the modules it imports, and its entries in the module's order.
 
 ## The slot request, `qed.kernel-request/v1`
 
+The one-shot Kubernetes worker uses `qed-verify export-check --request /dev/stdin` with
+`--env /opt/qed/environments/env-v4.33.1-core.json` and `--library-id v4.33.1-fc-9097e2f9`.
+The worker supplies the kernel name, image digest, name-table SHA-256 and CPU limit as command
+arguments. The pod binds the verifier's own core profile to that image's `library.json`.
+This mode requires direct library imports and an empty registry closure. It accepts the
+canonical spelling of quoted library components, so `FormalConjectures.ErdosProblems.«1»`
+becomes `["FormalConjectures","ErdosProblems","1"]`.
+
 What a slot reads at its lease and the one-shot step reads from a file
 (`crates/qed-verify/src/kernel_export.rs`, `KernelRequest`):
 

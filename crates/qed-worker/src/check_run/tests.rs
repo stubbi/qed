@@ -1054,6 +1054,36 @@ async fn a_repeated_private_request_is_answered_from_the_table() {
     assert_eq!(status.outcome.as_deref(), Some("reused"));
     assert_eq!(status.verification_id, Some(sealed));
     assert_eq!(s.slots.limits().len(), 1, "the repeat ran no kernel");
+    // A worker without the pod executable's checksum cannot serve even a repeated request.
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &r).await.unwrap() else {
+        panic!("request did not start");
+    };
+    let mut missing = s.checker();
+    missing
+        .environments
+        .get_mut(ENV)
+        .unwrap()
+        .verifier_sha256
+        .clear();
+    missing.run(&s.claim().await).await.unwrap();
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    assert!(status.verification_id.is_none());
+    assert_eq!(s.slots.limits().len(), 1);
+    // A valid executable checksum alone cannot qualify a broken profile. This request would
+    // otherwise reuse a sealed answer without running a kernel pod.
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &r).await.unwrap() else {
+        panic!("request did not start");
+    };
+    let mut unqualified = s.checker();
+    unqualified.counted.clear();
+    *s.reader.1.lock().unwrap() = Some(|_| panic!("the reader ran without a registered profile"));
+    unqualified.run(&s.claim().await).await.unwrap();
+    *s.reader.1.lock().unwrap() = None;
+    let status = s.ended(id).await;
+    assert_eq!(status.outcome.as_deref(), Some("fault"));
+    assert!(status.verification_id.is_none());
+    assert_eq!(s.slots.limits().len(), 1);
     // A fresh request takes no answer and runs.
     let mut fresh = r.clone();
     fresh.fresh = true;
