@@ -22,6 +22,7 @@ from support import ROOT
 sys.path.insert(0, str(ROOT / "scripts" / "qualification" / "check-only"))
 import corpus  # noqa: E402
 import gate  # noqa: E402
+import roundtrip  # noqa: E402
 
 ADR = ROOT / "docs" / "decisions" / "0056-check-submitted-declarations.md"
 DOC = ROOT / "docs" / "qualification" / "check-only.md"
@@ -1872,6 +1873,53 @@ class LocalRun(unittest.TestCase):
             self.assertEqual(status["native-decide"], "incomplete")
             self.assertEqual(status["controls"], "incomplete")
             self.assertFalse(rep["gate"]["passed"])
+
+
+class ParserAdapter(unittest.TestCase):
+    def test_roundtrip_is_opt_in_and_requires_all_bases(self):
+        with patch.dict(os.environ, {"QED_GATE_TABLE": "/fixture/table"}):
+            steps = gate.load_steps()
+        cases = corpus.load_cases()
+        c = next(c for c in cases if c["id"] == "parser/differential-fuzz")
+        index = {"cases": {k: {"status": "made"} for k in c["fuzz"]["from"]}}
+        self.assertIsNone(gate.plan(cases, index, "local", steps)[c["id"]])
+        index["cases"].pop(c["fuzz"]["from"][0])
+        self.assertTrue(gate.plan(cases, index, "local", steps)[c["id"]])
+
+    def test_wrong_input_or_frame_cannot_count(self):
+        data = b"{}\n"
+        obj = {"canonical": {"form": "qed.canonical-export/v1", "lines": 1,
+                             "sha256": corpus.sha256(data)},
+               "export_sha256": corpus.sha256(b"input"), "export_bytes": 5,
+               "name_table_sha256": roundtrip.TABLE, "library_imports": ["Init"]}
+        self.assertTrue(roundtrip.frame(obj, data, b"input").endswith(data))
+        for raw, source in [(data, b"other"), (b"[1]\n", b"input")]:
+            with self.assertRaises(ValueError):
+                roundtrip.frame(obj, raw, source)
+
+    def test_failed_adapter_cannot_leave_success_evidence(self):
+        backend = gate.LocalBackend({"commands": {"roundtrip": {"argv": ["test"]}}}, 60)
+        with patch.object(gate.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=1, stderr=b"timeout",
+                                                       stdout=b'{"roundtrip":{"fake":1}}')):
+            result = backend.run("roundtrip", {})
+        self.assertNotIn("roundtrip", result)
+        self.assertIn("timeout", result["error"])
+
+    def test_respell_modifies_one_line_without_changing_json(self):
+        base = b'{}\n{}\n{}\n{"ie":1,"sort":2}\n'
+        changed = roundtrip.respell(base)
+        self.assertNotEqual(base, changed)
+        self.assertEqual(list(map(json.loads, base.splitlines())),
+                         list(map(json.loads, changed.splitlines())))
+
+    def test_timeout_removes_only_the_named_checker(self):
+        with patch.object(roundtrip.subprocess, "run",
+                          side_effect=[roundtrip.subprocess.TimeoutExpired("docker", 1), None]) as run:
+            with self.assertRaises(roundtrip.subprocess.TimeoutExpired):
+                roundtrip.run(roundtrip.READ, "in", "out", "table", roundtrip.time.monotonic()+1)
+            cmd = run.call_args_list[0].args[0]
+            self.assertEqual(run.call_args.args[0], ["docker", "rm", "-f", cmd[cmd.index("--name")+1]])
 
 
 class FCImage(unittest.TestCase):

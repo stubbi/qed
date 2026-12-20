@@ -83,7 +83,15 @@ def log(*a):
 
 
 def load_steps(path=LOCAL_STEPS):
-    return json.loads(Path(path).read_text())
+    steps = json.loads(Path(path).read_text())
+    if Path(path).resolve() == Path(LOCAL_STEPS).resolve() and os.environ.get("QED_GATE_TABLE"):
+        for need in ("reader", "kernels", "roundtrip", "request"):
+            steps["capabilities"][need]["ready"] = True
+        steps["commands"]["roundtrip"]["argv"] = [
+            sys.executable, str(Path(__file__).with_name("roundtrip.py"))]
+        steps["commands"]["kernel_request"] = {
+            "argv": steps["commands"]["roundtrip"]["argv"], "cases": ["parser/rule-1-respelled-line"]}
+    return steps
 
 
 def ready_needs(mode, steps, env=os.environ):
@@ -144,9 +152,15 @@ def plan(cases, index, mode, steps, env=os.environ):
                 out.append(f"{n}: {w}")
         if mode == "local":
             cmd = command_of(c)
+            supported = steps["commands"].get(cmd, {}).get("cases")
+            if supported is not None and cid not in supported:
+                out.append(f"local command {cmd} does not yet support {cid}")
             if not steps["commands"].get(cmd, {}).get("argv"):
                 w = steps["commands"].get(cmd, {}).get("waits_for", [])
                 out.append(f"local command {cmd}: " + ("waits for " + ", ".join(w) if w else "not set"))
+        for name in (c.get("fuzz") or {}).get("from", []):
+            if index.get("cases", {}).get(name, {}).get("status") != "made":
+                out.append(f"missing parser fixture {name}")
         e = c.get("export", {})
         src = by_id.get(e["same_as"], {}).get("id") if "same_as" in e else cid
         rec = index.get("cases", {}).get(src or "", {})
@@ -535,6 +549,8 @@ class LocalBackend:
 
     def run(self, command, request):
         argv = self.steps["commands"][command]["argv"]
+        if command in ("roundtrip", "kernel_request"):
+            request = {**request, "timeout_s": self.timeout}
         t0 = time.monotonic()
         try:
             p = subprocess.run(argv, input=json.dumps(request).encode(), capture_output=True,
@@ -542,6 +558,9 @@ class LocalBackend:
         except subprocess.TimeoutExpired:
             return {"outcome": None, "error": f"no result in {self.timeout} s"}
         wall = int((time.monotonic() - t0) * 1000)
+        if p.returncode:
+            return {"outcome": None, "error": f"exit {p.returncode}: "
+                    + p.stderr.decode(errors="replace")[-600:]}
         try:
             res = json.loads(p.stdout.decode())
         except ValueError:
@@ -1225,12 +1244,23 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                    "kernel_request": c.get("kernel_request"), "fuzz": c.get("fuzz"),
                    "world": c.get("world") or e.get("world"), "load": c.get("load"),
                    "source": c.get("source"), "expect": c["expect"]}
+        if mode == "local" and (request["kernel_request"] or request["fuzz"]):
+            request["image"] = index.get("image")
         if request["kernel_request"]:
             request["kernel_request"] = {
                 **request["kernel_request"],
+                "export_sha256": rec.get("sha256"),
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
+        if request["fuzz"] and mode == "local":
+            exports = {}
+            for name in request["fuzz"]["from"]:
+                item = index["cases"].get(name, {})
+                if item.get("status") == "made":
+                    exports[name] = {"file": str(Path(corpus_dir) / item["file"]),
+                                     "sha256": item["sha256"]}
+            request["fuzz"] = {**request["fuzz"], "exports": exports}
         request["source_text"] = source_of(origin_export)
         res = safe_run(backend, command_of(c), request)
         if mode == "local" or "sent" not in res:

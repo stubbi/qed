@@ -151,7 +151,21 @@ The judge takes nothing the harness says about itself as evidence of a verdict:
   record. `one-starts` needs `items`, each with `started`. `enabled` needs `environment` with
   `serves_export_checks` and `held_for_library_replay`.
 
-Every capability in `local-steps.json` is still `ready: false`. The branch names identify
+The default local configuration has no enabled commands. To exercise the two parser cases,
+set `QED_GATE_TABLE` to the independently reproduced FC name-table file on a Linux host with
+Docker and Python 3.11 or later. Pull the verifier digest recorded by the corpus in advance.
+The adapter verifies the table digest, verifier pin and fixture hashes. It starts networkless
+containers with read-only inputs. Use `--timeout 4200` for the local run.
+
+The adapter sends 2,000 distinct seeded mutations of six fixtures through the real reader.
+For every accepted mutation it checks the reader's input digest and compares both writers'
+output to the complete framed canonical bytes. The separate key-order case requires both
+kernels to accept the original. It tests a reordered line against the same kernels.
+Lean reports a rule 1 byte mismatch. Lean4Lean can reject the ordering during parsing.
+An unrelated error, signal or timeout supplies no rejection evidence. Neither case measures
+proof latency or substitutes for the remaining classes or private API runs.
+
+The default availability flags in `local-steps.json` apply without the table. The branch names identify
 the components that each adapter needs. Several components have merged, including the slot
 manager, registry entries, worker and intake. Their local adapters still need commands that
 implement the protocol above. Until a command is configured, the local run records the
