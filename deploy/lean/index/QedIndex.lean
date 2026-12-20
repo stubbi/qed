@@ -69,6 +69,10 @@ def auxLast : List String :=
    "noConfusionType", "injEq", "inj", "sizeOf_spec", "eq_def", "eq_unfold", "ind", "mk"]
 def auxNumbered : List String := ["eq_", "match_", "proof_"]
 
+/-- Further last name parts of constants Lean v4.33 generates for an inductive type, which
+`listing::auxiliary` does not list: the index leaves them out too, and counts them as auxiliary. -/
+def auxIndexOnly : List String := ["ctorIdx", "ctorElim", "ctorElimType", "toCtorIdx"]
+
 def kindOf : ConstantInfo → String
   | .axiomInfo _ => "axiom"
   | .defnInfo _ => "definition"
@@ -94,7 +98,7 @@ def auxiliary (name : String) (kind : String) : Bool :=
     let parts := name.splitOn "."
     let isTheorem := kind == "theorem"
     let generated := match parts.getLast? with
-      | some last => auxLast.contains last || numbered last
+      | some last => auxLast.contains last || numbered last || auxIndexOnly.contains last
       | none => false
     parts.any (fun p => p.startsWith "_" || p.startsWith "«_" || (p.startsWith "«" && !isTheorem))
       || generated
@@ -105,6 +109,17 @@ def sortDedup (xs : Array String) : Array String := Id.run do
   let mut out : Array String := #[]
   for x in sorted do
     if out.back? != some x then
+      out := out.push x
+  return out
+
+/-- Each element once, where it first occurs. A module's header can import `Init` twice (once for
+each phase), and the module graph names an import once. -/
+def keepFirst (xs : Array String) : Array String := Id.run do
+  let mut seen : Std.HashSet String := {}
+  let mut out := #[]
+  for x in xs do
+    if !seen.contains x then
+      seen := seen.insert x
       out := out.push x
   return out
 
@@ -407,7 +422,7 @@ def indexModule (h : IO.FS.Handle) (env : Environment) (m : Name) : IO Unit := d
     | _ => pure ()
   h.putStrLn <| (Json.mkObj [("module", Json.mkObj [
     ("name", Json.str m.toString),
-    ("imports", toJson (d.imports.map (·.module.toString))),
+    ("imports", toJson (keepFirst (d.imports.map (·.module.toString)))),
     ("constants", toJson d.constNames.size),
     ("tokens", toJson (sortDedup tokens))])]).compress
   let mut written := 0

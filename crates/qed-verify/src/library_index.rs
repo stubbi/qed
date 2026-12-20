@@ -218,7 +218,10 @@ mod tests {
         let lib = library(&env).unwrap();
         assert_eq!(
             lib,
-            vec![("FC.Arxiv.«0805.3777»".to_string(), 1), ("FC.One".to_string(), 2)]
+            vec![
+                ("FC.Arxiv.«0805.3777»".to_string(), 1),
+                ("FC.One".to_string(), 2)
+            ]
         );
     }
 }

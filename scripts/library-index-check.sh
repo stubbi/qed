@@ -57,7 +57,8 @@ for name, m in modules.items():
 
 base, uses = modules["QedIx.Base"]["decls"], modules["QedIx.Uses"]["decls"]
 # Auxiliary, private and sorry constants are left out.
-for gone in ["QedIx.Box.mk", "QedIx.Box.rec", "QedIx.Box.casesOn", "QedIx.Pointed.mk"]:
+for gone in ["QedIx.Box.mk", "QedIx.Box.rec", "QedIx.Box.casesOn", "QedIx.Pointed.mk",
+             "QedIx.Box.ctorIdx"]:
     assert gone not in base, gone
 assert not any("hidden" in n for n in base), list(base)
 assert not any(n.startswith("QedIx.byMatch.match_") for n in uses), list(uses)
@@ -89,7 +90,8 @@ assert inst == {"class": "QedIx.Pointed", "priority": 50}, inst
 assert "QedIx.double_eq" in uses["QedIx.double_two"]["cites"], uses["QedIx.double_two"]
 assert "QedIx.le_double" in uses["QedIx.le_double_add"]["cites"], uses["QedIx.le_double_add"]
 # Printed type and signature.
-assert base["QedIx.double_eq"]["type"] == "∀ (n : Nat), QedIx.double n = 2 * n", base["QedIx.double_eq"]
+# Lean prints with the module's own notation.
+assert base["QedIx.double_eq"]["type"] == "∀ (n : Nat), ⟪n⟫ = 2 * n", base["QedIx.double_eq"]
 assert base["QedIx.double_eq"]["signature"].startswith("QedIx.double_eq (n : Nat)"), base["QedIx.double_eq"]
 # Syntax: the tactic and the notation, with their tokens.
 syntax = {s["name"]: s for s in modules["QedIx.Base"]["syntax"]}

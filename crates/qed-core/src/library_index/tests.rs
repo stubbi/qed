@@ -187,11 +187,7 @@ fn sorry_and_auxiliary_names_are_left_out_and_counted() {
         ),
     ]);
     let ms = read_all(input.as_slice(), &names(&["A"]), None).unwrap();
-    let kept: Vec<&str> = ms[0]
-        .declarations
-        .iter()
-        .map(|d| d.name.as_str())
-        .collect();
+    let kept: Vec<&str> = ms[0].declarations.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(kept, ["A.one", "A.native"]);
     assert_eq!(ms[0].dropped.sorry, 1);
     assert_eq!(ms[0].dropped.auxiliary, 2);
@@ -259,10 +255,19 @@ fn the_meta_line_must_match() {
     let ok = [module("A", &[], 0), end("A", 0, LeftOut::default())];
     let mut other_lean = vec![meta(&["A"])];
     other_lean.extend(ok.iter().cloned());
-    assert!(read_all(text(&other_lean).as_slice(), &names(&["A"]), Some("0".repeat(40).as_str())).is_err());
+    assert!(
+        read_all(
+            text(&other_lean).as_slice(),
+            &names(&["A"]),
+            Some("0".repeat(40).as_str())
+        )
+        .is_err()
+    );
     assert!(read_all(text(&other_lean).as_slice(), &names(&["B"]), None).is_err());
     let mut wrong_format = text(&other_lean);
-    let s = String::from_utf8(wrong_format.clone()).unwrap().replace(FORMAT, "qed.library-index/v0");
+    let s = String::from_utf8(wrong_format.clone())
+        .unwrap()
+        .replace(FORMAT, "qed.library-index/v0");
     wrong_format = s.into_bytes();
     assert!(read_all(wrong_format.as_slice(), &names(&["A"]), None).is_err());
 }

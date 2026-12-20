@@ -177,11 +177,7 @@ impl fmt::Display for Key {
             Key::Other => f.write_str("◾"),
             Key::Arrow => f.write_str("→"),
             Key::Nat(n) => write!(f, "n{n}"),
-            Key::Str(s) => write!(
-                f,
-                "s{}",
-                serde_json::to_string(s).map_err(|_| fmt::Error)?
-            ),
+            Key::Str(s) => write!(f, "s{}", serde_json::to_string(s).map_err(|_| fmt::Error)?),
             Key::Const { name, args } => write!(f, "c{args}:{name}"),
             Key::Proj {
                 structure,
@@ -293,8 +289,24 @@ mod tests {
     #[test]
     fn malformed_keys_are_refused() {
         for bad in [
-            "", "c", "c:Nat", "c2:", "cx:Nat", "c02:Nat", "c5000:Nat", "n", "n01", "n2a", "s",
-            "sabc", "s1", "p1:Prod", "p1:0:", "p1:x:Prod", "?", "**",
+            "",
+            "c",
+            "c:Nat",
+            "c2:",
+            "cx:Nat",
+            "c02:Nat",
+            "c5000:Nat",
+            "n",
+            "n01",
+            "n2a",
+            "s",
+            "sabc",
+            "s1",
+            "p1:Prod",
+            "p1:0:",
+            "p1:x:Prod",
+            "?",
+            "**",
         ] {
             assert!(Key::parse(bad).is_err(), "{bad:?} reads");
         }
