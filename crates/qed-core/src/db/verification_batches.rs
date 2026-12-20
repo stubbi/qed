@@ -809,24 +809,29 @@ mod tests {
 
         // The account also has 20,000 ended exports and one active batch export. The other
         // account's active REST checks distinguish the batch index from all started checks.
+        // Give every started check its own job, as admission does. A single repeated job ID
+        // compresses into a tiny index and rewards scanning every other account's active work.
         sqlx::query(
             "insert into environments(id, toolchain) values ('test','leanprover/lean4:v4.36.0')",
         )
         .execute(&pool)
         .await?;
         sqlx::query(
-            "with job as (
-                 insert into jobs(kind, state, cost_class, payload)
-                 values ('export_check', 'queued', 'S', '{}') returning id
+            "with slots as (
+                 select n, case when n <= 0 then gen_random_uuid() end as job_id
+                 from generate_series(-3000,20000) n
+             ), jobs_created as (
+                 insert into jobs(id, kind, state, cost_class, payload)
+                 select job_id, 'export_check', 'queued', 'S', '{}' from slots where job_id is not null
              )
              insert into export_checks(owner_id, environment_id, request, export_sha256,
                      via, kernel_time, visibility, state, path, job_id, outcome, ended_at)
              select case when n < 0 then $2 else $1 end, 'test', '{}', repeat('a',64),
                     case when n < 0 then 'rest' else 'batch' end, 'check', 'private',
                     case when n <= 0 then 'started' else 'ended' end, 'batch',
-                    case when n <= 0 then job.id end,
+                    job_id,
                     case when n > 0 then 'pass' end, case when n > 0 then now() end
-             from job cross join generate_series(-300,20000) n",
+             from slots",
         )
         .bind(bench)
         .bind(run)

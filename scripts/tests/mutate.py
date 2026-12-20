@@ -323,8 +323,14 @@ MUTATIONS = [
     ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),
     ("the verifier is published on every release", IMAGES,
      "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
-    ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
-    ("the verifier's inputs leave out the source crate", IMAGES, "    crates/qed-source/**\n", "", "test_pipeline"),
+    ("the verifier's inputs leave out its own crate", IMAGES,
+     "    crates/qed-verify/**\n    deploy/verify/**\n", "    deploy/verify/**\n", "test_pipeline"),
+    ("the verifier's inputs leave out the source crate", IMAGES,
+     "    !crates/qed-core/src/read/**\n    crates/qed-source/**\n", "    !crates/qed-core/src/read/**\n", "test_pipeline"),
+    ("the worker's inputs leave out the verifier it bundles", IMAGES,
+     "    crates/qed-verify/**\n    crates/qed-worker/**\n", "    crates/qed-worker/**\n", "test_pipeline"),
+    ("the worker's inputs leave out the site's manifest", IMAGES,
+     "    crates/*/Cargo.toml\n", "", "test_pipeline"),
     ("the verifier's inputs leave out code it compiles", IMAGES,
      "    !crates/qed-core/src/read/**\n", "    !crates/qed-core/src/read/**\n    !crates/qed-core/src/run.rs\n",
      "test_pipeline"),
@@ -341,6 +347,10 @@ MUTATIONS = [
      'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
     ("the choice of images compares with a failed release", RELEASE,
      '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
+    ("a migration alone leaves the worker that runs it out", IMAGES,
+     "    migrations/**\n    deploy/worker/**\n", "    deploy/worker/**\n", "test_release_images"),
+    ("a run started by hand leaves the worker out", RELEASE,
+     'if [[ "$name" == worker ]] && ! ((routine)); then', "if false; then", "test_release_images"),
     ("the hand-off normalizes ambiguous duplicate digest keys", IMAGES,
      '            [[ "$digests" =~ $pattern ]]\n', "", "test_pipeline"),
     ("the hand-off sends an incomplete release", IMAGES,
@@ -564,7 +574,34 @@ MUTATIONS = [
      """runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" ||""", "true ||", "test_check_merged_pr"),
     ("ship.sh labels a pull request that conflicts with main", "scripts/ship.sh",
      '[[ "$mergeable" != false ]] ||', "true ||", "test_ship"),
+    # Private source pairs
+    ("the batch client prints private identifiers", "scripts/benchmark-verification-batch.py",
+     "print(json.dumps(console_summary(output), indent=2))", "print(json.dumps(output, indent=2))",
+     "test_benchmark_verification"),
+    ("the benchmark accepts another private candidate", "scripts/benchmark-verification-batch.py",
+     'or subject["external_id"] != item["id"]', 'or False', "test_benchmark_verification"),
+    ("the batch client ignores work already in flight", "scripts/benchmark-verification-batch.py",
+     "return limit - used", "return limit", "test_benchmark_verification"),
+    ("the batch client sends more than its in-flight allowance", "scripts/benchmark-verification-batch.py",
+     "if len(submitted) - len(observed) + len(part[\"items\"]) <= capacity:", "if True:", "test_benchmark_verification"),
+    ("the batch client fetches the latest evidence instead of its attempt", "scripts/benchmark-verification-batch.py",
+     "/verification?{query}", "/verification", "test_benchmark_verification"),
+    ("the benchmark trusts a wrong polarity match", "scripts/benchmark-verification-batch.py",
+     'or item.get("matches_requested_claim") is not (claim["polarity"] == comparison["polarity"])',
+     'or False', "test_benchmark_verification"),
+    ("the smoke accepts a pass missing one kernel", "scripts/benchmark-verification-batch.py",
+     "kernels != SMOKE_KERNELS", "False", "test_benchmark_verification"),
+    ("the smoke accepts an unrelated failure", "scripts/benchmark-verification-batch.py",
+     'not analysis[0]["reason"].startswith("statement mismatch:")', 'False', "test_benchmark_verification"),
     # Production check
+    ("the signed log check ignores a bad signature", "scripts/check-log-head.py",
+     "cwd=work, timeout=10, capture_output=True, check=True",
+     "cwd=work, timeout=10, capture_output=True, check=False", "test_check_production"),
+    ("the signed log check skips recomputing the entry", "scripts/check-log-head.py",
+     "if hashlib.sha256(encoded).hexdigest() != digest:", "if False:", "test_check_production"),
+    ("the production check ignores a broken log", PRODUCTION,
+     '    found "$SITE signed log check failed.', '    say "$SITE signed log check failed.',
+     "test_check_production"),
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),
     ("the production check waits forever", PRODUCTION, "if ((age < LAG_MINUTES)); then", "if true; then",
@@ -681,7 +718,7 @@ def copy():
     shutil.copytree(ROOT / "crates" / "qed-core" / "src", scratch / "crates" / "qed-core" / "src")
     # The verify image's smoke test reads these.
     fixtures = Path("crates/qed-verify/tests/fixtures")
-    for name in ("good", "projects"):
+    for name in ("good", "wrong_statement", "projects"):
         shutil.copytree(ROOT / fixtures / name, scratch / fixtures / name)
     return scratch
 

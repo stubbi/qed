@@ -25,7 +25,7 @@
 #
 # While QED_PRODUCTION is `held` (stubbi/cloud has not activated QED) it reports what it finds and
 # exits 0. Needs a checkout with main's history, curl, gh and jq; the token needs read access to
-# deployments and actions.
+# deployments and actions. The log check uses Python 3 and OpenSSL 3 or later.
 
 set -euo pipefail
 
@@ -105,6 +105,11 @@ else
   while IFS= read -r line; do
     [[ -z "$line" ]] || found "$line"
   done <<<"$stalled"
+  if seq="$(env -u GH_TOKEN -u GITHUB_TOKEN python3 -I "$(dirname "${BASH_SOURCE[0]}")/check-log-head.py" "$SITE" <<<"$status")"; then
+    say "ok: verified log entry $seq against the pinned production key."
+  else
+    found "$SITE signed log check failed. Check the latest signed head, its public entry and the pinned signing key."
+  fi
   if jq -e '.runs.last_hour.ended != null and .queue.verify != null and .worker_starts != null' \
     <<<"$status" >/dev/null; then
     say "$([[ -z "$stalled" ]] && echo ok || echo status): $(jq -r '
