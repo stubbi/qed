@@ -150,8 +150,8 @@ Lean playground from links below the videos. The site no longer serves `/learn` 
 `/certificates/{id}`: those addresses answer the site's 404, and they are in no sitemap and not in
 `llms.txt`. An episode's old preview image gets the site's own card, as any unknown picture does.
 The pages, their templates, styles and script, the profile's
-Certificates tab, the course file, its scripts and `docs/learn.md` were removed. The content
-security policy no longer allows a frame on any page.
+Certificates tab, the course file, its scripts and `docs/learn.md` were removed. No page
+allows a YouTube frame now: every page sends the same content security policy.
 
 What stays, on purpose:
 

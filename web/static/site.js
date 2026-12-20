@@ -42,14 +42,6 @@
     if (d) { d.open = false; $("summary", d).focus(); }
   });
 
-  // The course pages kept what this browser saw under `qed-learn:` keys. No page reads them now.
-  try {
-    for (var i = localStorage.length - 1; i >= 0; i--) {
-      var k = localStorage.key(i);
-      if (k && k.indexOf("qed-learn:") === 0) localStorage.removeItem(k);
-    }
-  } catch (e) {}
-
   // Find in a log: highlights matching lines and jumps to the first.
   var initFind = function (root) {
     all("input[data-find]", root).forEach(function (inp) {

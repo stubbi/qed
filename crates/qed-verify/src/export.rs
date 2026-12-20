@@ -2569,7 +2569,7 @@ mod tests {
     }
 
     /// `qed_same : Iff qed_statement T` with `T` the type of `mine`, as the course's checked
-    /// file declares it (qed-web `Course::file`), here as axioms: the parser does not need proofs.
+    /// file declared it (ADR 0014), here as axioms: the parser does not need proofs.
     const EQUIVALENCE: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
 {"in":1,"str":{"pre":0,"str":"Iff"}}
 {"in":2,"str":{"pre":0,"str":"qed_statement"}}

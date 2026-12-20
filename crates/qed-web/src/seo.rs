@@ -136,27 +136,18 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, Explore and the docs pages. Profiles are in
 /// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
-    let urls: Vec<(String, Option<String>)> = [
+    let mut s = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for p in [
         "/",
         "/explore",
         "/about",
         "/press",
         "/connect",
         "/toolchains",
-    ]
-    .iter()
-    .map(|p| (st.cfg.url(p), None))
-    .collect();
-    let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
-    );
-    for (u, m) in urls {
-        s.push_str(&format!(
-            "<url><loc>{}</loc>{}</url>\n",
-            xml(&u),
-            m.map(|m| format!("<lastmod>{m}</lastmod>"))
-                .unwrap_or_default()
-        ));
+    ] {
+        s.push_str(&format!("<url><loc>{}</loc></url>\n", xml(&st.cfg.url(p))));
     }
     s.push_str("</urlset>\n");
     text(s, "application/xml; charset=utf-8", 600)

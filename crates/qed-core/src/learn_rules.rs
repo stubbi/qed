@@ -579,7 +579,7 @@ fn self_reference(mine: &Decl, graph: Option<&ModuleGraph>) -> Option<Outcome> {
 }
 
 /// The constant that holds the course's proposition, and the theorem that relates it to the
-/// learner's (`Course::file` in qed-web).
+/// learner's (the course's checked file, ADR 0014).
 const STATEMENT: &str = "qed_statement";
 const SAME: &str = "qed_same";
 
@@ -703,7 +703,7 @@ fn declarations_in(text: &str) -> usize {
 }
 
 /// A line of the checked file as the learner wrote it: the course names each `example` at a
-/// line start `theorem qed_example_{k}` (`Course::file`), and a task fixes the line as the
+/// line start `theorem qed_example_{k}` (ADR 0014), and a task fixes the line as the
 /// video writes it.
 fn as_written(line: &str) -> std::borrow::Cow<'_, str> {
     let named = line.strip_prefix("theorem qed_example_").and_then(|rest| {

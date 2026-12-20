@@ -552,6 +552,13 @@ async fn profiles_can_be_cited_and_followed_in_a_feed_reader() {
     assert!(page.contains("href=\"/ada-l/cite.bib\""));
     assert!(page.contains("href=\"/ada-l/feed.xml\""));
 
+    // A tab QED does not have is the overview, as on GitHub.
+    let unknown = a.get("/ada-l?tab=certificates").await;
+    assert_eq!(unknown.status, StatusCode::OK);
+    assert_eq!(
+        attr(&unknown.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/ada-l")
+    );
     for missing in ["/ada-l/nothing", "/nobody-here?tab=results"] {
         assert_eq!(
             a.get(missing).await.status,
