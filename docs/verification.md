@@ -1183,9 +1183,12 @@ is ended, again under the job's claim. `record_run` records a run only if every 
 is this claim's, made for the step and pod the record names it with, and ended, in the transaction
 that writes the record, and marks them recorded. A lease of an earlier claim, of another
 generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
-deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
-once its steps ended, and the next worker process deletes every slot pod an earlier one left at
-its first refill (the worker runs one pod at a time, Recreate).
+deletes leases older than 7 days. Each worker deletes its own slots once its steps end. A new
+worker can start while another drains. A refill gives the other worker's pending slots the longest
+allowed wait for a start (600 s). For other slots it uses each pod's own `activeDeadlineSeconds`
+from the reported start, allowing 600 s to start if the start time is missing. Even a finished pod
+can still be needed for its exit code. The refill deletes an expired pod only if its Kubernetes
+resource version still matches the listing. It never reuses another worker's slots.
 
 **The worker's side.** It takes a ready slot before it reads any input, then hashes each file
 input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
@@ -2478,7 +2481,9 @@ input (`qed-verify export-check --request /dev/stdin`) with:
 
 The Kubernetes executor waits for the named container to run and sends the request once. Attach
 must report success after standard input closes. The worker watches the API server for the pod's
-terminal status and checks the UID from creation at every read. Only exits 0 and 1 of
+terminal status. At creation and every read, including after attach and before any private
+bytes are sent, the worker checks the UID and compares the verifier image, command, environment,
+library volume, mounts and sandbox settings to its original request. Only exits 0 and 1 of
 `qed-verify export-check` can accept and reject, respectively. Exit 124 and a pod deadline after
 the container started count as time limits. Other exits, a failed attach, a restarted container,
 a missing clock or a different UID give no verdict. The worker keeps at most 64 KiB of diagnostic

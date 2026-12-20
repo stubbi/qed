@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use qed_core::export_check::Request;
 use qed_core::export_check::rules::Ended;
 use qed_core::run::{StepKind, StepRecord, StepVerdict};
@@ -125,6 +125,8 @@ pub struct PodEnd {
 pub struct Created {
     pub name: String,
     pub uid: String,
+    /// The worker's original request, before admission or API defaults.
+    pub requested: Arc<PodSpec>,
 }
 
 /// The cluster as kernel pods use it: bare pods in `qed-verify` and their attach stream.
@@ -611,6 +613,7 @@ mod tests {
             Ok(Created {
                 name: pod.metadata.name.clone().unwrap(),
                 uid: "test".into(),
+                requested: Arc::new(pod.spec.clone().unwrap()),
             })
         }
         async fn run(

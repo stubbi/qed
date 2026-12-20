@@ -7,19 +7,65 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
 use futures::io::AsyncReadExt;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use kube::api::{AttachParams, DeleteParams, ListParams, LogParams, PostParams, Preconditions};
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{KubeCluster, no_node, outcome_of, refused, until};
 use crate::check_run::steps::{
-    Created, MAX_STDIN_BYTES, NAME_PREFIX, PodCluster, PodEnd, START_MARGIN, STEP_LABEL, pod_name,
+    Created, KERNEL_CPU, MAX_STDIN_BYTES, NAME_PREFIX, PodCluster, PodEnd, START_MARGIN,
+    STEP_LABEL, pod_name,
 };
 use crate::room::NoRoom;
 
 const API_WAIT: Duration = Duration::from_secs(30);
 const LOG_BYTES: i64 = 64 << 10;
+
+/// Kubernetes fills in scheduling, resource and termination defaults. Compare the execution
+/// inputs to the worker's request, including the read-only library mount and the verifier
+/// image. A Pod's image can change without changing its UID.
+fn same_execution(actual: &PodSpec, requested: &PodSpec) -> bool {
+    let ([a], [r]) = (
+        actual.containers.as_slice(),
+        requested.containers.as_slice(),
+    ) else {
+        return false;
+    };
+    actual.runtime_class_name == requested.runtime_class_name
+        && actual.active_deadline_seconds == requested.active_deadline_seconds
+        && actual.restart_policy == requested.restart_policy
+        && actual.automount_service_account_token == requested.automount_service_account_token
+        && actual.enable_service_links == requested.enable_service_links
+        && !actual.host_network.unwrap_or(false)
+        && !actual.host_ipc.unwrap_or(false)
+        && !actual.host_pid.unwrap_or(false)
+        && !actual.share_process_namespace.unwrap_or(false)
+        && actual.security_context == requested.security_context
+        && actual.init_containers == requested.init_containers
+        && actual.ephemeral_containers == requested.ephemeral_containers
+        && actual.volumes == requested.volumes
+        && a.name == STEP_LABEL
+        && a.image == r.image
+        && a.command == r.command
+        && a.args == r.args
+        && a.working_dir == r.working_dir
+        && a.env == r.env
+        && a.env_from == r.env_from
+        && a.stdin == r.stdin
+        && a.stdin_once == r.stdin_once
+        && !a.tty.unwrap_or(false)
+        // The container's wall time bounds its charge only under the one-CPU limit.
+        && a.resources.as_ref().and_then(|r| r.limits.as_ref())
+            .and_then(|limits| limits.get("cpu")).is_some_and(|cpu| cpu.0 == KERNEL_CPU)
+        && a.volume_mounts == r.volume_mounts
+        && a.volume_devices == r.volume_devices
+        && a.security_context == r.security_context
+        && a.lifecycle == r.lifecycle
+        && a.startup_probe == r.startup_probe
+        && a.readiness_probe == r.readiness_probe
+        && a.liveness_probe == r.liveness_probe
+}
 
 /// An API watch is by name. Reject replacement, deletion, restarts and ambiguous containers.
 fn check(pod: &Pod, made: &Created) -> anyhow::Result<()> {
@@ -28,6 +74,13 @@ fn check(pod: &Pod, made: &Created) -> anyhow::Result<()> {
             && pod.metadata.uid.as_ref() == Some(&made.uid)
             && pod.metadata.deletion_timestamp.is_none(),
         "kernel pod {} disappeared or changed identity",
+        made.name
+    );
+    ensure!(
+        pod.spec
+            .as_ref()
+            .is_some_and(|s| same_execution(s, &made.requested)),
+        "kernel pod {} changed execution settings",
         made.name
     );
     if let Some(statuses) = pod
@@ -153,6 +206,7 @@ fn stale(pod: &Pod, running: &HashSet<String>, now: i64) -> Option<Created> {
     Some(Created {
         name: name.clone(),
         uid: uid.clone(),
+        requested: spec.clone().into(),
     })
 }
 
@@ -260,6 +314,7 @@ impl PodCluster for KubeCluster {
     async fn create(&self, pod: &Pod) -> anyhow::Result<Created> {
         let name = pod.metadata.name.as_ref().context("unnamed kernel pod")?;
         ensure!(name.starts_with(NAME_PREFIX), "unexpected kernel pod name");
+        let requested = pod.spec.as_ref().context("missing kernel pod spec")?;
         // Never adopt a pod on conflict. A timed-out POST is not proof of ownership either.
         let created = timeout(API_WAIT, self.pods.create(&PostParams::default(), pod))
             .await
@@ -272,12 +327,20 @@ impl PodCluster for KubeCluster {
         let uid = created
             .metadata
             .uid
+            .clone()
             .filter(|s| !s.is_empty())
             .context("missing kernel pod UID")?;
-        Ok(Created {
+        let made = Created {
             name: name.clone(),
             uid,
-        })
+            requested: requested.clone().into(),
+        };
+        // The caller has no cleanup guard until this method succeeds.
+        if let Err(error) = check(&created, &made) {
+            self.delete(&made).await;
+            return Err(error);
+        }
+        Ok(made)
     }
 
     async fn run(&self, made: &Created, input: &[u8], within: Duration) -> anyhow::Result<PodEnd> {
@@ -342,10 +405,40 @@ mod tests {
     const PODS: &str = "/api/v1/namespaces/test/pods";
     const POD: &str = "/api/v1/namespaces/test/pods/qed-kernel-example";
 
+    fn requested() -> PodSpec {
+        use crate::check_run::steps::{OneShot, PodSettings, kernel_pod};
+        let settings = PodSettings {
+            namespace: "test".into(),
+            image: format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64)),
+            runtime_class: "gvisor-qed".into(),
+            memory: "4Gi".into(),
+            pool: ("role".into(), "lean".into()),
+            ..Default::default()
+        };
+        let shot = OneShot {
+            argv: vec!["/usr/local/bin/qed-verify".into(), "export-check".into()],
+            env: vec![("QED_EXPORT_CHECKS".into(), "approved".into())],
+            stdin: vec![],
+        };
+        kernel_pod(
+            &settings,
+            "qed-kernel-example",
+            uuid::Uuid::nil(),
+            "approved",
+            &format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+            &shot,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .spec
+        .unwrap()
+    }
+
     fn made() -> Created {
         Created {
             name: "qed-kernel-example".into(),
             uid: "original".into(),
+            requested: requested().into(),
         }
     }
 
@@ -356,6 +449,7 @@ mod tests {
     fn pod(phase: &str, state: Value) -> Pod {
         serde_json::from_value(json!({
             "metadata":{"name":made().name, "uid":made().uid, "resourceVersion":"123"},
+            "spec": requested(),
             "status":{"phase":phase, "containerStatuses":[{
                 "name":"kernel", "ready":false, "restartCount":0, "image":"verify",
                 "imageID":"verify-id", "state":state
@@ -370,6 +464,83 @@ mod tests {
             json!({"terminated":{"exitCode":code, "reason":reason,
             "startedAt":"2026-01-02T03:04:05Z", "finishedAt":"2026-01-02T03:04:08Z"}}),
         )
+    }
+
+    #[test]
+    fn admission_defaults_are_allowed_but_the_kernel_and_library_must_match() {
+        let mut p = terminal("Succeeded", 0, "Completed");
+        let s = p.spec.as_mut().unwrap();
+        s.node_name = Some("node-1".into());
+        s.scheduler_name = Some("default-scheduler".into());
+        s.share_process_namespace = Some(false);
+        s.service_account_name = Some("default".into());
+        s.containers[0].termination_message_path = Some("/dev/termination-log".into());
+        s.containers[0].tty = None; // Kubernetes omits a false tty.
+        assert_eq!(ended(&p, &made()).unwrap().unwrap().exit_code, Some(0));
+        for (field, changed) in [
+            ("/spec/containers/0/image", json!("other")),
+            ("/spec/containers/0/command/1", json!("other")),
+            ("/spec/containers/0/args", json!(["other"])),
+            ("/spec/containers/0/env/0/value", json!("other")),
+            ("/spec/volumes/1/image/reference", json!("other")),
+            ("/spec/containers/0/volumeMounts/1/subPath", json!("other")),
+            ("/spec/containers/0/volumeMounts/1/readOnly", json!(false)),
+            ("/spec/runtimeClassName", json!("other")),
+            ("/spec/hostNetwork", json!(true)),
+            ("/spec/hostIPC", json!(true)),
+            ("/spec/hostPID", json!(true)),
+            ("/spec/shareProcessNamespace", json!(true)),
+            ("/spec/containers/0/resources/limits/cpu", json!("2")),
+            ("/spec/containers/0/resources/limits", Value::Null),
+            ("/spec/containers/0/stdinOnce", json!(false)),
+            (
+                "/spec/initContainers",
+                json!([{"name":"injected","image":"other"}]),
+            ),
+            ("/spec", Value::Null),
+        ] {
+            let mut mutated = serde_json::to_value(&p).unwrap();
+            let (path, key) = field.rsplit_once('/').unwrap();
+            if let Some(value) = mutated.pointer_mut(field) {
+                *value = changed;
+            } else {
+                mutated.pointer_mut(path).unwrap()[key] = changed;
+            }
+            let altered: Pod = serde_json::from_value(mutated).unwrap();
+            assert!(ended(&altered, &made()).unwrap().is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_that_changes_the_command_is_deleted_before_attach() {
+        let (deleted, mut requests) = tokio::sync::mpsc::channel(1);
+        let api = Router::new()
+            .route(
+                PODS,
+                post(|| async {
+                    let mut changed = pod("Pending", json!({}));
+                    changed.spec.as_mut().unwrap().containers[0].command =
+                        Some(vec!["other".into()]);
+                    Json(changed)
+                }),
+            )
+            .route(
+                POD,
+                axum::routing::delete(move |body: String| async move {
+                    deleted
+                        .send(serde_json::from_str::<Value>(&body).unwrap())
+                        .await
+                        .unwrap();
+                    Json(pod("Pending", json!({})))
+                }),
+            );
+        let mut wanted = pod("Pending", json!({}));
+        wanted.metadata.uid = None;
+        assert!(cluster(api).create(&wanted).await.is_err());
+        assert_eq!(
+            requests.try_recv().unwrap()["preconditions"]["uid"],
+            made().uid
+        );
     }
 
     #[test]
@@ -569,7 +740,7 @@ mod tests {
         }
         let api = Router::new().route(POD, get(|| async {
             Json(json!({"metadata":{"name":made().name, "uid":made().uid},
-                "status":{"phase":"Pending", "conditions":[{"type":"PodScheduled",
+                "spec": requested(), "status":{"phase":"Pending", "conditions":[{"type":"PodScheduled",
                     "status":"False", "reason":"Unschedulable", "message":"Insufficient memory"}]}}))
         }));
         let mut k = cluster(api);
@@ -635,7 +806,12 @@ mod tests {
             },
         };
 
-        for (success, replace) in [(true, false), (false, false), (true, true)] {
+        for (success, replace, repin) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let (client, stream) = tokio::io::duplex(8192);
             let mut socket = Some(hyper_util::rt::TokioIo::new(client));
             let mut reads = 0;
@@ -650,6 +826,9 @@ mod tests {
                     };
                     if replace && reads > 1 {
                         current.metadata.uid = Some("replacement".into());
+                    }
+                    if repin && reads > 1 {
+                        current.spec.as_mut().unwrap().containers[0].image = Some("other".into());
                     }
                     return Either::Left(ready(Ok(Json(current).into_response())));
                 }
@@ -680,8 +859,8 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                if replace {
-                    // There must not be a single input frame on a replacement's socket.
+                if replace || repin {
+                    // Send no private bytes after replacement or a same-UID image change.
                     assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
                     return;
                 }
@@ -707,6 +886,13 @@ mod tests {
                 .unwrap();
             if replace {
                 assert!(result.unwrap_err().to_string().contains("changed identity"));
+            } else if repin {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("changed execution")
+                );
             } else if success {
                 let end = result.unwrap();
                 assert_eq!(end.log, b"accepted");
