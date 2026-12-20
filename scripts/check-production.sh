@@ -141,6 +141,7 @@ freshness() {
   if [[ "$running" == "$released" ]]; then
     say "ok: production runs ${running:0:7}, main's latest release, handed off $age minutes ago."
   elif git merge-base --is-ancestor "$released" "$running" 2>/dev/null; then
+    handoff_age=""
     say "ok: production runs ${running:0:7}, which is later than the last recorded release ${released:0:7}."
   elif ((age < LAG_MINUTES)); then
     say "ok: production runs ${running:0:7}; ${released:0:7} was handed off $age minutes ago and has until $LAG_MINUTES minutes."
@@ -172,7 +173,8 @@ worker_revision() {
             | select(.cost_class | IN($parked[]) | not)
             | .ready] | add // 0) as $runnable_ready
         | if $all_ready != .queue.verify.ready then "malformed"
-          elif ($runnable_ready > 0 or .runs.running > 0) then "yes"
+          elif $runnable_ready > 0 then "yes"
+          elif .runs.running > 0 then "running"
           else "no"
           end
       end
@@ -181,7 +183,7 @@ worker_revision() {
     found "$SITE/api/v1/status has malformed run or verify-class counts, so the active worker revision cannot be checked."
     return 0
   fi
-  [[ "$active" == yes ]] || return 0
+  [[ "$active" == yes || "$active" == running ]] || return 0
   [[ -n "$handoff_age" ]] || {
     say "note: verification work is active, but no image hand-off records its rollout age, so the advertised worker revision cannot be judged."
     return 0
@@ -209,6 +211,11 @@ worker_revision() {
   ' <<<"$status" 2>/dev/null || true)"
   if [[ "$recent" =~ ^[1-9][0-9]*$ ]]; then
     say "ok: worker revision $revision claimed verification work within the last $LAG_MINUTES minutes."
+  elif [[ "$active" == running ]] && jq -e --arg revision "$revision" --argjson since "$((now - LAG_MINUTES * 60))" '
+    any(.workers[]; .name | test("^worker-" + $revision + "[0-9a-f]{5}-"))
+    and all(.workers[]; (.last_locked_at | fromdateiso8601) < $since)
+  ' <<<"$status" >/dev/null 2>&1; then
+    say "note: only running work remains and all claims predate the window. Claim times cannot establish the current worker revision."
   else
     found "verification work is active, but no worker ID for advertised revision $revision claimed work in the last $LAG_MINUTES minutes. Check the worker rollout and logs."
   fi

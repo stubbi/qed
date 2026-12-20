@@ -351,6 +351,18 @@ class ProductionCheck(unittest.TestCase):
         self.with_status(future_worker)
         self.assertFails(self.check(61), "claimed work in the last 60 minutes")
 
+    def test_long_running_work_without_new_claims_is_inconclusive(self):
+        self.record(self.released)
+
+        def running(body, now):
+            body["queue"]["verify"]["ready"] = 0
+            body["queue"]["verify"]["classes"] = [verify_class("M")]
+            body["runs"]["running"] = 1
+            body["workers"][0]["last_locked_at"] = iso(now - 61 * 60)
+
+        self.with_status(running)
+        self.assertPasses(self.check(61), "only running work remains")
+
     def test_running_work_requires_the_advertised_worker_without_ready_jobs(self):
         self.record(self.released)
 
