@@ -731,14 +731,16 @@ pub async fn of_batch(
     pool: &PgPool,
     owner: Uuid,
     batch: Uuid,
+    environments: &[String],
 ) -> Result<Vec<BatchCheck>, sqlx::Error> {
     let rows = sqlx::query(
         "select c.ordinal, c.client_key, c.environment_id, c.check_id, c.code, c.message, c.next_step, c.settled_at
          from verification_batch_checks c join verification_batches b on b.id = c.batch_id
-         where c.batch_id = $1 and b.owner_id = $2 order by c.ordinal",
+         where c.batch_id = $1 and b.owner_id = $2 and c.environment_id = any($3) order by c.ordinal",
     )
     .bind(batch)
     .bind(owner)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = rows
@@ -746,10 +748,11 @@ pub async fn of_batch(
         .filter_map(|r| r.try_get::<Option<Uuid>, _>("check_id").ok().flatten())
         .collect();
     let mut checks: Vec<Check> = sqlx::query_as(&format!(
-        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2)"
+        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2) and environment_id = any($3)"
     ))
     .bind(owner)
     .bind(&ids)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;

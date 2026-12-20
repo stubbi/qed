@@ -3,6 +3,9 @@
 -- `export` added to the kinds of `runs` and `verifications`. Nothing writes a row here while
 -- `QED_EXPORT_CHECKS` names no environment, which is the default.
 
+-- Back out if a busy queue or a run is holding a conflicting lock.
+set local lock_timeout = '2s';
+
 -- What an account's opt-in attempts hold and spent in one UTC month (`month`, its first day). An
 -- attempt with the opt-in adds its reservation to `reserved_secs` when it starts, only while the
 -- budget holds it; when it ends, the reservation leaves `reserved_secs` and what its kernels used
