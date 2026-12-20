@@ -36,6 +36,33 @@ pub const MAX_MODULE_BYTES: u64 = 64 << 20;
 /// modules declare a few thousand constants; this bound keeps a module's rows in memory small.
 pub const MAX_ITEMS: usize = 1 << 20;
 
+/// An image QED takes as given (ADR 0058, decision 1). The same table as
+/// `qed_core::library_basis::GIVEN` of stubbi/qed#343; whichever of the two lands second makes
+/// [`basis`] read that one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Given {
+    pub environment: &'static str,
+    pub image_sha256: &'static str,
+}
+
+pub const GIVEN: &[Given] = &[Given {
+    environment: "v4.33.1-fc-9097e2f9",
+    image_sha256: "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef",
+}];
+
+/// The basis of a library image's rows (ADR 0058, decision 1): `given` for an image QED takes as
+/// it is, `replayed` for any other.
+pub fn basis(environment: &str, image_sha256: &str) -> &'static str {
+    if GIVEN
+        .iter()
+        .any(|g| g.environment == environment && g.image_sha256 == image_sha256)
+    {
+        "given"
+    } else {
+        "replayed"
+    }
+}
+
 /// The kinds of constant Lean has, as `qed-index` names them.
 pub const KINDS: [&str; 8] = [
     "axiom",

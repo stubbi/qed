@@ -108,6 +108,7 @@ test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
+test -x /opt/qed-export/v4.33.1/bin/qed-index
 # Qualify the exact pinned readers on ordinary, freshly built compiled bytes. No
 # verifier mode or trust decision changes here.
 mkdir -p /tmp/qed-view-smoke/objects /tmp/qed-view-smoke/root
@@ -126,6 +127,9 @@ for reader in /opt/qed-export/v4.33.1/bin/qed-view-report /opt/lean4lean/v4.33.1
     grep -q "module-import-observation/v2" /tmp/qed-view-smoke/report.json
   done
 done
+# The library indexer (docs/library-index.md) indexes the same module.
+/opt/qed-export/v4.33.1/bin/qed-index /tmp/qed-view-smoke/index.ndjson QedSmokeView
+grep -q "\"name\":\"qedViewSmoke\"" /tmp/qed-view-smoke/index.ndjson
 echo toolchains'
 out="$(confined --tmpfs /tmp --env HOME=/tmp --env "BUBBLEWRAP_VERSION=$bubblewrap" --entrypoint /bin/sh "$ref" \
   -c "$checks")" || fail "the shell, git, bubblewrap or a toolchain does not start in $ref: $out"
