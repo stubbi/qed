@@ -35,8 +35,14 @@ export LEAN_PATH=$LEAN_SYSROOT/lib/lean
 cd /out
 for f in /in/*.frame; do
     i=${f##*/}
-    /opt/qed-export/v4.33.1/bin/qed-leanchecker-export --rewrite < "$f" > "$i.0"
-    /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export --rewrite < "$f" > "$i.1"
+    j=0
+    for cmd in /opt/qed-export/v4.33.1/bin/qed-leanchecker-export /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export; do
+        rc=0
+        "$cmd" --rewrite < "$f" > "$i.$j" 2> "$i.$j.err" || rc=$?
+        if [[ $rc != 0 && $rc != 2 ]]; then exit "$rc"; fi
+        echo "$rc" > "$i.$j.exit"
+        j=1
+    done
 done
 """
 
@@ -168,9 +174,11 @@ def rule_one(req, inputs, results, frames, outputs, table, deadline):
                 raise ValueError("unexpected kernel termination")
             if sample == "control" and (rc != 0 or b"checked " not in log):
                 raise ValueError("kernel did not accept the unmodified projection")
-        if rc != 0 and (rc != 10 or b"unit 1: rule 1: line " not in
-                        read_file(outputs / f"changed.{j}.err")):
-            raise ValueError("the kernel did not report a rule 1 byte mismatch")
+        diagnostic = read_file(outputs / f"changed.{j}.err")
+        # Lean4Lean's independent parser requires sorted keys before its writer runs.
+        if rc and not ((rc == 10 and b"unit 1: rule 1: line " in diagnostic) or
+                       (j == 1 and rc == 2 and b"the keys are not in byte order, each once" in diagnostic)):
+            raise ValueError(f"unrelated failure from {name}: {diagnostic[:200]!r}")
         kernels.append({"name": name, "exit": rc, "input_sha256": hashlib.sha256(changed).hexdigest()})
     return {"kernels": kernels}
 
@@ -218,9 +226,19 @@ def exercise(req, table, root):
     if not accepted:
         raise ValueError("reader accepted no mutations")
     run(WRITE, frames, outputs, table, deadline)
-    return {"roundtrip": {kernel: dict(tried=f["mutations"], read=len(accepted),
-                reproduced=sum(read_file(outputs / f"{path.name}.{j}") == path.read_bytes()
-                               for path in accepted)) for j, kernel in enumerate(KERNELS)}}
+    result = {}
+    for j, kernel in enumerate(KERNELS):
+        misses = []
+        for path in accepted:
+            stem = outputs / f"{path.name}.{j}"
+            rc = int(read_file(Path(str(stem)+".exit")))
+            if rc or read_file(stem) != path.read_bytes():
+                misses.append({"input": path.name, "exit": rc, "error":
+                               read_file(Path(str(stem)+".err"))[:200].decode(errors="replace")})
+        result[kernel] = dict(tried=f["mutations"], read=len(accepted),
+                              reproduced=len(accepted)-len(misses), examples=misses[:4])
+    return {"roundtrip": result}
+
 
 
 if __name__ == "__main__":
