@@ -317,3 +317,17 @@ pub async fn sitemap_profiles(a: &App) -> String {
     }
     all
 }
+
+/// The page path of the theorem with this slug (`project/Lean.Name`): its project's address and
+/// its name (`qed_core::address::theorem_path`).
+pub async fn theorem_page(pool: &PgPool, slug: &str) -> String {
+    let (address, name): (String, String) = sqlx::query_as(
+        "select p.address, t.name from theorems t join projects p on p.id = t.project_id
+         where t.slug = $1",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("no theorem {slug}: {e}"));
+    qed_core::address::theorem_path(&address, &name)
+}

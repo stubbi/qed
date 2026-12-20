@@ -47,9 +47,9 @@ QED keeps its DNS at Namecheap BasicDNS. Records are reviewed first in
 `stubbi/cloud:deploy/apps/qed/dns.yaml`, then applied in the owner's browser.
 The DNS check detects drift ([ADR 0003 in stubbi/cloud](https://github.com/stubbi/cloud/blob/main/docs/decisions/0003-qed-dns-at-the-registrar.md)).
 
-Search Console and IndexNow use `qedsquare.com`. The MCP Registry identity
-remains `so.qed/qed`, so its DNS ownership proof remains at the apex of
-`qed.so`. Glama's optional legacy claim record stays at `_glama-claim.qed.so`.
+Search Console, IndexNow and the MCP Registry (`com.qedsquare/qed`, published
+6 Dec 2026) use `qedsquare.com`; the registry's DNS proof is the `v=MCPv1`
+record at its apex. Glama lists the connector from the registry entry, as `com.qedsquare/qed`; the old claim record at `_glama-claim.qed.so` may go once no listing uses it.
 
 ### IndexNow
 
@@ -66,7 +66,7 @@ remains `so.qed/qed`, so its DNS ownership proof remains at the apex of
   "host": "qedsquare.com",
   "key": "REPLACE",
   "keyLocation": "https://qedsquare.com/REPLACE.txt",
-  "urlList": ["https://qedsquare.com/t/mathlib/Nat.Prime.two_le", "https://qedsquare.com/p/mathlib"]
+  "urlList": ["https://qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le", "https://qedsquare.com/leanprover-community/mathlib4"]
 }
 ```
 
@@ -114,9 +114,9 @@ Google's search gallery lists 25 features (updated 16 Oct 2026); none is for the
 | Every page | `BreadcrumbList` | Yes: Breadcrumb | |
 | Home | `Organization`, `WebSite` | Yes: Organization | |
 | `/data` | `Dataset` | Yes: Dataset (Dataset Search) | |
-| Theorem `/t/…` | `SoftwareSourceCode` with `codeRepository` (the only type that uses it, [schema.org](https://attic.schema.org/codeRepository)), `programmingLanguage` "Lean 4", `license`, `version` (commit), `isPartOf` the project | No rich result; read by Bing and AI crawlers | `ScholarlyArticle` (not an article), `ClaimReview` (implies a judgement of the claim, against principle 2), `MathSolver` (for solver home pages with `potentialAction` input, [Google](https://developers.google.com/search/docs/advanced/structured-data/math-solvers)) |
+| Theorem `/{owner}/{repo}/{Decl}` | `SoftwareSourceCode` with `codeRepository` (the only type that uses it, [schema.org](https://attic.schema.org/codeRepository)), `programmingLanguage` "Lean 4", `license`, `version` (commit), `isPartOf` the project | No rich result; read by Bing and AI crawlers | `ScholarlyArticle` (not an article), `ClaimReview` (implies a judgement of the claim, against principle 2), `MathSolver` (for solver home pages with `potentialAction` input, [Google](https://developers.google.com/search/docs/advanced/structured-data/math-solvers)) |
 | Project `/p/…`, source `/s/…` | `SoftwareSourceCode` or `CollectionPage` | No | |
-| Verification `/v/…`, log `/log/…` | none | No | Keep failed and queued runs `noindex` and out of sitemaps |
+| Run `/runs/…`, log `/log/…` | none | No | Keep failed and queued runs `noindex` and out of sitemaps |
 
 schema.org has a `Claim` type ([appearance](https://schema.org/appearance) is used on it); whether it is pending or core was
 not confirmed. It would describe the Lean statement as a claim, which is accurate, but no consumer is known to read it.
@@ -184,11 +184,11 @@ Sitemap: https://qedsquare.com/sitemap.xml
 | Item | Value | Source |
 | --- | --- | --- |
 | Status | "currently in preview. Breaking changes or data resets may occur" | [About](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/about.mdx) |
-| Name | Domain auth requires `com.example.*/*` style names from the reverse domain: **`so.qed/qed`**. `io.qed` would need `qed.io`. Pattern `^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`, 3–200 characters. | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx), `docs/reference/server-json/draft/server.schema.json` |
+| Name | Domain auth requires `com.example.*/*` style names from the reverse domain: **`com.qedsquare/qed`** (published 6 Dec 2026; `so.qed/qed` was planned for qed.so and never published). Pattern `^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`, 3–200 characters. | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx), `docs/reference/server-json/draft/server.schema.json` |
 | Required fields | `name`, `description` (≤ 100 characters), `version`; `title` ≤ 100 | same schema |
 | Remote only | A `remotes` entry with `streamable-http`; no `packages` needed, so no package ownership check. The URL "MUST be publicly accessible". The registry does not verify that the URL is on the domain. | [Remote servers](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/remote-servers.mdx) |
-| DNS proof | `openssl genpkey -algorithm Ed25519 -out key.pem`; TXT at the apex `v=MCPv1; k=ed25519; p=<base64 public key>`; then `MCP_PRIVATE_KEY=<hex> mcp-publisher login dns --domain qed.so` | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx) |
-| HTTP proof (alternative) | Serve the same line at `https://qed.so/.well-known/mcp-registry-auth`; `mcp-publisher login http --domain qed.so` | same |
+| DNS proof | `openssl genpkey -algorithm Ed25519 -out key.pem`; TXT at the apex `v=MCPv1; k=ed25519; p=<base64 public key>`; then `MCP_PRIVATE_KEY=<hex> mcp-publisher login dns --domain qedsquare.com` | [Authentication](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx) |
+| HTTP proof (alternative) | Serve the same line at `https://qedsquare.com/.well-known/mcp-registry-auth` (`QED_MCP_REGISTRY_AUTH`); `mcp-publisher login http --domain qedsquare.com` | same |
 | Publish | `mcp-publisher publish` from the directory holding `server.json`; can run in GitHub Actions with the key as a secret | [Quickstart](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/quickstart.mdx), [GitHub Actions](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/github-actions.mdx) |
 | Metadata | Only `_meta["io.modelcontextprotocol.registry/publisher-provided"]` is kept, ≤ 4 KB | [Requirements](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/server-json/official-registry-requirements.md) |
 
@@ -198,11 +198,12 @@ needs no DNS change.
 ```json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "so.qed/qed",
+  "name": "com.qedsquare/qed",
   "title": "QED",
-  "description": "Lean 4 theorems that QED built and re-checked in six kernels, with exact statements and axioms.",
+  "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
   "version": "1.0.0",
   "websiteUrl": "https://qedsquare.com",
+  "repository": { "url": "https://github.com/stubbi/qed", "source": "github" },
   "remotes": [{ "type": "streamable-http", "url": "https://qedsquare.com/mcp" }]
 }
 ```
@@ -227,7 +228,7 @@ Entry for awesome-remote-mcp-servers (description ≤ 120 characters):
 
 ```markdown
 - [QED](https://qedsquare.com) `https://qedsquare.com/mcp`
-  [![QED MCP connector](https://glama.ai/mcp/connectors/so.qed/qed/badges/score.svg)](https://glama.ai/mcp/connectors/so.qed/qed)
+  [![QED MCP connector](https://glama.ai/mcp/connectors/com.qedsquare/qed/badges/score.svg)](https://glama.ai/mcp/connectors/com.qedsquare/qed)
   🔓 - Search Lean-verified theorems and read their statements, axioms and verification records.
 ```
 
@@ -352,7 +353,7 @@ Categories: cs.LO, cross-list cs.DL.
 
 | # | Item | Done when |
 | --- | --- | --- |
-| 1 | `noindex` (meta and `X-Robots-Tag`) on every page that is not a passed verification: queued, failed, imported claims, failed `/v/…` runs | A crawl of unlisted URLs shows `noindex` on all |
+| 1 | `noindex` (meta and `X-Robots-Tag`) on every page that is not a passed verification: queued, failed, imported claims, failed `/runs/…` runs | A crawl of unlisted URLs shows `noindex` on all |
 | 2 | Canonical URL, title naming the thing, meta description on every listed page | Template test |
 | 3 | Sitemap index `/sitemap.xml` with child sitemaps of ≤ 50,000 listed URLs each and real `lastmod`; listed in robots.txt | Validator passes; counts match the database |
 | 4 | robots.txt as above | Served at `/robots.txt` |

@@ -32,9 +32,6 @@ pub struct Config {
     pub shared_module_replay: SharedModuleReplay,
     /// Pair groups (ADR 0046); off by default.
     pub pair_groups: crate::pair_group::Settings,
-    /// The library image whose own modules the worker replays, root by root (ADR 0048). Off by
-    /// default; stubbi/cloud turns it on for one admitted image.
-    pub library_replay: LibraryReplaySetting,
     /// Operator-only experiment at 5Gi in the scope of the shared replay selector.
     pub replay_memory_canary: bool,
     /// Operator-only gzip1 trial in the scope of the shared replay selector.
@@ -77,21 +74,40 @@ pub struct Config {
     /// Reserved class counts plus an opt-in small verify borrower of idle slots.
     /// The exact same reservations must be configured on every claiming worker.
     pub elastic_classes: Option<qed_core::db::jobs::ElasticClasses>,
+    /// The interactive lane and the step memory of small source runs (ADR 0055, `crate::lane`).
+    pub interactive: crate::lane::Settings,
+    /// Slots, the ready sandboxes of ADR 0055 (`crate::slots`); off by default.
+    pub slots: crate::slots::Settings,
+    /// The most verify runs at once across workers, batch and interactive together, whatever room
+    /// the quotas leave (`QED_MAX_RUNS`, `crate::room::lease_of`). Slots are not runs and do not
+    /// count against it. `None`, the default, leaves the runs to the quotas as before.
+    pub max_runs: Option<u32>,
     pub lease_secs: i64,
     /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
     /// jobs it still holds.
     pub shutdown_grace_secs: u64,
+    /// How long after its worker stopped a run may be taken up by the next worker, which adopts the
+    /// step Jobs it left in the cluster (`QED_ADOPT_SECS`, 1,800 by default; ADR 0053). 0 abandons
+    /// the runs of a stopped worker, as before. Only the Kubernetes executor adopts.
+    pub adopt_secs: i64,
     /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
     /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
     pub room_wait_secs: i64,
     pub head_interval_secs: u64,
     /// Explicit 300-second signing cadence, at most one anchor attempt per pass.
     pub fast_signing_cadence: bool,
-    /// `/healthz`, for the kubelet (`QED_HTTP`).
+    /// `/healthz` and `/readyz` for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
-    /// `/metrics` and `/healthz` (`QED_METRICS`).
+    /// `/metrics`, `/healthz` and `/readyz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
+    /// Whether a pair's exports are parsed in a child process of this binary (`QED_ANALYSIS`:
+    /// `child`, the default, or `in-process`).
+    pub analysis_in_child: bool,
+    /// The address space of each analysis child (`QED_ANALYSIS_MEMORY_MIB`).
+    pub analysis_memory_bytes: u64,
+    /// Analysis children at once (`QED_ANALYSES_AT_ONCE`).
+    pub analyses_at_once: usize,
     /// Seconds a run may spend storing and recording its compiled modules once its verdict is
     /// recorded (ADR 0023).
     pub module_cache_secs: u64,
@@ -242,153 +258,21 @@ impl SharedModuleReplay {
     }
 }
 
-/// `QED_LIBRARY_REPLAY`: `off`, or
-/// `<environment-id>:<library-image-sha256>:<per-module|shared>:<modules-per-root>` for one
-/// admitted library image (ADR 0048). Naming the image's digest keeps a newly admitted image from
-/// being replayed before stubbi/cloud asks for it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum LibraryReplaySetting {
-    #[default]
-    Off,
-    On {
-        environment: String,
-        library_image: String,
-        mode: qed_verify::library_replay::Mode,
-        modules_per_root: usize,
-        tuning: ReplayTuning,
-    },
-}
+/// The settings of the library replay that QED no longer runs (ADR 0058, which removed ADR 0048's
+/// replay loop). A worker that finds one set says so at start and otherwise ignores it, so that
+/// stubbi/cloud can drop it without a worker that refuses to start.
+pub const RETIRED_SETTINGS: [&str; 3] = [
+    "QED_LIBRARY_REPLAY",
+    "QED_LIBRARY_REPLAY_MEMORY",
+    "QED_LIBRARY_REPLAY_RUNS",
+];
 
-/// How the worker runs a library replay's roots (ADR 0048, decisions 2 and 9).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplayTuning {
-    /// `QED_LIBRARY_REPLAY_MEMORY`: the memory each step of a root asks for on its first, second
-    /// and third attempt, in bytes. A step asks for its attempt's amount from the start and runs
-    /// once within the attempt; the next attempt asks for the next amount. A list shorter than
-    /// three repeats its last amount.
-    pub memory: Vec<u64>,
-    /// `QED_LIBRARY_REPLAY_RUNS`: roots that run at once, each as a run of its own that holds one
-    /// run's room.
-    pub runs: u32,
-}
-
-impl Default for ReplayTuning {
-    /// 10, 16 and 20 GiB, one root at a time. Natively the largest module of v4.33.1-fc-9097e2f9
-    /// measured, `FormalConjectures.ErdosProblems.«231»`, needs 13.2 GiB; under gVisor it ran out
-    /// of 16 GiB (19 Dec 2026). 20 GiB is one run's memory in production and fits a cpx52.
-    fn default() -> Self {
-        ReplayTuning {
-            memory: vec![10 << 30, 16 << 30, 20 << 30],
-            runs: 1,
-        }
-    }
-}
-
-impl ReplayTuning {
-    /// The most roots at once.
-    pub const MAX_RUNS: u32 = 32;
-
-    /// The settings from `QED_LIBRARY_REPLAY_MEMORY` (`10Gi,16Gi,20Gi`: one to three amounts, none
-    /// below the one before) and `QED_LIBRARY_REPLAY_RUNS` (1 to [`Self::MAX_RUNS`]), each
-    /// defaulted when unset.
-    pub fn parse(memory: Option<&str>, runs: Option<&str>) -> anyhow::Result<Self> {
-        let mut tuning = ReplayTuning::default();
-        if let Some(memory) = memory.filter(|m| !m.trim().is_empty()) {
-            let amounts = memory
-                .split(',')
-                .map(|q| {
-                    crate::kube::spec::bytes(q.trim()).map_err(|e| {
-                        anyhow::anyhow!(
-                            "QED_LIBRARY_REPLAY_MEMORY: {:?} is no amount: {e}",
-                            q.trim()
-                        )
-                    })
-                })
-                .collect::<anyhow::Result<Vec<u64>>>()?;
-            anyhow::ensure!(
-                (1..=3).contains(&amounts.len()) && amounts.windows(2).all(|w| w[0] <= w[1]),
-                "QED_LIBRARY_REPLAY_MEMORY is one to three amounts of memory, one for each attempt \
-                 of a root, none below the one before, such as 10Gi,16Gi,20Gi"
-            );
-            anyhow::ensure!(
-                amounts[0] >= 1 << 30,
-                "QED_LIBRARY_REPLAY_MEMORY: give each attempt at least 1Gi"
-            );
-            tuning.memory = amounts;
-        }
-        if let Some(runs) = runs.filter(|r| !r.trim().is_empty()) {
-            tuning.runs = runs
-                .trim()
-                .parse()
-                .ok()
-                .filter(|n| (1..=Self::MAX_RUNS).contains(n))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "QED_LIBRARY_REPLAY_RUNS is the number of roots that run at once, 1 to {}",
-                        Self::MAX_RUNS
-                    )
-                })?;
-        }
-        Ok(tuning)
-    }
-
-    /// The most a step of a root may use on attempt `attempt` (from 1).
-    pub fn memory_for(&self, attempt: i32) -> u64 {
-        let i = usize::try_from(attempt.max(1) - 1).unwrap_or(0);
-        self.memory[i.min(self.memory.len() - 1)]
-    }
-
-    /// The most a step of any attempt may use.
-    pub fn most(&self) -> u64 {
-        self.memory.last().copied().unwrap_or(0)
-    }
-}
-
-impl LibraryReplaySetting {
-    /// The most modules a root may hold: a step replays at most this many.
-    pub const MAX_MODULES_PER_ROOT: usize = 2000;
-
-    pub fn parse(value: &str) -> anyhow::Result<Self> {
-        if value.is_empty() || value == "off" {
-            return Ok(Self::Off);
-        }
-        let invalid = || {
-            anyhow::anyhow!(
-                "QED_LIBRARY_REPLAY must be off or <environment-id>:<library-image-sha256>:<per-module|shared>:<modules-per-root>"
-            )
-        };
-        let mut parts = value.split(':');
-        let (Some(environment), Some(digest), Some(mode), Some(n), None) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            return Err(invalid());
-        };
-        let library_image = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
-        let images = parse_environment_images(&format!("{environment}={library_image}"))
-            .map_err(|e| anyhow::anyhow!("QED_LIBRARY_REPLAY: {e}"))?;
-        anyhow::ensure!(
-            images.get(environment) == Some(&library_image),
-            "QED_LIBRARY_REPLAY: specify exactly one environment and image digest"
-        );
-        let mode = qed_verify::library_replay::Mode::parse(mode).ok_or_else(invalid)?;
-        let modules_per_root: usize = n.parse().map_err(|_| invalid())?;
-        anyhow::ensure!(
-            (1..=Self::MAX_MODULES_PER_ROOT).contains(&modules_per_root),
-            "QED_LIBRARY_REPLAY: modules per root must be 1 to {}",
-            Self::MAX_MODULES_PER_ROOT
-        );
-        Ok(Self::On {
-            environment: environment.into(),
-            library_image,
-            mode,
-            modules_per_root,
-            tuning: ReplayTuning::default(),
-        })
-    }
+/// The retired settings ([`RETIRED_SETTINGS`]) that `var` gives a value other than empty or `off`.
+pub fn retired_settings(var: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    RETIRED_SETTINGS
+        .into_iter()
+        .filter(|name| var(name).is_some_and(|v| !v.trim().is_empty() && v.trim() != "off"))
+        .collect()
 }
 
 /// A configured fast path setting that no run can use, named by its variable.
@@ -648,6 +532,18 @@ pub(crate) fn environment_root(id: &str) -> PathBuf {
     Path::new("/opt/env").join(id)
 }
 
+/// A release's first claim is visible at /api/v1/status even while its predecessor drains.
+/// Keep the per-process nonce so workers built from the same commit never share leases.
+fn default_worker_id(commit: Option<&str>) -> String {
+    let nonce = uuid::Uuid::new_v4().simple();
+    match commit {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            format!("worker-{}-{nonce}", &sha[..12])
+        }
+        _ => format!("worker-{nonce}"),
+    }
+}
+
 impl Config {
     pub fn allows_replay_memory_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.replay_memory_canary
@@ -817,37 +713,11 @@ impl Config {
         );
         let shared_module_replay =
             SharedModuleReplay::parse(&var("QED_SHARED_MODULE_REPLAY").unwrap_or_default())?;
-        let mut library_replay =
-            LibraryReplaySetting::parse(&var("QED_LIBRARY_REPLAY").unwrap_or_default())?;
-        anyhow::ensure!(
-            library_replay == LibraryReplaySetting::Off || executor == "kube",
-            "QED_LIBRARY_REPLAY requires the kube executor"
-        );
-        if let LibraryReplaySetting::On { tuning, .. } = &mut library_replay {
-            let memory = var("QED_LIBRARY_REPLAY_MEMORY").filter(|m| !m.trim().is_empty());
-            *tuning =
-                ReplayTuning::parse(memory.as_deref(), var("QED_LIBRARY_REPLAY_RUNS").as_deref())?;
-            // A root's steps share the run's memory on one node, and the kube executor gives a
-            // step no more (`kube::spec::JobSettings::most_memory_of`), as it reads the settings.
-            let run_memory = var("QED_RUN_MEMORY")
-                .or_else(|| var("QED_STEP_MEMORY"))
-                .unwrap_or_else(|| "14Gi".into());
-            let run = crate::kube::spec::bytes(&run_memory)
-                .map_err(|e| anyhow::anyhow!("QED_RUN_MEMORY is {run_memory:?}: {e}"))?;
-            if memory.is_some() {
-                anyhow::ensure!(
-                    tuning.most() <= run,
-                    "QED_LIBRARY_REPLAY_MEMORY asks for up to {} MiB, more than a run's memory \
-                     (QED_RUN_MEMORY, {run_memory}), which a root's steps share on one node; \
-                     lower it, or raise QED_RUN_MEMORY and the LimitRange of qed-verify",
-                    tuning.most() >> 20
-                );
-            } else {
-                // The defaults, within the run's memory.
-                for m in &mut tuning.memory {
-                    *m = (*m).min(run);
-                }
-            }
+        let retired = retired_settings(&var);
+        if !retired.is_empty() {
+            tracing::warn!(settings = ?retired,
+                "QED no longer replays library images (ADR 0058); these settings change nothing \
+                 and can be removed");
         }
         let replay_memory_canary = match var("QED_REPLAY_MEMORY_CANARY").as_deref() {
             None => false,
@@ -978,7 +848,7 @@ impl Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
             worker_id: var("QED_WORKER_ID")
-                .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4().simple())),
+                .unwrap_or_else(|| default_worker_id(qed_core::build::BuildInfo::current().commit)),
             environments_dir: PathBuf::from(
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
@@ -988,7 +858,6 @@ impl Config {
             )?,
             shared_module_replay,
             pair_groups: crate::pair_group::Settings::from_vars(&var)?,
-            library_replay,
             replay_memory_canary,
             stage_codec_canary,
             comparator_derive_canary,
@@ -1021,6 +890,17 @@ impl Config {
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
             classes,
             elastic_classes,
+            interactive: crate::lane::Settings::from_vars(&var)?,
+            // Slots need `QED_MAX_RUNS`: the worker refuses to start with one and not the other.
+            slots: {
+                let slots = crate::slots::Settings::from_vars(&var)?;
+                crate::slots::kept_runs(
+                    &slots,
+                    crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
+                )?;
+                slots
+            },
+            max_runs: crate::room::max_runs(var("QED_MAX_RUNS").as_deref())?,
             lease_secs: var("QED_LEASE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1029,6 +909,16 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            adopt_secs: match var("QED_ADOPT_SECS")
+                .map(|s| s.parse::<i64>())
+                .transpose()?
+            {
+                Some(secs) if !(0..=24 * 3600).contains(&secs) => {
+                    anyhow::bail!("QED_ADOPT_SECS is {secs}; use 0 to 86400 seconds")
+                }
+                Some(secs) => secs,
+                None => 1800,
+            },
             room_wait_secs: var("QED_ROOM_WAIT_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1041,6 +931,33 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
+            analysis_in_child: match var("QED_ANALYSIS").as_deref() {
+                None | Some("child") => true,
+                Some("in-process") => false,
+                Some(other) => {
+                    anyhow::bail!("QED_ANALYSIS must be child or in-process, not {other:?}")
+                }
+            },
+            analysis_memory_bytes: match var("QED_ANALYSIS_MEMORY_MIB") {
+                None => qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+                Some(s) => {
+                    let mib: u64 = s.parse()?;
+                    // The binary's own mappings take about 100 MiB of address space.
+                    anyhow::ensure!(
+                        (256..=1 << 20).contains(&mib),
+                        "QED_ANALYSIS_MEMORY_MIB must be from 256 to 1048576, not {mib}"
+                    );
+                    mib << 20
+                }
+            },
+            analyses_at_once: match var("QED_ANALYSES_AT_ONCE") {
+                None => qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
+                Some(s) => {
+                    let n: usize = s.parse()?;
+                    anyhow::ensure!(n >= 1, "QED_ANALYSES_AT_ONCE must be at least 1");
+                    n
+                }
+            },
             module_cache_secs: var("QED_MODULE_CACHE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -1053,46 +970,17 @@ impl Config {
     }
 }
 
-/// Library-only metadata. Kernel profiles, reference tables and executable
-/// paths always come from the currently admitted verifier, not the library
-/// image, so updating the verifier cannot leave an older verdict policy active.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LibraryImage {
-    schema: String,
-    id: String,
-    toolchain: String,
-    lean_githash: String,
-    packages: BTreeMap<String, String>,
-    lean_path: Vec<PathBuf>,
-    packages_dir: Option<PathBuf>,
-}
-
-fn library_dir(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-        !relative.as_os_str().is_empty()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "library path {} must be relative to its image",
-        relative.display()
-    );
-    let path = root.join(relative);
-    anyhow::ensure!(
-        path.canonicalize()?.starts_with(root.canonicalize()?),
-        "library path {} leaves its image",
-        path.display()
-    );
-    drop(std::fs::read_dir(&path)?);
-    Ok(path)
-}
-
 /// The environments the worker can verify in, by id, each with its reference table.
 pub struct Environments {
     pub by_id: BTreeMap<String, (Environment, Reference, String)>,
 }
 
 impl Environments {
+    /// Load the environment files `env-*.json` of `dir`. A file may not name a library image
+    /// (`images.environment`): only [`Environments::load_images`] sets one, from an image the
+    /// worker mounts (`QED_ENVIRONMENT_IMAGES`). A run records the basis of its library from that
+    /// image (ADR 0058), so a configuration file alone must not be able to name an image QED
+    /// takes as given over modules it did not build.
     pub fn load(dir: &Path, mounted: bool) -> anyhow::Result<Environments> {
         let mut by_id = BTreeMap::new();
         if dir.is_dir() {
@@ -1111,6 +999,13 @@ impl Environments {
                 } else {
                     Environment::load(&f)?
                 };
+                anyhow::ensure!(
+                    !env.images.contains_key("environment"),
+                    "environment {} ({}) names a library image; only an image the worker mounts \
+                     (QED_ENVIRONMENT_IMAGES) gives an environment one",
+                    env.id,
+                    f.display()
+                );
                 let (r, sha) = Reference::load(&env.reference)?;
                 anyhow::ensure!(
                     !by_id.contains_key(&env.id),
@@ -1138,23 +1033,7 @@ impl Environments {
         for (id, image) in images {
             anyhow::ensure!(!self.by_id.contains_key(id), "duplicate environment {id}");
             let root = base.join(id);
-            let library: LibraryImage =
-                serde_json::from_slice(&std::fs::read(root.join("library.json"))?)?;
-            anyhow::ensure!(
-                library.schema == "qed.library/v1" && &library.id == id,
-                "environment volume {id} has the wrong descriptor"
-            );
-            anyhow::ensure!(
-                !library.lean_path.is_empty() && !library.packages.is_empty(),
-                "environment {id} must contain a pinned compiled library"
-            );
-            anyhow::ensure!(
-                library.packages.values().all(|rev| rev.len() == 40
-                    && rev
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
-                "environment {id} contains an unpinned package"
-            );
+            let library = qed_verify::env::LibraryImage::read(&root, id)?;
             let (core, reference, hash) = self
                 .by_id
                 .values()
@@ -1162,28 +1041,7 @@ impl Environments {
                 .ok_or_else(|| {
                     anyhow::anyhow!("no core verifier for library {id} ({})", library.toolchain)
                 })?;
-            anyhow::ensure!(
-                !reference.lean_githash.is_empty()
-                    && reference.lean_githash == library.lean_githash,
-                "environment {id} was built with a different Lean build"
-            );
-            let mut env = core.clone();
-            (env.kernel_profile, env.kernels) = core.library_profile()?;
-            env.id = id.clone();
-            env.lean_path = library
-                .lean_path
-                .iter()
-                .map(|p| library_dir(&root, p))
-                .collect::<anyhow::Result<_>>()?;
-            env.packages_dir = library
-                .packages_dir
-                .as_ref()
-                .map(|p| library_dir(&root, p))
-                .transpose()?;
-            env.check_one_dir_per_root()?;
-            env.read_only.push(root);
-            env.packages = library.packages;
-            env.roots = env.module_roots(&[])?.into_iter().collect();
+            let mut env = library.bind(root, core, &reference.lean_githash)?;
             env.images.insert("environment".into(), image.clone());
             let reference = reference.clone();
             let hash = hash.clone();
@@ -1254,127 +1112,42 @@ mod tests {
     use qed_verify::env::KernelInput;
 
     #[test]
-    fn the_library_replay_is_off_until_it_names_one_image() {
-        assert_eq!(
-            LibraryReplaySetting::parse("").unwrap(),
-            LibraryReplaySetting::Off
-        );
-        assert_eq!(
-            LibraryReplaySetting::parse("off").unwrap(),
-            LibraryReplaySetting::Off
-        );
-        let digest = "ab".repeat(32);
-        let on =
-            LibraryReplaySetting::parse(&format!("v4.33.1-fc-9097e2f9:{digest}:per-module:40"))
-                .unwrap();
-        assert_eq!(
-            on,
-            LibraryReplaySetting::On {
-                environment: "v4.33.1-fc-9097e2f9".into(),
-                library_image: format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
-                mode: qed_verify::library_replay::Mode::PerModule,
-                modules_per_root: 40,
-                tuning: ReplayTuning::default(),
-            }
-        );
-        for bad in [
-            "on".to_string(),
-            "all".to_string(),
-            format!("v4.33.1-fc-9097e2f9:{digest}:per-module"),
-            format!("v4.33.1-fc-9097e2f9:{digest}:fresh:40"),
-            format!("v4.33.1-fc-9097e2f9:{digest}:shared:0"),
-            format!("v4.33.1-fc-9097e2f9:{digest}:shared:2001"),
-            format!("v4.33.1-fc-9097e2f9:{digest}:shared:40:extra"),
-            format!("v4.33.1-fc-9097e2f9:{}:shared:40", "AB".repeat(32)),
-            format!("V4:{digest}:shared:40"),
-        ] {
-            assert!(LibraryReplaySetting::parse(&bad).is_err(), "{bad}");
-        }
-        let config = |executor: &str| {
-            Config::from_env_values(|name| match name {
-                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
-                "QED_EXECUTOR" => Some(executor.into()),
-                "QED_LIBRARY_REPLAY" => Some(format!("v4.33.1-fc-9097e2f9:{digest}:shared:200")),
-                _ => None,
-            })
-        };
-        assert!(config("kube").is_ok());
-        assert!(
-            config("local").is_err(),
-            "the replay runs only in the cluster"
-        );
+    fn release_claims_identify_the_build_and_still_distinguish_replicas() {
+        let commit = Some("0123456789abcdef0123456789abcdef01234567");
+        let a = default_worker_id(commit);
+        assert!(a.starts_with("worker-0123456789ab-"));
+        assert_ne!(a, default_worker_id(commit));
+        assert_eq!(default_worker_id(None).len(), 39);
+        assert_eq!(default_worker_id(Some("invalid")).len(), 39);
+        let config = Config::from_env_values(|key| match key {
+            "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+            "QED_WORKER_ID" => Some("dedicated".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.worker_id, "dedicated");
     }
 
+    /// The settings of the replay ADR 0058 removed change nothing: a worker with the production
+    /// values starts, on any executor, and names them so that they can be removed.
     #[test]
-    fn the_replay_memory_is_one_amount_per_attempt_within_a_runs_memory() {
-        let t = |m: Option<&str>, r: Option<&str>| ReplayTuning::parse(m, r);
-        assert_eq!(t(None, None).unwrap(), ReplayTuning::default());
-        assert_eq!(t(Some(""), Some(" ")).unwrap(), ReplayTuning::default());
-        let got = t(Some("8Gi, 12Gi"), Some("6")).unwrap();
-        assert_eq!(got.memory, [8 << 30, 12 << 30]);
-        assert_eq!(got.runs, 6);
-        // By attempt; a shorter list repeats its last amount.
-        assert_eq!(
-            (1..=4).map(|a| got.memory_for(a) >> 30).collect::<Vec<_>>(),
-            [8, 12, 12, 12]
-        );
-        let d = ReplayTuning::default();
-        assert_eq!(
-            (0..=3).map(|a| d.memory_for(a) >> 30).collect::<Vec<_>>(),
-            [10, 10, 16, 20]
-        );
-        assert_eq!(d.most(), 20 << 30);
-        for bad in [
-            "10Gi,8Gi",
-            "1Gi,2Gi,3Gi,4Gi",
-            "10Gi,,16Gi",
-            "512Mi",
-            "ten",
-            "10Xi",
-        ] {
-            assert!(t(Some(bad), None).is_err(), "{bad}");
-        }
-        for bad in ["0", "33", "-1", "two"] {
-            assert!(t(None, Some(bad)).is_err(), "{bad}");
-        }
-
+    fn the_retired_replay_settings_change_nothing() {
         let digest = "ab".repeat(32);
-        let config = |memory: Option<&str>, run: Option<&str>| {
-            Config::from_env_values(|name| match name {
-                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
-                "QED_EXECUTOR" => Some("kube".into()),
-                "QED_LIBRARY_REPLAY" => Some(format!("v4.33.1-fc-9097e2f9:{digest}:shared:64")),
-                "QED_LIBRARY_REPLAY_MEMORY" => memory.map(str::to_owned),
-                "QED_LIBRARY_REPLAY_RUNS" => Some("8".into()),
-                "QED_STEP_MEMORY" => Some("10Gi".into()),
-                "QED_RUN_MEMORY" => run.map(str::to_owned),
-                _ => None,
-            })
+        let production = |name: &str| match name {
+            "DATABASE_URL" => Some("postgresql://localhost/unused".to_string()),
+            "QED_LIBRARY_REPLAY" => Some(format!("v4.33.1-fc-9097e2f9:{digest}:shared:64")),
+            "QED_LIBRARY_REPLAY_MEMORY" => Some("10Gi,16Gi,20Gi".into()),
+            "QED_LIBRARY_REPLAY_RUNS" => Some("2".into()),
+            _ => None,
         };
-        // Production: a step memory of 10 GiB and a run memory of 20 GiB.
-        let c = config(None, Some("20Gi")).unwrap();
-        let LibraryReplaySetting::On { tuning, .. } = &c.library_replay else {
-            panic!("on")
+        assert!(Config::from_env_values(production).is_ok());
+        assert_eq!(retired_settings(production), RETIRED_SETTINGS);
+        let off = |name: &str| match name {
+            "QED_LIBRARY_REPLAY" => Some("off".to_string()),
+            "QED_LIBRARY_REPLAY_RUNS" => Some(" ".into()),
+            _ => None,
         };
-        assert_eq!(
-            tuning,
-            &ReplayTuning {
-                runs: 8,
-                ..ReplayTuning::default()
-            }
-        );
-        // An attempt may not ask for more than a run's memory, which its steps share on a node:
-        // the defaults are bounded by it, a setting that asks for more is refused.
-        let c = config(None, None).unwrap();
-        let LibraryReplaySetting::On { tuning, .. } = &c.library_replay else {
-            panic!("on")
-        };
-        assert_eq!(tuning.memory, [10 << 30; 3]);
-        let e = config(Some("10Gi,16Gi"), None).unwrap_err().to_string();
-        assert!(e.contains("more than a run's memory"), "{e}");
-        assert!(config(Some("10Gi"), None).is_ok());
-        assert!(config(Some("10Gi,24Gi"), Some("20Gi")).is_err());
-        assert!(config(Some("10Gi,16Gi,20Gi"), Some("20Gi")).is_ok());
+        assert!(retired_settings(off).is_empty());
     }
 
     #[test]
@@ -1402,6 +1175,71 @@ mod tests {
         let enabled = config(Some("on")).unwrap();
         assert_eq!(enabled.elastic_classes.unwrap().total_slots(), 8);
         assert!(config(Some("true")).is_err());
+    }
+
+    /// Review of #343, round 2, L1: an environment file that names a library image is refused, so
+    /// that only a mounted image (`load_images`) sets `images.environment`, from which a run
+    /// records that QED takes its library as given (ADR 0058). The same file without it loads.
+    #[test]
+    fn an_environment_file_cannot_name_a_library_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("environments");
+        let toolchain = temp.path().join("toolchain");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::create_dir_all(toolchain.join("lib/lean")).unwrap();
+        std::fs::write(toolchain.join("bin/lean"), "").unwrap();
+        let reference = dir.join("reference.json");
+        std::fs::write(
+            &reference,
+            r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
+        )
+        .unwrap();
+        let given = &qed_core::library_basis::GIVEN[0];
+        let write = |images: serde_json::Value| {
+            std::fs::write(
+                dir.join("env-library.json"),
+                serde_json::json!({"id": given.environment, "toolchain": "test",
+                    "toolchain_dir": toolchain, "exporter": toolchain.join("bin/lean"),
+                    "reference": reference, "kernel_profile": "test", "kernels": [],
+                    "images": images})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write(serde_json::json!({
+            "environment": format!("ghcr.io/stubbi/qed-env@sha256:{}", given.image_sha256)
+        }));
+        let refused = Environments::load(&dir, false).err().expect("refused");
+        assert!(
+            refused.to_string().contains("names a library image"),
+            "{refused:#}"
+        );
+        write(serde_json::json!({}));
+        let loaded = Environments::load(&dir, false).unwrap();
+        assert!(loaded.by_id[given.environment].0.images.is_empty());
+    }
+
+    #[test]
+    fn slots_need_the_run_cap() {
+        let config = |max_runs: Option<&str>| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_SLOT_ENVIRONMENTS" => Some("lean-4.29".into()),
+                "QED_SLOT_SHARE" => Some("1".into()),
+                "QED_MAX_RUNS" => max_runs.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let refused = config(None).expect_err("slots without QED_MAX_RUNS start");
+        assert!(
+            format!("{refused:#}").contains("QED_MAX_RUNS"),
+            "{refused:#}"
+        );
+        assert!(config(Some("")).is_err(), "an empty cap is an unset one");
+        let on = config(Some("4")).unwrap();
+        assert!(on.slots.on());
+        assert_eq!(on.max_runs, Some(4));
     }
 
     #[test]

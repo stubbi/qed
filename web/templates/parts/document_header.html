@@ -2,10 +2,11 @@
     <a class="qa-brand" href="/" aria-label="QED home">QED<span class="qa-square" aria-hidden="true"></span></a>
     {%- if chrome.header_search %}
     {%- let search_id = "qa-q" %}
+    {%- let search_label = "Search theorems" %}
     {%- let search_size = "header" %}
     {%- let search_value = "" %}
     {%- let search_keep: &[(String, String)] = [] %}
     {%- include "parts/search.html" %}
     {%- endif %}
-    <nav aria-label="Main">{% if chrome.header_search %}<a class="qa-find" href="/explore" aria-label="Search theorems"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><circle cx="6.5" cy="6.5" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.2 10.2 15 15" stroke="currentColor" stroke-width="1.6"/></svg></a>{% endif %}<a href="/explore"{% if chrome.nav == "explore" %} aria-current="page"{% endif %}>Explore</a><a href="/connect">Connect your agent</a><a href="/workspace" data-new-proof hidden>New proof</a><a href="/auth">Sign in</a></nav>
+    <nav aria-label="Main">{% if chrome.header_search %}<a class="qa-find" href="/explore" aria-label="Search theorems"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><circle cx="6.5" cy="6.5" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.2 10.2 15 15" stroke="currentColor" stroke-width="1.6"/></svg></a>{% endif %}<a href="/explore"{% if chrome.nav == "explore" %} aria-current="page"{% endif %}>Explore</a><a href="/connect"{% if chrome.nav == "connect" %} aria-current="page"{% endif %}>Connect your agent</a><a href="/workspace" data-new-proof hidden>New proof</a><a href="/auth">Sign in</a></nav>
   </header>

@@ -201,6 +201,20 @@ pub fn write_archive(
     limits: &Limits,
     w: &mut impl Write,
 ) -> Result<u64, TransferError> {
+    write_archive_clearing(root, &[], items, removed, limits, w)
+}
+
+/// [`write_archive`], with the `cleared` paths removed before any item is written: whatever is
+/// there, the reader keeps only what the archive brings under them. For a volume whose contents
+/// under a path the writer does not know (ADR 0053).
+pub fn write_archive_clearing(
+    root: &Path,
+    cleared: &[String],
+    items: &BTreeMap<String, Item>,
+    removed: &[String],
+    limits: &Limits,
+    w: &mut impl Write,
+) -> Result<u64, TransferError> {
     let line = |w: &mut dyn Write, v: &serde_json::Value| -> Result<(), TransferError> {
         w.write_all(v.to_string().as_bytes())
             .and_then(|_| w.write_all(b"\n"))
@@ -209,6 +223,15 @@ pub fn write_archive(
     let mut total = 0u64;
     let mut n = 0u64;
     line(w, &serde_json::json!({"format": FORMAT}))?;
+    for path in cleared {
+        check_rel(path)?;
+        n += 1;
+        line(
+            w,
+            &serde_json::to_value(Header::Removed { path: path.clone() })
+                .map_err(|e| TransferError::Refused(e.to_string()))?,
+        )?;
+    }
     // BTreeMap order puts a directory before what is in it.
     for (path, item) in items {
         check_rel(path)?;
@@ -654,6 +677,38 @@ mod tests {
         write_archive(src.path(), &items, &[], &Limits::default(), &mut buf).unwrap();
         let d = tempfile::tempdir().unwrap();
         assert!(read_archive(&mut buf.as_slice(), d.path(), None, &small).is_err());
+    }
+
+    #[test]
+    fn a_clearing_archive_removes_what_was_there_before_it_writes() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("a")).unwrap();
+        std::fs::write(src.path().join("a/new.txt"), b"new").unwrap();
+        let items = scan(src.path(), &["a".into()]).unwrap();
+        let mut buf = Vec::new();
+        write_archive_clearing(
+            src.path(),
+            &["a".into()],
+            &items,
+            &[],
+            &Limits::default(),
+            &mut buf,
+        )
+        .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dst.path().join("a/old")).unwrap();
+        std::fs::write(dst.path().join("a/old/stale.txt"), b"stale").unwrap();
+        std::fs::write(dst.path().join("a/new.txt"), b"stale").unwrap();
+        let got = read_archive(
+            &mut buf.as_slice(),
+            dst.path(),
+            Some(&["a".into()]),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(got, items);
+        assert_eq!(scan(dst.path(), &["a".into()]).unwrap(), items);
+        assert_eq!(std::fs::read(dst.path().join("a/new.txt")).unwrap(), b"new");
     }
 
     #[test]

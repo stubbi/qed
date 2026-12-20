@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 mod archive;
 mod backup;
+mod limits;
 mod service;
 
 #[derive(Parser)]
@@ -34,24 +35,38 @@ enum Cmd {
     },
     /// Revoke a QED account access token by its public identifier.
     RevokeNativeToken { id: uuid::Uuid },
-    /// Grant an existing identity a bounded verification-only credential.
+    /// Grant an existing identity a verification-only credential. The grant is access; its batch
+    /// limits are the account's (`limits`). A limit given here is set on the account, and one left
+    /// out keeps what the account has.
     IssueVerificationToken {
         #[arg(long)]
         owner: uuid::Uuid,
         #[arg(long, required = true)]
         environment: Vec<String>,
+        /// Sets the account's batch_items_per_hour.
         #[arg(long)]
-        items_per_hour: i32,
+        items_per_hour: Option<i64>,
+        /// Sets the account's batch_items_in_flight.
         #[arg(long)]
-        in_flight: i32,
+        in_flight: Option<i64>,
+        /// Sets the account's batch_bytes_per_hour.
         #[arg(long)]
-        bytes_per_hour: i64,
+        bytes_per_hour: Option<i64>,
+        /// Who grants it, kept with any limit it sets. Defaults to $QED_OPERATOR.
+        #[arg(long)]
+        by: Option<String>,
         /// New owner-only file, or `-` for explicitly redirected stdout (not a terminal).
         #[arg(long)]
         out: PathBuf,
     },
     /// Revoke a verification-only credential by its identifier.
     RevokeVerificationToken { id: uuid::Uuid },
+    /// Show, set or reset the limits of an account or a plan (docs/operations.md, "Limits per
+    /// account").
+    Limits {
+        #[command(subcommand)]
+        cmd: limits::Cmd,
+    },
     /// Give the queued jobs of one verification batch a priority, so that a qualification cohort
     /// runs ahead of a backlog of its class (ADR 0047). Lower runs first; a batch item is queued
     /// at 120.
@@ -146,8 +161,19 @@ fn init_tracing() {
         .init();
 }
 
+fn main() -> anyhow::Result<()> {
+    // A child this worker starts to parse one pair's exports (`qed_verify::pipeline::analyze`):
+    // it reads the request on stdin, answers on stdout and exits, before the worker's runtime,
+    // log or metrics exist.
+    let analyze = std::ffi::OsStr::new(qed_verify::pipeline::analyze::SUBCOMMAND);
+    if std::env::args_os().nth(1).as_deref() == Some(analyze) {
+        qed_verify::pipeline::analyze::child_main();
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
         println!(
             "{}",
@@ -194,16 +220,23 @@ async fn main() -> anyhow::Result<()> {
             items_per_hour,
             in_flight,
             bytes_per_hour,
+            by,
             out,
         } => {
+            let by = limits::operator(by.clone());
             let grant = qed_core::db::verification_batches::Grant {
                 owner: *owner,
                 environments: environment,
                 items_per_hour: *items_per_hour,
                 in_flight: *in_flight,
                 bytes_per_hour: *bytes_per_hour,
+                by: &by,
             };
             issue_verification_token(&config.database_url, grant, out).await?;
+            return Ok(());
+        }
+        Cmd::Limits { cmd } => {
+            limits::run(&config.database_url, cmd).await?;
             return Ok(());
         }
         Cmd::RevokeVerificationToken { id } => {
@@ -424,6 +457,7 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueVerificationToken { .. }
         | Cmd::RevokeVerificationToken { .. }
+        | Cmd::Limits { .. }
         | Cmd::PrioritizeBatch { .. }
         | Cmd::QualifyRegistryStore
         | Cmd::ArchiveNativeRelease { .. }

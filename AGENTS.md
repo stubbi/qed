@@ -34,10 +34,14 @@ have to be the best there is, at that size.
 
 When two of these pull in different directions, the earlier one wins.
 
-1. **Only what we verified.** An entry is public only after a QED verification passed: a sandboxed
-   build, an export of the compiled environment, a replay through every kernel QED runs, and an
-   axiom check. Anything else (queued, failed, imported claims) is labelled as such and is never
-   indexed by search engines.
+1. **Only what we verified.** An entry is public only after a QED verification passed: an export
+   of its declarations, made by a sandboxed build of the source or sent by the submitter and
+   resolved against the pinned library image and the registry; a replay through every kernel QED
+   runs; and an axiom check. A page says which of the two the export was, and says that QED
+   compiled a source only when QED built that exact source. Anything else (queued, failed, imported
+   claims) is labelled as such and is never indexed by search engines. Library constants rest on
+   QED's own build of the pinned sources, which Lean's kernel checked at build time; QED's counted
+   kernels do not check them again (ADR 0058).
 2. **The Lean statement is the claim.** QED shows exactly what Lean checked. Whether a formal
    statement means what its authors say in prose is never part of a verdict. Author descriptions are
    labelled as the author's. Model reviews of that question are opinions: shown apart from the
@@ -232,8 +236,10 @@ same pull request.
 - An address, once public, keeps working. A page that moves answers 308 to its new address, and
   the sitemap, `llms.txt`, feeds, the data files and IndexNow move with it. A page that is removed
   leaves the sitemap in the same change.
-- IndexNow learns of a page that is listed, changes status or is withdrawn through
-  `POST /internal/indexnow`. Nothing calls it yet (#302).
+- IndexNow learns of every public theorem page whose status, statement or visibility changes: triggers queue
+  it and qed-web sends the queue once a minute (`seo::send_changed_pages`, migration 0444), when
+  `QED_INDEXNOW_ENABLED` is set. A private page's address is never sent. A new kind of indexable
+  page joins that queue in the same pull request. `POST /internal/indexnow` sends pages by hand.
 - Native releases and their proof pages (`/r/…`) are not in the sitemaps and have no Markdown copy
   yet (#303).
 - `/.well-known/security.txt` (`seo::security_txt`, RFC 9116) names the reporting channel of
@@ -282,6 +288,31 @@ with a colon and a reveal; rhetorical questions; exclamation marks; emoji; title
 headlines; "seamless", "robust", "leverage", "delve", "unlock", "empower", "elevate", "landscape",
 "journey", "at its core", "it's worth noting", "whether you're … or …", "game-changer",
 "cutting-edge", "comprehensive", "powerful". Grep for them before a change is done.
+
+## Design consistency
+
+Every page looks and behaves as one site. [design.md](design.md#design-system) records the design
+system: colour tokens, radii, control sizes, page heads, sections, lists, tabs, notices and
+squares. The landing, the profile, the signed-in home and the record pages set the pattern for
+anything it does not settle.
+
+- Build from what exists. A new page uses the document shell and one of the page heads in
+  design.md. A new control, list or box reuses an existing class or pattern before it gets its own.
+- Colours come from the tokens. Rules use `var(--…)`, never a raw value that a token holds. A new
+  colour becomes a token, with its contrast checked, in the change that adds it.
+- Radii are 0 for the square, 2 px for controls, 3 px for containers and 50 % for avatars and the
+  activity grid. Nothing else, and no fully rounded pills.
+- Controls are 32, 36, 44 or 48 px tall, as design.md assigns them; the header search is 30 px. One primary action per view,
+  light; every other button outlined.
+- A change that adds or alters a visual pattern updates design.md in the same pull request. A
+  mockup is not a decision until design.md records it. When a mockup and design.md disagree,
+  design.md wins until the user decides otherwise.
+- Sessions or agents that work on pages at the same time say which templates and selectors they
+  own, and do not edit each other's until those merge.
+- `crates/qed-web/tests/design.rs` fails on a radius outside the set and on a token's value written
+  into a rule instead of its variable. Fix the rule, never the test. A new token joins its list.
+- Review every visual change against design.md at 390 and 1280 px, with the keyboard, beside one
+  reference page. Report differences from the reference as findings.
 
 ## Brand
 

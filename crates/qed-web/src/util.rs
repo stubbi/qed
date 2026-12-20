@@ -3,14 +3,6 @@
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-/// Characters kept as they are in a path segment. Everything else, `'` and non-ASCII included,
-/// is percent-encoded, so a Lean name is always one unambiguous segment.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'-')
-    .remove(b'~');
-
 /// Characters kept in a query value.
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
@@ -39,27 +31,36 @@ pub fn xml(s: &str) -> String {
     esc(s)
 }
 
-/// Percent-encode one path segment.
-pub fn seg(s: &str) -> String {
-    utf8_percent_encode(s, SEGMENT).to_string()
-}
+/// Percent-encode one path segment, as every address of the site does.
+pub use qed_core::address::seg;
 
 /// Percent-encode a query value.
 pub fn q(s: &str) -> String {
     utf8_percent_encode(s, QUERY).to_string()
 }
 
-/// The path of a theorem page.
-pub fn theorem_path(project: &str, name: &str) -> String {
-    format!("/t/{}/{}", seg(project), seg(name))
+/// `path` with the query parameter `key={value}` added, after `?` or `&`.
+pub fn with_query(path: &str, key: &str, value: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}{key}={}", q(value))
 }
 
-/// The path of a theorem page from its slug `project/Lean.Name`.
-pub fn slug_path(slug: &str) -> String {
-    match slug.split_once('/') {
-        Some((p, n)) => theorem_path(p, n),
-        None => format!("/t/{}", seg(slug)),
-    }
+/// The decoded segments of a request path (`/a/b%2Fc` is `["a", "b/c"]`), so that a segment's
+/// encoded `/` stays inside it. `None` when a segment is not UTF-8 once decoded.
+pub fn segments(path: &str) -> Option<Vec<String>> {
+    path.strip_prefix('/')
+        .unwrap_or(path)
+        .split('/')
+        .map(decode)
+        .collect()
+}
+
+/// Percent-decode part of a path. `None` when it is not UTF-8 once decoded.
+pub fn decode(s: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .ok()
+        .map(|c| c.into_owned())
 }
 
 /// `2 Dec 2026`.
@@ -146,6 +147,17 @@ pub fn bytes(b: i64) -> String {
 /// The first `n` characters of a hash.
 pub fn short(h: &str, n: usize) -> String {
     h.chars().take(n).collect()
+}
+
+/// A docstring line as plain text, for places that show it as one line: line breaks become spaces
+/// and Markdown's double asterisks and backticks go, so a bold "Alias" and a code span read as
+/// plain words. Single `*` and `_` stay, since Lean names and formulas use them.
+pub fn doc_plain(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("**", "")
+        .replace('`', "")
 }
 
 /// Shorten text to about `max` characters at a word boundary, with an ellipsis.
@@ -243,25 +255,54 @@ pub fn canonical_json(v: &serde_json::Value) -> String {
     out
 }
 
+/// What a URL or path someone gave says about where it points.
+pub(crate) enum Page<'a> {
+    /// The path of a page on QED's own host.
+    Own(&'a str),
+    /// A URL on another host.
+    Elsewhere,
+    /// Not a URL.
+    NotUrl,
+}
+
+/// Read `subject` as a URL: `https://qedsquare.com/o/r/X`, or `qedsquare.com/o/r/X` without the
+/// scheme. QED's host counts with or without `www.`, and so does the retired host of the official
+/// site. A subject without a scheme whose first segment is not QED's host is not a URL: it may be
+/// a slug such as `mathlib/Nat.Prime.two_le`.
+pub(crate) fn own_page<'a>(st: &crate::state::AppState, subject: &'a str) -> Page<'a> {
+    let (rest, scheme) = match subject.split_once("://") {
+        Some((_, rest)) => (rest, true),
+        None => (subject, false),
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let own = host == st.cfg.host.to_ascii_lowercase()
+        || (st.cfg.host == "qedsquare.com" && host == "qed.so");
+    match (own, scheme) {
+        (true, _) if path.starts_with('/') => Page::Own(path),
+        (true, _) => Page::Own("/"),
+        (false, true) => Page::Elsewhere,
+        (false, false) => Page::NotUrl,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
-    fn theorem_paths_encode_names() {
+    fn doc_plain_drops_strong_and_code_marks() {
         assert_eq!(
-            theorem_path("mathlib", "Nat.Prime.two_le"),
-            "/t/mathlib/Nat.Prime.two_le"
+            doc_plain("**Alias** of the forward direction of `Classical.not_forall`."),
+            "Alias of the forward direction of Classical.not_forall."
         );
-        assert_eq!(
-            theorem_path("mathlib", "Nat.succ_le'"),
-            "/t/mathlib/Nat.succ_le%27"
-        );
-        assert_eq!(
-            theorem_path("mathlib", "Real.π_pos"),
-            "/t/mathlib/Real.%CF%80_pos"
-        );
-        assert_eq!(slug_path("mathlib/A.b"), "/t/mathlib/A.b");
+        assert_eq!(doc_plain("a * b\n  = b_1 * a"), "a * b = b_1 * a");
     }
 
     #[test]

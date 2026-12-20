@@ -78,9 +78,10 @@ async fn client(pool: &PgPool, name: &str, seed: &str) -> anyhow::Result<(Uuid, 
         batches::Grant {
             owner,
             environments: &["v4.33.1-core".into()],
-            items_per_hour: 10,
-            in_flight: 10,
-            bytes_per_hour: 100000,
+            items_per_hour: Some(10),
+            in_flight: Some(10),
+            bytes_per_hour: Some(100000),
+            by: "test",
         },
         &crate::sha256_hex(token.as_bytes()),
     )
@@ -164,7 +165,7 @@ impl Fixture {
         pair.external_id = anchor.input.id.to_string();
         let a = a.seal()?;
         let mut tx = pool.begin().await?;
-        assert!(jobs::lock_running(&mut tx, anchor.job, "capture-worker").await?);
+        assert!(jobs::lock_running(&mut tx, anchor.job, "capture-worker", None).await?);
         let recorded =
             record::record(&mut tx, anchor.run, Some(anchor.input), None, &a, &[], &[]).await?;
         assert!(jobs::complete(&mut *tx, anchor.job, "capture-worker").await?);

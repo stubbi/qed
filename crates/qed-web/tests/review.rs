@@ -48,7 +48,8 @@ fn keys(v: &Value) -> BTreeSet<String> {
 }
 
 /// Search takes `q` up to the 300 characters the API documents, and refuses a longer one with the
-/// next step, over REST and MCP, before it reads a word.
+/// next step, over REST and MCP, before it reads a word. The query is a symbol of three bytes, so
+/// that a limit counted in bytes, or one that refuses 300, fails here.
 #[tokio::test]
 async fn search_refuses_a_query_longer_than_it_takes() {
     let Some(db) = fresh_db().await else {
@@ -56,8 +57,8 @@ async fn search_refuses_a_query_longer_than_it_takes() {
         return;
     };
     let a = app(&db.pool).await;
-    let longest: String = "prime ".repeat(60).chars().take(300).collect();
-    let too_long = format!("{longest}s");
+    let longest = "≤".repeat(300);
+    let too_long = "≤".repeat(301);
     let r = a
         .get(&format!(
             "/api/v1/theorems?q={}",
@@ -472,7 +473,7 @@ async fn what_the_first_review_found() {
 
     // UX-9, UX-10, UX-11: a run in progress is followed without a timed refresh; log lines are
     // not tab stops; search as you type announces only a count.
-    let run = a.get(&format!("/v/{vid}")).await;
+    let run = a.get(&format!("/runs/{vid}")).await;
     assert!(!run.body.contains("http-equiv=\"refresh\""));
     assert!(
         !run.body.contains("<a href=\"#step-")
@@ -487,7 +488,7 @@ async fn what_the_first_review_found() {
     .fetch_one(&db.pool)
     .await
     .expect("a listed pair");
-    let page = a.get(&qed_web::util::slug_path(&pair)).await;
+    let page = a.get(&theorem_page(&db.pool, &pair).await).await;
     assert!(
         page.body.contains("Statement file") && page.body.contains("Proof file"),
         "{pair}"
@@ -513,7 +514,7 @@ async fn what_the_first_review_found() {
 
     // UX-4, UX-5: a conditional theorem names declined kernels, its date, and carries
     // "conditional" into the citation and the badge.
-    let c = a.get("/t/qed-dev-native/QedNative.fib_thirty").await;
+    let c = a.get("/p/qed-dev-native/QedNative.fib_thirty").await;
     assert!(
         c.body.contains("declined an axiom"),
         "declined kernels are named"
@@ -523,12 +524,13 @@ async fn what_the_first_review_found() {
             .contains("QED lists a theorem only when every kernel accepted it.")
     );
     assert!(
-        c.body
-            .contains("<span class=\"rc-status cond\">Conditional</span>")
+        c.body.contains(
+            "<span class=\"th-pill cond\"><i aria-hidden=\"true\"></i>Conditional</span>"
+        )
     );
     assert!(
         c.body
-            .contains("Verified by QED on 2 Dec 2026, conditional on "),
+            .contains("Verified by QED on 2026-12-02, conditional on "),
         "citation"
     );
     assert!(
@@ -541,7 +543,8 @@ async fn what_the_first_review_found() {
     let r = a.get("/t/mathlib/Nat.Prime.two_lee").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(
-        r.body.contains("/t/mathlib/Nat.Prime.two_le"),
+        r.body
+            .contains("href=\"/leanprover-community/mathlib4/Nat.Prime.two_le\""),
         "UX-18: the theorem 404 names near names"
     );
 
@@ -568,10 +571,15 @@ async fn what_the_first_review_found() {
     }
 
     // UX-14: the unlisted heading is not small text; theorem pages name their module.
-    let unlisted = a.get("/t/qed-dev-broken/QedBroken.lt_double").await;
+    let unlisted = a.get("/p/qed-dev-broken/QedBroken.lt_double").await;
     assert!(unlisted.body.contains("<h1 class=\"rc-name\">"));
-    let t = a.get("/t/mathlib/Nat.Prime.two_le").await;
-    assert!(t.body.contains("<dt>Module</dt>"), "module");
+    let t = a
+        .get("/leanprover-community/mathlib4/Nat.Prime.two_le")
+        .await;
+    assert!(
+        t.body.contains("<p class=\"th-sub\"><span>Mathlib."),
+        "module"
+    );
 
     db.drop().await;
 }

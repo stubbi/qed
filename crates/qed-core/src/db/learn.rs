@@ -305,10 +305,16 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
         .await?;
     let priority = share_priority(active, LEARNER_SHARE);
     let course = serde_json::json!({"course": true});
-    let mut drafts =
-        vec![native::enqueue_at(pool, &account, s.course, s.revision, priority, &course).await?];
+    let mut drafts = vec![
+        native::enqueue_at(
+            pool, &account, s.course, s.revision, priority, &course, "learn",
+        )
+        .await?,
+    ];
     if let Some(r) = s.reference {
-        drafts.push(native::enqueue_at(pool, &account, s.course, r, priority, &course).await?);
+        drafts.push(
+            native::enqueue_at(pool, &account, s.course, r, priority, &course, "learn").await?,
+        );
     }
     for &(c, _) in &drafts {
         retry_fault(pool, c, priority).await?;
@@ -528,6 +534,24 @@ pub async fn check(
         settle_one(pool, blobs, &mut row).await?;
     }
     describe(pool, blobs, &row).await.map(Some)
+}
+
+/// The candidates whose changes a learner's check follows: its draft and, for a task that checks
+/// a statement, the reference. `None` when the learner has no such check. A stream of the check
+/// reads it again when the database announces one of them (`jobs::CHECK_CHANNEL`).
+pub async fn check_candidates(
+    pool: &PgPool,
+    learner: Uuid,
+    id: Uuid,
+) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select candidate_id, reference_id from learner_checks where id = $1 and learner_id = $2",
+    )
+    .bind(id)
+    .bind(learner)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(draft, reference)| std::iter::once(draft).chain(reference).collect()))
 }
 
 /// Settle every open check of a learner whose verification has finished.

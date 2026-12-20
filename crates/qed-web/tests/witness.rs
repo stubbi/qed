@@ -39,6 +39,7 @@ fn attestation() -> Attestation {
             verifier: "qed-verify 0.1.0".into(),
             verifier_sha256: "00".into(),
             kernel_profile: "v4.36-six".into(),
+            library: None,
         },
         steps: vec![],
         evidence: Evidence {
@@ -70,6 +71,7 @@ fn attestation() -> Attestation {
             host: "local".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     }
 }
@@ -108,7 +110,7 @@ async fn a_witness_finds_its_files_and_how_to_register() {
         .await
         .expect("environment");
 
-    let page = a.get(&format!("/v/{vid}")).await;
+    let page = a.get(&format!("/runs/{vid}")).await;
     assert_eq!(page.status, StatusCode::OK);
     for name in ["spec.json", "environment.json"] {
         let link = format!("href=\"/api/v1/verifications/{vid}/files/{name}\" download");

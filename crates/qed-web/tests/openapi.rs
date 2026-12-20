@@ -25,8 +25,8 @@ fn operation<'a>(doc: &'a Value, method: &str, path: &str) -> Option<(&'a Value,
                 .iter()
                 .zip(&got)
                 .all(|(w, g)| w.starts_with('{') || w == g);
-        // `{name}` takes the rest of a theorem path, dots and slashes included.
-        let rest = template.ends_with("{name}")
+        // `{name}` and `{path}` take the rest of a theorem path, dots and slashes included.
+        let rest = (template.ends_with("{name}") || template.ends_with("{path}"))
             && template.starts_with("/api/v1/theorems/")
             && got.len() >= want.len()
             && got[..want.len() - 1]
@@ -245,6 +245,12 @@ async fn answers_match_the_generated_schemas() {
     library_replays(&db.pool).await;
     let status: Value =
         serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert!(status["indexnow"]["queued"].is_i64(), "{status}");
+    assert!(status["indexnow"]["enabled"].is_boolean(), "{status}");
+    assert!(
+        status["indexnow"]["oldest_queued_seconds"].is_i64(),
+        "{status}"
+    );
     assert_eq!(
         status["library_replays"].as_array().map(Vec::len),
         Some(2),
@@ -282,6 +288,10 @@ async fn answers_match_the_generated_schemas() {
         get(&format!("/api/v1/theorems/{theorem}")),
         get(&format!("/api/v1/theorems/{unlisted}")),
         get("/api/v1/theorems/mathlib/Nat.no_such"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4/Nat.exists_infinite_primes"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4/Nat.no_such"),
+        get("/api/v1/theorems/by-path/leanprover-community/mathlib4"),
+        get("/api/v1/theorems/by-path/nobody/nothing/X"),
         get(&format!("/api/v1/verifications/{vid}")),
         get("/api/v1/verifications/not-a-uuid"),
         get(&format!("/api/v1/verifications/{vid}/files/no-such")),
@@ -292,6 +302,7 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/log/entries/1"),
         get("/api/v1/log/entries/999999"),
         get("/api/v1/fields"),
+        get("/api/v1/toolchains"),
         get("/api/v1/suggest?q=quadratic%20re"),
         get("/api/v1/suggest?q=Nat.Prime.tw"),
         get("/api/v1/suggest?q=theorem+t+:+1+%2B+1+%3D+2"),
@@ -401,14 +412,25 @@ async fn answers_match_the_generated_schemas() {
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",
         ),
+        // Checks of submitted exports need a token and QED_EXPORT_CHECKS: tests/check_intake.rs
+        // calls each and compares its answers with these schemas.
+        ("put", "/api/v1/exports/{sha256}"),
+        ("get", "/api/v1/exports/{sha256}"),
+        ("post", "/api/v1/checks"),
+        ("get", "/api/v1/checks"),
+        ("get", "/api/v1/checks/{id}"),
+        ("get", "/api/v1/checks/{id}/verification"),
+        ("get", "/api/v1/checks/{id}/events"),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
+        ("get", "/api/v1/native/drafts/{id}/events"),
         ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-        // Needs a token: the test calls it below.
+        // Need a token: the test calls them below.
         ("put", "/api/v1/account/profile"),
+        ("get", "/api/v1/account/limits"),
         ("get", "/api/v1/packages/resolve"),
         (
             "get",
@@ -512,6 +534,14 @@ async fn answers_match_the_generated_schemas() {
             .await
         }
     };
+    let limits = a.req("GET", "/api/v1/account/limits", &headers, None).await;
+    assert_eq!(limits.status, StatusCode::OK, "{}", limits.body);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 200, &limits.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let anon = a.req("GET", "/api/v1/account/limits", &[], None).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 401, &anon.body);
+    assert!(problems.is_empty(), "{problems:?}");
     let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);
@@ -658,6 +688,11 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
+        (
+            "get_theorem",
+            json!({"path": "/leanprover-community/mathlib4/Nat.exists_infinite_primes"}),
+        ),
+        ("get_theorem", json!({"project": project})),
         ("get_module", json!({"key": module_key})),
         (
             "resolve_package",
@@ -668,6 +703,7 @@ async fn answers_match_the_generated_schemas() {
             json!({"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": module_source, "imports": []}),
         ),
         ("list_fields", json!({})),
+        ("list_toolchains", json!({})),
         ("get_profile", json!({"handle": "leanprover-community"})),
         ("get_profile", json!({"handle": "alice"})),
         ("get_feed", json!({})),
@@ -693,7 +729,16 @@ async fn answers_match_the_generated_schemas() {
             "get_native_proof_graph",
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
+        ("get_account_limits", json!({})),
     ];
+    // Checks of submitted exports are off here (QED_EXPORT_CHECKS names no environment), so their
+    // tools are not listed; tests/check_intake.rs lists and calls them while on.
+    for name in qed_web::mcp::CHECK_TOOLS {
+        assert!(
+            tools.iter().all(|t| t["name"] != name),
+            "{name} is listed while checks are off"
+        );
+    }
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
         let n = t["name"].as_str().unwrap_or("");
@@ -720,7 +765,8 @@ async fn answers_match_the_generated_schemas() {
             | "get_native_draft"
             | "get_native_run"
             | "publish_native_draft"
-            | "publish_collection" => {
+            | "publish_collection"
+            | "get_account_limits" => {
                 assert_eq!(out["error"]["code"], "authentication_required");
             }
             "get_native_release" | "get_collection_release" | "get_native_proof_graph" => {
@@ -738,6 +784,24 @@ async fn answers_match_the_generated_schemas() {
                 );
             }
             "resolve_package" => assert_eq!(out["error"]["code"], "unavailable"),
+            // project without name: the error says what the tool takes.
+            "get_theorem" if args.get("name").is_none() && args.get("path").is_none() => {
+                assert_eq!(out["error"]["code"], "bad_request", "{out}");
+                assert!(
+                    out["error"]["next"]
+                        .as_str()
+                        .is_some_and(|n| n.contains("path")),
+                    "{out}"
+                );
+            }
+            "get_theorem" if args.get("path").is_some() => {
+                assert_ne!(res["isError"], true, "{tool} failed: {out}");
+                assert_eq!(out["name"], "Nat.exists_infinite_primes", "{out}");
+                assert_eq!(
+                    out["path"],
+                    "/leanprover-community/mathlib4/Nat.exists_infinite_primes"
+                );
+            }
             _ => assert_ne!(res["isError"], true, "{tool} failed: {out}"),
         }
     }
@@ -777,9 +841,13 @@ async fn answers_match_the_generated_schemas() {
         (
             "get_theorem",
             json!({"project": ["x"], "name": "y"}),
-            "project must be a string; it was an array.",
+            "project must be a string or null; it was an array.",
         ),
-        ("get_theorem", json!({"name": "y"}), "project is required."),
+        (
+            "get_theorem",
+            json!({"name": "y"}),
+            "get_theorem needs either path, or project and name together.",
+        ),
         (
             "search_theorems",
             json!({"status": "maybe"}),
@@ -793,6 +861,11 @@ async fn answers_match_the_generated_schemas() {
         ("get_profile", json!({}), "handle is required."),
         (
             "list_fields",
+            json!({"x": 1}),
+            "x is not an argument of this tool.",
+        ),
+        (
+            "list_toolchains",
             json!({"x": 1}),
             "x is not an argument of this tool.",
         ),

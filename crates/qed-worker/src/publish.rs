@@ -49,13 +49,13 @@ where
         .ok_or_else(|| anyhow::anyhow!("a publish job names its source"))?
         .parse()?;
     let Some(source) = db::source(&app.pool, id).await? else {
-        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(());
     };
     // Renew the lease until the job is done: the check, its record, and the decisions of every
     // item, which take a transaction per page. Every way out of this function stops the renewal,
     // a panic included.
-    let lease = Leases::renew(app, &[job.id]);
+    let lease = Leases::renew(app, &[job]);
     // Every job asks, whatever the source's state: `begin_check` is what queues again a source
     // refused for what GitHub showed, and what takes up again an item asked for again since its
     // refusal. A source that is not queued answers `Settled`.
@@ -64,7 +64,14 @@ where
             // The job that checks the source settles what it finds; this one comes back for
             // what was asked after it began.
             anyhow::ensure!(
-                db::defer_job(&app.pool, job.id, &app.config.worker_id, BUSY_SECS).await?,
+                db::defer_job(
+                    &app.pool,
+                    job.id,
+                    &app.config.worker_id,
+                    job.locked_at,
+                    BUSY_SECS
+                )
+                .await?,
                 "the job's lease was lost while another job checked its source"
             );
             return Ok(());
@@ -94,7 +101,7 @@ where
     if withdrawn > 0 {
         crate::metrics::publication_items("withdrawn", withdrawn);
     }
-    jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+    jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
     Ok(())
 }
 
@@ -146,10 +153,11 @@ async fn record(
             if let Some(refusal) = crate::room::no_room(&error) {
                 let why = refusal.why.as_str();
                 let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
-                let waited = jobs::wait_for_room(
+                let waited = jobs::wait_for_room_claimed(
                     &app.pool,
                     job.id,
                     &app.config.worker_id,
+                    job.locked_at,
                     why,
                     refused_secs,
                     app.config.room_wait_secs,
@@ -208,6 +216,44 @@ mod tests {
         git(dir, &["add", "."]);
         git(dir, &["commit", "--quiet", "-m", "first"]);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A publish job whose claim's lease ran out, and that this worker claimed again since,
+    /// completes nothing and defers nothing: the job is the later claim's (ADR 0053, decision 10).
+    #[tokio::test]
+    async fn a_publish_job_whose_lease_ran_out_completes_nothing() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(LocalExecutor::new(Sandbox::None)),
+            None,
+            "M=1",
+        );
+        // A source that is gone: the job completes without a check.
+        let (stale, later) = crate::testing::claimed_twice(
+            &pool,
+            "publish",
+            serde_json::json!({"source": Uuid::new_v4()}),
+        )
+        .await;
+        let no_check = |_: PathBuf, _: db::Source| async {
+            Err::<Checked, _>(anyhow::anyhow!("no source to check"))
+        };
+        run_with(&app, &stale, no_check).await.unwrap();
+        assert_eq!(crate::testing::job_state(&pool, later.id).await, "running");
+        assert!(
+            !db::defer_job(&pool, later.id, "w", stale.locked_at, BUSY_SECS)
+                .await
+                .unwrap()
+        );
+        assert_eq!(crate::testing::job_state(&pool, later.id).await, "running");
+        run_with(&app, &later, no_check).await.unwrap();
+        assert_eq!(crate::testing::job_state(&pool, later.id).await, "done");
     }
 
     async fn queued(app: &App, commit: &str) -> (Uuid, jobs::Job) {
@@ -390,9 +436,10 @@ mod tests {
             qed_core::db::verification_batches::Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 100,
-                in_flight: 100,
-                bytes_per_hour: 1 << 20,
+                items_per_hour: Some(100),
+                in_flight: Some(100),
+                bytes_per_hour: Some(1 << 20),
+                by: "test",
             },
             &qed_core::sha256_hex(token.as_bytes()),
         )

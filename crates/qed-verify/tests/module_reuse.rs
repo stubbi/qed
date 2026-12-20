@@ -184,6 +184,7 @@ fi"#
             standard_axioms_only: false,
             family: Some(name.into()),
             own,
+            export_input: None,
         };
         let env = Environment {
             id: "v4.33.1-fake".into(),
@@ -278,7 +279,7 @@ fi"#
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
-            library_replay: None,
+            analyzer: &pipeline::IN_PROCESS,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

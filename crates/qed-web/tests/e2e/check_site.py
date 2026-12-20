@@ -134,7 +134,7 @@ def production_pages(request):
         "home": "/", "revision": release, "theorem-connections": f"{release}/theorems/{proof}",
         "explore": "/explore", "search": f"/explore?q={proof}", "statement": "/search?mode=statement",
         "workspace-sign-in": "/workspace", "connect": "/connect", "about": "/about", "press": "/press",
-        "not-found": "/no/such/page",
+        "toolchains": "/toolchains", "not-found": "/no/such/page",
     }
 
 
@@ -150,16 +150,18 @@ def first(path, prefix):
 if args.production:
     pages = {}
 else:
-    theorem = first("/explore", "/t/")
-    run = first(theorem, "/v/")
+    theorem = first("/explore", "/leanprover-community/mathlib4/")
+    run = first(theorem, "/runs/")
     pages = {
         "home": "/", "theorem": theorem, "theorem-conditional": "/t/qed-dev-native/QedNative.fib_thirty",
         "theorem-unlisted": "/t/qed-dev-broken/QedBroken.lt_double", "explore": "/explore",
         "explore-search": "/explore?q=prime",
         "explore-filtered": "/explore?q=prime&field=mathematics/arithmetic&status=verified&sort=used",
         "explore-empty": "/explore?q=zzqqxxnothing", "run": run, "workspace-sign-in": "/workspace",
-        "connect": "/connect", "about": "/about", "press": "/press", "not-found": "/no/such/page",
-        "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
+        "connect": "/connect", "about": "/about", "press": "/press", "toolchains": "/toolchains",
+        "not-found": "/no/such/page", "profile": "/leanprover-community", "profile-results": "/leanprover-community/results",
+        "project": "/leanprover-community/mathlib4",
+        "project-search": "/explore?q=prime&project=leanprover-community/mathlib4", "project-runs": "/leanprover-community/mathlib4/-/runs",
         "theorem-pair": first("/lefttosolve2", "/t/"),
         "learn": "/learn/lean-4-from-scratch", "learn-episode": "/learn/lean-4-from-scratch/1.2",
         "learn-task": "/learn/lean-4-from-scratch/1.2/1",
@@ -684,10 +686,10 @@ def check_course(browser):
                r.fulfill(status=200, content_type="application/json", body=json.dumps({"state": "waiting", "detail": "x"}))))
     form = page.locator("[data-kind=registry] [data-finding]").first
     form.locator("input[name=subject]").fill("Nat.add_comm")
-    form.locator("input[name=verification]").fill("/v/0f82b3b8-6b23-4c05-aca6-ba3b11757534")
+    form.locator("input[name=verification]").fill("/runs/0f82b3b8")
     form.locator("[data-send]").click()
     page.wait_for_timeout(500)
-    if not sent or "verification=%2Fv%2F0f82b3b8" not in sent[0]:
+    if not sent or "verification=%2Fruns%2F0f82b3b8" not in sent[0]:
         failures.append(f"course: the registry form's script sends {sent[:1]}")
     ctx.close()
     # Without JavaScript the forms post and the server answers with a page.

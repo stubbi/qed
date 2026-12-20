@@ -76,9 +76,10 @@ async fn private_trial_fixture(pool: &sqlx::PgPool) -> anyhow::Result<TrialFixtu
             batches::Grant {
                 owner,
                 environments: &["v4.36.0-00000000".into()],
-                items_per_hour: 2,
-                in_flight: 1,
-                bytes_per_hour: 100000,
+                items_per_hour: Some(2),
+                in_flight: Some(1),
+                bytes_per_hour: Some(100000),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -320,7 +321,7 @@ async fn research_dependency_trial_records_only_owner_scoped_sealed_evidence() -
     };
     let f = private_trial_fixture(&pool).await?;
     let mut tx = worker_tx(&pool).await;
-    assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker").await?);
+    assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker", None).await?);
     let row = DeclarationRow {
         name: "solution".into(),
         kind: "theorem".into(),
@@ -446,7 +447,7 @@ async fn private_base_capture_requires_independent_owner_intent() -> anyhow::Res
     assert!(RecordIntent::Ordinary.check_attestation(&a).is_err());
     for owner in [f.other_owner, f.owner] {
         let mut tx = worker_tx(&pool).await;
-        assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker").await?);
+        assert!(crate::db::jobs::lock_running(&mut tx, f.job, "trial-worker", None).await?);
         let result = record_with_intent(
             &mut tx,
             f.run,

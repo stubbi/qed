@@ -5,6 +5,8 @@
 //! through a QED check, and it records those checks with their log entries. The holder's
 //! statement about AI tools is theirs, shown as theirs.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, State};
@@ -379,8 +381,9 @@ pub struct TaskLine {
     /// The log entry: of the learner's check for a Lean task, of the entry's own verification
     /// for a registry trace. Not shown for other kinds.
     pub log: Option<i64>,
-    /// What a registry trace or a pull request named, as a label and a link.
-    pub subject: Option<(String, String)>,
+    /// What a registry trace or a pull request named, as a label and a link. A traced entry
+    /// that QED no longer lists publicly keeps its name and has no link.
+    pub subject: Option<(String, Option<String>)>,
     /// For a pull request: what the task accepted, `opened`, `reviewed` or `opened or reviewed`.
     pub roles: String,
 }
@@ -406,8 +409,26 @@ impl Kinds {
     }
 }
 
-/// How a certificate words one solved task, from its kind in the course as it is now.
-pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
+/// The page paths of the entries a certificate's registry tasks traced, by slug. An entry QED no
+/// longer lists publicly has none.
+async fn subject_paths(
+    st: &Shared,
+    tasks: &[learn::Solved],
+) -> Result<HashMap<String, String>, sqlx::Error> {
+    let slugs: Vec<String> = tasks.iter().filter_map(|s| s.subject.clone()).collect();
+    if slugs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(qed_core::read::theorems::addresses_of_slugs(&st.db, &slugs)
+        .await?
+        .into_iter()
+        .map(|(slug, address, name)| (slug, qed_core::address::theorem_path(&address, &name)))
+        .collect())
+}
+
+/// How a certificate words one solved task, from its kind in the course as it is now. `paths`
+/// holds the pages of traced entries ([`subject_paths`]).
+pub fn task_line(c: &Course, s: &learn::Solved, paths: &HashMap<String, String>) -> TaskLine {
     let task = c.task(&s.task);
     let (title, href) = match task {
         Some((e, n, t)) => (
@@ -426,12 +447,12 @@ pub fn task_line(c: &Course, s: &learn::Solved) -> TaskLine {
     let subject = s.subject.as_deref().and_then(|x| match kind {
         "registry" => {
             let name = x.split_once('/').map_or(x, |(_, n)| n);
-            Some((name.to_string(), util::slug_path(x)))
+            Some((name.to_string(), paths.get(x).cloned()))
         }
         "pull_request" => crate::pulls::parse_url(x).map(|(owner, repo, n)| {
             (
                 format!("{owner}/{repo}#{n}"),
-                format!("https://github.com/{owner}/{repo}/pull/{n}"),
+                Some(format!("https://github.com/{owner}/{repo}/pull/{n}")),
             )
         }),
         _ => None,
@@ -618,7 +639,16 @@ pub async fn page(
         .is_some_and(|a| a.id == cert.account_id);
     let course_name = course_name(c, &cert);
     let url = st.cfg.url(&canonical);
-    let tasks: Vec<TaskLine> = cert.tasks.0.iter().map(|s| task_line(c, s)).collect();
+    let paths = match subject_paths(&st, &cert.tasks.0).await {
+        Ok(p) => p,
+        Err(e) => return PageError::Db(e).render(&st, &path),
+    };
+    let tasks: Vec<TaskLine> = cert
+        .tasks
+        .0
+        .iter()
+        .map(|s| task_line(c, s, &paths))
+        .collect();
     let kinds = Kinds::of(&tasks);
     let record = cert.record.as_ref().map(|r| &r.0);
     let project = match record.and_then(|r| r.project.as_ref()) {
@@ -736,12 +766,16 @@ async fn as_json(st: Shared, id: &str) -> Response {
         None => None,
     };
     let canonical = format!("/certificates/{}", display_id(&cert.id));
+    let paths = match subject_paths(&st, &cert.tasks.0).await {
+        Ok(p) => p,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
     let tasks: Vec<serde_json::Value> = cert
         .tasks
         .0
         .iter()
         .map(|s| {
-            let t = task_line(c, s);
+            let t = task_line(c, s, &paths);
             json!({
                 "task": t.task, "title": t.title, "kind": t.kind,
                 "solved_at": util::rfc3339(&s.solved_at),
@@ -934,6 +968,44 @@ mod tests {
         assert_eq!(
             r.first_check.as_deref(),
             Some("1 of 1 Lean task passed on the first check")
+        );
+    }
+
+    /// A traced entry keeps its name on the certificate. It links only while QED lists it.
+    #[test]
+    fn a_traced_entry_links_only_while_it_is_listed() {
+        let c = crate::course::Course::builtin();
+        let task = c
+            .episodes
+            .iter()
+            .find_map(|e| {
+                e.tasks
+                    .iter()
+                    .position(|t| t.kind == TaskKind::Registry)
+                    .map(|i| format!("{}.{}", e.code, i + 1))
+            })
+            .expect("the course has a registry task");
+        let solved = learn::Solved {
+            task,
+            solved_at: chrono::Utc::now(),
+            log_seq: Some(7),
+            subject: Some("mathlib/Nat.Prime.two_le".into()),
+        };
+        let listed: HashMap<String, String> = [(
+            "mathlib/Nat.Prime.two_le".to_string(),
+            "/leanprover-community/mathlib4/Nat.Prime.two_le".to_string(),
+        )]
+        .into();
+        assert_eq!(
+            task_line(&c, &solved, &listed).subject,
+            Some((
+                "Nat.Prime.two_le".into(),
+                Some("/leanprover-community/mathlib4/Nat.Prime.two_le".into())
+            ))
+        );
+        assert_eq!(
+            task_line(&c, &solved, &HashMap::new()).subject,
+            Some(("Nat.Prime.two_le".into(), None))
         );
     }
 

@@ -114,7 +114,8 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         "theorem Discovery.fixtureProof : True := trivial".into(),
         None,
     )?;
-    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let (draft, _) =
+        native::enqueue(&db.pool, &account, "source-project", &revision, "native").await?;
     let verification: Uuid = sqlx::query_scalar(
         "insert into verifications
             (candidate_id, verifier_version, started_at, finished_at, result,
@@ -148,7 +149,33 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     .bind(json!(results))
     .fetch_one(&db.pool)
     .await?;
-    let proof_path = format!("/r/{release}/theorems/Discovery.fixtureProof");
+    // A release lives at its project's address, pinned by `?release=`.
+    let proof_path = format!("/alice/source-project/Discovery.fixtureProof?release={release}");
+
+    // Publishing again answers the release: `release_url` keeps the short `/r/` form that released
+    // CLIs read back, and `page_url` is the page at the project's address.
+    let published = site
+        .req(
+            "POST",
+            &format!("/api/v1/native/drafts/{draft}/publish"),
+            &[
+                ("authorization", format!("Bearer {token}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            Some(&json!({"verification_id": verification}).to_string()),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    let published: Value = serde_json::from_str(&published.body)?;
+    assert_eq!(published["id"], release.to_string());
+    assert_eq!(
+        published["release_url"],
+        format!("https://qedsquare.com/r/{release}")
+    );
+    assert_eq!(
+        published["page_url"],
+        format!("https://qedsquare.com/alice/source-project?release={release}")
+    );
 
     let result = site
         .get("/explore?q=Discovery.fixtureProof&partial=1")
@@ -171,8 +198,124 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert_eq!(symbolic["items"][0]["name"], "⊕");
     assert_eq!(symbolic["capped"], false);
     check_head(&proof_path, &site.get(&proof_path).await, true);
-    let release_path = format!("/r/{release}");
-    check_head(&release_path, &site.get(&release_path).await, true);
+    let release_path = format!("/alice/source-project?release={release}");
+    let page = site.get(&release_path).await;
+    check_head(&release_path, &page, true);
+    assert!(
+        page.body.contains(&format!(
+            "<link rel=\"canonical\" href=\"https://qedsquare.com{}\"",
+            release_path.replace('&', "&amp;")
+        )),
+        "{release_path} is its own canonical address"
+    );
+    assert!(page.body.contains(&proof_path.replace('&', "&amp;")));
+    // Without `release`, the address shows the latest release; another project's release or a
+    // name the release does not list is not found there.
+    let latest = site.get("/alice/source-project").await;
+    check_head("/alice/source-project", &latest, true);
+    assert!(latest.body.contains(&format!("/r/{release}/source.json")));
+    for missing in [
+        format!("/alice/source-project?release={}", Uuid::nil()),
+        "/alice/source-project?release=nope".to_string(),
+        format!("/alice/source-project/Nothing.here?release={release}"),
+        "/alice/other-project".to_string(),
+    ] {
+        assert_eq!(
+            site.get(&missing).await.status,
+            StatusCode::NOT_FOUND,
+            "{missing}"
+        );
+    }
+
+    // The sitemap lists the latest release and each theorem in it, at their pinned addresses.
+    assert!(
+        site.get("/sitemap.xml")
+            .await
+            .body
+            .contains("https://qedsquare.com/sitemaps/releases-1.xml")
+    );
+    let shard = site.get("/sitemaps/releases-1.xml").await;
+    assert_eq!(shard.status, StatusCode::OK);
+    for listed in [&release_path, &proof_path] {
+        assert!(
+            shard
+                .body
+                .contains(&format!("<loc>https://qedsquare.com{listed}</loc>")),
+            "{listed} in {}",
+            shard.body
+        );
+    }
+    assert_eq!(
+        site.get("/sitemaps/releases-2.xml").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Each page has a Markdown copy: `.md` before the query, or `Accept: text/markdown`.
+    let release_md = format!("/alice/source-project.md?release={release}");
+    let proof_md = format!("/alice/source-project/Discovery.fixtureProof.md?release={release}");
+    assert!(page.body.contains(&format!(
+        "<link rel=\"alternate\" type=\"text/markdown\" href=\"{release_md}\""
+    )));
+    for (md, heading) in [
+        (release_md.as_str(), "# alice / source-project"),
+        (proof_md.as_str(), "# Discovery.fixtureProof"),
+    ] {
+        let r = site.get(md).await;
+        assert_eq!(r.status, StatusCode::OK, "{md}");
+        assert_eq!(
+            r.headers["content-type"], "text/markdown; charset=utf-8",
+            "{md}"
+        );
+        assert!(r.body.starts_with(heading), "{md}: {}", r.body);
+        assert!(r.body.contains("```lean"), "{md}: {}", r.body);
+    }
+    let accepted = site
+        .req("GET", &proof_path, &[("accept", "text/markdown")], None)
+        .await;
+    assert!(accepted.body.starts_with("# Discovery.fixtureProof"));
+
+    // The theorem records hold no QED release, so by-path names the native tools instead.
+    let by_path = site
+        .get("/api/v1/theorems/by-path/alice/source-project/Discovery.fixtureProof")
+        .await;
+    assert_eq!(by_path.status, StatusCode::NOT_FOUND, "{}", by_path.body);
+    let error: Value = serde_json::from_str(&by_path.body)?;
+    assert!(
+        error["error"]["next"]
+            .as_str()
+            .is_some_and(|n| n.contains(&format!("/api/v1/native/releases/{release}"))),
+        "{error}"
+    );
+    let over_mcp = mcp_call(
+        &site,
+        &token,
+        "get_theorem",
+        json!({"path": "/alice/source-project/Discovery.fixtureProof"}),
+    )
+    .await?;
+    assert!(
+        over_mcp["error"]["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("search_native_proofs")),
+        "{over_mcp}"
+    );
+
+    // The old addresses move there with 308, and the source stays where it was.
+    for (old, new) in [
+        (format!("/r/{release}"), release_path.clone()),
+        (
+            format!("/r/{release}/theorems/Discovery.fixtureProof"),
+            proof_path.clone(),
+        ),
+    ] {
+        let moved = site.get(&old).await;
+        assert_eq!(moved.status, StatusCode::PERMANENT_REDIRECT, "{old}");
+        assert_eq!(moved.headers[header::LOCATION], new.as_str(), "{old}");
+    }
+    let unknown = site.get(&format!("/r/{}", Uuid::nil())).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let source = site.get(&format!("/r/{release}/source.json")).await;
+    assert_eq!(source.status, StatusCode::OK);
 
     db.drop().await;
     Ok(())
@@ -386,5 +529,53 @@ async fn mcp_uses_the_same_account_and_draft_as_the_native_api() -> anyhow::Resu
     let revoked = mcp_call(&site, &owner, "get_native_draft", id).await?;
     assert_eq!(revoked["error"]["code"], "authentication_required");
     db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unserved_release_is_told_what_happens_and_where_to_look() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the native API test");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let token = format!("qed_{}", "c".repeat(64));
+    native::issue_token(&db.pool, "carol", &qed_core::sha256_hex(token.as_bytes())).await?;
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let revision = qed_source::Revision::new(
+        "leanprover/lean4:v4.99.0".into(),
+        "theorem proof : True := trivial".into(),
+        None,
+    )?;
+    let body = serde_json::to_string(&revision)?;
+    let refused = site
+        .req(
+            "POST",
+            "/api/v1/native/projects/research/drafts",
+            &headers,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let error: Value = serde_json::from_str(&refused.body)?;
+    let error = &error["error"];
+    assert_eq!(error["code"], "unsupported_toolchain");
+    assert_eq!(
+        error["message"],
+        "QED does not check Lean 4.99.0 yet. QED recorded your request."
+    );
+    assert_eq!(
+        error["next"],
+        "See https://qedsquare.com/toolchains for the releases QED checks. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days."
+    );
     Ok(())
 }

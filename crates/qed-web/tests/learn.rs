@@ -254,6 +254,14 @@ async fn the_course_and_its_episodes_are_public_pages() -> anyhow::Result<()> {
         c.episodes.len()
     )));
     assert!(course.body.contains(&format!(">{tasks} tasks solved<")));
+    // The description promises video only once the course file has one.
+    let video = c.episodes.iter().any(|e| e.released());
+    let neutral = format!(
+        "content=\"A free Lean 4 course in {} episodes with tasks QED checks.",
+        c.episodes.len()
+    );
+    assert_eq!(course.body.contains(&neutral), !video);
+    assert_eq!(course.body.contains("content=\"A free video course"), video);
     // Status words: nothing out is a row without a link; tasks without a video say so.
     assert!(course.body.contains(
         "<span class=\"lr-row off\"><span class=\"lr-code\">0.0</span><span class=\"lr-t\">Why learn Lean now</span><span class=\"lr-st\">Not out yet</span></span>"
@@ -758,6 +766,11 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     course_page_for_a_guest(&page.body, "0.1", "Play, 6 min");
     assert!(page.body.contains("<span class=\"lr-st v\">6 min</span>"));
     assert!(page.body.contains("A free video course in 1 episode<"));
+    // This course's one episode has its video, so the description may say so.
+    assert!(
+        page.body
+            .contains("content=\"A free video course on Lean 4 with exercises QED checks.")
+    );
     assert!(page.body.contains(">1 task solved<"));
     // The holder is fetched only for the course page's hero.
     let (_, p) = get_json(&site, &format!("{COURSE}/progress"), &session).await;
@@ -953,13 +966,13 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     let own = site.req("GET", &at, &[("cookie", &session)], None).await;
     assert!(own.body.contains("Only you see this"));
     assert_eq!(own.headers[header::CACHE_CONTROL], "private, no-store");
-    let profile = site.get("/noor/certificates").await;
+    let profile = site.get("/noor?tab=certificates").await;
     assert!(profile.body.contains("pf-badges"), "{}", profile.body);
     assert!(
         site.get("/noor")
             .await
             .body
-            .contains("href=\"/noor/certificates\"")
+            .contains("href=\"/noor?tab=certificates\"")
     );
     assert!(profile.body.contains(&format!("href=\"{at}\"")));
 
@@ -974,7 +987,7 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
     assert!(hide.status.is_redirection());
     assert!(
         !site
-            .get("/noor/certificates")
+            .get("/noor?tab=certificates")
             .await
             .body
             .contains("pf-badges")
@@ -2062,7 +2075,7 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
         &findings,
         "",
         &trace(
-            "https://qedsquare.com/t/mathlib/Nat.Prime.two_le",
+            "https://qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
             "propext",
         ),
     )
@@ -2187,6 +2200,26 @@ async fn a_trace_is_compared_with_the_record_shown() -> anyhow::Result<()> {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     let v: Value = serde_json::from_str(&r.body)?;
     assert_eq!(v["error"], "no_entry", "{v}");
+
+    // A pasted address without its scheme names the entry on QED's own host only.
+    let r = post(
+        &site,
+        &findings,
+        &guest,
+        &trace(
+            "qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+            "propext",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for elsewhere in [
+        "https://example.com/leanprover-community/mathlib4/Nat.Prime.two_le",
+        "https://example.com/t/mathlib/Nat.Prime.two_le",
+    ] {
+        let r = post(&site, &findings, &guest, &trace(elsewhere, "propext")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{elsewhere}: {}", r.body);
+    }
 
     // Without the script, the result is a page.
     let page = post_form(&site, &findings, &guest, &trace(slug, "propext")).await;
@@ -2470,7 +2503,7 @@ async fn a_certificate_words_each_task_by_its_kind() -> anyhow::Result<()> {
     assert!(b.contains("answered correctly on"), "{b}");
     assert!(
         b.contains(
-            r#"traced <a href="/t/mathlib/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
+            r#"traced <a href="/leanprover-community/mathlib4/Nat.Prime.two_le">Nat.Prime.two_le</a> to its record on"#
         ),
         "{b}"
     );

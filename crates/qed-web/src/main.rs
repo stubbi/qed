@@ -79,8 +79,23 @@ async fn main() -> anyhow::Result<()> {
     let registry_packages = qed_web::packages::RegistryServing::from_values(db.clone(), &|name| {
         std::env::var(name).ok()
     })?;
+    let export_checks = cfg.export_checks.clone();
+    let export_uploads = cfg.export_uploads;
     let mut state = AppState::new(db, cfg);
     state.registry_packages = registry_packages;
+    if !export_checks.is_off() {
+        // Checks of submitted exports (ADR 0056) store exports and sources in the blob store.
+        match &blobs {
+            Some(store) => {
+                tracing::info!(environments = ?export_checks.environments().collect::<Vec<_>>(), "taking checks of submitted exports");
+                state.checks = qed_web::checks::Checks::on(export_checks, store.clone());
+                state.checks.set_upload_slots(export_uploads);
+            }
+            None => tracing::warn!(
+                "QED_EXPORT_CHECKS names environments, but no blob store is configured (QED_ARTIFACTS_BUCKET or QED_BLOB_DIR); checks of submitted exports stay off"
+            ),
+        }
+    }
     if let Some(b) = blobs {
         state = state.with_blobs(b);
     }
@@ -89,8 +104,11 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = st.refresh_log_keys().await {
         tracing::warn!(error = %e, "reading the published log keys failed");
     }
+    tokio::spawn(qed_web::live::listen(st.db.clone(), st.changes.clone()));
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
+    tokio::spawn(qed_web::seo::send_changed_pages(st.clone()));
+    tokio::spawn(sweep_check_uploads(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -101,6 +119,8 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    let changes = Arc::clone(&st.changes);
+    let check_tasks = Arc::clone(&st.checks.tasks);
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
@@ -112,10 +132,36 @@ async fn main() -> anyhow::Result<()> {
         async move {
             let signal = shutdown.wait().await;
             tracing::info!(signal, "finishing open requests");
+            // Event streams would keep the process up to 30 minutes; they end now, and their
+            // pages ask as before.
+            changes.stop();
         },
     )
     .await?;
+    // A check made and not yet recorded (its Idempotency-Key, its batch item) is finished, so a
+    // resend does not make it again; a batch makes no further item.
+    if !check_tasks.wait(qed_web::checks::TASKS_GRACE).await {
+        tracing::warn!("stopping while checks were still being made and recorded");
+    }
     Ok(())
+}
+
+/// Hourly, release the quota of abandoned items even if checks have since been disabled.
+/// While checks are on, every replica can also clean up unused uploads and old keys.
+async fn sweep_check_uploads(st: Arc<AppState>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        match qed_core::db::checks::sweep(&st.db, st.checks.any()).await {
+            Ok(swept) => tracing::info!(
+                exports = swept.exports,
+                keys = swept.requests,
+                expired_items = swept.expired_items,
+                "swept check requests"
+            ),
+            Err(e) => tracing::warn!(error = %e, "sweeping check requests failed"),
+        }
+    }
 }
 
 /// Recompute the summary views behind every count on the site, now and then every
@@ -163,17 +209,37 @@ async fn refresh_summaries(st: Arc<AppState>) {
     }
 }
 
-/// Keep the statement shape index current (`qed_core::read::shapes`): queue again the rows an older
-/// shape computed, then every 10 seconds compute the queued shapes, 2,000 at a time.
+/// How often the shape index computes the queued shapes.
+const SHAPES_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the shape index queues again the rows an older shape computed. During a rolling
+/// update the replicas of the release before go on computing queued rows with their own, older
+/// shape, after this replica started.
+const STALE_SHAPES_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether pass `pass` of [`index_shapes`] queues the older rows again: the first, then hourly.
+fn requeues_stale_shapes(pass: u64) -> bool {
+    pass.is_multiple_of(STALE_SHAPES_EVERY.as_secs() / SHAPES_EVERY.as_secs())
+}
+
+/// Keep the statement shape index current (`qed_core::read::shapes`): every 10 seconds compute the
+/// queued shapes, 2,000 at a time, and at start and then hourly first queue again the rows an
+/// older shape computed.
 async fn index_shapes(st: Arc<AppState>) {
-    match qed_core::read::shapes::requeue_stale(&st.db).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(rows = n, "statement shapes queued again for a newer shape"),
-        Err(e) => tracing::warn!(error = %e, "queueing older statement shapes failed"),
-    }
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut tick = tokio::time::interval(SHAPES_EVERY);
+    let mut passes: u64 = 0;
     loop {
         tick.tick().await;
+        if requeues_stale_shapes(passes) {
+            match qed_core::read::shapes::requeue_stale(&st.db).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!(rows = n, "statement shapes queued again for a newer shape")
+                }
+                Err(e) => tracing::warn!(error = %e, "queueing older statement shapes failed"),
+            }
+        }
+        passes += 1;
         loop {
             match qed_core::read::shapes::index_pending(&st.db, 2000).await {
                 Ok(0) => break,
@@ -200,6 +266,21 @@ fn log_without_mcp_payloads(metadata: &tracing::Metadata<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shape index queues the rows an older shape computed again at start and then every
+    /// hour, so that rows an older replica computed during a rolling update do not keep the older
+    /// shape.
+    #[test]
+    fn stale_shapes_are_queued_again_hourly() {
+        let hourly = STALE_SHAPES_EVERY.as_secs() / SHAPES_EVERY.as_secs();
+        assert_eq!(hourly, 360);
+        assert!(requeues_stale_shapes(0));
+        assert!(!requeues_stale_shapes(1));
+        assert!(!requeues_stale_shapes(hourly - 1));
+        assert!(requeues_stale_shapes(hourly));
+        assert!(!requeues_stale_shapes(hourly + 1));
+        assert!(requeues_stale_shapes(2 * hourly));
+    }
 
     #[test]
     fn diagnostics_skip_mcp_payloads() {

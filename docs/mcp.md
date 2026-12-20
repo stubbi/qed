@@ -43,6 +43,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `resolve_package` | Resolve a checked Lean package | true | Exact public repository key, commit, subdirectory and toolchain manifest SHA-256, optional exact build profile SHA-256; each result gives its build profile, signed evidence, exact manifest and transport and stock Lake endpoint prefixes. Ambiguity requires a choice |
 | `get_module` | Get a module record | true | The same record by its `key` |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `list_toolchains` | List Lean versions | true | The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_profile` | Get a profile | true | A QED account or a GitHub owner by `handle`: the fields the owner wrote about themselves (their words, not a verdict), counts of verified and conditional results and of uses, the date of the last run, pinned results with the status and run dates of each, and the canonical address |
@@ -53,11 +54,15 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `push_native_draft` | Upload a private Lean draft | false | Queue the exact revision for an account |
 | `get_native_draft` | Read a private draft | true | Check the status of a draft you own |
+| `check_export` | Check a compiled export | false | Check declarations you compiled yourself: the delta export of your module (`lake env qed-export --delta Module`, at most 1 MiB inline, or `export_sha256` of an upload) with its source, module, namespace and, for a pair, target and expected names. QED's counted kernels check the export; QED compiles nothing. Off unless QED takes checks in the environment (`export_checks_off`) |
+| `get_check` | Read a check | true | A check you made: `queued` over your account's cap (60 s at most, then `in_flight_cap`), `started`, or `ended` with its `outcome` and `verification_id`, the `registry_module` its run made (or null) and that module's `entries`, each with its `entry_sha256` and `names` |
+| `get_check_verification` | Read a check verification | true | The sealed attestation and log entry of a private check you made. Use the check id and a credential granted its environment. A reused answer has no seal of its own. |
 | `get_native_run` | Read a private verification | true | Get the steps of one run on a draft you own |
 | `publish_native_draft` | Publish a verified revision | false | Release the exact passing verification of a draft you own |
 | `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
 | `search_native_proofs` | Search published QED proofs | true | Search by Lean name or words in the statement or the account. Use `q`, optional `status`, `limit` and `cursor`. Narrow the query if `capped` is true |
 | `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |
+| `get_account_limits` | Read your account's limits | true | The limits of the account in the HTTP Authorization header and what it used, as `GET /api/v1/account/limits` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
 type, outside its range, not in its list of values, missing, or unknown is refused with code
@@ -72,7 +77,13 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
 `message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
-Every tool has `destructiveHint: false`. Authenticate draft and publish tools with
+Search first: a theorem QED lists needs no new check. To check what you compiled, send its export
+with `check_export` and read the answer with `get_check`; to have QED compile it, send the source
+with `push_native_draft`. The two check tools are listed only while QED takes checks in some
+environment (`QED_EXPORT_CHECKS`); until then `tools/list` leaves them out and a call answers
+`export_checks_off`.
+
+Every tool has `destructiveHint: false`. Authenticate draft, check and publish tools with
 `Authorization: Bearer <QED access token>` in the client's HTTP configuration.
 A token stays in the request header. Use the same revision JSON as `qed snapshot` for
 `push_native_draft` and pass the verification ID from `get_native_draft` to publish.
@@ -91,6 +102,7 @@ resolve_package	true	Resolve a checked Lean package
 get_module	true	Get a module record
 get_theorem	true	Get a theorem
 list_fields	true	List fields
+list_toolchains	true	List Lean versions
 get_verification	true	Get a verification run
 get_profile	true	Get a profile
 get_feed	true	Get the feed
@@ -100,10 +112,14 @@ get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
 push_native_draft	false	Upload a private Lean draft
 get_native_draft	true	Read a private draft
+check_export	false	Check a compiled export
+get_check	true	Read a check
+get_check_verification	true	Read a check verification
 get_native_run	true	Read a private verification
 publish_native_draft	false	Publish a verified revision
 get_native_release	true	Read a public QED release
 get_native_proof_graph	true	Read a theorem's proof connections
+get_account_limits	true	Read your account's limits
 ```
 
 A tool answers with `structuredContent` (the same JSON as the REST API) and the same JSON as text:
@@ -133,7 +149,7 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":4
 ## Resources
 
 Each listed theorem is a resource at its page address, returned as markdown. `resources/list` gives
-the 50 theorems QED verified most recently for the first time; the template `https://qedsquare.com/t/{project}/{name}` covers the rest.
+the 50 theorems QED verified most recently for the first time; the template `https://qedsquare.com{+path}` covers the rest, where `path` is a theorem's `path` as `get_theorem` and `search_theorems` give it. `get_theorem` also takes `path` in place of `project` and `name`.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":5,"method":"resources/read",
@@ -156,20 +172,22 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 
 ## Limits
 
-Each client address can send 300 MCP requests and 10 Lean checks a minute. A refused call returns `isError` with code `rate_limited`;
+Each client address can send 300 MCP requests and 10 Lean checks a minute. A request with a QED access token or verification credential also counts against its account, 300 a minute by default; an account QED's operator raised above its plan counts against its account's limit and not its address's. `get_account_limits` shows the account's limits. A refused call returns `isError` with code `rate_limited`;
 a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry
 
-The registry identity stays `so.qed/qed` across the website-domain migration.
+The registry lists QED as `com.qedsquare/qed` (`mcp::REGISTRY_NAME`); the
+`v=MCPv1` TXT record on qedsquare.com proves the name. `/server.json` serves the
+entry as published, with the running build's version.
 Existing clients can keep using `https://qed.so/mcp` directly. New clients use
 `https://qedsquare.com/mcp`; returned record links use the canonical origin.
-The ownership proof on `qed.so` remains available.
 
-`qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from
-`QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
-without the database or `QED_SECRET`. No workflow publishes the record yet: publishing is a step
-for the owner, with the registry's `mcp-publisher` tool, once the domain proof is in place.
+`qed-web server-json` prints the record for the official MCP Registry, named `com.qedsquare/qed`,
+from `QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
+without the database or `QED_SECRET`. No workflow publishes the record: the owner publishes it with
+the registry's `mcp-publisher` tool. Version 1.0.0 was published on 6 Dec 2026; the next publish
+carries the build version that `server-json` prints, which sorts above it.
 `QED_MCP_REGISTRY_AUTH` serves the HTTP proof at `/.well-known/mcp-registry-auth` if the owner
 chooses that over the DNS record.
 
@@ -177,14 +195,18 @@ chooses that over the DNS record.
 $ QED_BASE_URL=https://qedsquare.com qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
-  "name": "so.qed/qed",
+  "description": "Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log.",
+  "name": "com.qedsquare/qed",
   "remotes": [
     {
       "type": "streamable-http",
       "url": "https://qedsquare.com/mcp"
     }
   ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/stubbi/qed"
+  },
   "title": "QED",
   "version": "2026.12.21553+7d16c6d",
   "websiteUrl": "https://qedsquare.com"

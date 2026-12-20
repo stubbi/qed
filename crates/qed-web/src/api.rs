@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use qed_core::read::statement::MAX_STATEMENT_BYTES;
 use qed_core::read::{
     self, fields, kernels, library_replay, log as qlog, registry, runs, search, stats, suggest,
     theorems, verifications,
@@ -107,6 +108,19 @@ impl ApiError {
         e.hints.get_or_insert_default().headers = d.headers();
         e
     }
+    /// [`ApiError::limited`] for a limit of the account the request's credential belongs to.
+    pub fn account_limited(d: &Decision, what: &str) -> ApiError {
+        let mut e = ApiError::limited(d, what);
+        e.message = format!(
+            "This account has used its {} {what} for this window.",
+            d.limit
+        );
+        e.next = format!(
+            "Wait {} seconds, then send the request again. GET /api/v1/account/limits shows this account's limits and what it used.",
+            d.reset.max(1)
+        );
+        e
+    }
     pub fn unavailable(message: impl Into<String>, next: impl Into<String>) -> ApiError {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -153,10 +167,6 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Response, ApiError>;
 
-/// The note of an `unchecked` theorem whose run took a library's compiled modules as given
-/// (ADR 0021): its counted kernels accepted it, so the generic note would contradict them.
-const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. The run names no replay of that library by the same kernels, so QED counts none of its kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md, docs/decisions/0048-library-environment-replay.md). A later run that names a sealed replay of the library by its kernels can list it. kernel_verdicts shows what each kernel of this run did.";
-
 fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();
     r.headers_mut().insert(
@@ -166,7 +176,9 @@ fn ok(v: impl Serialize) -> ApiResult {
     Ok(r)
 }
 
-/// Count reads against the read limit and add the rate-limit headers to every API response.
+/// Count each request against its limit and add the rate-limit headers to its response. A
+/// request with a current credential counts against its account, at the account's limit
+/// (`GET /api/v1/account/limits`), whatever its method. Any other read counts against its address.
 pub async fn read_limits(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -174,20 +186,69 @@ pub async fn read_limits(
     next: Next,
 ) -> Response {
     let ip = client_ip(req.headers(), peer, st.cfg.trust_proxy);
+    let account = match st.callers.account(&st, req.headers(), &ip).await {
+        Ok(account) => account,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(account) = account {
+        // A read also counts against its address, as before, unless the account was raised.
+        let reads = (req.method() == Method::GET || req.method() == Method::HEAD).then_some((
+            ratelimit::READ,
+            ip.as_str(),
+            "reads a minute",
+        ));
+        let counted = crate::account_limits::request(
+            &st,
+            account,
+            qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+            reads,
+        )
+        .await;
+        return match counted {
+            Ok(d) => {
+                let mut resp = next.run(req).await;
+                // Even a public record now carries one account's remaining allowance.
+                // Keep the handler's stricter policies and never share these headers.
+                if resp
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .any(|v| v.trim().eq_ignore_ascii_case("public"))
+                {
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                with_limit_headers(resp, &d)
+            }
+            Err(limited) => limited.into_response(),
+        };
+    }
     if req.method() == Method::GET || req.method() == Method::HEAD {
         let d = st.limiter.hit(ratelimit::READ, &ip);
         if !d.allowed {
             return ApiError::limited(&d, "reads a minute").into_response();
         }
-        let mut resp = next.run(req).await;
-        for (k, v) in d.headers() {
-            if let Ok(v) = HeaderValue::from_str(&v) {
-                resp.headers_mut().insert(k, v);
-            }
-        }
-        return resp;
+        return with_limit_headers(next.run(req).await, &d);
     }
     next.run(req).await
+}
+
+/// The rate-limit headers of `d`, unless the handler set its own: a draft refused for its hourly
+/// limit says when that limit resets.
+fn with_limit_headers(mut resp: Response, d: &Decision) -> Response {
+    if resp.headers().contains_key("ratelimit-limit") {
+        return resp;
+    }
+    for (k, v) in d.headers() {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp
 }
 
 /// The query parameters each endpoint takes. Any other parameter is refused, so that a typo such
@@ -201,7 +262,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/log/entries", &["after", "limit"]),
     ("/feed", &["tab", "after"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
-    ("/suggest", &["q"]),
+    ("/suggest", &["q", "project"]),
     (
         "/packages/resolve",
         &[
@@ -226,6 +287,7 @@ const PARAMS: &[(&str, &[&str])] = &[
             "target",
         ],
     ),
+    ("/checks", &["state", "cursor", "limit"]),
     ("/modules/{key}", &["verification_id"]),
     ("/modules/{key}/compiled", &["verification_id"]),
     (
@@ -585,6 +647,10 @@ pub struct TheoremItem {
     pub name: String,
     /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
+    /// The theorem's page on the site, from its project's address and its name, such as
+    /// `/leanprover-community/mathlib4/Nat.Prime.two_le`. `url` is this path on QED's origin, and
+    /// `GET /api/v1/theorems/by-path` followed by this path returns the theorem.
+    pub path: String,
     pub url: String,
     pub api_url: String,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
@@ -632,7 +698,7 @@ fn reused_from_ref(
     r::ReusedFrom {
         attestation_sha256,
         verification,
-        url: verification.map(|v| st.cfg.url(&format!("/v/{v}"))),
+        url: verification.map(|v| st.cfg.url(&qed_core::address::run_path(v))),
         api_url: verification.map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
     }
 }
@@ -652,6 +718,10 @@ pub struct TheoremRef {
     pub project: String,
     pub name: String,
     pub slug: String,
+    /// The theorem's page on the site, from its project's address and its name, such as
+    /// `/leanprover-community/mathlib4/Nat.Prime.two_le`. `url` is this path on QED's origin, and
+    /// `GET /api/v1/theorems/by-path` followed by this path returns the theorem.
+    pub path: String,
     pub url: String,
     pub api_url: String,
 }
@@ -659,22 +729,25 @@ pub struct TheoremRef {
 pub fn verification_ref(st: &AppState, id: Uuid) -> VerificationRef {
     VerificationRef {
         id,
-        url: st.cfg.url(&format!("/v/{id}")),
+        url: st.cfg.url(&qed_core::address::run_path(id)),
         api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
     }
 }
 
-/// A reference from a slug, `{project}/{name}`.
-pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
-    let path = util::theorem_path(project, name);
+/// A reference to theorem `name` of the project with slug `project` and address `address`: its
+/// page at the address, its record in the API by slug.
+pub fn theorem_ref(st: &AppState, project: &str, address: &str, name: &str) -> TheoremRef {
+    let path = qed_core::address::theorem_path(address, name);
     TheoremRef {
         project: project.to_string(),
         name: name.to_string(),
         slug: format!("{project}/{name}"),
         url: st.cfg.url(&path),
+        path,
         api_url: st.cfg.url(&format!(
-            "/api/v1/theorems{}",
-            path.trim_start_matches("/t")
+            "/api/v1/theorems/{}/{}",
+            util::seg(project),
+            util::seg(name)
         )),
     }
 }
@@ -682,7 +755,7 @@ pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
 pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
     let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
-    let at = theorem_ref(st, &r.project_slug, &r.name);
+    let at = theorem_ref(st, &r.project_slug, &r.project_address, &r.name);
     let nonstandard: Vec<String> = r
         .axioms
         .iter()
@@ -694,6 +767,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         project: at.project,
         name: at.name,
         slug: r.slug.clone(),
+        path: at.path,
         url: at.url,
         api_url: at.api_url,
         status: r.status.clone(),
@@ -727,6 +801,8 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SuggestRequest {
     pub q: Option<String>,
+    /// A project's address: suggest only from its results.
+    pub project: Option<String>,
 }
 
 /// `GET /api/v1/suggest`: what to offer while someone types `q`. The site's search fields read it.
@@ -734,7 +810,21 @@ pub async fn suggest(
     State(st): State<Shared>,
     ApiQuery(req): ApiQuery<SuggestRequest>,
 ) -> ApiResult {
-    ok(suggest_json(&st, req.q.as_deref().unwrap_or("")).await?)
+    let project = match some(&req.project) {
+        Some(a) => Some(
+            registry::project_at(&st.db, a)
+                .await?
+                .map(|id| (id, a.to_string()))
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        format!("No public project has the address {a}."),
+                        "Give the address from the project's page, such as leanprover-community/mathlib4, or leave project out.",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    ok(suggest_json(&st, req.q.as_deref().unwrap_or(""), project).await?)
 }
 
 /// Fields and areas whose names contain every word of `q` at the start of a word, most specific
@@ -764,12 +854,25 @@ pub fn fields_for(q: &str) -> Vec<&'static fields::Field> {
 }
 
 /// The suggestions for `q` as the API returns them.
-pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiError> {
+/// With `project` (its id and address), every suggestion is from that project and each search
+/// stays in it.
+pub async fn suggest_json(
+    st: &AppState,
+    q: &str,
+    project: Option<(uuid::Uuid, String)>,
+) -> Result<r::Suggestions, ApiError> {
     let q: String = q.chars().take(120).collect();
     let popular = st.popular_searches().await;
-    let found = suggest::suggest(&st.db, &q, &popular).await?;
+    let found = suggest::suggest(&st.db, &q, &popular, project.as_ref().map(|p| p.0)).await?;
     let trimmed = q.trim();
-    let explore = |query: &str| st.cfg.url(&format!("/explore?q={}", util::q(query)));
+    let within = project
+        .as_ref()
+        .map(|p| format!("&project={}", util::q(&p.1)))
+        .unwrap_or_default();
+    let explore = |query: &str| {
+        st.cfg
+            .url(&format!("/explore?q={}{within}", util::q(query)))
+    };
     Ok(r::Suggestions {
         q: trimmed.to_string(),
         completions: found
@@ -784,7 +887,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             .theorems
             .into_iter()
             .map(|t| r::NameSuggestion {
-                url: st.cfg.url(&util::theorem_path(&t.project, &t.name)),
+                url: st.cfg.url(&qed_core::address::theorem_path(
+                    &t.project_address,
+                    &t.name,
+                )),
                 project_name: crate::pages::profile::overview::project_name(
                     "",
                     &t.project_name,
@@ -806,8 +912,10 @@ pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiE
             })
             .collect(),
         statement_search: crate::pages::search::looks_like_statement(trimmed).then(|| {
-            st.cfg
-                .url(&format!("/search?mode=statement&q={}", util::q(trimmed)))
+            st.cfg.url(&format!(
+                "/search?mode=statement&statement={}",
+                util::q(trimmed)
+            ))
         }),
     })
 }
@@ -829,21 +937,113 @@ pub async fn theorem_json(
 ) -> Result<r::TheoremRecord, ApiError> {
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{p}/{name}")).await? else {
-        let near = nearby(st, Some(&p), name).await?;
-        let hint = match near.first() {
-            Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
-            None => String::new(),
-        };
-        return Err(ApiError::not_found(
-            format!("QED has no theorem {name} in {p}."),
-            format!(
-                "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
-                util::q(name)
-            ),
-        )
-        .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
-        .suggest(near));
+        return Err(no_theorem(st, &p, name).await?);
     };
+    record_json(st, t).await
+}
+
+/// What to say when project `project` (a slug) has no theorem `name`: the names nearest to it.
+async fn no_theorem(st: &AppState, project: &str, name: &str) -> Result<ApiError, ApiError> {
+    let near = nearby(st, Some(project), name).await?;
+    let hint = match near.first() {
+        Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
+        None => String::new(),
+    };
+    Ok(ApiError::not_found(
+        format!("QED has no theorem {name} in {project}."),
+        format!(
+            "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
+            util::q(name)
+        ),
+    )
+    .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
+    .suggest(near))
+}
+
+/// The full JSON of the theorem whose page is at `path`: a page path such as
+/// `leanprover-community/mathlib4/Nat.Prime.two_le`, with or without its leading `/`, or the
+/// page's whole URL. It resolves as the site does (`qed_core::read::resolve`). Shared with MCP.
+pub async fn theorem_json_at(st: &AppState, path: &str) -> Result<r::TheoremRecord, ApiError> {
+    use qed_core::read::resolve::{Resolved, resolve};
+    let given = path.trim();
+    let example = "leanprover-community/mathlib4/Nat.Prime.two_le";
+    // A whole URL counts on QED's host in any of the spellings the site answers on.
+    let path = match util::own_page(st, given) {
+        util::Page::Own(path) => path,
+        util::Page::Elsewhere => {
+            return Err(ApiError::not_found(
+                format!("{given} is not an address on QED."),
+                format!(
+                    "Give a theorem page's address on {}, or its path such as {example}.",
+                    st.cfg.origin
+                ),
+            )
+            .mcp(format!(
+                "Give path as a theorem page's address, such as {example}, or call search_theorems."
+            )));
+        }
+        util::Page::NotUrl => given,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_start_matches('/');
+    let not_found = |message: String| {
+        ApiError::not_found(
+            message,
+            format!("A path is a theorem page's address without the origin, such as {example}; search results give it as path. Search with GET /api/v1/theorems?q=."),
+        )
+        .mcp(format!("Give path as a theorem page's address, such as {example}, or call search_theorems."))
+    };
+    let segments = util::segments(path).unwrap_or_default();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match resolve(&st.db, &parts).await? {
+        Some(Resolved::Theorem {
+            project_id, name, ..
+        }) => match theorems::detail_by_project(&st.db, project_id, &name).await? {
+            Some(t) => record_json(st, t).await,
+            None => {
+                let slug: String = sqlx::query_scalar("select slug from projects where id = $1")
+                    .bind(project_id)
+                    .fetch_one(&st.db)
+                    .await?;
+                Err(no_theorem(st, &slug, &name).await?)
+            }
+        },
+        Some(Resolved::Project { address, .. } | Resolved::ProjectRuns { address, .. }) => {
+            Err(not_found(format!(
+                "/{path} is the page of the project {address}, not of a theorem."
+            )))
+        }
+        None => match native_release_at(st, &parts).await? {
+            // QED projects are private until a release is published, so the resolver does not
+            // find them; their theorems are read through the native release API.
+            Some(release) => Err(ApiError::not_found(
+                format!("/{path} is a theorem of a QED release, which the theorem records do not hold."),
+                format!("Read it with GET /api/v1/native/releases/{release}, or search with GET /api/v1/native/search?q=."),
+            )
+            .mcp(format!("Call search_native_proofs with the theorem's name, or read GET /api/v1/native/releases/{release}."))),
+            None => Err(not_found(format!("QED has no page at /{path}."))),
+        },
+    }
+}
+
+/// The latest public release of the QED project that a theorem path `/{handle}/{project}/{name}`
+/// names, if it has one.
+async fn native_release_at(st: &AppState, parts: &[&str]) -> Result<Option<Uuid>, ApiError> {
+    let [first, project, _, ..] = parts else {
+        return Ok(None);
+    };
+    let Some(owner) = qed_core::address::address_of_path(first) else {
+        return Ok(None);
+    };
+    let address = format!("{owner}/{project}");
+    Ok(qed_core::db::native::release_at(&st.db, &address, None).await?)
+}
+
+/// The full JSON of theorem record `t`.
+async fn record_json(
+    st: &AppState,
+    t: theorems::TheoremDetail,
+) -> Result<r::TheoremRecord, ApiError> {
     let listed = read::LISTED.contains(&t.status.as_str());
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
@@ -861,7 +1061,7 @@ pub async fn theorem_json(
     .await?;
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
-    let at = theorem_ref(st, &t.project_slug, &t.name);
+    let at = theorem_ref(st, &t.project_slug, &t.project_address, &t.name);
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) if listed => (
             read::trust::theorem_doi(&st.db, t.id, h).await?,
@@ -869,21 +1069,29 @@ pub async fn theorem_json(
         ),
         _ => (None, vec![]),
     };
-    let library_as_given = match t.verification_id {
-        Some(v) if t.status == "unchecked" => {
-            read::verifications::took_library_as_given(&st.db, v).await?
-        }
-        _ => false,
-    };
+    let library = crate::library::of_run(
+        &st.db,
+        t.packages.as_ref(),
+        t.verification_id,
+        t.status == "unchecked",
+    )
+    .await?;
+    let environment_id = t.environment_id.as_deref().unwrap_or_default();
+    // What QED took as given under a listed theorem's run, said where the verdict is.
+    let library_note = crate::library::listed_note(environment_id, &library)
+        .map(|n| format!(" {n}"))
+        .unwrap_or_default();
     let note = match t.status.as_str() {
-        "unchecked" if library_as_given => UNCHECKED_LIBRARY.to_string(),
+        "unchecked" if library == read::verifications::RunLibrary::WithoutBasis => {
+            crate::library::UNCHECKED_API.to_string()
+        }
         "verified" | "conditional" if disproof => format!(
-            "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.",
+            "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.{library_note}",
             t.name, t.name
         ),
-        "verified" | "conditional" => {
-            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.".to_string()
-        }
+        "verified" | "conditional" => format!(
+            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.{library_note}"
+        ),
         "failed" => match (&t.last_verified_at, &t.finished_at) {
             (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
                 "QED verified this theorem on {}. A re-check of the same source in the same environment on {} did not pass, so QED no longer lists it. The run says which step failed.",
@@ -931,6 +1139,7 @@ pub async fn theorem_json(
         project: at.project,
         name: at.name,
         slug: t.slug.clone(),
+        path: at.path.clone(),
         url: at.url,
         api_url: at.api_url,
         status: t.status.clone(),
@@ -955,7 +1164,7 @@ pub async fn theorem_json(
             .collect(),
         verification: t.verification_id.map(|id| r::VerificationSummary {
             id,
-            url: st.cfg.url(&format!("/v/{id}")),
+            url: st.cfg.url(&qed_core::address::run_path(id)),
             api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
             result: t.verification_result.clone(),
             finished_at: t.finished_at.as_ref().map(util::rfc3339),
@@ -1008,6 +1217,7 @@ pub async fn theorem_json(
             packages: t.packages.clone(),
             image_digest: t.image_digest.clone(),
             verifier: t.verifier_version.clone(),
+            library: crate::library::json(environment_id, &library),
         },
         commit: t.commit(),
         pair_files: t.candidate_upstream.as_ref().map(|up| r::PairFiles {
@@ -1031,7 +1241,7 @@ pub async fn theorem_json(
         uses_listed: deps
             .iter()
             .filter(|d| d.name != t.name)
-            .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+            .map(|d| theorem_ref(st, &d.project_slug, &d.project_address, &d.name))
             .collect(),
         uses,
         used_by: r::UsedBy {
@@ -1039,7 +1249,7 @@ pub async fn theorem_json(
             total_is_lower_bound: dep_total >= theorems::DEPENDENTS_CAP,
             items: dependents
                 .iter()
-                .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+                .map(|d| theorem_ref(st, &d.project_slug, &d.project_address, &d.name))
                 .collect(),
         },
         runs: runs
@@ -1063,11 +1273,7 @@ pub async fn theorem_json(
             })
             .collect(),
         reused_modules,
-        badge: st.cfg.url(&format!(
-            "/badge/{}/{}.svg",
-            util::seg(&t.project_slug),
-            util::seg(&t.name)
-        )),
+        badge: st.cfg.url(&format!("/badge{}.svg", at.path)),
     })
 }
 
@@ -1111,7 +1317,14 @@ pub async fn nearby(
     let r = search::search(&st.db, &name, &filters, None, 3).await?;
     Ok(r.rows
         .iter()
-        .map(|x| json!(theorem_ref(st, &x.project_slug, &x.name)))
+        .map(|x| {
+            json!(theorem_ref(
+                st,
+                &x.project_slug,
+                &x.project_address,
+                &x.name
+            ))
+        })
         .collect())
 }
 
@@ -1121,6 +1334,20 @@ pub async fn get_theorem(
     Path((project, name)): Path<(String, String)>,
 ) -> ApiResult {
     ok(theorem_json(&st, &project, &name).await?)
+}
+
+/// `GET /api/v1/theorems/by-path/{path}`: the theorem whose page is at `path`, the page path
+/// without its leading `/`. The path is read from the request as it came, so an encoded `/` in a
+/// name stays part of the name.
+pub async fn get_theorem_by_path(
+    State(st): State<Shared>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+) -> ApiResult {
+    let path = uri
+        .path()
+        .strip_prefix("/api/v1/theorems/by-path/")
+        .unwrap_or("");
+    ok(theorem_json_at(&st, path).await?)
 }
 
 /// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.
@@ -1139,6 +1366,10 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
             record,
             record_sha256,
         });
+    let library = match sealed {
+        true => crate::library::of_run(&st.db, v.packages.as_ref(), Some(v.id), false).await?,
+        false => read::verifications::RunLibrary::None,
+    };
     // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
     let ks = if sealed {
         kernels::from_json(&v.kernels)
@@ -1147,7 +1378,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
     };
     Ok(r::VerificationRecord {
         id: v.id,
-        url: st.cfg.url(&format!("/v/{}", v.id)),
+        url: st.cfg.url(&qed_core::address::run_path(v.id)),
         result: v.result.clone(),
         reason: v.reason.clone(),
         fixture: v.fixture,
@@ -1172,6 +1403,10 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
             packages: v.packages.clone(),
             image_digest: v.image_digest.clone(),
             verifier: None,
+            library: crate::library::json(
+                v.environment_id.as_deref().unwrap_or_default(),
+                &library,
+            ),
         },
         kernels: ks.iter().map(r::KernelVerdict::of).collect(),
         steps: steps
@@ -1659,6 +1894,55 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
     })
 }
 
+/// Every Lean release QED serves or was asked for. Shared with MCP.
+pub async fn toolchains_json(st: &AppState) -> Result<r::ToolchainList, ApiError> {
+    use qed_core::read::toolchains::{self as tc, State};
+    let rows = tc::list(&st.db).await?;
+    Ok(r::ToolchainList {
+        toolchains: rows
+            .into_iter()
+            .map(|t| r::ToolchainItem {
+                toolchain: t.toolchain,
+                version: t.version,
+                state: match t.state {
+                    State::Serving => r::ToolchainState::Serving,
+                    State::Onboarding => r::ToolchainState::Onboarding,
+                    State::Requested => r::ToolchainState::Requested,
+                    State::Dormant => r::ToolchainState::Dormant,
+                    State::Unsupported => r::ToolchainState::Unsupported,
+                },
+                reason: t.reason,
+                kernel_profile: t.kernel_profile,
+                kernels: t
+                    .kernels
+                    .into_iter()
+                    .map(|k| r::KernelItem {
+                        name: k.name,
+                        version: k.version,
+                        family: k.family,
+                        counts: k.counts,
+                        own: k.own,
+                    })
+                    .collect(),
+                accounts_asking: t.accounts_asking,
+                accounts_needed: t.accounts_needed,
+                listed: t.listed,
+                last_run: t
+                    .last_run
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            })
+            .collect(),
+        wanted_at_accounts: tc::WANTED_AT_ACCOUNTS,
+        window_days: tc::WINDOW_DAYS,
+        min_account_age_days: tc::MIN_ACCOUNT_AGE_DAYS,
+    })
+}
+
+/// `GET /api/v1/toolchains`
+pub async fn list_toolchains(State(st): State<Shared>) -> ApiResult {
+    ok(toolchains_json(&st).await?)
+}
+
 /// `GET /api/v1/fields`
 pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     ok(fields_json(&st).await?)
@@ -1740,6 +2024,13 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let c = st.counts().await?;
     let head = qlog::latest_head(&st.db).await?;
     let replays = library_replay::status(&st.db).await?;
+    let indexnow = st.cfg.indexnow_enabled && st.cfg.indexnow_key.is_some();
+    // The queue is read only while pages are sent, as in /metrics: switched off, it only grows.
+    let (queued, oldest) = if indexnow {
+        qed_core::db::indexnow::backlog(&st.db).await?
+    } else {
+        (0, 0.0)
+    };
     let mut resp = Json(r::Status {
         database: "ok",
         counts: c,
@@ -1794,6 +2085,11 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         log_head: head.as_ref().map(|h| head_json(&st, h)),
         fixtures: st.has_fixtures(),
         library_replays: replays.iter().map(library_replay_json).collect(),
+        indexnow: r::IndexNow {
+            enabled: indexnow,
+            queued,
+            oldest_queued_seconds: oldest as i64,
+        },
     })
     .into_response();
     resp.headers_mut()
@@ -1880,9 +2176,23 @@ fn replay_evidence(e: &qed_core::library_replay::RootEvidence) -> r::LibraryRepl
 
 fn library_replay_json(i: &library_replay::ImageReplay) -> r::LibraryReplay {
     let c = &i.current;
+    let basis = qed_core::library_basis::basis_of_digest(&i.environment, &i.image_sha256);
+    let note = match basis {
+        qed_core::library_basis::Basis::Given => format!(
+            "QED takes this image of {} as given. {} Its runs count their kernels without a replay. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md); this is the record of the replay that ran before, and a run that names its sealed set says so.",
+            i.environment,
+            qed_core::library_basis::GUARANTEE
+        ),
+        qed_core::library_basis::Basis::Replayed => format!(
+            "QED does not take this image of {} as given. QED no longer replays library images (docs/decisions/0058-library-images-taken-as-given.md), so only a run recorded with a sealed set of this replay counts its kernels; this is the record of the replay that ran before.",
+            i.environment
+        ),
+    };
     r::LibraryReplay {
         environment: i.environment.clone(),
         image_sha256: i.image_sha256.clone(),
+        basis: basis.as_str(),
+        note,
         current: r::LibraryReplayCurrent {
             kernels_sha256: c.counts.kernels_sha256.clone(),
             roots: replay_roots(&c.counts.roots),
@@ -1961,7 +2271,7 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
 #[derive(Deserialize, Default, JsonSchema)]
 pub struct FindBody {
     /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
-    #[schemars(length(max = 20000))]
+    #[schemars(length(max = MAX_STATEMENT_BYTES))]
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
@@ -2016,9 +2326,9 @@ pub async fn find_statement_json(
             "Send the SHA-256 of the exported type, as theorem records give it in type_sha256.",
         ));
     }
-    if statement.is_some_and(|s| s.len() > 20_000) {
+    if statement.is_some_and(|s| s.len() > MAX_STATEMENT_BYTES) {
         return Err(ApiError::bad_request(
-            "The statement is longer than 20,000 characters.",
+            format!("The statement is longer than {MAX_STATEMENT_BYTES} bytes."),
             "Send only the statement, without its proof.",
         ));
     }
@@ -2170,6 +2480,9 @@ impl From<crate::pages::PageError> for ApiError {
         use crate::pages::PageError;
         match e {
             PageError::NotFound { what, hint, .. } => ApiError::not_found(what, hint),
+            PageError::Ambiguous { what, hint, .. } => {
+                ApiError::new(StatusCode::MULTIPLE_CHOICES, "ambiguous", what, hint)
+            }
             PageError::BadRequest(m) => {
                 ApiError::bad_request(m, "Check the request and send it again.")
             }
@@ -2430,6 +2743,7 @@ pub async fn feed_json(
     after: Option<&str>,
     headers: Option<&HeaderMap>,
     ip: &str,
+    limit: qed_core::db::account_limits::Limit,
 ) -> Result<r::Feed, ApiError> {
     use read::feed::{Cursor, Scope};
     let tab: &'static str = match tab.filter(|t| !t.is_empty()).unwrap_or("all") {
@@ -2462,7 +2776,7 @@ pub async fn feed_json(
     let scope = match tab {
         "all" => Scope::All,
         _ => {
-            let account = crate::native::authenticate(st, headers, ip)
+            let account = crate::native::authenticate_for(st, headers, ip, limit)
                 .await
                 .map_err(|mut e| {
                     if e.code == "authentication_required" {
@@ -2502,6 +2816,7 @@ pub async fn get_feed(
         q.after.as_deref(),
         Some(&headers),
         &ip,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
     )
     .await?;
     let mut resp = Json(&feed).into_response();

@@ -21,7 +21,7 @@ engine.
 - REST API `/api/v1` with an OpenAPI 3.1 document at `/api/openapi.json`, JSON errors with
   `code`, `message` and `next`, keyset cursors, rate limits with `RateLimit-*` headers, CORS for
   GET. MCP at `/mcp` (streamable HTTP, stateless) with twelve annotated tools, each with an output schema, resources for theorem
-  pages, and a generated `server.json` for `so.qed/qed`.
+  pages, and a generated `server.json` for `com.qedsquare/qed`.
 - PISA behind a trait, with a fake that says it is one in every answer.
 - Design: the QED wordmark and square, the six-square kernel strip, light and dark themes,
   self-hosted subset fonts, one stylesheet, one script of 3.8 kB, every page usable without it.
@@ -146,7 +146,7 @@ Dev server, debug build, fixture database (402 theorems):
 
 | Page | Brotli | Raw | Time |
 | --- | --- | --- | --- |
-| `/t/mathlib/Nat.exists_infinite_primes` | 6,142 B | 22,114 B | 22 ms |
+| `/leanprover-community/mathlib4/Nat.exists_infinite_primes` | 6,142 B | 22,114 B | 22 ms |
 | `/` | 5,010 B | 19,526 B | 8 ms |
 | `/p/mathlib` | 7,139 B | 51,063 B | 20 ms |
 | `/search?q=prime` | 4,924 B | 28,893 B | 16 ms |

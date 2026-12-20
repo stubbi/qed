@@ -25,7 +25,7 @@ with About, Press and GitHub.
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
 | `/settings` | Signed in: the account's profile (name, biography, affiliation, location, website, ORCID iD), picture, pinned results and handle; passkeys, sessions and access tokens for the CLI and MCP | no |
 | `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
-| `/r/{id}` | A published proof, and its theorems' proof connections | yes |
+| `/{handle}/{project}?release={id}`, `/{handle}/{project}/{name}?release={id}` | A published QED revision, and a theorem's proof connections in it; without `release`, the latest. The old `/r/{id}` and `/r/{id}/theorems/{name}` move here (308); the source stays at `/r/{id}/source.json` | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
 | `/about`, `/press` | What QED checks and what it does not; press material | yes |
 | `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |
@@ -198,12 +198,16 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_REGION` | | The bucket that holds step logs; credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Unset, logs are read from `QED_BLOB_DIR` |
 | `QED_PISA_URL` | | The PISA server; unset uses the fake |
 | `QED_LOG_KEYS` | | `key_id:hex` of each public key that signs heads |
-| `QED_INDEXNOW_KEY`, `QED_INDEXNOW_ENABLED` | | IndexNow key file and pings |
+| `QED_INDEXNOW_KEY` | derived from `QED_SECRET` | The IndexNow key, served at `/{key}.txt` |
+| `QED_INDEXNOW_ENABLED` | off | Send public theorem pages whose status or visibility changed to IndexNow (docs/seo.md) |
+| `QED_INDEXNOW_ENDPOINT` | `https://api.indexnow.org/IndexNow` | Where submissions go; tests use a fake |
 | `QED_INTERNAL_TOKEN` | derived from `QED_SECRET` | Bearer token for `/internal/*` |
 | `QED_REDIRECT_HOSTS` | All QED public hosts, listed in `config.rs` | Aliases answered with HTTP 308 to the origin; the canonical host is excluded. Legacy `qed.so` API and MCP routes remain direct |
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |
 | `QED_MCP_REGISTRY_AUTH` | | The line served at `/.well-known/mcp-registry-auth` |
 | `QED_IP_SALT` | derived from `QED_SECRET` | Salt for the hashed address stored with a submission |
+| `QED_EXPORT_CHECKS` | none (off) | Environments in which the site takes checks of submitted exports (docs/operations.md, ADR 0056) |
+| `QED_EXPORT_UPLOADS` | `2` | Uploads of exports one site process streams at once (1 to 16). Each may hold about 20 MiB (a line, its parsed values, and the export as the blob store sends it), so raise it only with the pod's memory: 2 fit the 256 MiB of today. An account streams at most one less than this, whatever its `export_uploads_at_once`, so one account never fills a pod; raise both for the throughput benchmark's account on larger web pods |
 
 With `QED_METRICS` set, `/internal/*` and `/metrics` are served only on that listener, which the
 ingress does not route.

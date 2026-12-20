@@ -78,35 +78,21 @@ impl SentAlone {
     }
 }
 
-/// The group key of `job`, when it may lead a group. Any doubt runs it alone. A job of an
-/// environment whose library replay is pending (ADR 0048) leads none: it runs alone, which holds
-/// it until the replay ends, and no follower is claimed only to be held.
+/// The group key of `job`, when it may lead a group. Any doubt runs it alone.
 pub async fn lead(app: &App, job: &jobs::Job) -> Option<GroupKey> {
     let s = &app.config.pair_groups;
-    if s.size <= 1 || job.kind != "verify" || job.attempts != 1 {
+    // A job that takes up a suspended run runs it alone (ADR 0053).
+    if s.size <= 1 || job.kind != "verify" || job.attempts != 1 || job.resume_run.is_some() {
         return None;
     }
     match jobs::group_key(&app.pool, &app.config.worker_id, job).await {
-        Ok(Some(key)) if s.groups(&key.environment) && !replay_holds(app, &key.environment) => {
-            Some(key)
-        }
+        Ok(Some(key)) if s.groups(&key.environment) => Some(key),
         Ok(_) => None,
         Err(error) => {
             tracing::warn!(job = %job.id, %error, "could not tell whether the job may lead a group; it runs alone");
             None
         }
     }
-}
-
-/// Whether verify jobs of `environment` wait for its library replay (ADR 0048).
-fn replay_holds(app: &App, environment: &str) -> bool {
-    let Some(rt) = &app.library_replay else {
-        return false;
-    };
-    app.environments
-        .by_id
-        .get(environment)
-        .is_some_and(|(env, _, _)| rt.holds(env))
 }
 
 /// A member ready to run in the group, or one that must run alone.
@@ -123,12 +109,16 @@ pub async fn run(app: &App, lead: &jobs::Job, key: GroupKey) -> anyhow::Result<(
         return Ok(());
     };
     let pair = group_pair(app, &inspected).await;
-    let Some(prepared) = verify::create(app, lead, inspected).await? else {
+    let Some(prepared) = verify::create(app, lead, inspected, None).await? else {
         return Ok(());
     };
     let Some(pair) = pair else {
         return alone(app, lead, &prepared).await;
     };
+    // The lead was already claimed. Do not claim followers after a verifier pin denial.
+    if app.verifier_paused() {
+        return alone(app, lead, &prepared).await;
+    }
     let group = Uuid::new_v4();
     let s = &app.config.pair_groups;
     let followers = match jobs::claim_group(
@@ -184,7 +174,7 @@ async fn follower(app: &App, job: jobs::Job, group: Uuid) -> Option<Member<'_>> 
         put_back(app, &job, group, "it cannot run in a pair group").await;
         return None;
     };
-    match verify::create(app, &job, inspected).await {
+    match verify::create(app, &job, inspected, None).await {
         Ok(Some(prepared)) => Some(Member {
             job,
             prepared,
@@ -200,9 +190,10 @@ async fn follower(app: &App, job: jobs::Job, group: Uuid) -> Option<Member<'_>> 
 
 /// Run a prepared job alone, as `verify::run_alone` does.
 async fn alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
-    let r = Box::pin(verify::run_created(app, job, p)).await;
+    let lease = verify::Leases::renew(app, &[job]);
+    let r = Box::pin(verify::run_created(app, job, p, &lease)).await;
     if r.is_err() {
-        runs::abandon(&app.pool, p.run_id).await?;
+        p.abandon(app, job).await?;
     }
     r
 }
@@ -210,7 +201,7 @@ async fn alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<(
 /// A member left without a group leaves it, so that it counts as the run it is, and runs alone.
 async fn leave_and_run_alone(app: &App, job: &jobs::Job, p: &Prepared<'_>) -> anyhow::Result<()> {
     if !jobs::leave_group(&app.pool, job.id, &app.config.worker_id).await? {
-        runs::abandon(&app.pool, p.run_id).await?;
+        p.abandon(app, job).await?;
         anyhow::bail!("the job's lease was lost before it ran; another worker has it");
     }
     alone(app, job, p).await
@@ -395,7 +386,8 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
         }
     };
     let ids: Vec<Uuid> = members.iter().map(|m| m.job.id).collect();
-    let leases = Leases::renew(app, &ids);
+    let held: Vec<&jobs::Job> = members.iter().map(|m| &m.job).collect();
+    let leases = Leases::renew(app, &held);
     let s = &app.config.pair_groups;
     let executor = crate::room::Watched::new(app.executor.as_ref());
     let sending = SendBack::new(ids, &app.sent_alone);
@@ -410,7 +402,8 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
     let handles: Vec<_> = (0..members.len()).map(|k| pair_group.member(k)).collect();
     let observers: Vec<_> = members
         .iter()
-        .map(|m| DbObserver::new(app.pool.clone(), m.prepared.run_id))
+        .enumerate()
+        .map(|(k, m)| DbObserver::new(app.pool.clone(), m.prepared.run_id, leases.fence(k)))
         .collect();
     let mut registries = Vec::with_capacity(members.len());
     for m in members {
@@ -419,12 +412,6 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
                 .await
                 .ok(),
         );
-    }
-    // Each member names the replay set of its library image, as a run alone does (ADR 0048).
-    // `verify::prepare` held every member whose environment's replay is pending.
-    let mut replay_sets = Vec::with_capacity(members.len());
-    for m in members {
-        replay_sets.push(crate::library_replay::named_set(app, m.prepared.env).await);
     }
     let mut contexts = Vec::with_capacity(members.len());
     for (k, m) in members.iter().enumerate() {
@@ -456,7 +443,7 @@ async fn run_members(app: &App, group: Uuid, members: &[Member<'_>]) {
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
-            library_replay: replay_sets[k].clone(),
+            analyzer: &app.analyzer,
             modules: registries[k]
                 .as_ref()
                 .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
@@ -571,12 +558,21 @@ async fn record_modules(
 async fn fail(app: &App, job: &jobs::Job, run: Option<Uuid>, error: &anyhow::Error) {
     let error = format!("{error:#}");
     tracing::warn!(job = %job.id, %error, "a member of a pair group failed");
+    // Only under the job's claim: once its lease ran out, the run may be another claim's.
     if let Some(run) = run
-        && let Err(e) = runs::abandon(&app.pool, run).await
+        && let Err(e) = runs::abandon_claimed(&app.pool, run, job.id, job.locked_at).await
     {
         tracing::error!(error = %e, "abandoning a member's run failed");
     }
-    if let Err(e) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+    if let Err(e) = jobs::fail(
+        &app.pool,
+        job.id,
+        &app.config.worker_id,
+        job.locked_at,
+        &error,
+    )
+    .await
+    {
         tracing::error!(error = %e, "recording a member's failure failed");
     }
 }

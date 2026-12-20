@@ -106,11 +106,13 @@ const ELASTIC_CLAIM: &str = "
         order by reserved.run_after, reserved.priority, reserved.id
         limit 1
     )
-    returning id, kind, payload, attempts, max_attempts";
+    returning id, kind, payload, attempts, max_attempts, resume_run, locked_at";
 
-/// Running runs per class: the members of a pair group are one run.
+/// Jobs per class, then the runs that occupy the room and the batch share of those runs.
+/// Count both kinds as in [`super::RUNS_WITHIN`]. A pair group is one run.
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
-        count(distinct coalesce(run_group, id)) filter (where kind = 'verify')
+        count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check')),
+        count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check') and priority >= 0)
      from jobs where state = 'running' group by cost_class";
 
 /// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
@@ -137,6 +139,7 @@ async fn take(
     classes: &[String],
     lease_secs: i64,
     band: Band,
+    asked: std::time::Instant,
 ) -> anyhow::Result<Option<Job>> {
     if kinds.is_empty() || classes.is_empty() {
         return Ok(None);
@@ -151,13 +154,13 @@ async fn take(
         .bind(high)
         .fetch_optional(&mut **tx)
         .await?;
-    super::claimed_job(row)
+    super::claimed_job(row, asked)
 }
 
 /// Claim ready work within its reservation before lending any idle slots to a
 /// small verification. Reserved work takes the next freed slot before a
-/// borrowed small claim. Every running verify job counts against the smaller
-/// of the configured total and the current global room budget, including an
+/// borrowed small claim. Every running verification or export check counts against
+/// the smaller of the configured total and the global room budget, including an
 /// expired lease until the existing reaper releases it. Unbounded room still
 /// keeps the configured global cap. Other work only uses its reservation.
 /// Interactive verify jobs ([`super::INTERACTIVE_PRIORITY`]) go before batch
@@ -172,6 +175,22 @@ pub async fn claim_elastic(
     lease_secs: i64,
     room_budget: Option<i64>,
 ) -> anyhow::Result<Option<ElasticClaim>> {
+    claim_elastic_reserving(pool, worker, kinds, classes, lease_secs, room_budget, 0).await
+}
+
+/// [`claim_elastic`] with `for_checks` of the verify budget held for interactive jobs: batch
+/// verify work takes a run only while fewer than the budget less `for_checks` batch verify runs
+/// run ([`super::claim_within_reserving`]). Zero holds nothing.
+pub async fn claim_elastic_reserving(
+    pool: &PgPool,
+    worker: &str,
+    kinds: &[String],
+    classes: &ElasticClasses,
+    lease_secs: i64,
+    room_budget: Option<i64>,
+    for_checks: i64,
+) -> anyhow::Result<Option<ElasticClaim>> {
+    ensure!(for_checks >= 0, "negative room for checks");
     ensure!(
         kinds.len() <= 4
             && kinds
@@ -187,16 +206,20 @@ pub async fn claim_elastic(
     if classes.slots.is_empty() || kinds.is_empty() {
         return Ok(None);
     }
+    let asked = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     lock_claim(&mut tx).await?;
-    let active: Vec<(String, i64, i64)> =
+    let active: Vec<(String, i64, i64, i64)> =
         sqlx::query_as(RUNNING_COUNTS).fetch_all(&mut *tx).await?;
-    let verify_count: i64 = active.iter().map(|(_, _, verify)| *verify).sum();
+    let verify_count: i64 = active.iter().map(|(_, _, verify, _)| *verify).sum();
+    let batch_count: i64 = active.iter().map(|(_, _, _, batch)| *batch).sum();
     let verify_budget = classes.total.min(room_budget.unwrap_or(classes.total));
     let within_room = verify_count < verify_budget;
+    // Batch verify work leaves the room held for checks to them.
+    let batch_within = within_room && batch_count < verify_budget - for_checks;
     let eligible: Vec<String> = kinds
         .iter()
-        .filter(|k| within_room || *k != "verify")
+        .filter(|k| batch_within || *k != "verify")
         .cloned()
         .collect();
     let reserved: Vec<String> = classes
@@ -205,32 +228,63 @@ pub async fn claim_elastic(
         .filter(|(class, slots)| {
             active
                 .iter()
-                .find(|(c, _, _)| c == *class)
-                .map_or(0, |(_, count, _)| *count)
+                .find(|(c, _, _, _)| c == *class)
+                .map_or(0, |(_, count, _, _)| *count)
                 < **slots
         })
         .map(|(class, _)| class.clone())
         .collect();
-    let verify = within_room && kinds.iter().any(|k| k == "verify");
-    let borrow = verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
-    let bands = if verify && batch_turn(&mut tx).await? {
-        [Band::Batch, Band::Interactive]
+    // A job that takes up a suspended run goes first, within its class's reservation, whenever
+    // the room budget has room for a run (ADR 0053, decision 1): before interactive work, and on
+    // batch work's turn too. It is a verify job, so it is claimed by `kinds`, not by `eligible`,
+    // which leaves verify out once batch work holds its part. A resumed batch run takes only that
+    // part; the rest is held for checks.
+    let resumed = if reserved.is_empty() || !within_room {
+        None
     } else {
-        [Band::Interactive, Band::Batch]
-    };
-    let only_verify = ["verify".to_string()];
-    let mut claim = None;
-    for band in bands {
-        // Only verify jobs are interactive.
-        let wanted: &[String] = match band {
-            Band::Interactive if verify => &only_verify,
-            Band::Interactive => &[],
-            Band::Batch => &eligible,
+        let resume = if batch_within {
+            super::CLAIM_RESUME
+        } else {
+            super::CLAIM_RESUME_CHECK
         };
-        claim =
-            take_or_borrow(&mut tx, worker, wanted, &reserved, borrow, lease_secs, band).await?;
-        if claim.is_some() {
-            break;
+        sqlx::query(resume)
+            .bind(worker)
+            .bind(kinds)
+            .bind(lease_secs as f64)
+            .bind(&reserved)
+            .fetch_optional(&mut *tx)
+            .await?
+    };
+    let mut claim = super::claimed_job(resumed, asked)?.map(|job| ElasticClaim {
+        job,
+        borrowed: false,
+    });
+    if claim.is_none() {
+        let verify = within_room && kinds.iter().any(|k| k == "verify");
+        let borrow =
+            verify && classes.slots.contains_key("S") && !reserved.iter().any(|c| c == "S");
+        let bands = if verify && batch_turn(&mut tx).await? {
+            [Band::Batch, Band::Interactive]
+        } else {
+            [Band::Interactive, Band::Batch]
+        };
+        let only_verify = ["verify".to_string()];
+        for band in bands {
+            // Only verify jobs are interactive.
+            let wanted: &[String] = match band {
+                Band::Interactive if verify => &only_verify,
+                Band::Interactive => &[],
+                Band::Batch => &eligible,
+            };
+            // A borrowed slot takes batch work only within batch work's part of the room.
+            let borrow = borrow && (band == Band::Interactive || batch_within);
+            claim = take_or_borrow(
+                &mut tx, worker, wanted, &reserved, borrow, lease_secs, band, asked,
+            )
+            .await?;
+            if claim.is_some() {
+                break;
+            }
         }
     }
     tx.commit().await?;
@@ -238,7 +292,8 @@ pub async fn claim_elastic(
 }
 
 /// A job of `kinds` in `band` within the `reserved` classes, else, when `borrow`, a small
-/// verification in an idle slot.
+/// verification in an idle slot; asked for at `asked` ([`super::Job::claimed`]).
+#[allow(clippy::too_many_arguments)]
 async fn take_or_borrow(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     worker: &str,
@@ -247,8 +302,9 @@ async fn take_or_borrow(
     borrow: bool,
     lease_secs: i64,
     band: Band,
+    asked: std::time::Instant,
 ) -> anyhow::Result<Option<ElasticClaim>> {
-    if let Some(job) = take(tx, worker, kinds, reserved, lease_secs, band).await? {
+    if let Some(job) = take(tx, worker, kinds, reserved, lease_secs, band, asked).await? {
         return Ok(Some(ElasticClaim {
             job,
             borrowed: false,
@@ -264,6 +320,7 @@ async fn take_or_borrow(
         &["S".into()],
         lease_secs,
         band,
+        asked,
     )
     .await?;
     Ok(job.map(|job| ElasticClaim {
@@ -315,26 +372,22 @@ mod tests {
             (&["verify"][..], &["M", "L", "S"][..], Band::Interactive),
         ] {
             let mut tx = pool.begin().await?;
-            let (low, high) = band.priorities();
-            let plan: Value = sqlx::query_scalar(&format!(
-                "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
-            ))
-            .bind("w")
-            .bind(kinds)
-            .bind(60.0)
-            .bind(classes)
-            .bind(low)
-            .bind(high)
-            .fetch_one(&mut *tx)
-            .await?;
+            // A connection's first claim also reads the catalog rows that the update's triggers,
+            // foreign keys and index support functions need, and those grow with every schema
+            // the other tests add to the same database. The first claim is undone; the second
+            // is measured, and reads only what the claim itself reads.
+            sqlx::query("savepoint first").execute(&mut *tx).await?;
+            let first = explain_claim(&mut tx, kinds, classes, band).await?;
+            sqlx::query("rollback to savepoint first")
+                .execute(&mut *tx)
+                .await?;
+            let plan = explain_claim(&mut tx, kinds, classes, band).await?;
             let root = &plan[0]["Plan"];
-            let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
-                + root["Shared Read Blocks"].as_u64().unwrap();
-            let candidates = &root["Plans"][0];
-            let candidate_buffers = candidates["Shared Hit Blocks"].as_u64().unwrap()
-                + candidates["Shared Read Blocks"].as_u64().unwrap();
+            let buffers = blocks(root);
+            let candidate_buffers = blocks(&root["Plans"][0]);
             eprintln!(
-                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks"
+                "elastic eligible index ranges {kinds:?} {band:?}: {candidate_buffers} candidate blocks, {buffers} total blocks, {} on the connection's first claim",
+                blocks(&first[0]["Plan"])
             );
             // The interactive band may also be read along `jobs_ready`: either way, few blocks.
             assert!(
@@ -344,7 +397,7 @@ mod tests {
             );
             assert!(
                 candidate_buffers < 100 && buffers < 200,
-                "{buffers} total, {candidate_buffers} candidate blocks: {plan}"
+                "{buffers} total, {candidate_buffers} candidate blocks: {plan}\nthe first claim: {first}"
             );
             tx.rollback().await?;
         }
@@ -359,5 +412,31 @@ mod tests {
         eprintln!("elastic active count: {buffers} shared blocks");
         assert!(buffers < 100, "{plan}");
         Ok(())
+    }
+
+    /// `explain (analyze, buffers)` of [`ELASTIC_CLAIM`] in `tx`: it takes a job.
+    async fn explain_claim(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        kinds: &[&str],
+        classes: &[&str],
+        band: Band,
+    ) -> anyhow::Result<Value> {
+        let (low, high) = band.priorities();
+        Ok(sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {ELASTIC_CLAIM}"
+        ))
+        .bind("w")
+        .bind(kinds)
+        .bind(60.0)
+        .bind(classes)
+        .bind(low)
+        .bind(high)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// The shared blocks a plan node read, from the cache or not.
+    fn blocks(node: &Value) -> u64 {
+        node["Shared Hit Blocks"].as_u64().unwrap() + node["Shared Read Blocks"].as_u64().unwrap()
     }
 }

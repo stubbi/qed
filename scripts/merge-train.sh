@@ -11,8 +11,10 @@
 #   a check failed       -> comment, drop `ship`
 #   green                -> merge (squash; a merge commit with the label `merge-commit`)
 # Green means every workflow run on the head passed and each job in REQUIRED_JOBS succeeded in
-# REQUIRED_WORKFLOW: the rule check-merged-pr.sh applies to the result. Then every open pull
-# request into main is checked for conflicts, so a conflict shows when main moves.
+# REQUIRED_WORKFLOW: the rule check-merged-pr.sh applies to the result. Ship label
+# (.github/workflows/ship-label.yaml) only wakes the train and checks nothing, so its runs do not
+# count. Then every open pull request into main is checked for conflicts, so a conflict shows when
+# main moves.
 #
 #   GH_TOKEN=<app token> REQUIRED_JOBS='["rust", …]' scripts/merge-train.sh [--dry-run]
 #
@@ -24,6 +26,8 @@ set -euo pipefail
 REPO="${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY}"
 BASE="${BASE_BRANCH:-main}"
 REQUIRED_WORKFLOW="${REQUIRED_WORKFLOW:-CI}"
+# A run of it that was cancelled, failed in set-up or waits for approval says nothing of the head.
+RELAY_WORKFLOW="Ship label"
 : "${REQUIRED_JOBS:?set REQUIRED_JOBS to the JSON list of CI jobs that must succeed}"
 jq -e 'type == "array" and length > 0' <<<"$REQUIRED_JOBS" >/dev/null || {
   echo "FAIL: REQUIRED_JOBS must be a JSON list of job names" >&2
@@ -62,6 +66,7 @@ mergeable() {
 checks() {
   local head="$1" runs bad=() name status conclusion required_id jobs
   runs="$(bash "$(dirname "${BASH_SOURCE[0]}")/workflow-runs.sh" "$REPO" "$head" pull_request)" || return
+  runs="$(jq --arg relay "$RELAY_WORKFLOW" '[.[] | select(.name != $relay)]' <<<"$runs")" || return
   jq -e --arg w "$REQUIRED_WORKFLOW" 'any(.[]; .name == $w)' <<<"$runs" >/dev/null || {
     echo pending
     return

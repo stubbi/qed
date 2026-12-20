@@ -37,6 +37,8 @@ use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
 
+pub mod analyze;
+pub use analyze::{Analyzer, IN_PROCESS};
 mod dependency_capture;
 pub use dependency_capture::{
     BASE_CAPTURE_STEP, BaseBundle, BasePart, BaseReport, MAX_REPORT_BYTES, MeasuredView,
@@ -248,9 +250,9 @@ pub struct Context<'a> {
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
-    /// The passing replay of the library image's own modules, which the trusted worker found for
-    /// this environment and the attestation names (ADR 0048). `None` names none.
-    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
+    /// Where a pair's exports are parsed for its analysis and for the files its export kernels
+    /// check: in a child process ([`Analyzer::this_binary`]), or here ([`IN_PROCESS`]).
+    pub analyzer: &'a Analyzer,
 }
 
 /// What a run produced.
@@ -663,6 +665,14 @@ impl<'a> Recorder<'a> {
         if let Some(batch) = &outcome.batch {
             outputs.insert("batch".into(), json!(batch));
         }
+        // Which path served the step (ADR 0055): a slot, or the executor's own after a slot could
+        // not.
+        if let Some(slot) = &outcome.slot {
+            outputs.insert("slot".into(), json!(slot));
+        }
+        if let Some(why) = &outcome.slot_fault {
+            outputs.insert("slot_fault".into(), json!(why));
+        }
         let record = StepRecord {
             idx,
             name: name.into(),
@@ -670,9 +680,10 @@ impl<'a> Recorder<'a> {
             command,
             image: self.ctx.executor.image(),
             sandbox: outcome
-                .batch
+                .slot
                 .as_ref()
-                .map(|b| b.sandbox.clone())
+                .map(|s| s.sandbox.clone())
+                .or_else(|| outcome.batch.as_ref().map(|b| b.sandbox.clone()))
                 .unwrap_or_else(|| self.ctx.executor.sandbox()),
             started_at: started,
             finished_at: now(),
@@ -732,15 +743,60 @@ impl<'a> Recorder<'a> {
         counts: bool,
         f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
     ) -> StepRecord {
-        self.ctx
-            .observer
-            .step_started(idx, name, kind, &command)
-            .await;
-        let started = now();
+        let started = self.start_trusted(idx, name, kind, &command).await;
         let t = std::time::Instant::now();
         let cpu0 = cpu_ms_self();
-        let mut log = format!("$ {}\n", command.join(" ")).into_bytes();
+        let mut log = trusted_log_header(&command);
         let (verdict, reason, outputs) = f(&mut log);
+        let usage = analyze::Usage {
+            wall_ms: t.elapsed().as_millis() as u64,
+            cpu_ms: cpu_ms_self().saturating_sub(cpu0),
+            peak_memory_bytes: peak_rss_self(),
+        };
+        let found = TrustedFindings {
+            verdict,
+            reason,
+            outputs,
+            log,
+        };
+        self.trusted_record(idx, name, kind, command, counts, started, usage, found)
+            .await
+    }
+
+    /// Announce a trusted step at place `idx`, and say when it started.
+    async fn start_trusted(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        command: &[String],
+    ) -> String {
+        self.ctx
+            .observer
+            .step_started(idx, name, kind, command)
+            .await;
+        now()
+    }
+
+    /// The record of a trusted step that started at `started`, announced.
+    #[allow(clippy::too_many_arguments)]
+    async fn trusted_record(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
+        command: Vec<String>,
+        counts: bool,
+        started: String,
+        usage: analyze::Usage,
+        found: TrustedFindings,
+    ) -> StepRecord {
+        let TrustedFindings {
+            verdict,
+            reason,
+            outputs,
+            mut log,
+        } = found;
         if !reason.is_empty() {
             log.extend_from_slice(format!("{}: {reason}\n", verdict.as_str()).as_bytes());
         }
@@ -757,9 +813,9 @@ impl<'a> Recorder<'a> {
             sandbox: "trusted".into(),
             started_at: started,
             finished_at: now(),
-            wall_ms: t.elapsed().as_millis() as u64,
-            cpu_ms: cpu_ms_self().saturating_sub(cpu0),
-            peak_memory_bytes: peak_rss_self(),
+            wall_ms: usage.wall_ms,
+            cpu_ms: usage.cpu_ms,
+            peak_memory_bytes: usage.peak_memory_bytes,
             exit_code: Some(if verdict == StepVerdict::Ok { 0 } else { 1 }),
             signal: None,
             verdict,
@@ -855,6 +911,20 @@ fn signal_name(sig: i32) -> &'static str {
         15 => "SIGTERM",
         _ => "signal",
     }
+}
+
+/// What a trusted step found: its verdict, the reason, its outputs, and its log from the command
+/// line on.
+struct TrustedFindings {
+    verdict: StepVerdict,
+    reason: String,
+    outputs: BTreeMap<String, Value>,
+    log: Vec<u8>,
+}
+
+/// The first line of a trusted step's log: its command.
+fn trusted_log_header(command: &[String]) -> Vec<u8> {
+    format!("$ {}\n", command.join(" ")).into_bytes()
 }
 
 fn cpu_ms_self() -> u64 {
@@ -1023,6 +1093,7 @@ impl<'a> Context<'a> {
             warm_placement_canary: self.warm_placement_canary,
             strict_dependency_readback: false,
             hide: vec![],
+            slot: None,
         }
     }
 
@@ -1081,6 +1152,12 @@ impl<'a> Context<'a> {
             verifier: format!("qed-verify {VERSION}"),
             verifier_sha256,
             kernel_profile: self.env.kernel_profile.clone(),
+            // The library image QED takes as given, when it is one (ADR 0058): the record says
+            // so, so that the trust basis of the run's kernels is in what the log seals.
+            library: qed_core::library_basis::LibraryRecord::of(
+                &self.env.id,
+                self.env.images.get("environment").map(String::as_str),
+            ),
         }
     }
 
@@ -1115,19 +1192,29 @@ pub(crate) fn open_export(path: &Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
-/// The trusted side reads and parses exports, and stores them, one run at a time. Parsing one
-/// Formal Conjectures pair's two exports (70 and 83 MB) peaked at 229 MiB in the release build,
-/// and keeping an export reads the whole file. A worker runs several runs at once
-/// (`QED_CLASSES`) in a fixed memory limit, and 512Mi was OOMKilled during such pairs. The steps
-/// that run in pods do not wait for this.
+/// The trusted side reads and parses exports in this process, and stores them, one run at a time.
+/// Parsing one Formal Conjectures pair's two exports (70 and 83 MB) peaked at 229 MiB in the
+/// release build, and keeping an export reads the whole file. A worker runs several runs at once
+/// (`QED_CLASSES`) in a fixed memory limit, and 512Mi was OOMKilled during such pairs. A pair's
+/// exports are parsed in a child process when the context's analyzer has one ([`analyze`]), and
+/// the children take the analyzer's own turns instead; a project's exports, a library's, and
+/// keeping an export still take this one. The steps that run in pods do not wait for it.
 static EXPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Proof that the holder has its turn at [`EXPORT_READS`]. Reading, restricting and keeping an
 /// export take one, so a caller has to ask [`export_reads`] for its turn. Only tests in this
-/// module make one without a permit.
+/// module and a child process ([`analyze::child_main`]) make one without a permit.
 struct ExportReads {
     /// Released when the holder drops its turn.
     _permit: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+impl ExportReads {
+    /// The turn of a child process: it holds only its own memory, which goes back to the operating
+    /// system when it exits, so it waits for no other run.
+    fn own_process() -> ExportReads {
+        ExportReads { _permit: None }
+    }
 }
 
 /// Wait for this run's turn to read exports. The semaphore is never closed.
@@ -1142,14 +1229,7 @@ fn read_export(path: &Path, limits: Limits, _turn: &ExportReads) -> Result<Expor
 }
 
 fn export_ref(role: &str, e: &Export, stored: bool) -> ExportRef {
-    ExportRef {
-        role: role.into(),
-        sha256: e.sha256.clone(),
-        bytes: e.bytes,
-        format_version: e.meta.format_version.clone(),
-        declarations: e.consts.len() as u64,
-        stored,
-    }
+    analyze::Parsed::of(e).export_ref(role, stored)
 }
 
 async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64, _turn: &ExportReads) -> bool {
@@ -1177,6 +1257,11 @@ pub struct EnvReplay {
 /// Replay every module under `roots` (module kernels take each root as a prefix) and, when the
 /// profile has export kernels, one export of every declaration under them.
 pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Result<EnvReplay> {
+    // A library's export is far larger than any analysis child's memory: it is read here.
+    let ctx = &Context {
+        analyzer: &IN_PROCESS,
+        ..ctx.clone()
+    };
     let started = now();
     let mut rec = Recorder::new(ctx);
     let w = &ctx.work;
@@ -1248,6 +1333,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
 /// no kernel checks ([`Export::unchecked`]), and, for kernels that decline axioms other than the
 /// standard three (con-leche exits 2 on a project's own axiom, and on `sorryAx` too, measured on
 /// v4.36.0), without the declarations that rest on such axioms.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Checked {
     path: PathBuf,
     sha256: String,
@@ -1331,10 +1417,37 @@ struct KernelExport<'a> {
     module: Option<(&'static str, &'a str)>,
     path: &'a Path,
     dir: PathBuf,
+    /// Written by [`KernelExport::prepare`] before any kernel's arguments are made.
     checked: [Option<Result<Checked, String>>; 2],
 }
 
 impl KernelExport<'_> {
+    /// Write the filtered files that kernels of `variants` (whether each takes only the standard
+    /// axioms) check, where `analyzer` parses the export.
+    async fn prepare(
+        &mut self,
+        analyzer: &Analyzer,
+        variants: &BTreeSet<bool>,
+        limits: Limits,
+        timeout: Duration,
+    ) {
+        for &standard_axioms_only in variants {
+            let checked = match mkdir(&self.dir) {
+                Ok(()) => {
+                    let request = analyze::RestrictRequest {
+                        export: self.path.to_path_buf(),
+                        scratch: self.dir.clone(),
+                        limits,
+                        standard_axioms_only,
+                    };
+                    analyzer.restrict(&request, timeout).await
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            self.checked[usize::from(standard_axioms_only)] = Some(checked);
+        }
+    }
+
     fn arguments(
         &mut self,
         k: &KernelSpec,
@@ -1342,15 +1455,15 @@ impl KernelExport<'_> {
         axioms: &[String],
         evidence: &mut BTreeMap<String, Value>,
         turn: &ExportReads,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, SlotInputs), String> {
         mkdir(&self.dir).map_err(|e| e.to_string())?;
         evidence.insert(
             "export_sha256".into(),
             json!(file_sha256(self.path).map_err(|e| e.to_string())?),
         );
-        let (path, dir) = (self.path, self.dir.as_path());
         let restriction = self.checked[usize::from(k.standard_axioms_only)]
-            .get_or_insert_with(|| restrict(path, dir, limits, k.standard_axioms_only, turn));
+            .as_ref()
+            .ok_or_else(|| "the file the kernel checks was not written".to_string())?;
         let c = restriction.as_ref().map_err(Clone::clone)?;
         if c.path != self.path {
             for (key, n) in [
@@ -1365,6 +1478,7 @@ impl KernelExport<'_> {
             evidence.insert("checked_export_sha256".into(), json!(c.sha256));
         }
         let checked = c.path.as_path();
+        let mut slot = SlotInputs::default();
         let config = self
             .dir
             .join(format!("{}.json", k.name.replace(['/', ' '], "-")));
@@ -1381,18 +1495,81 @@ impl KernelExport<'_> {
             } else {
                 axioms
             };
-            let cfg = json!({"use_stdin": false, "export_file_path": checked,
-                "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
-                "num_threads": 2, "nat_extension": true, "string_extension": true});
+            let cfg = nanoda_config(&checked.display().to_string(), allowed);
             std::fs::write(&config, cfg.to_string()).map_err(|e| e.to_string())?;
+            slot.config = Some(
+                nanoda_config(&crate::slot::placeholder("export"), allowed)
+                    .to_string()
+                    .into_bytes(),
+            );
         }
-        Ok(k.argv
+        slot.checked = checked.to_path_buf();
+        Ok((
+            k.argv
+                .iter()
+                .map(|a| {
+                    a.replace("{export}", &checked.display().to_string())
+                        .replace("{config}", &config.display().to_string())
+                })
+                .collect(),
+            slot,
+        ))
+    }
+}
+
+/// What a slot needs of one export kernel's input: the file the kernel checks, and its
+/// configuration where it takes one, which names the file as the slot's input `export`.
+#[derive(Default)]
+struct SlotInputs {
+    checked: PathBuf,
+    config: Option<Vec<u8>>,
+}
+
+/// nanoda's configuration for the export at `path`, with `allowed` the axioms it may use.
+fn nanoda_config(path: &str, allowed: &[String]) -> Value {
+    json!({"use_stdin": false, "export_file_path": path,
+        "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
+        "num_threads": 2, "nat_extension": true, "string_extension": true})
+}
+
+/// The slot plan of export kernel `k` on one export (ADR 0055): its command with the slot's
+/// inputs in place of the files, the same environment, the checked export and, for a kernel
+/// that takes one, its configuration.
+fn kernel_slot_plan(
+    env: &Environment,
+    step: &str,
+    k: &KernelSpec,
+    cmd_env: &[(String, String)],
+    inputs: SlotInputs,
+) -> crate::slot::Plan {
+    use crate::slot::{PlanInput, PlanSource, placeholder};
+    let mut plan_inputs = vec![PlanInput {
+        name: "export".into(),
+        source: PlanSource::File(inputs.checked),
+        template: false,
+    }];
+    if let Some(config) = inputs.config {
+        plan_inputs.push(PlanInput {
+            name: "config".into(),
+            source: PlanSource::Bytes(config),
+            template: true,
+        });
+    }
+    crate::slot::Plan {
+        role: crate::slot::RoleKind::Kernel,
+        environment: env.id.clone(),
+        step: step.into(),
+        kernel: k.name.clone(),
+        argv: k
+            .argv
             .iter()
             .map(|a| {
-                a.replace("{export}", &checked.display().to_string())
-                    .replace("{config}", &config.display().to_string())
+                a.replace("{export}", &placeholder("export"))
+                    .replace("{config}", &placeholder("config"))
             })
-            .collect())
+            .collect(),
+        env: cmd_env.to_vec(),
+        inputs: plan_inputs,
     }
 }
 
@@ -1510,9 +1687,23 @@ async fn prepare_kernels(
             .enumerate()
             .filter(move |(_, k)| which.takes(k))
     };
-    // The trusted side prepares every export kernel's input in one turn, before any starts.
+    // The trusted side prepares every export kernel's input before any starts: first the files
+    // the kernels check, each written where `ctx.analyzer` parses, in a turn of its own; then
+    // the rest in one turn.
     let reads_export =
         !blocked && !inputs.is_empty() && selected().any(|(_, k)| k.input == KernelInput::Export);
+    if reads_export {
+        let variants: BTreeSet<bool> = selected()
+            .filter(|(_, k)| k.input == KernelInput::Export)
+            .map(|(_, k)| k.standard_axioms_only)
+            .collect();
+        let timeout = Duration::from_secs(ctx.env.step_timeout_secs);
+        for input in &mut inputs {
+            input
+                .prepare(ctx.analyzer, &variants, ctx.limits, timeout)
+                .await;
+        }
+    }
     let turn = match reads_export {
         true => Some(export_reads().await),
         false => None,
@@ -1580,12 +1771,14 @@ async fn prepare_kernels(
                     continue;
                 };
                 let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+                let mut slot_inputs = Vec::new();
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
                         let mut evidence = BTreeMap::new();
-                        let argv =
+                        let (argv, slot) =
                             input.arguments(k, ctx.limits, axioms, &mut evidence, exports)?;
+                        slot_inputs.push(slot);
                         if let Some((role, module)) = input.module {
                             evidence.insert("module".into(), json!(module));
                             compared_evidence.entry(role).or_default().push(evidence);
@@ -1634,6 +1827,13 @@ async fn prepare_kernels(
                 // counts asks for the executor's default until it is measured where it counts.
                 if !k.counts {
                     c.memory = Some(export_memory);
+                }
+                // A kernel of the run's one export may run in a slot instead (ADR 0055); one that
+                // checks compared exports too runs them in one command, as a Job.
+                if slot_inputs.len() == 1
+                    && let Some(slot) = slot_inputs.pop()
+                {
+                    c.slot = Some(kernel_slot_plan(ctx.env, &name, k, &c.env, slot));
                 }
                 c
             }
@@ -2224,7 +2424,8 @@ struct PairAnalysis {
     reference_constants: u64,
 }
 
-/// `analyze` at place `idx`: QED's own reading of the challenge's and the solution's exports.
+/// `analyze` at place `idx`: QED's own reading of the challenge's and the solution's exports
+/// ([`analyze::pair`]), where `ctx.analyzer` parses them. Each export that parsed is kept after.
 async fn analyze_pair(
     rec: &Recorder<'_>,
     ctx: &Context<'_>,
@@ -2251,87 +2452,82 @@ async fn analyze_pair(
             reference_constants: 0,
         };
     }
-    let turn = export_reads().await;
-    let limits = ctx.limits;
-    let ce = read_export(ch_export, limits, &turn);
-    let se = read_export(sol_export, limits, &turn);
-    let mut keep_c = false;
-    let mut keep_s = false;
-    if let Ok(e) = &ce {
-        keep_c = keep_export(ctx, ch_export, e.bytes, &turn).await;
-    }
-    if let Ok(e) = &se {
-        keep_s = keep_export(ctx, sol_export, e.bytes, &turn).await;
-    }
-    let target = spec.target.clone();
-    let candidates = if spec.candidates.is_empty() {
-        vec![target.clone()]
-    } else {
-        spec.candidates.clone()
+    let request = analyze::PairRequest {
+        challenge_export: ch_export.to_path_buf(),
+        solution_export: sol_export.to_path_buf(),
+        challenge_described: ch_described.to_path_buf(),
+        solution_described: sol_described.to_path_buf(),
+        limits: ctx.limits,
+        reference: std::borrow::Cow::Borrowed(ctx.reference),
+        style: spec.style,
+        target: spec.target.clone(),
+        target_module: spec.target_module.clone(),
+        candidates: if spec.candidates.is_empty() {
+            vec![spec.target.clone()]
+        } else {
+            spec.candidates.clone()
+        },
+        theorem_names: spec.theorem_names.clone(),
     };
-    let style = spec.style;
-    let names = spec.theorem_names.clone();
-    let reference = ctx.reference;
-    // Display data only: a describe file that cannot be read leaves the statement without the
-    // declaration's own binder names.
-    let ch_desc = analysis::read_described(ch_described).unwrap_or_default();
-    let sol_desc = analysis::read_described(sol_described).unwrap_or_default();
-    let mut shown = None;
-    let mut pv = None;
-    let mut rc = 0;
-    let mut ex = Vec::new();
-    let record = rec.trusted_at(idx, "analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "challenge.ndjson".into(), "solution.ndjson".into()], |log| {
-        let mut out = BTreeMap::new();
-        let (ce, se) = match (ce, se) {
-            (Ok(c), Ok(s)) => (c, s),
-            (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
-            (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
-        };
-        ex.push(export_ref("challenge", &ce, keep_c));
-        ex.push(export_ref("solution", &se, keep_s));
-        out.insert("challenge_export_sha256".into(), json!(ce.sha256));
-        out.insert("solution_export_sha256".into(), json!(se.sha256));
-        log.extend_from_slice(
-            format!(
-                "challenge export {} ({} bytes, {} declarations, format {}, exporter {} {}, Lean {})\nsolution export {} ({} bytes, {} declarations)\n",
-                ce.sha256, ce.bytes, ce.consts.len(), ce.meta.format_version, ce.meta.exporter, ce.meta.exporter_version, ce.meta.lean_version,
-                se.sha256, se.bytes, se.consts.len()
-            )
-            .as_bytes(),
-        );
-        for e in [&ce, &se] {
-            match analysis::check_core(e, reference) {
-                Ok(n) => rc += n,
-                Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
+    let command: Vec<String> = [
+        "qed-verify",
+        "analyze",
+        "challenge.ndjson",
+        "solution.ndjson",
+    ]
+    .map(String::from)
+    .into();
+    let started = rec
+        .start_trusted(idx, "analyze", StepKind::Analyze, &command)
+        .await;
+    let timeout = Duration::from_secs(ctx.env.step_timeout_secs);
+    let (report, usage) = ctx.analyzer.pair(&request, timeout).await;
+    // Keeping an export reads the whole file, so it takes a turn of its own.
+    let mut kept = [false; 2];
+    {
+        let turn = export_reads().await;
+        for (keep, (path, parsed)) in kept.iter_mut().zip([
+            (ch_export, &report.challenge),
+            (sol_export, &report.solution),
+        ]) {
+            if let Some(p) = parsed {
+                *keep = keep_export(ctx, path, p.bytes, &turn).await;
             }
         }
-        log.extend_from_slice(format!("{rc} constants compared with the toolchain's own: identical\n").as_bytes());
-        let result = match style {
-            PairStyle::Statement => analysis::check_pair(&ce, &se, &target, &candidates, reference).map(|v| vec![v]),
-            PairStyle::SameName => analysis::check_same_name(&ce, &se, &names, reference),
-        };
-        match result {
-            Ok(vs) if vs.is_empty() => (StepVerdict::Fault, "the check named no theorem".into(), out),
-            Ok(vs) => {
-                let Some(v) = vs.into_iter().next() else {
-                    return (StepVerdict::Fault, "the check named no theorem".into(), out);
-                };
-                record_pair_verdict(&v, &target, &mut out, log);
-                shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
-                pv = Some(v);
-                (StepVerdict::Ok, String::new(), out)
-            }
-            Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, out),
-            Err(Finding::Fault(m)) => (StepVerdict::Fault, m, out),
-        }
-    })
-    .await;
+    }
+    let exports = match (&report.challenge, &report.solution) {
+        (Some(c), Some(s)) => vec![
+            c.export_ref("challenge", kept[0]),
+            s.export_ref("solution", kept[1]),
+        ],
+        _ => Vec::new(),
+    };
+    let mut log = trusted_log_header(&command);
+    log.extend_from_slice(report.log.as_bytes());
+    let found = TrustedFindings {
+        verdict: report.verdict,
+        reason: report.reason,
+        outputs: report.outputs,
+        log,
+    };
+    let record = rec
+        .trusted_record(
+            idx,
+            "analyze",
+            StepKind::Analyze,
+            command,
+            true,
+            started,
+            usage,
+            found,
+        )
+        .await;
     PairAnalysis {
         record,
-        pair: pv,
-        statement: shown,
-        exports: ex,
-        reference_constants: rc,
+        pair: report.pair,
+        statement: report.statement,
+        exports,
+        reference_constants: report.reference_constants,
     }
 }
 
@@ -3316,7 +3512,8 @@ async fn run_pair_inner(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: dependency_record.clone(),
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -3349,6 +3546,7 @@ async fn run_pair_inner(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;
@@ -3364,7 +3562,7 @@ async fn run_pair_inner(
 }
 
 /// What a pair's theorem page shows of its statement.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PairStatement {
     text: String,
     module: String,
@@ -3381,10 +3579,10 @@ fn pair_statement(
     se: &Export,
     ch_desc: &[Described],
     sol_desc: &[Described],
-    spec: &PairSpec,
+    target: &str,
+    target_module: &str,
     v: &PairVerdict,
 ) -> PairStatement {
-    let target = spec.target.as_str();
     let find = |d: &[Described], name: &str| {
         d.iter()
             .find(|x| x.name().as_deref() == Some(name))
@@ -3401,12 +3599,7 @@ fn pair_statement(
             SUBMISSION,
         )
     } else {
-        (
-            ce,
-            target,
-            find(ch_desc, target),
-            spec.target_module.as_str(),
-        )
+        (ce, target, find(ch_desc, target), target_module)
     };
     let Some(i) = x.index_of(name) else {
         return PairStatement::default();
@@ -3816,6 +4009,12 @@ async fn run_project_input(
     input: ProjectInput<'_>,
     registry: Option<registry_project::RegistryProducerRequest<'_>>,
 ) -> anyhow::Result<RunOutput> {
+    // A project's export can be far larger than a pair's, and its analysis below parses here
+    // too: the files its export kernels check are written in this process, as before.
+    let ctx = &Context {
+        analyzer: &IN_PROCESS,
+        ..ctx.clone()
+    };
     let started = now();
     let course = matches!(input, ProjectInput::Standalone(_, true));
     let mut rec = Recorder::new(ctx);
@@ -4558,7 +4757,8 @@ async fn run_project_input(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {
@@ -4583,6 +4783,7 @@ async fn run_project_input(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;
@@ -5314,6 +5515,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
         let k = kernel(
             &[
@@ -5628,8 +5830,8 @@ mod tests {
     /// Lean adds a partial `f._unsafe_rec` for every recursive definition. No kernel checks it,
     /// and nanoda panics on it, so every export kernel gets the export without it, and the step
     /// says how many it left out.
-    #[test]
-    fn every_kernel_checks_the_export_without_partial_and_unsafe_declarations() {
+    #[tokio::test]
+    async fn every_kernel_checks_the_export_without_partial_and_unsafe_declarations() {
         const RECURSIVE: &str = r#"{"in":5,"str":{"pre":0,"str":"f"}}
 {"in":6,"str":{"pre":5,"str":"_unsafe_rec"}}
 {"def":{"name":5,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[5]}}
@@ -5659,9 +5861,19 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
+        // As `prepare_kernels` does before any kernel's arguments are made.
+        input
+            .prepare(
+                &IN_PROCESS,
+                &BTreeSet::from([nanoda.standard_axioms_only]),
+                Limits::default(),
+                Duration::from_secs(60),
+            )
+            .await;
         let mut evidence = BTreeMap::new();
-        let argv = input
+        let (argv, slot) = input
             .arguments(
                 &nanoda,
                 Limits::default(),
@@ -5673,6 +5885,16 @@ mod tests {
         let cfg: Value = serde_json::from_slice(&std::fs::read(&argv[1]).unwrap()).unwrap();
         let checked = PathBuf::from(cfg["export_file_path"].as_str().unwrap());
         assert_ne!(checked, file);
+        // A slot checks the same file, and its configuration names it as the slot's input.
+        assert_eq!(slot.checked, checked);
+        let slot_cfg: Value = serde_json::from_slice(slot.config.as_deref().unwrap()).unwrap();
+        assert_eq!(slot_cfg["export_file_path"], "{input:export}");
+        let mut same = slot_cfg.clone();
+        same["export_file_path"] = cfg["export_file_path"].clone();
+        assert_eq!(
+            same, cfg,
+            "the slot's configuration differs only in the path"
+        );
         let text = std::fs::read_to_string(&checked).unwrap();
         assert!(
             text.contains(r#""name":5,"#) && !text.contains(r#""name":6,"#),

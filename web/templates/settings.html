@@ -37,7 +37,7 @@
           {%- if let Some(src) = avatar_src %}
           <img class="st-avatar" src="{{ src }}" width="64" height="64" alt="Your picture">
           {%- else %}
-          <span class="st-avatar st-initials" aria-hidden="true">{{ initials }}</span>
+          <span class="st-avatar pf-initials pf-h{{ hue }}" aria-hidden="true">{{ initials }}</span>
           {%- endif %}
           <div class="st-avatar-forms">
             <form method="post" action="/settings/avatar" enctype="multipart/form-data" class="au-form">

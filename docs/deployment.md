@@ -9,7 +9,14 @@ The deployment repository pins each image by digest.
    and smoke-tests changed images, with proven baseline reuse as described below.
    Drafts already run CI on each new commit.
 2. Once review and checks are complete, mark the pull request ready and add the
-   `ship` label. The merge train reads checks from the current pull request head.
+   `ship` label. The label starts the Ship label workflow, whose end starts the merge
+   train on `main`; so does the end of CI on a new head. The merge train reads checks
+   from the current pull request head. It has no `pull_request_target` trigger: GitHub
+   blocks that event in public repositories unless an Actions event policy allows it.
+   GitHub runs no `pull_request` workflow while a pull request conflicts with `main`, so
+   a `ship` label on a conflicting pull request starts nothing until `main` moves or the
+   six-hourly run comes; then the train labels it `conflict`. Merge `main` into the branch
+   first. `scripts/ship.sh` refuses to label a pull request that conflicts.
 3. Images publishes the merge commit once CI has passed on its exact tree. Pull request
    CI tests GitHub's merge of the head onto `main`; its last job, `tested <tree>`, names
    that tree once every other job passed. When `main` did not move between that run and
@@ -18,7 +25,9 @@ The deployment repository pins each image by digest.
    on the exact `main` commit. Either way it checks the dispatch installation's
    permission. It names the release once, chooses its images, and builds, tests and
    signs each image in a job of its own, in parallel. Each image has its own queue,
-   `images-publish-<image>`. A web-only release still builds only web.
+   `images-publish-<image>`. A web-only release still builds only web. Images runs
+   for the same commit also share a queue through the release record. If the push
+   and CI completion both start Images, the second checks that record before building.
 4. The hand-off waits for all selected images, then sends one exact release set to the
    deployment repository. Missing or mismatched images stop the set. The QED receiver
    checks each signature, tag and digest, checks retained images against the release,
@@ -29,6 +38,10 @@ The deployment repository pins each image by digest.
 5. CI checks the proposed pins, and the deployment repository publishes the merged
    pin set through Flux. The production check compares live versions with the completed
    release. A merged pin set is not evidence of live readiness.
+
+Wait for any Images run on the commit to finish before requesting a manual rebuild.
+GitHub keeps only one pending run in the group. A newer trigger can replace a pending
+request. A manual rebuild that starts still requests publication even after success.
 
 If a receiving run fails after images were published, retry the complete signed set at
 the same tag. Do not create a partial pin pull request. Retry the failed hand-off job
@@ -127,7 +140,24 @@ login; switch the Deployments back to the owner first.
 | Workflow and release rules | CI, on pull requests and pushes to `main` |
 | Container startup, version, and verifier smoke checks | CI and Images |
 | Image signatures and immutable digest pins | Images and deployment CI |
-| Live version and availability; runs that stopped ending | Production check |
+| Live version, availability, queue progress and the signed log head | Production check |
+
+### Checking the live log
+
+The production check takes the signed head in `GET /api/v1/status`, reconstructs the signed
+message and verifies it with OpenSSL against [the pinned key](../scripts/production-log-key.pub).
+It fetches the public entry at that exact sequence and hashes its fields again. It rejects a
+sequence below 4420, the checkpoint witnessed when this check was added. A valid signature
+alone cannot detect a stalled signer or a replay of a later checkpoint. Keep the signing
+and anchoring alerts enabled and check the full chain for any particular run.
+
+The key file holds the base64 encoding of the 32 public bytes. Its SHA-256 is
+`4a2395b2f07a75614bf4eda560ff9e15d7dd77cc00e2f5cbb796b093dd75df68`.
+The same key appears in [Rekor 4333678423](https://rekor.sigstore.dev/api/v1/log/entries?logIndex=4333678423)
+and [Rekor 4500476602](https://rekor.sigstore.dev/api/v1/log/entries?logIndex=4500476602).
+For a planned rotation, verify the replacement key with the operator outside the service,
+record its public witness and update the pin and test vector in a reviewed change.
+An unexpected key change needs investigation before changing the pin.
 
 ## The image contract
 
@@ -213,6 +243,51 @@ compiles therefore cannot use the database code: the verify image would not buil
 A change confined to `db`, `read` or `migrations` publishes web and worker and leaves
 the verifier as it is. `test_pipeline.py` checks that the left-out paths are exactly
 the modules behind the feature, and that both workflows list the same inputs.
+
+### Worker inputs
+
+`WORKER_PATHS`, in `images.yaml`, lists what the worker image is built from. A new worker pin
+replaces the one worker and stops every run under way, so a routine release publishes the worker
+only when one of these changed since the last successful release. A run started by hand, or run
+again, publishes it regardless. The list holds:
+
+- `Cargo.toml`, `Cargo.lock` and every member's `Cargo.toml`: the image builds with `--bin`, so
+  cargo resolves features across all workspace members, and a change to the site's manifest can
+  change the worker's dependencies;
+- the crates `qed-worker` and the bundled `qed-verify` build with: `qed-core` (with `db` and
+  `read`, which this build compiles), `qed-doi`, `qed-review`, `qed-source` and `qed-verify`;
+- `migrations/`: `qed-core` embeds them, the migration Job runs `qed-worker migrate` from this
+  image, and the site waits until every migration it embeds is applied;
+- the files the crates include from elsewhere at compile time, their tests included:
+  `deploy/verify/environments/` and the review prompt in `crates/qed-review/prompts/`, which is
+  Markdown;
+- `deploy/worker/`, `.dockerignore` and `scripts/build-image.sh`.
+
+`scripts/tests/test_image_inputs.py` derives what each image build reads from its Dockerfile, the
+crate graph and the files the crates include, and fails when `WORKER_PATHS` or `VERIFY_PATHS`
+leaves one out or lists an entry that covers nothing. It reads includes in test code too, which
+can only add inputs. It refuses what it cannot follow: a build script, a procedural macro crate
+of the workspace, a macro that reads files of the repository (`sqlx::query!` with `.sqlx`,
+`rust-embed`, `askama`), and Dockerfile bind mounts.
+
+What couples the site and the worker: the database schema (the migrations), and the rows and
+stored objects one writes and the other reads (job rows, runs, records, exports in object
+storage), whose types and queries live in `qed-core`. All of these are worker inputs, so a change
+to any of them moves both pins. The site and the worker do not call each other: their network
+policies in stubbi/cloud allow neither to reach the other. A change confined to `crates/qed-web`
+or `web/` moves only the site. Its risk is a site that writes something new for an older worker,
+such as a job row in a shape only `qed-web` defines; keep such shapes in `qed-core`.
+
+stubbi/cloud's QED release hand-off makes the final decision against what it has pinned: it keeps
+the pinned worker when none of `WORKER_PATHS` changed between the pinned worker's commit and the
+release, even when the release built a new worker, and refuses a release without a worker when
+one changed. The same holds for the verifier and `VERIFY_PATHS`. Both lists are copied in
+stubbi/cloud's `scripts/qed-release-handoff.mjs`, and the hand-off compares the list at the
+release commit with its copy. While the two differ, it pins the worker or verifier a release
+supplies and refuses a release that leaves one out (a worker may still be left out when only the
+site or documentation changed). So a change to either list goes with a change to the copy, and
+the first release after the second of the two merges should publish the image: start the Images
+workflow by hand, which publishes the worker, or include a change to the verifier's inputs.
 
 ## Actions minutes
 

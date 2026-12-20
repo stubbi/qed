@@ -391,9 +391,19 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
     }
     let c = &st.course;
     let path = base(&st);
-    let description = "A free video course on Lean 4 with exercises QED checks. Write your first \
-                       proof, then learn to read a proof someone else or an AI wrote.";
-    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), description)
+    // Search results quote this, so it promises video only once a video is out.
+    let description = if c.episodes.iter().any(|e| e.released()) {
+        "A free video course on Lean 4 with exercises QED checks. Write your first proof, then \
+         learn to read a proof someone else or an AI wrote."
+            .to_owned()
+    } else {
+        format!(
+            "A free Lean 4 course in {} with tasks QED checks. Write your first proof, then \
+             learn to read a proof someone else or an AI wrote.",
+            util::plural(c.episodes.len() as i64, "episode", "episodes")
+        )
+    };
+    let meta = Meta::new(&st, &path, &format!("{}, a free Lean course", c.title), &description)
         .ld(json!({
             "@type": "Course",
             "name": c.title,
@@ -1449,15 +1459,17 @@ pub async fn submit(
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,
-        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain)) => {
+        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain(_))) => {
             tracing::error!(toolchain = %c.toolchain, "learn: QED has no environment for the course's toolchain");
+            let (message, next) =
+                crate::native::unsupported_toolchain_copy(&c.toolchain, &st.cfg.origin);
             return fail(
                 &st,
                 &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                "QED cannot check this course's Lean version right now.",
-                "Try again later; the Lean playground works meanwhile.",
+                &message,
+                &next,
             );
         }
         Err(err) => {
@@ -1724,6 +1736,139 @@ fn step_name(name: &str) -> String {
         return "Read the theorems".into();
     }
     name.replace('_', " ")
+}
+
+/// `GET /learn/{course}/checks/{id}/events`: the check as server-sent events (ADR 0055). Each
+/// `check` event carries what the check's JSON carries, once at first and again whenever that
+/// changes; the stream ends with the event of a check that is done. It reads the check when the
+/// database announces a change of its candidates, and every 2 s while the check is queued, for
+/// where it stands. A browser or account without the check gets the JSON's 404. Opening a stream
+/// counts against the address's API reads (`ratelimit::READ`); a learner has at most
+/// `live::PER_FOLLOWER` streams open, and the stream ends when its session ends or its guest is
+/// gone (`live::RECHECK_READS`). A refused stream leaves the page to poll.
+pub async fn check_events(
+    State(st): State<Shared>,
+    Path((slug, id)): Path<(String, Uuid)>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+) -> Response {
+    let not_found = |st: &AppState| {
+        fail(
+            st,
+            &headers,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "This browser has no such check.",
+            "Checks belong to the browser or account that sent them.",
+        )
+    };
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let read_limit = st.limiter.hit(ratelimit::READ, &ip);
+    if !read_limit.allowed {
+        let mut r = fail(
+            &st,
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            &format!("That's {} reads from here this minute.", read_limit.limit),
+            "The page asks for the check by itself meanwhile.",
+        );
+        for (k, v) in read_limit.headers() {
+            if let Ok(v) = HeaderValue::from_str(&v) {
+                r.headers_mut().insert(k, v);
+            }
+        }
+        return r;
+    }
+    let l = match learner(&st, &headers, None).await {
+        Ok(Some(l)) if slug == st.course.slug => l,
+        Ok(_) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let candidates = match learn::check_candidates(&st.db, l.id, id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return not_found(&st),
+        Err(e) => return db_error(&st, &headers, e),
+    };
+    let slot = match st.changes.open(&format!("learner:{}", l.id)) {
+        Ok(slot) => slot,
+        Err(refused) => {
+            let (status, code, message) = match refused {
+                crate::live::Refused::Follower => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_streams",
+                    format!(
+                        "This browser follows {} checks already.",
+                        crate::live::PER_FOLLOWER
+                    ),
+                ),
+                crate::live::Refused::Process | crate::live::Refused::Stopping => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "QED follows as many checks as it can right now.".to_string(),
+                ),
+            };
+            let mut r = fail(
+                &st,
+                &headers,
+                status,
+                code,
+                &message,
+                "The page asks for the check by itself meanwhile.",
+            );
+            r.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(crate::live::RETRY_AFTER),
+            );
+            return r;
+        }
+    };
+    let (reader, checker, learner_id) = (st.clone(), st.clone(), l.id);
+    let (asked, account) = (headers.clone(), l.account.as_ref().map(|a| a.id));
+    let allowed = move || {
+        let (st, headers) = (checker.clone(), asked.clone());
+        async move { still_learner(&st, &headers, learner_id, account).await }
+    };
+    let read = move || {
+        let st = reader.clone();
+        async move {
+            let c = learn::check(&st.db, st.blobs.as_deref(), learner_id, id).await?;
+            Ok(c.map(|c| crate::live::Read {
+                data: check_json(&st, &c),
+                last: c.state == "done",
+                every: if c.state == "queued" {
+                    crate::live::QUEUED_EVERY
+                } else {
+                    crate::live::RUNNING_EVERY
+                },
+            }))
+        }
+    };
+    let events = crate::live::follow(&st.changes, slot, candidates, "check", read, allowed);
+    with_guest(&st, crate::live::respond(events), &l)
+}
+
+/// Whether the request's cookies still name learner `id`: the account's session has not ended, or
+/// the guest is still that guest. `None` when the database did not answer.
+async fn still_learner(
+    st: &AppState,
+    headers: &HeaderMap,
+    id: Uuid,
+    account: Option<Uuid>,
+) -> Option<bool> {
+    match account {
+        Some(account) => crate::workspace::account(st, headers)
+            .await
+            .ok()
+            .map(|a| a.is_some_and(|a| a.id == account)),
+        None => match guest_digest(st, headers) {
+            Some(digest) => learn::for_guest(&st.db, &digest, false)
+                .await
+                .ok()
+                .map(|guest| guest == Some(id)),
+            None => Some(false),
+        },
+    }
 }
 
 /// The check page's query: `refresh=0` stops the page reloading itself.
@@ -2309,13 +2454,30 @@ struct Finding<'a> {
     subject: &'a str,
 }
 
-/// The slug of the entry a learner names: the address of its page (`…/t/{project}/{name}`), its
-/// slug (`{project}/{name}`), or its Lean name when one public entry has it. `Err` is the reply to send.
+/// The slug of the entry a learner names: the address of its page (`…/{owner}/{repo}/{name}`, or
+/// the old `…/t/{project}/{name}`), its slug (`{project}/{name}`), or its Lean name when one
+/// public entry has it. `Err` is the reply to send.
 async fn entry_slug(
     st: &AppState,
     headers: &HeaderMap,
     subject: &str,
 ) -> Result<Option<String>, Response> {
+    let subject = subject.trim();
+    // A page's address: a URL on QED's own host, with or without its scheme, or a path from the
+    // site's root. A URL on another host names no entry of QED.
+    let path = match util::own_page(st, subject) {
+        util::Page::Own(path) => Some(path),
+        util::Page::Elsewhere => return Ok(None),
+        util::Page::NotUrl => subject.starts_with('/').then_some(subject),
+    };
+    if let Some(path) = path {
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        if !path.starts_with("/t/") {
+            return page_slug(st, path.strip_suffix(".md").unwrap_or(path))
+                .await
+                .map_err(|err| db_error(st, headers, err));
+        }
+    }
     if let Some(i) = subject.find("/t/") {
         let path = &subject[i + 3..];
         let path = path.split(['?', '#']).next().unwrap_or("");
@@ -2354,13 +2516,46 @@ async fn entry_slug(
     Ok(slugs.into_iter().next())
 }
 
-/// The ID of the run a learner names: the address of its page (`…/v/{id}`) or the ID itself.
-fn run_id(v: &str) -> &str {
-    let v = v.trim();
-    match v.rfind("/v/") {
-        Some(i) => v[i + 3..].split(['/', '?', '#']).next().unwrap_or(""),
-        None => v,
+/// The slug of the public theorem whose page is at `path` (`/{address}/{name}`).
+async fn page_slug(st: &AppState, path: &str) -> Result<Option<String>, sqlx::Error> {
+    let Some(segments) = util::segments(path) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await? {
+        Some(qed_core::read::resolve::Resolved::Theorem {
+            project_id, name, ..
+        }) => {
+            sqlx::query_scalar(
+                "select slug from theorems where project_id = $1 and name = $2 and visibility = 'public'",
+            )
+            .bind(project_id)
+            .bind(name)
+            .fetch_optional(&st.db)
+            .await
+        }
+        _ => Ok(None),
     }
+}
+
+/// The hex digits of the run a learner names: the address of its page (`…/runs/{id}`, or the
+/// old `…/v/{id}`) or its ID. `None` when it names no run.
+fn run_hex(v: &str) -> Option<String> {
+    let v = v.trim();
+    let at = v
+        .rfind("/runs/")
+        .map(|i| i + "/runs/".len())
+        .or_else(|| v.rfind("/v/").map(|i| i + "/v/".len()));
+    let id = match at {
+        Some(i) => v[i..].split(['/', '?', '#']).next().unwrap_or(""),
+        None => v,
+    };
+    qed_core::address::run_prefix(id)
+}
+
+/// Whether the address digits `hex` name the run `id`.
+fn names_run(hex: &str, id: Uuid) -> bool {
+    id.simple().to_string().starts_with(hex)
 }
 
 /// A status as a learner may write it: the word the entry page shows.
@@ -2382,19 +2577,23 @@ struct Record {
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// An earlier public run of the entry `t`, from the list its page shows, or `None` when `v` is
-/// not one of them.
+/// An earlier public run of the entry `t`, from the list its page shows, or `None` when the
+/// address digits `hex` name none of them, or more than one.
 async fn earlier_record(
     st: &AppState,
     t: &qed_core::read::theorems::TheoremDetail,
-    v: Uuid,
+    hex: &str,
 ) -> Result<Option<Record>, sqlx::Error> {
     use qed_core::read::theorems;
     let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
     let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
-    let Some(run) = runs.into_iter().find(|r| r.verification_id == v) else {
+    let mut named = runs
+        .into_iter()
+        .filter(|r| names_run(hex, r.verification_id));
+    let (Some(run), None) = (named.next(), named.next()) else {
         return Ok(None);
     };
+    let v = run.verification_id;
     let name = t.declaration_name.as_deref().unwrap_or(&t.name);
     let Some(r) = theorems::run_record(&st.db, v, name).await? else {
         return Ok(None);
@@ -2440,30 +2639,31 @@ async fn registry_finding(
             StatusCode::NOT_FOUND,
             "no_entry",
             &format!("QED has no verified entry {}.", f.subject),
-            "Paste the address of the entry's page, such as /t/mathlib/Nat.Prime.two_le, or its exact Lean name.",
+            "Paste the address of the entry's page, such as /leanprover-community/mathlib4/Nat.Prime.two_le, or its exact Lean name.",
         );
     };
     // The record the learner read: by default the latest public verification's axioms and
     // status, and the kernels its strip draws as accepted, as the entry's page shows them. A
     // form that names the run it showed (`verification`) is compared with that run, as the
     // entry's list of runs shows it, so a later run cannot change the answer under the learner.
-    let shown = match field(fields, "verification").map(run_id) {
+    let shown = match field(fields, "verification").map(str::trim) {
         None | Some("") => None,
-        Some(v) => match v.parse::<Uuid>() {
-            Ok(v) => Some(v),
-            Err(_) => {
+        Some(v) => match run_hex(v) {
+            Some(hex) => Some(hex),
+            None => {
                 return fail(
                     st,
                     headers,
                     StatusCode::BAD_REQUEST,
                     "bad_verification",
-                    "The run named with the trace is not a verification ID.",
+                    "The run named with the trace is not the address of a run.",
                     "Send the trace again from the entry's page.",
                 );
             }
         },
     };
-    let record = match shown.filter(|v| Some(*v) != t.verification_id) {
+    let latest = |hex: &String| t.verification_id.is_some_and(|v| names_run(hex, v));
+    let record = match shown.filter(|hex| !latest(hex)) {
         None => Some(Record {
             verification_id: t.verification_id,
             axioms: t.axioms.clone().unwrap_or_default(),
@@ -2471,7 +2671,7 @@ async fn registry_finding(
             kernels: t.kernels.clone().unwrap_or(serde_json::Value::Null),
             finished_at: t.finished_at,
         }),
-        Some(v) => match earlier_record(st, &t, v).await {
+        Some(hex) => match earlier_record(st, &t, &hex).await {
             Ok(r) => r,
             Err(err) => return db_error(st, headers, err),
         },

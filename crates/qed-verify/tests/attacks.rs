@@ -18,10 +18,44 @@ use qed_core::blob::LocalBlobStore;
 use qed_core::run::{RunResult, StepRecord, StepVerdict};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::local::Sandbox;
-use qed_verify::pipeline::{self, Context, LocalExecutor, Observer};
+use qed_verify::pipeline::{self, Analyzer, Context, LocalExecutor, Observer};
 use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The analysis as the worker runs it: in a child process of the `qed-verify` binary.
+fn child_analysis() -> &'static Analyzer {
+    static CHILD: std::sync::OnceLock<Analyzer> = std::sync::OnceLock::new();
+    CHILD.get_or_init(|| {
+        Analyzer::child(
+            env!("CARGO_BIN_EXE_qed-verify").into(),
+            pipeline::analyze::DEFAULT_MEMORY_BYTES,
+            pipeline::analyze::DEFAULT_AT_ONCE,
+        )
+    })
+}
+
+/// An attestation without what differs from one run to the next of the same pair: times, logs
+/// and resource use, and the seal over them.
+fn blanked(a: &Attestation) -> serde_json::Value {
+    let mut v = serde_json::to_value(a).unwrap();
+    v["attestation_sha256"] = serde_json::json!("");
+    v["run"]["started_at"] = serde_json::json!("");
+    v["run"]["finished_at"] = serde_json::json!("");
+    for s in v["steps"].as_array_mut().unwrap() {
+        for key in [
+            "started_at",
+            "finished_at",
+            "wall_ms",
+            "cpu_ms",
+            "peak_memory_bytes",
+            "log",
+        ] {
+            s[key] = serde_json::Value::Null;
+        }
+    }
+    v
+}
 
 /// The last record of each step the run sent live (AGT3-4): the site shows these while and after
 /// the run, so they must end as the attestation says.
@@ -96,6 +130,17 @@ fn attempt_at_once(
     timeout: Option<u64>,
     places: usize,
 ) -> Option<pipeline::RunOutput> {
+    attempt_with(statement, proof, timeout, places, child_analysis())
+}
+
+/// [`attempt_at_once`], with the pair's exports parsed where `analyzer` parses them.
+fn attempt_with(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+    places: usize,
+    analyzer: &Analyzer,
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     if let Some(t) = timeout {
@@ -154,7 +199,7 @@ fn attempt_at_once(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
+        analyzer,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -724,27 +769,39 @@ fn the_good_pair_records_the_same_steps_at_once() {
         return;
     };
     let many = attempt_at_once(&statement, &proof, None, 8).unwrap();
-    let blanked = |a: &Attestation| {
-        let mut v = serde_json::to_value(a).unwrap();
-        v["attestation_sha256"] = serde_json::json!("");
-        v["run"]["started_at"] = serde_json::json!("");
-        v["run"]["finished_at"] = serde_json::json!("");
-        for s in v["steps"].as_array_mut().unwrap() {
-            for key in [
-                "started_at",
-                "finished_at",
-                "wall_ms",
-                "cpu_ms",
-                "peak_memory_bytes",
-                "log",
-            ] {
-                s[key] = serde_json::Value::Null;
-            }
-        }
-        v
-    };
     assert_eq!(blanked(&one.attestation), blanked(&many.attestation));
     assert_eq!(many.attestation.claim.result, RunResult::Pass);
+}
+
+/// Each plain fixture's record is the same whether its exports are parsed in this process or in a
+/// child, as the worker parses them, but for times, logs and resource use and the seal over
+/// them. The fixtures pass, fail and fault in the analysis and in the kernels.
+#[test]
+fn each_plain_fixture_records_the_same_from_a_child_analysis() {
+    for dir in [
+        "good",
+        "good_match",
+        "good_match_pair",
+        "good_universe",
+        "disproof",
+        "hypothesis",
+        "wrong_statement",
+        "new_axiom",
+        "hidden_sorry",
+    ] {
+        let d = fixtures().join(dir);
+        let (statement, proof) = (d.join("Statement.lean"), d.join("Proof.lean"));
+        let Some(child) = attempt_with(&statement, &proof, None, 1, child_analysis()) else {
+            return;
+        };
+        let here = attempt_with(&statement, &proof, None, 1, &pipeline::IN_PROCESS).unwrap();
+        assert_eq!(
+            blanked(&here.attestation),
+            blanked(&child.attestation),
+            "{dir}"
+        );
+        assert_eq!(here.pair, child.pair, "{dir}");
+    }
 }
 
 /// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a
@@ -1076,7 +1133,7 @@ fn attempt_project_at(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
+        analyzer: child_analysis(),
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1726,7 +1783,7 @@ fn replay_library(
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
-            library_replay: None,
+            analyzer: child_analysis(),
             modules: None,
         };
         let r = rt

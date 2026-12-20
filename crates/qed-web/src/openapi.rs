@@ -15,6 +15,7 @@ use crate::responses as r;
 pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/theorems"),
     ("get", "/api/v1/theorems/{project}/{name}"),
+    ("get", "/api/v1/theorems/by-path/{path}"),
     ("get", "/api/v1/verifications/{id}"),
     ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
     ("get", "/api/v1/verifications/{id}/files/{name}"),
@@ -22,9 +23,11 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/log/entries"),
     ("get", "/api/v1/log/entries/{seq}"),
     ("get", "/api/v1/fields"),
+    ("get", "/api/v1/toolchains"),
     ("get", "/api/v1/suggest"),
     ("get", "/api/v1/accounts/{handle}"),
     ("put", "/api/v1/account/profile"),
+    ("get", "/api/v1/account/limits"),
     ("get", "/api/v1/feed"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
@@ -55,8 +58,16 @@ pub const PATHS: &[(&str, &str)] = &[
         "/api/v1/verification-batches/{id}/items/{item}/verification",
     ),
     ("get", "/api/v1/version"),
+    ("put", "/api/v1/exports/{sha256}"),
+    ("get", "/api/v1/exports/{sha256}"),
+    ("post", "/api/v1/checks"),
+    ("get", "/api/v1/checks"),
+    ("get", "/api/v1/checks/{id}"),
+    ("get", "/api/v1/checks/{id}/verification"),
+    ("get", "/api/v1/checks/{id}/events"),
     ("post", "/api/v1/native/projects/{project}/drafts"),
     ("get", "/api/v1/native/drafts/{id}"),
+    ("get", "/api/v1/native/drafts/{id}/events"),
     ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
     ("post", "/api/v1/native/drafts/{id}/publish"),
     ("get", "/api/v1/native/search"),
@@ -177,9 +188,11 @@ pub fn document(origin: &str) -> Value {
     let entries = s.out::<r::LogEntryPage>();
     let entry = s.out::<r::LogEntry>();
     let fields = s.out::<r::FieldList>();
+    let toolchains = s.out::<r::ToolchainList>();
     let suggestions = s.out::<r::Suggestions>();
     let profile = s.out::<r::Profile>();
     let profile_input = s.inp::<qed_core::db::profiles::ProfileInput>();
+    let account_limits = s.out::<r::AccountLimits>();
     let feed = s.out::<r::Feed>();
     let matches = s.out::<r::StatementMatches>();
     let witness = s.out::<r::WitnessPosted>();
@@ -196,6 +209,11 @@ pub fn document(origin: &str) -> Value {
     let publish_items = s.inp::<qed_source::verification::PublicationRequest>();
     let withdraw_items = s.inp::<qed_source::verification::WithdrawalRequest>();
     let native_revision = s.inp::<qed_source::Revision>();
+    let check_request = s.inp::<qed_source::check::CheckRequest>();
+    let check_reply = s.out::<crate::checks::CheckReply>();
+    let check_verification = s.out::<qed_core::db::checks::evidence::Evidence>();
+    let check_list = s.out::<crate::checks::CheckList>();
+    let export_reply = s.out::<crate::checks::ExportReply>();
     let native_draft = s.out::<crate::native::DraftReply>();
     let native_run = s.out::<crate::native::DraftRunReply>();
     let publish_request = s.inp::<crate::native::PublishRequest>();
@@ -249,7 +267,13 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/theorems/{project}/{name}": {"get": {
             "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment and runs",
             "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded")],
-            "responses": with(json!({"200": ok("The theorem", record), "404": err("QED has no theorem by that name in that project")}))
+            "responses": with(json!({"200": ok("The theorem", record.clone()), "404": err("QED has no theorem by that name in that project")}))
+        }},
+        "/api/v1/theorems/by-path/{path}": {"get": {
+            "tags": ["theorems"], "operationId": "getTheoremByPath", "summary": "One theorem by the address of its page",
+            "description": "The same record as getTheorem, for the theorem whose page is at path: a theorem's path field without its leading slash, such as leanprover-community/mathlib4/Nat.Prime.two_le. The path resolves as the site does: the longest prefix that is a project's address names the project, and the rest is the Lean name.",
+            "parameters": [path_param("path", "A theorem page's path without the leading slash, each segment percent-encoded; slashes separate the segments")],
+            "responses": with(json!({"200": ok("The theorem", record), "404": err("No theorem has its page at that path")}))
         }},
         "/api/v1/verifications/{id}": {"get": {
             "tags": ["verifications"], "operationId": "getVerification", "summary": "One verification run with its steps, attestation and files",
@@ -280,12 +304,16 @@ pub fn document(origin: &str) -> Value {
             "parameters": [{"name": "seq", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
             "responses": with(json!({"200": ok("The entry", entry), "404": err("No such entry")}))
         }},
+        "/api/v1/toolchains": {"get": {"tags": ["registry"], "operationId": "listToolchains", "summary": "Lean versions, their kernels and what people asked for", "description": "The Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for, with how many more accounts each one needs. A release is wanted, state onboarding, at wanted_at_accounts distinct accounts that asked within window_days; an account counts when its identity is at least min_account_age_days old. A requested release is listed once one such account asked.", "responses": with(json!({"200": ok("Lean versions", toolchains)}))}},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/suggest": {"get": {
             "tags": ["theorems"], "operationId": "suggest", "summary": "Suggestions while someone types a search",
             "description": "Searches that complete q, theorems whose Lean name matches it, fields whose names match it, and statement search when q reads as a Lean statement. Each part reads a bounded number of rows, so it is fast enough for every key press.",
-            "parameters": [query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120}))],
-            "responses": with(json!({"200": ok("Suggestions", suggestions)}))
+            "parameters": [
+                query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120})),
+                query("project", "A project's address, such as leanprover-community/mathlib4: suggest only from its results", json!({"type": "string"}))
+            ],
+            "responses": with(json!({"200": ok("Suggestions", suggestions), "404": err("No public project has that address")}))
         }},
         "/api/v1/accounts/{handle}": {"get": {
             "tags": ["accounts"], "operationId": "getAccount", "summary": "A profile: a QED account or a GitHub owner with verified results",
@@ -304,6 +332,13 @@ pub fn document(origin: &str) -> Value {
                                       "415": err("The body is not application/json (invalid_body)"),
                                       "422": err("A field is not valid; fields names it and nothing was saved")}))
         }},
+        "/api/v1/account/limits": {"get": {
+            "tags": ["accounts"], "operationId": "getAccountLimits", "summary": "Your account's limits and what it used",
+            "description": "The limits in force for the account the credential belongs to: a QED access token's account, or a verification client's. Every account is on the plan default and gets the same limits unless QED's operator raised one for it; from says which. used is what the account used where QED counts it, and null where it does not yet. A request with a current credential counts against its account's api_requests_per_minute, whatever its method; a read also counts against its address, as without a credential, unless QED's operator raised the account's limit above its plan. The batch limits apply only to an account with batch_access, which QED's operator grants; without it their used is null.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "responses": with(json!({"200": ok("The account's limits", account_limits),
+                                      "401": err("A current QED access token or verification credential is required")}))
+        }},
         "/api/v1/feed": {"get": {
             "tags": ["accounts"], "operationId": "getFeed", "summary": "What changed: new results, runs and follows",
             "description": "tab=all lists results verified anywhere in the registry and needs no token. tab=following lists what the owners and accounts you follow did. tab=you lists what happened to your own projects and who followed you. following and you need a QED access token. Events are newest first, 20 to a page; pass next_cursor as after for the next page. A count is exact up to 10,000; above that more_than is true.",
@@ -315,7 +350,7 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/statements/find": {
             "get": {
                 "tags": ["theorems"], "operationId": "findStatementGet", "summary": "Has this been proved already? (query form)",
-                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": 20000})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
+                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": qed_core::read::statement::MAX_STATEMENT_BYTES})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches.clone())}))
             },
             "post": {
@@ -412,7 +447,8 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"202": json_body("Queued batch", batch_reply.clone()),
                                       "200": json_body("Existing batch", batch_reply.clone()),
                                       "400": err("Invalid or unsupported request"), "401": err("Verification client credential required"),
-                                      "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted")}))
+                                      "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted"),
+                                      "503": err("QED could not store a check source or reach the database. Retry the same batch with the same request ID.")}))
         }},
         "/api/v1/verification-batches/{id}/publish": {"post": {
             "tags": ["submissions"], "operationId": "publishVerificationBatchItems",
@@ -466,6 +502,106 @@ pub fn document(origin: &str) -> Value {
                 "400": err("Invalid verification ID or report query"), "401": err("Verification client credential required"),
                 "404": err("Evidence or dependency report not found"), "429": err("A dependency report download is already under way")}))
         }},
+        "/api/v1/exports/{sha256}": {
+            "put": {
+                "tags": ["checks"], "operationId": "uploadExport",
+                "summary": "Upload a delta export you compiled, to be checked",
+                "description": "The body is the export as `lake env qed-export --delta Module` wrote it (qed.delta-export/v1, docs/export-format.md), sent as is. QED reads it as it arrives and stops at the first limit it passes: 16 MiB in all (export_too_large), 1 MiB a line (export_line_too_long), 20,000 new declarations (too_many_declarations), 256 imports (too_many_imports), lines nested too deep (export_too_deep). A compiled file such as an .olean is never taken (compiled_file_refused). The address names the SHA-256 of the bytes; an account uploads the same bytes once, and sending them again answers 200 without reading them. An account sends as many uploads at once as its export_uploads_at_once (1 by default), each within 120 s and at least 256 KiB in every 5 s, and up to its upload_bytes_per_day (1 GiB by default, upload_budget; GET /api/v1/account/limits). Every upload that records no export counts against that budget: one QED stops reading for its time or pace, or that breaks off, at its Content-Length, or 16 MiB without one; one QED reads and refuses, at the bytes read. QED compiles nothing: it checks the declarations of the export (POST /api/v1/checks). Off unless QED takes checks in some environment (export_checks_off). An upload no check used is forgotten after 7 days.",
+                "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+                "parameters": [path_param("sha256", "SHA-256 of the export's bytes, 64 lowercase hexadecimal digits")],
+                "requestBody": {"required": true, "content": {"application/x-ndjson": {"schema": {"type": "string"}}}},
+                "responses": with(json!({"201": json_body("Uploaded: what QED found in it", export_reply.clone()),
+                                          "200": json_body("Already uploaded by this account", export_reply.clone()),
+                                          "401": err("A current QED access token or verification client credential is required"),
+                                          "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                          "408": err("The upload took longer than 120 s (upload_timeout) or sent less than 256 KiB in 5 s (upload_too_slow); it counts against the account's bytes a day"),
+                                          "413": err("Over a limit while it streamed (export_too_large, export_line_too_long)"),
+                                          "422": err("Not an export QED takes: export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
+                                          "429": err("This account sends as many uploads as it may at once, or QED reads as many as it can, for 5 s (uploads_busy, with Retry-After the seconds until a slot likely frees); the account's API requests a minute or upload bytes a day are used (rate_limited, upload_budget)"),
+                                          "503": err("QED could not store the upload")}))
+            },
+            "get": {
+                "tags": ["checks"], "operationId": "getExport",
+                "summary": "Whether this account uploaded an export, and what QED found in it",
+                "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+                "parameters": [path_param("sha256", "SHA-256 of the export's bytes")],
+                "responses": with(json!({"200": json_body("The upload", export_reply),
+                                          "401": err("A current QED access token or verification client credential is required"),
+                                          "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                          "404": err("This account uploaded no export with this SHA-256"),
+                                          "429": err("The account used its API requests for this window")}))
+            }
+        },
+        "/api/v1/checks": {
+            "post": {
+                "tags": ["checks"], "operationId": "submitCheck",
+                "summary": "Check an export you uploaded: QED's kernels check, QED compiles nothing",
+                "description": "Names an export this account uploaded, the Lean module it is of, its registry imports by hash, the source (shown only, at most 256 KiB), a pair's target and expected names or a challenge's statements, the namespace its names bind in, and visibility: every check is private until ADR 0056's Work 9, whatever it names. Every limit is checked before any work: the export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (closure_too_large). Each counted kernel gets 30 s of CPU unless kernel_time is batch, which is charged to the account's budget. An account has 4 checks in flight unless QED's owner set another cap; one more waits as queued for 60 s, then ends with in_flight_cap, unless QED's cluster has no room for the account's checks, when it keeps its place. Many checks go as items of kind export of a verification batch, which the cap does not hold. The namespace's first part is the account's name (namespace_not_owned). With an Idempotency-Key, sending the same request again answers the check the key made (200) and makes none. Off unless QED takes checks in the environment (export_checks_off).",
+                "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+                "parameters": [{"name": "Idempotency-Key", "in": "header", "required": false, "description": "1 to 128 visible ASCII characters, one for each new check request, kept 7 days", "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+                "requestBody": request(check_request),
+                "responses": with(json!({"202": json_body("The check: started, or queued over the account's cap", check_reply.clone()),
+                                          "200": json_body("The check this Idempotency-Key made", check_reply.clone()),
+                                          "401": err("A current QED access token or verification client credential is required"),
+                                          "403": err("QED takes no checks of submitted exports in this environment (export_checks_off), or the namespace belongs to another account (namespace_not_owned)"),
+                                          "409": err("A request with this Idempotency-Key is making its check now (check_in_progress)"),
+                                          "413": err("The source is over 256 KiB (source_too_large)"),
+                                          "422": err("export_not_uploaded, module_mismatch, target_unknown, target_not_statement, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
+                                          "429": err("The account used its check requests for this window, a new source passes its upload bytes a day (upload_budget), or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
+                                          "503": err("An active defect record affects the environment (environment_defect), or QED could not store the source or reach the database. When Retry-After is present, retry with the same key.")}))
+            },
+            "get": {
+                "tags": ["checks"], "operationId": "listChecks",
+                "summary": "List this account's checks, newest first",
+                "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+                "parameters": [
+                    query("state", "Only checks in this state", json!({"type": "string", "enum": ["queued", "started", "ended"]})),
+                    query("cursor", "next_cursor of the previous page", json!({"type": "string", "format": "uuid"})),
+                    query("limit", "Checks per page", json!({"type": "integer", "minimum": 1, "maximum": 200, "default": 50}))],
+                "responses": with(json!({"200": json_body("A page of checks", check_list),
+                                          "401": err("A current QED access token or verification client credential is required"),
+                                          "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                          "429": err("The account used its API requests for this window")}))
+            }
+        },
+        "/api/v1/checks/{id}": {"get": {
+            "tags": ["checks"], "operationId": "getCheck",
+            "summary": "Read a check you made: queued, started, or ended with its outcome",
+            "description": "Once the check ended, registry_module is the registry module its run made, or null when it registered nothing, and entries lists every entry of that module with its entry_sha256 and names, the main one first. A list of checks and a batch's status list at most 256 entries a check.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Check id")],
+            "responses": with(json!({"200": json_body("The check", check_reply.clone()),
+                                      "401": err("A current QED access token or verification client credential is required"),
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                      "404": err("No such check of this account"),
+                                      "429": err("The account used its API requests for this window")}))
+        }},
+        "/api/v1/checks/{id}/verification": {"get": {
+            "tags": ["checks"], "operationId": "getCheckVerification",
+            "summary": "Read the sealed attestation and log entry of your private export check",
+            "description": "Supply the check id, including for a batch item. Only an ended check with its own seal in a served environment granted to this credential has a record here. Verify the entry against a signed log head before relying on it.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Check id")],
+            "responses": with(json!({"200": json_body("The private verification and its log entry", check_verification.clone()),
+                                      "401": err("A current QED access token or verification client credential is required"),
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                      "404": err("No sealed verification available for this check and credential"),
+                                      "429": err("The account used its API requests for this window"),
+                                      "503": err("QED could not read or validate the verification")}))
+        }},
+        "/api/v1/checks/{id}/events": {"get": {
+            "tags": ["checks"], "operationId": "followCheck",
+            "summary": "Follow a check you made as server-sent events",
+            "description": "A text/event-stream of `check` events. Each event's data is what getCheck answers: one at once, then one whenever the check changes. The stream ends after the event of an ended check, when the token is revoked or expires, when the site restarts, or after 30 minutes. An account follows at most 4 checks and drafts at once; poll getCheck meanwhile.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Check id")],
+            "responses": with(json!({"200": {"description": "Server-sent events, each a check as JSON",
+                                             "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+                                      "401": err("A current QED access token or verification client credential is required"),
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                      "404": err("No such check of this account"),
+                                      "429": err("This account follows 4 streams already (too_many_streams), or used its API requests for this window")}))
+        }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",
             "summary": "Queue verification of a private QED revision",
@@ -485,6 +621,25 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": json_body("Private draft status", native_draft),
                                       "401": err("A current QED access token is required"),
                                       "404": err("Draft not found")}))
+        }},
+        "/api/v1/native/drafts/{id}/events": {"get": {
+            "tags": ["drafts"], "operationId": "followNativeDraft",
+            "summary": "Follow a QED draft you own as server-sent events",
+            "description": "A text/event-stream of `draft` events. Each event's data is what \
+                getNativeDraft answers: one at once, then one whenever that changes. The stream \
+                ends after the event of a verified, failed, fault, skipped, new or parked draft, \
+                when the token is revoked or expires, when the site restarts, or after 30 \
+                minutes. An account follows at most 4 drafts at once. Clients without streams, \
+                or refused one, poll getNativeDraft.",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("id", "Draft id")],
+            "responses": with(json!({"200": {"description": "Server-sent events, each a private \
+                                              draft status as JSON",
+                                             "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+                                      "401": err("A current QED access token is required"),
+                                      "404": err("Draft not found"),
+                                      "429": err("This account follows 4 drafts already (too_many_streams), or used its reads for this window (rate_limited). Poll getNativeDraft meanwhile; Retry-After says when to open the stream again."),
+                                      "503": err("The site follows as many drafts as it can, is stopping, or the database did not answer. Poll getNativeDraft meanwhile.")}))
         }},
         "/api/v1/native/drafts/{id}/runs/{run}": {"get": {
             "tags": ["drafts"], "operationId": "getNativeRun",
@@ -542,7 +697,7 @@ pub fn document(origin: &str) -> Value {
             "title": "QED REST API",
             "version": "1.0.0",
             "summary": "Lean theorems verified by QED: statements, kernel verdicts, runs and the signed log.",
-            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads a minute. Each account can upload 20 drafts an hour.",
+            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads a minute. A request with a credential also counts against its account's limits, which GET /api/v1/account/limits shows: by default 600 API requests a minute and 20 new drafts an hour. An account QED's operator raised above its plan does not count against its address's reads.",
             "license": {"name": "Apache-2.0", "identifier": "Apache-2.0"}
         },
         "servers": [{"url": origin}],

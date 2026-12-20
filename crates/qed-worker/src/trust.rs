@@ -113,8 +113,9 @@ pub async fn trust_loop(pool: PgPool, trust: Arc<Trust>, stop: tokio::sync::watc
 }
 
 /// Reserve a DOI for up to [`RESERVE_BATCH`] public verified or conditional theorems, and as many
-/// project versions with a passing run, that have none yet. `reserve` is idempotent, so this also
-/// covers entries verified while DOIs were off and a worker that stopped in between.
+/// project versions with a passing run whose counted kernels meet the listing rule, that have none
+/// yet ([`qed_core::read::trust::versions_due_doi`]). `reserve` is idempotent, so this also covers
+/// entries verified while DOIs were off and a worker that stopped in between.
 pub async fn reserve_due(
     pool: &PgPool,
     dois: &DoiService,
@@ -132,19 +133,7 @@ pub async fn reserve_due(
     .bind(RESERVE_BATCH)
     .fetch_all(pool)
     .await?;
-    let versions = sqlx::query(
-        "select distinct b.project_id, b.commit from builds b
-         join projects p on p.id = b.project_id and p.visibility = 'public'
-         join verifications v on v.build_id = b.id and v.result = 'pass' and v.runner = 'qed'
-                             and v.visibility = 'public'
-         where b.visibility = 'public'
-           and not exists (select 1 from dois d where d.entry_kind = 'project_version'
-                                                    and d.entry_id = b.project_id and d.subject = b.commit)
-         limit $1",
-    )
-    .bind(RESERVE_BATCH)
-    .fetch_all(pool)
-    .await?;
+    let versions = qed_core::read::trust::versions_due_doi(pool, RESERVE_BATCH).await?;
     let mut n = 0;
     for r in theorems {
         let status: String = r.try_get("status")?;
@@ -159,11 +148,13 @@ pub async fn reserve_due(
             .map_err(|e| anyhow::anyhow!("{entry}: {e}"))?;
         n += 1;
     }
-    for r in versions {
+    for (project, commit) in versions {
+        // A project version has no listing status of its own. Its DOI rests on a passing run whose
+        // counted kernels would list a declaration with only the standard axioms as verified.
         let entry = EntryRef {
             kind: EntryKind::ProjectVersion,
-            id: r.try_get("project_id")?,
-            subject: r.try_get("commit")?,
+            id: project,
+            subject: commit,
         };
         dois.reserve(&entry, EntryStatus::Verified, now)
             .await
@@ -288,15 +279,17 @@ impl EntrySource for Registry {
                 }))
             }
             EntryKind::ProjectVersion => {
-                let Some(r) = sqlx::query(
+                // Only a run the DOI can rest on makes the version verified, so the first such
+                // run dates it.
+                let Some(r) = sqlx::query(&format!(
                     "select p.name, p.repo_url, p.fields, min(v.finished_at) as first
                      from projects p
                      join builds b on b.project_id = p.id and b.commit = $2 and b.visibility = 'public'
-                     join verifications v on v.build_id = b.id and v.result = 'pass' and v.runner = 'qed'
-                                         and v.visibility = 'public'
+                     join verifications v on v.build_id = b.id and {}
                      where p.id = $1 and p.visibility = 'public'
                      group by p.id",
-                )
+                    qed_core::read::trust::LISTING_VERSION_RUN_SQL
+                ))
                 .bind(entry.id)
                 .bind(&entry.subject)
                 .fetch_optional(&self.pool)

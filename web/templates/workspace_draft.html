@@ -23,10 +23,10 @@
       </ol>
       {%- endif %}
     </section>
-    {%- if let Some(release) = draft.release_id %}
+    {%- if let Some(release) = release %}
     <section class="ws-section" aria-labelledby="published">
       <h2 id="published">Published</h2>
-      <p><a class="ws-go" href="/r/{{ release }}">Open the release</a></p>
+      <p><a class="ws-go" href="{{ release }}">Open the release</a></p>
     </section>
     {%- else if draft.state == "verified" %}
     {%- if let Some(verification) = draft.verification_id %}

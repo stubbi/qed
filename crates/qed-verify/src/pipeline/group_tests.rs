@@ -191,7 +191,7 @@ fn context<'a>(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
+        analyzer: &IN_PROCESS,
         modules: None,
     }
 }
@@ -476,6 +476,49 @@ async fn a_step_a_batch_ran_records_the_batchs_sandbox() {
                 "test-batch"
             };
             assert_eq!(s.sandbox, expected, "{}", s.name);
+        }
+    }
+}
+
+/// Review of #343, round 1: the environment record of a run names the library QED takes as given
+/// when the run's environment and image are the ones `library_basis::GIVEN` names, so that the
+/// basis of its kernels is in what the log seals (ADR 0058), and nothing otherwise.
+#[test]
+fn the_environment_record_names_a_library_taken_as_given() {
+    let root = tempfile::tempdir().unwrap();
+    let given = &qed_core::library_basis::GIVEN[0];
+    let mut env = environment(root.path());
+    let executor = fake(1, all_exit_0);
+    let blobs = LocalBlobStore::new(root.path().join("blobs"));
+    for (id, digest, named) in [
+        (given.environment, given.image_sha256.to_string(), true),
+        (given.environment, "c".repeat(64), false),
+        ("graph-test", given.image_sha256.to_string(), false),
+    ] {
+        env.id = id.into();
+        env.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
+        );
+        let reference = reference(&env);
+        let ctx = context(
+            &env,
+            &reference,
+            &executor,
+            &blobs,
+            root.path().join("work"),
+        );
+        let library = ctx.environment_record("x").library;
+        match named {
+            true => {
+                let l = library.expect("a library taken as given");
+                assert_eq!(l.basis, qed_core::library_basis::Basis::Given);
+                assert_eq!(l.image, env.images["environment"]);
+                assert_eq!(l.decision, qed_core::library_basis::DECISION);
+                assert_eq!(l.note, qed_core::library_basis::GUARANTEE);
+                assert!(l.valid());
+            }
+            false => assert_eq!(library, None, "{id} at {digest}"),
         }
     }
 }

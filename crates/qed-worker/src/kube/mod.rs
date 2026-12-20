@@ -8,6 +8,7 @@
 //! objects, valid for minutes. No Job holds a credential, and the step's exit code comes from the
 //! API server, never from the step.
 
+pub mod adopt;
 mod assignment_observation;
 mod batch;
 pub mod cluster;
@@ -37,9 +38,9 @@ use qed_verify::collect::{Failure as CollectFailure, Index, Plan, PlanLimits};
 use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
-    AssignmentOverlapTiming, CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming,
-    KubernetesTimingError, ReplayMemoryCanaryTiming, StageArchiveSize, StagingPhase,
-    WarmPlacementTiming,
+    AdoptedAttempt, AdoptedFrom, AssignmentOverlapTiming, CanaryDisposition,
+    KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError, ReplayMemoryCanaryTiming,
+    StageArchiveSize, StagingPhase, WarmPlacementTiming,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
@@ -47,8 +48,10 @@ use sha2::{Digest, Sha256};
 use stage_timing::StageMeasurement;
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran, RunPod};
+pub use adopt::{Adopted, Fence, Journal, MemoryJournal, PgJournal, Registered};
+pub use cluster::{Cluster, KeptJob, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
+
 pub use staging::{S3Staging, Staging};
 
 use crate::config::{Blobs, Config};
@@ -90,12 +93,21 @@ struct Run {
     /// error from the API server, its own wait ran out). It may run until its deadline, so no
     /// later batch pod of the run starts beside it, and their members run alone.
     batch_pod_lost: Mutex<Option<batch::LostPod>>,
+    /// What the run kept of the worker that ran it before, when this worker took it up (ADR 0053).
+    adoption: Option<adopt::Adoption>,
+    /// The fence of the task the run was made for: once it no longer holds, the run changes
+    /// nothing (ADR 0053, decision 10).
+    fence: Option<Fence>,
 }
 
 /// What the executor knows of one run's volume.
 struct RunVolume {
     /// What each path on the volume holds, as the worker last copied it there or back.
     on_volume: BTreeMap<String, Item>,
+    /// `None` when `on_volume` says all the volume holds. In a run taken up from a stopped worker
+    /// (ADR 0053), only what is at or under these paths: a copy onto any other path clears it
+    /// first.
+    known: Option<Vec<String>>,
     seq: u32,
     /// The node of the run's last Job whose node is known: where the volume is attached, and
     /// where the run's next Job should go.
@@ -125,11 +137,47 @@ struct RunPolicy {
 }
 
 pub struct KubeExecutor {
+    /// Bare, single-use pods for checks of submitted exports. No volume or Job is made for them.
+    pub(crate) kernel_pods: Arc<dyn crate::check_run::steps::PodCluster>,
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
-    runs: Mutex<HashMap<PathBuf, Arc<Run>>>,
-    assignments: assignment_observation::Tracker,
+    runs: Arc<Mutex<HashMap<PathBuf, Arc<Run>>>>,
+    assignments: Arc<assignment_observation::Tracker>,
+    /// The journal of the runs' step attempts, when the worker adopts (ADR 0053).
+    journal: Option<Arc<dyn Journal>>,
+    /// How long a step Job stays after it ends when nobody deletes it: long enough for a worker
+    /// that takes up its run to read how it ended.
+    step_ttl: Duration,
+    /// By run id: while this worker may change the run in the cluster. Each is a task's own,
+    /// registered until that task drops its [`adopt::Registered`].
+    fences: Arc<Mutex<HashMap<String, Fence>>>,
+    /// Runs taken up and not started yet, by directory.
+    pending: Arc<Mutex<HashMap<PathBuf, adopt::Pending>>>,
+    /// Ready sandboxes for steps whose command carries a slot plan (ADR 0055); `None` while
+    /// `QED_SLOT_ENVIRONMENTS` or `QED_SLOT_SHARE` leave slots off.
+    slots: Option<Arc<crate::slots::Slots>>,
+    /// The claim each run's job is held under, by run id, for its slot leases.
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+}
+
+/// A run's claim registered for its slot leases ([`KubeExecutor::slot_claim`]); dropping it
+/// forgets the claim, and the run's later steps run as Jobs.
+#[must_use = "the claim is registered only while this lives"]
+pub struct SlotClaimRegistration {
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+    run: Option<String>,
+}
+
+impl Drop for SlotClaimRegistration {
+    fn drop(&mut self) {
+        if let Some(run) = &self.run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(run);
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -203,8 +251,11 @@ impl KubeExecutor {
             );
         }
         let client = kube::Client::try_default().await?;
-        let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
-        KubeExecutor::with(cluster, staging, settings)
+        let cluster =
+            Arc::new(KubeCluster::new(client, &settings.namespace).with_verifier(&settings.image));
+        let mut executor = KubeExecutor::with(cluster.clone(), staging, settings)?;
+        executor.kernel_pods = cluster;
+        Ok(executor)
     }
 
     pub fn with(
@@ -260,13 +311,121 @@ impl KubeExecutor {
                  image is public"
             );
         }
+        let step_ttl = settings.ttl_after_finished;
         Ok(KubeExecutor {
+            kernel_pods: Arc::new(crate::check_run::steps::NoPods),
             cluster,
             staging,
             settings,
-            runs: Mutex::new(HashMap::new()),
-            assignments: assignment_observation::Tracker::default(),
+            runs: Arc::default(),
+            assignments: Arc::default(),
+            journal: None,
+            step_ttl,
+            fences: Arc::default(),
+            pending: Arc::default(),
+            slots: None,
+            claims: Arc::default(),
         })
+    }
+
+    /// Serve steps whose command carries a slot plan in `slots`' ready sandboxes, for the runs
+    /// [`crate::slots::Settings::chosen`] picks.
+    pub fn with_slots(mut self, slots: Arc<crate::slots::Slots>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    pub(crate) fn verifier_paused(&self) -> bool {
+        self.cluster.verifier_paused()
+    }
+
+    /// The slots, when they are on.
+    pub fn slots(&self) -> Option<&Arc<crate::slots::Slots>> {
+        self.slots.as_ref()
+    }
+
+    /// Register the claim the run in `dir` is held under, for its steps' slot leases, while the
+    /// registration this returns lives. Without one, a run's steps run as Jobs.
+    pub fn slot_claim(
+        &self,
+        dir: &Path,
+        claim: qed_core::db::slot_leases::Claim,
+    ) -> SlotClaimRegistration {
+        let run = self.slots.as_ref().and(adopt::run_of(dir));
+        if let Some(id) = &run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), claim);
+        }
+        SlotClaimRegistration {
+            claims: self.claims.clone(),
+            run,
+        }
+    }
+
+    /// Run `cmd` in a slot when it carries a plan, its run is chosen, and a slot is ready. `None`
+    /// when nothing was tried; the reason when a slot was leased and could not serve. Either way
+    /// the step then runs as a Job.
+    async fn try_slot(
+        &self,
+        cmd: &Command,
+        log: &Sender<Vec<u8>>,
+    ) -> Option<Result<Outcome, String>> {
+        let slots = self.slots.as_ref()?;
+        let plan = cmd.slot.as_ref()?;
+        // Only a step that writes nothing: a slot has no volume. Nor one that asks for more
+        // memory than a slot has (an advisory kernel's export memory, ADR 0024).
+        if !cmd.rw.is_empty()
+            || cmd.stdout_to.is_some()
+            || cmd.network
+            || !slots.settings.holds_memory(cmd.memory)
+        {
+            return None;
+        }
+        let dir = spec::run_dir(&self.settings.work_root, cmd)?;
+        let run = adopt::run_of(&dir)?;
+        if !slots.settings.chosen(&plan.environment, &run) {
+            return None;
+        }
+        let claim = self
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned()?;
+        let fence = self
+            .fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned();
+        let claim = crate::slots::SlotClaim { claim, fence };
+        match slots.run(&claim, plan).await {
+            Ok(served) => {
+                crate::slots::metrics::path("slot");
+                for chunk in served.log.chunks(64 << 10) {
+                    let _ = log.send(chunk.to_vec()).await;
+                }
+                Some(Ok(Outcome {
+                    exit_code: served.exit_code,
+                    signal: served.signal,
+                    wall_ms: served.wall_ms,
+                    cpu_ms: served.cpu_ms,
+                    log_incomplete: served.log_truncated,
+                    slot: Some(served.placement),
+                    ..Outcome::default()
+                }))
+            }
+            Err(crate::slots::Unserved::NotTried(_)) => {
+                crate::slots::metrics::path("job");
+                None
+            }
+            Err(crate::slots::Unserved::Fault(why)) => {
+                crate::slots::metrics::path("job");
+                Some(Err(why))
+            }
+        }
     }
 
     /// Used only after the worker selects trusted exact-pair policies.
@@ -303,6 +462,14 @@ impl KubeExecutor {
         policy: &RunPolicy,
     ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            // Only the task that registered the run's fence uses what was made under it, and only
+            // while that fence holds (ADR 0053, decision 10).
+            anyhow::ensure!(
+                adopt::made_under(v.fence.as_ref(), self.fence_of(&v.id).as_ref()),
+                "the run in {} is another task's",
+                dir.display()
+            );
+            v.fenced()?;
             stage_codec::check_fixed(v.codec, codec)?;
             anyhow::ensure!(
                 v.first_placement_spread == policy.first_placement_spread,
@@ -325,39 +492,84 @@ impl KubeExecutor {
             .ok_or_else(|| anyhow::anyhow!("{} is not a run directory", dir.display()))?
             .to_ascii_lowercase();
         let run = claim.trim_start_matches("qed-run-").to_string();
+        let registered = self.fence_of(&run);
+        if let Some(f) = &registered {
+            f.check(&run)?;
+        }
         self.cluster
             .create_volume(&spec::volume(&self.settings, &claim, &run)?)
             .await?;
-        let v = Arc::new(Run {
-            id: run,
-            claim,
-            codec,
-            warm_placement_canary: warm_placement_canary && self.settings.warm_library.is_some(),
-            first_placement_spread: policy.first_placement_spread,
-            first_spread_submitted: AtomicBool::new(false),
-            fast_terminal_poll: policy.fast_terminal_poll,
-            early_seed: policy.early_seed.clone(),
-            volume: tokio::sync::Mutex::new(RunVolume {
-                on_volume: BTreeMap::new(),
-                seq: 0,
-                node: None,
-                first_warm_observed: false,
-            }),
-            copying_in: tokio::sync::Mutex::new(()),
-            prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
-            steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
-            placement: places::Placement::default(),
-            batch_pod: tokio::sync::Mutex::new(()),
-            batch_pod_lost: Mutex::new(None),
-        });
-        // Two first steps of a run at once both get the one that went in first. Check the
-        // winning codec too; a concurrent mismatch may not stage anything on this volume.
-        let run = {
+        let run_memory = spec::memory_bytes(&self.settings.run_memory)?;
+        // Two first steps of a run at once both get the one that went in first, which alone takes
+        // what `adopt` found of the run. Check the winning codec too; a concurrent mismatch may
+        // not stage anything on this volume.
+        let (run, made) = {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-            let run = runs.entry(dir.to_path_buf()).or_insert(v).clone();
-            self.assignments.register(&run.id);
-            run
+            match runs.get(dir) {
+                Some(v) => {
+                    anyhow::ensure!(
+                        adopt::made_under(v.fence.as_ref(), registered.as_ref()),
+                        "the run in {} is another task's",
+                        dir.display()
+                    );
+                    (v.clone(), false)
+                }
+                None => {
+                    // The run keeps the fence its task registered; what was taken up of it is the
+                    // run's only when that task took it up.
+                    let pending = {
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(p) = pending.get(dir) {
+                            anyhow::ensure!(
+                                adopt::made_under(p.fence.as_ref(), registered.as_ref()),
+                                "the run in {} is another task's",
+                                dir.display()
+                            );
+                        }
+                        pending.remove(dir)
+                    };
+                    let fence = registered.clone();
+                    let v = Arc::new(Run {
+                        id: run,
+                        claim,
+                        codec,
+                        warm_placement_canary: warm_placement_canary
+                            && self.settings.warm_library.is_some(),
+                        first_placement_spread: policy.first_placement_spread,
+                        first_spread_submitted: AtomicBool::new(false),
+                        fast_terminal_poll: policy.fast_terminal_poll,
+                        early_seed: policy.early_seed.clone(),
+                        volume: tokio::sync::Mutex::new(RunVolume {
+                            on_volume: BTreeMap::new(),
+                            known: pending.as_ref().map(|_| Vec::new()),
+                            // Each worker that takes up the run numbers its Jobs and staged files
+                            // from a base of its own.
+                            seq: pending
+                                .as_ref()
+                                .map_or(0, |p| p.generation.saturating_mul(1_000_000)),
+                            node: None,
+                            first_warm_observed: false,
+                        }),
+                        copying_in: tokio::sync::Mutex::new(()),
+                        prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
+                        steps: places::Steps::new(run_memory),
+                        placement: places::Placement::default(),
+                        batch_pod: tokio::sync::Mutex::new(()),
+                        batch_pod_lost: Mutex::new(None),
+                        adoption: pending.map(|p| adopt::Adoption {
+                            orphans: Mutex::new(p.orphans),
+                        }),
+                        fence,
+                    });
+                    runs.insert(dir.to_path_buf(), v.clone());
+                    self.assignments.register(&v.id);
+                    (v, true)
+                }
+            }
         };
+        if made {
+            self.hold_orphans(&run).await?;
+        }
         stage_codec::check_fixed(run.codec, codec)?;
         anyhow::ensure!(
             run.first_placement_spread == policy.first_placement_spread,
@@ -426,6 +638,22 @@ impl KubeExecutor {
         timing: &mut KubernetesAttemptTiming,
         retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
+        self.run_ended_on_volume(run, job, wait, log, timing, retry_deadline)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::run_on_volume`], with how its pod ended as the API server said
+    /// ([`cluster::ended_status`]).
+    async fn run_ended_on_volume(
+        &self,
+        run: &Run,
+        job: k8s_openapi::api::batch::v1::Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        timing: &mut KubernetesAttemptTiming,
+        retry_deadline: Option<Instant>,
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
         timing.placement_wait_ms = Some(elapsed_ms(start));
@@ -467,7 +695,7 @@ impl KubeExecutor {
         mut wait: Duration,
         log: &Sender<Vec<u8>>,
         placement: JobPlacement<'_>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
         let JobPlacement {
             place,
             retry,
@@ -524,7 +752,7 @@ impl KubeExecutor {
             );
             *retry.remaining_secs = Some(remaining.as_secs());
             if remaining < spec::MIN_POD_DEADLINE {
-                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
+                return Ok((fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()), None));
             }
             let job_spec = job
                 .spec
@@ -558,15 +786,30 @@ impl KubeExecutor {
         let observed_from = Instant::now();
         let mut assignment = self.assignments.begin(&run.id);
         let mut observed = AssignmentOverlapTiming::default();
-        let running = self
-            .cluster
-            .run_job(&job, wait, log, run.fast_terminal_poll);
+        run.fenced()?;
+        // A step Job with an identity stays until its attempt is journaled (ADR 0053).
+        let keep = job
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(adopt::IDENTITY));
+        let running = async {
+            if keep {
+                self.cluster
+                    .run_kept_job(&job, wait, log, run.fast_terminal_poll)
+                    .await
+            } else {
+                self.cluster
+                    .run_job(&job, wait, log, run.fast_terminal_poll)
+                    .await
+            }
+        };
         tokio::pin!(running);
         let ran = loop {
             tokio::select! {
                 ran = &mut running => break ran,
                 () = tokio::time::sleep(Duration::from_millis(250)), if !placed => {
-                    if let Ok(Some(node)) = self.cluster.node_of(&name).await {
+                    if let Ok(Some(node)) = self.cluster.node_of(&name, None).await {
                         run.placement.placed(&node);
                         observed.early = Some(assignment.early(&node, elapsed_ms(observed_from)));
                         if let Some(snapshot) = &warm_snapshot {
@@ -589,7 +832,7 @@ impl KubeExecutor {
             }
             run.volume.lock().await.node = Some(node);
         }
-        Ok(ran.outcome)
+        Ok((ran.outcome, ran.ended))
     }
 
     /// Run a `collect` Job with `plan`. Returns what failed and the end of its log when it did not
@@ -631,6 +874,7 @@ impl KubeExecutor {
                 },
             )
             .await
+            .map(|(outcome, _)| outcome)
         };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
@@ -794,7 +1038,7 @@ impl KubeExecutor {
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, NotCopied>> {
-        let (_turn, send, removed, additions) = loop {
+        let (_turn, send, removed, additions, cleared) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
             released.as_mut().enable();
@@ -809,43 +1053,74 @@ impl KubeExecutor {
             let Some(now) = snapshot else {
                 return Ok(Ok(None));
             };
-            let (send, removed, additions) = {
+            let (send, removed, additions, cleared) = {
                 let vol = run.volume.lock().await;
                 if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
                     return Ok(Ok(None));
                 }
-                let (mut send, removed) = if reader_batch {
-                    prestage::reader_diff(&now, &vol.on_volume, paths)
+                // In a run taken up from a stopped worker, a path whose contents the worker does
+                // not know is cleared and copied whole (ADR 0053, decision 7).
+                let cleared: Vec<String> = match &vol.known {
+                    None => Vec::new(),
+                    Some(known) => paths
+                        .iter()
+                        .filter(|p| !known.iter().any(|k| within(p, k)))
+                        .cloned()
+                        .collect(),
+                };
+                let on_volume = if cleared.is_empty() {
+                    std::borrow::Cow::Borrowed(&vol.on_volume)
                 } else {
-                    transfer::diff(&now, &vol.on_volume, paths)
+                    std::borrow::Cow::Owned(
+                        vol.on_volume
+                            .iter()
+                            .filter(|(k, _)| !cleared.iter().any(|c| within(k, c)))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    )
+                };
+                let (mut send, removed) = if reader_batch {
+                    prestage::reader_diff(&now, &on_volume, paths)
+                } else {
+                    transfer::diff(&now, &on_volume, paths)
                 };
                 // Never start a separate copy for the optional directory metadata or consume
                 // the remaining archive entry allowance of the ordinary copy.
                 if source_export_prestage
                     && (!send.is_empty() || !removed.is_empty())
                     && (send.len() + removed.len() + 2) as u64 <= Limits::default().max_entries
-                    && let Some(dirs) = prestage::source_export_dirs(dir, &vol.on_volume)
+                    && let Some(dirs) = prestage::source_export_dirs(dir, &on_volume)
                 {
                     send.extend(dirs);
                 }
-                let additions = seed.and_then(|s| s.additions(dir, &vol.on_volume));
-                (send, removed, additions)
+                let additions = seed.and_then(|s| s.additions(dir, &on_volume));
+                (send, removed, additions, cleared)
             };
             let changed: Vec<String> = send
                 .keys()
                 .chain(&removed)
+                .chain(&cleared)
                 .chain(additions.iter().flat_map(|items| items.keys()))
                 .cloned()
                 .collect();
             if !run.steps.read_while_running(&changed, claimed) {
-                break (turn, send, removed, additions);
+                break (turn, send, removed, additions, cleared);
             }
             drop(turn);
             let start = Instant::now();
-            released.await;
+            if run.steps.held_by_orphans(&changed) {
+                // A step Job a stopped worker left reads one of them: ask now and then whether its
+                // pod ended (ADR 0053, decision 8).
+                tokio::select! {
+                    () = released.as_mut() => {}
+                    () = tokio::time::sleep(adopt::ORPHAN_POLL) => self.release_ended(run).await,
+                }
+            } else {
+                released.await;
+            }
             measurement.copy_wait(start);
         };
-        if send.is_empty() && removed.is_empty() && additions.is_none() {
+        if send.is_empty() && removed.is_empty() && cleared.is_empty() && additions.is_none() {
             return Ok(Ok(None));
         }
         let name = format!("qed-{}-{seq:04}-in", short(&run.id));
@@ -866,7 +1141,7 @@ impl KubeExecutor {
             Some(overlay) => (overlay.root(), &overlay.items),
             None => (dir, &send),
         };
-        if archive_items.is_empty() && removed.is_empty() {
+        if archive_items.is_empty() && removed.is_empty() && cleared.is_empty() {
             return Ok(Ok(None));
         }
         let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
@@ -883,7 +1158,14 @@ impl KubeExecutor {
             u64::MAX,
             u64::MAX,
             |mut w| {
-                transfer::write_archive(archive_root, archive_items, &removed, &limits, &mut w)?;
+                transfer::write_archive_clearing(
+                    archive_root,
+                    &cleared,
+                    archive_items,
+                    &removed,
+                    &limits,
+                    &mut w,
+                )?;
                 Ok(())
             },
         )?;
@@ -925,9 +1207,13 @@ impl KubeExecutor {
             vol.on_volume.retain(|k, _| {
                 !removed
                     .iter()
+                    .chain(&cleared)
                     .any(|r| k == r || k.starts_with(&format!("{r}/")))
             });
             vol.on_volume.extend(send);
+            if let Some(known) = &mut vol.known {
+                known.extend(cleared);
+            }
         }
         Ok(r.map(|()| {
             Some(StageArchiveSize {
@@ -953,7 +1239,7 @@ impl KubeExecutor {
         max_file_bytes: u64,
         warm_evidence: &mut Option<WarmPlacementTiming>,
         measurement: &mut StageMeasurement,
-    ) -> anyhow::Result<Result<(StageArchiveSize, Vec<PathBuf>), NotCopied>> {
+    ) -> anyhow::Result<Result<CopiedBack, NotCopied>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
             .settings
@@ -990,11 +1276,17 @@ impl KubeExecutor {
                 .await?,
         };
         // Until the copy back succeeds, the worker does not know what the volume holds there.
-        run.volume.lock().await.on_volume.retain(|k, _| {
-            !paths
-                .iter()
-                .any(|p| k == p || k.starts_with(&format!("{p}/")))
-        });
+        {
+            let mut vol = run.volume.lock().await;
+            vol.on_volume.retain(|k, _| {
+                !paths
+                    .iter()
+                    .any(|p| k == p || k.starts_with(&format!("{p}/")))
+            });
+            if let Some(known) = &mut vol.known {
+                known.retain(|k| !paths.iter().any(|p| places::overlaps(k, p)));
+            }
+        }
         if let Err(e) = self
             .collect(run, &name, &plan, placement, warm_evidence, measurement)
             .await?
@@ -1004,41 +1296,80 @@ impl KubeExecutor {
         let index: Index =
             serde_json::from_slice(&self.staging.get_bytes(&index_key, 4096).await?)?;
         let codec = run.codec;
+        let (items, wire_size) = self
+            .unpack(dir, run, &name, &index, codec, paths, max_file_bytes)
+            .await?;
+        let special = items
+            .iter()
+            .filter(|(_, item)| **item == Item::Other)
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        {
+            let mut vol = run.volume.lock().await;
+            vol.on_volume.extend(items);
+            if let Some(known) = &mut vol.known {
+                known.extend(paths.iter().cloned());
+            }
+        }
+        Ok(Ok(CopiedBack {
+            size: StageArchiveSize {
+                codec,
+                raw_bytes: index.size,
+                wire_bytes: wire_size,
+            },
+            special,
+            index,
+            name,
+        }))
+    }
+
+    /// Fetch the archive `name` of `run` that `index` describes, check it against the index, and
+    /// unpack it into the run's directory in place of what was under `paths`. Returns what it
+    /// brought and its length as sent.
+    #[allow(clippy::too_many_arguments)]
+    async fn unpack(
+        &self,
+        dir: &Path,
+        run: &Run,
+        name: &str,
+        index: &Index,
+        codec: Codec,
+        paths: &[String],
+        max_file_bytes: u64,
+    ) -> anyhow::Result<(BTreeMap<String, Item>, u64)> {
         let max = self.settings.max_output_bytes;
         let digest = index.checked(codec, max, self.settings.chunk_bytes)?;
         let wire_size = digest.wire_digest(codec, max)?.size;
         // checked() also requires the exact chunk count for the bounded wire length.
         std::fs::create_dir_all(self.staging_dir())?;
         let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
-        self.fetch_chunks(run, &name, wire_size, local.as_file_mut())
+        self.fetch_chunks(run, name, wire_size, local.as_file_mut())
             .await?;
-        let items = {
-            let mut r = wire::verified(local.as_file_mut(), codec, &digest, max)?;
-            for p in paths {
-                let target = dir.join(p);
-                if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir()) {
-                    std::fs::remove_dir_all(&target)?;
-                } else if std::fs::symlink_metadata(&target).is_ok() {
-                    std::fs::remove_file(&target)?;
-                }
+        let r = wire::verified(local.as_file_mut(), codec, &digest, max)?;
+        Ok((
+            self.apply_archive(dir, r, paths, max_file_bytes)?,
+            wire_size,
+        ))
+    }
+
+    /// Put a checked archive in the run's directory in place of what was under `paths`.
+    fn apply_archive(
+        &self,
+        dir: &Path,
+        mut r: Box<dyn std::io::BufRead + Send + '_>,
+        paths: &[String],
+        max_file_bytes: u64,
+    ) -> anyhow::Result<BTreeMap<String, Item>> {
+        for p in paths {
+            let target = dir.join(p);
+            if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir()) {
+                std::fs::remove_dir_all(&target)?;
+            } else if std::fs::symlink_metadata(&target).is_ok() {
+                std::fs::remove_file(&target)?;
             }
-            let limits = Limits::from(self.limits(max_file_bytes));
-            transfer::read_archive(&mut r, dir, Some(paths), &limits)?
-        };
-        let special = items
-            .iter()
-            .filter(|(_, item)| **item == Item::Other)
-            .map(|(rel, _)| dir.join(rel))
-            .collect();
-        run.volume.lock().await.on_volume.extend(items);
-        Ok(Ok((
-            StageArchiveSize {
-                codec,
-                raw_bytes: index.size,
-                wire_bytes: wire_size,
-            },
-            special,
-        )))
+        }
+        let limits = Limits::from(self.limits(max_file_bytes));
+        Ok(transfer::read_archive(&mut r, dir, Some(paths), &limits)?)
     }
 
     async fn fetch_chunks(
@@ -1097,6 +1428,8 @@ impl KubeExecutor {
             }
             n += 1;
         }
+        // A bare kernel pod has no Job controller or TTL to clean it up after a worker crash.
+        n += self.kernel_pods.reap_kernels(&running).await?;
         Ok(n)
     }
 
@@ -1195,12 +1528,55 @@ impl KubeExecutor {
             .filter(|m| !m.writable)
             .map(|m| m.sub.clone())
             .collect();
+        // Only the trusted standalone build can opportunistically prepare this separate
+        // output tree. The extra write claim covers copying and is not a sandbox mount;
+        // the normal step mounts and copy-back paths are unchanged.
+        let source_export_prestage = cmd.prestage_source_export_dirs
+            && cmd.stage == Stage::Build
+            && !cmd.network
+            && !cmd.strict_dependency_readback
+            && cmd.prestage.is_none()
+            && cmd.stdout_to.is_none()
+            && reads == [prestage::SOURCE_PROJECT]
+            && writes == [prestage::SOURCE_BUILD];
+        let mut claim_writes = writes.clone();
+        if source_export_prestage {
+            claim_writes.push(prestage::SOURCE_EXPORT_ROOT.into());
+        }
         // The run's share of memory, then the paths: a step that waits for memory holds no path.
         let memory = self.settings.step_reservation_of(cmd)?;
+        // The Job's identity, for the journal and for a worker that takes up the run (ADR 0053).
+        let template = self.identity_template(&run, &dir, cmd)?;
+        // What a run taken up has of this attempt already, by its inputs as they are now: an entry
+        // of the journal, which needs no memory, or a Job that still runs, whose memory it holds.
+        // Both are checked again once the step holds its paths.
+        let mut early = Early::None;
+        if run.resumed()
+            && let Some(t) = &template
+        {
+            let id = adopt::identity(t, &adopt::inputs_sha256(&transfer::scan(&dir, &rels)?)?)?;
+            if self.journaled(&run, &id).await.is_some() {
+                early = Early::Journal;
+            } else if let Some(o) = run.take_orphan(&id) {
+                early = Early::Job(o);
+            } else {
+                // A Job the step would delete before it copies anything need not end first.
+                self.drop_conflicting(&run, &reads, &claim_writes, false)
+                    .await?;
+            }
+        }
         let start = Instant::now();
-        let _memory = run.steps.memory(memory).await;
+        let mut memory_held = match &mut early {
+            Early::Journal => adopt::StepMemory::None,
+            Early::Job(o) => match o.held_mib.take() {
+                Some(mib) => adopt::StepMemory::Held(&run.steps, mib),
+                None => self.memory_for(&run, memory).await,
+            },
+            Early::None => self.memory_for(&run, memory).await,
+        };
         timing.memory_wait_ms = Some(elapsed_ms(start));
-        if let Some(preparation) = cmd.prestage {
+        // A run taken up copies each step's own paths whole; no pair batch is prepared for it.
+        if let Some(preparation) = cmd.prestage.filter(|_| !run.resumed()) {
             if preparation == Prestage::PairExportReaders {
                 anyhow::ensure!(
                     cmd.stage == Stage::Replay
@@ -1244,79 +1620,243 @@ impl KubeExecutor {
                 }
             }
         }
-        // Only the trusted standalone build can opportunistically prepare this separate
-        // output tree. The extra write claim covers copying and is not a sandbox mount;
-        // the normal step mounts and copy-back paths are unchanged.
-        let source_export_prestage = cmd.prestage_source_export_dirs
-            && cmd.stage == Stage::Build
-            && !cmd.network
-            && !cmd.strict_dependency_readback
-            && cmd.prestage.is_none()
-            && cmd.stdout_to.is_none()
-            && reads == [prestage::SOURCE_PROJECT]
-            && writes == [prestage::SOURCE_BUILD];
-        let mut claim_writes = writes.clone();
-        if source_export_prestage {
-            claim_writes.push(prestage::SOURCE_EXPORT_ROOT.into());
-        }
         let start = Instant::now();
-        let claimed = run.steps.claim(reads, claim_writes).await;
+        let (claimed, identity) = loop {
+            let claimed = run.steps.claim(reads.clone(), claim_writes.clone()).await;
+            // While the step holds its paths, no other step changes what it mounts.
+            let identity = match &template {
+                Some(t) => {
+                    let inputs = adopt::inputs_sha256(&transfer::scan(&dir, &rels)?)?;
+                    Some((adopt::identity(t, &inputs)?, inputs))
+                }
+                None => None,
+            };
+            if run.resumed()
+                && let Some((id, _)) = &identity
+            {
+                if let Some(entry) = self.journaled(&run, id).await {
+                    if let Early::Job(o) = std::mem::replace(&mut early, Early::None) {
+                        self.drop_orphan(&run, o).await?;
+                    }
+                    if let Some(o) = run.take_orphan(id) {
+                        self.drop_orphan(&run, o).await?;
+                    }
+                    timing.path_wait_ms = Some(elapsed_ms(start));
+                    if let Some(outcome) = self
+                        .restore(&dir, &run, cmd, entry, &writes, log, timing)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                if matches!(memory_held, adopt::StepMemory::None) {
+                    // The entry seen before was not the one for the inputs as the step has them.
+                    drop(claimed);
+                    early = Early::None;
+                    memory_held = self.memory_for(&run, memory).await;
+                    continue;
+                }
+            }
+            break (claimed, identity);
+        };
         timing.path_wait_ms = Some(elapsed_ms(start));
+        // A Job of the run that a stopped worker left, with this attempt's identity.
+        let mut adopted = None;
+        if run.resumed()
+            && let Some((id, _)) = &identity
+        {
+            let early = std::mem::replace(&mut early, Early::None);
+            adopted = match early {
+                Early::Job(o) if o.identity == *id => Some(o),
+                other => {
+                    if let Early::Job(o) = other {
+                        self.drop_orphan(&run, o).await?;
+                    }
+                    run.take_orphan(id).map(|mut o| {
+                        // The step holds memory of its own.
+                        if let Some(mib) = o.held_mib.take() {
+                            run.steps.give_back(mib);
+                        }
+                        o
+                    })
+                }
+            };
+        }
         let seq = {
             let mut vol = run.volume.lock().await;
             vol.seq += 1;
             vol.seq
         };
-        let mut measurement = StageMeasurement::new(StagingPhase::In);
-        let staged = self
-            .stage_in(
-                &dir,
-                &run,
-                &claimed,
-                seq,
-                &rels,
-                &[],
-                false,
-                source_export_prestage,
-                None,
-                &mut timing.first_warm_placement,
-                &mut measurement,
-            )
-            .await;
-        let phase = measurement.finish();
-        staging_failure(phase.phase, &staged);
-        timing.stage_in_elapsed_ms = Some(
-            timing
-                .stage_in_elapsed_ms
-                .unwrap_or(0)
-                .saturating_add(phase.elapsed_ms),
-        );
-        timing.staging.push(phase);
-        match staged? {
-            Ok(size) => timing.add_stage_in_archive(size),
-            Err(why) => {
-                return Ok(fault(format!(
-                    "the step's inputs could not be copied to its volume: {why}"
-                )));
+        let mut step_seq = seq;
+        let mut step_name = format!("qed-{}-{seq:04}-step", short(&run.id));
+        let mut followed = None;
+        if let Some(mut o) = adopted {
+            // Its inputs are on the volume as they are in the run's directory now: the identity
+            // says so.
+            let now = transfer::scan(&dir, &rels)?;
+            {
+                let mut vol = run.volume.lock().await;
+                vol.on_volume
+                    .retain(|k, _| !rels.iter().any(|p| within(k, p)));
+                vol.on_volume.extend(now);
+                if let Some(known) = &mut vol.known {
+                    known.extend(rels.iter().cloned());
+                }
+            }
+            claimed.staged();
+            let (tx, rx) = channel(LOG_QUEUE_CHUNKS);
+            let wait = cmd.timeout + Duration::from_secs(900);
+            let follow = async {
+                let tx = tx;
+                self.follow_on_volume(&run, &o.name, &o.uid, wait, &tx, timing)
+                    .await
+            };
+            // Its log goes to the step only once it is known to stand for the attempt. The API
+            // serves a log from its latest retained file, so a Job followed late may have lost
+            // the start of its log. A step that exited 0 is judged without reading its log; any
+            // other end runs again, so that its verdict rests on a log read from the start.
+            let (result, kept) = adopt::teed(None, rx, adopt::LOG_CAP, follow).await;
+            run.release(&mut o);
+            match (result, kept) {
+                (Ok((outcome, ended)), Some(kept))
+                    if outcome.sandbox_error.is_none() && outcome.exit_code == Some(0) =>
+                {
+                    for chunk in kept.chunks(16 << 10) {
+                        let _ = log.send(chunk.to_vec()).await;
+                    }
+                    crate::metrics::step_adopted("job");
+                    timing.adopted = Some(AdoptedAttempt {
+                        from: AdoptedFrom::Job,
+                        job: o.name.clone(),
+                        identity_sha256: o.identity.clone(),
+                    });
+                    step_seq = o.seq;
+                    step_name = o.name.clone();
+                    followed = Some((outcome, Some(kept), ended));
+                }
+                (result, _) => {
+                    if let Err(error) = &result {
+                        tracing::warn!(run = %run.id, job = %o.name, error = %format!("{error:#}"),
+                            "an adopted step Job could not be followed; the attempt runs again");
+                    }
+                    self.drop_orphan(&run, o).await?;
+                    // What the Job left on the step's paths is not what the run's directory holds:
+                    // the attempt copies them whole.
+                    {
+                        let mut vol = run.volume.lock().await;
+                        vol.on_volume
+                            .retain(|k, _| !rels.iter().any(|p| within(k, p)));
+                        if let Some(known) = &mut vol.known {
+                            known.retain(|k| !rels.iter().any(|p| places::overlaps(k, p)));
+                        }
+                    }
+                    *timing = KubernetesAttemptTiming {
+                        memory_limit_bytes: timing.memory_limit_bytes,
+                        replay_memory_canary: timing.replay_memory_canary,
+                        memory_wait_ms: timing.memory_wait_ms,
+                        path_wait_ms: timing.path_wait_ms,
+                        volume_elapsed_ms: timing.volume_elapsed_ms,
+                        ..Default::default()
+                    };
+                }
             }
         }
-        claimed.staged();
-        let name = format!("qed-{}-{seq:04}-step", short(&run.id));
-        let job = spec::step_job(&self.settings, &name, &run.id, &run.claim, &dir, seq, cmd)?;
-        let outcome = self
-            .run_on_volume(
-                &run,
-                job,
-                cmd.timeout + Duration::from_secs(900),
-                log,
-                timing,
-                cmd.replay_retry_deadline,
-            )
-            .await?;
-        if timing.job_elapsed_ms.is_none() {
-            // The full retry had insufficient time before submission; no process ran.
-            return Ok(outcome);
-        }
+        let (outcome, kept, ended) = match followed {
+            Some(followed) => followed,
+            None => {
+                // Nothing a stopped worker left may write what this step copies or runs on, or read
+                // what it writes. One that only reads what it reads stays: the copy waits for it.
+                self.drop_conflicting(&run, &reads, &claim_writes, true)
+                    .await?;
+                let mut measurement = StageMeasurement::new(StagingPhase::In);
+                let staged = self
+                    .stage_in(
+                        &dir,
+                        &run,
+                        &claimed,
+                        seq,
+                        &rels,
+                        &[],
+                        false,
+                        source_export_prestage,
+                        None,
+                        &mut timing.first_warm_placement,
+                        &mut measurement,
+                    )
+                    .await;
+                let phase = measurement.finish();
+                staging_failure(phase.phase, &staged);
+                timing.stage_in_elapsed_ms = Some(
+                    timing
+                        .stage_in_elapsed_ms
+                        .unwrap_or(0)
+                        .saturating_add(phase.elapsed_ms),
+                );
+                timing.staging.push(phase);
+                match staged? {
+                    Ok(size) => timing.add_stage_in_archive(size),
+                    Err(why) => {
+                        return Ok(fault(format!(
+                            "the step's inputs could not be copied to its volume: {why}"
+                        )));
+                    }
+                }
+                claimed.staged();
+                let mut job = spec::step_job(
+                    &self.settings,
+                    &step_name,
+                    &run.id,
+                    &run.claim,
+                    &dir,
+                    seq,
+                    cmd,
+                )?;
+                if let Some((id, inputs)) = &identity {
+                    adopt::annotate(&mut job, id, inputs, memory);
+                    if let Some(spec) = job.spec.as_mut() {
+                        spec.ttl_seconds_after_finished =
+                            Some(i32::try_from(self.step_ttl.as_secs()).unwrap_or(i32::MAX));
+                    }
+                }
+                let (tx, rx) = channel(LOG_QUEUE_CHUNKS);
+                let cap = if identity.is_some() {
+                    adopt::LOG_CAP
+                } else {
+                    0
+                };
+                let wait = cmd.timeout + Duration::from_secs(900);
+                let running = async {
+                    let tx = tx;
+                    self.run_ended_on_volume(
+                        &run,
+                        job,
+                        wait,
+                        &tx,
+                        timing,
+                        cmd.replay_retry_deadline,
+                    )
+                    .await
+                };
+                let (outcome, kept) = adopt::teed(Some(log), rx, cap, running).await;
+                let (outcome, ended) = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        if identity.is_some()
+                            && let Err(error) = self.forget_job(&run, &step_name).await
+                        {
+                            tracing::warn!(run = %run.id, job = %step_name,
+                                error = %format!("{error:#}"), "a step Job is left to the reaper");
+                        }
+                        return Err(e);
+                    }
+                };
+                if timing.job_elapsed_ms.is_none() {
+                    // The full retry had insufficient time before submission; no process ran.
+                    return Ok(outcome);
+                }
+                (outcome, kept, ended)
+            }
+        };
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
         timing.pod_timing = outcome.kubernetes_pod_timing.clone();
@@ -1326,9 +1866,18 @@ impl KubeExecutor {
         timing.job_out_of_memory = Some(outcome.out_of_memory.is_some());
         let place: Vec<(String, String)> = stdout_to
             .into_iter()
-            .map(|to| (format!("{}/stdout", spec::step_dir(seq)), to))
+            .map(|to| (format!("{}/stdout", spec::step_dir(step_seq)), to))
             .collect();
+        let attempt = Attempt {
+            identity: identity.map(|(id, _)| id),
+            job: step_name,
+            seq: step_seq,
+            log: kept,
+            ended,
+        };
         if writes.is_empty() || outcome.timed_out || outcome.sandbox_error.is_some() {
+            self.settle(&run, attempt, &outcome, timing, Settled::NotCopied)
+                .await?;
             return Ok(outcome);
         }
         let mut measurement = StageMeasurement::new(StagingPhase::Out);
@@ -1352,31 +1901,230 @@ impl KubeExecutor {
         }
         timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
         timing.staging.push(phase);
-        match staged {
-            Ok(Ok((size, special_files))) => {
-                timing.stage_out_archive = Some(size);
-                Ok(Outcome {
-                    special_files,
+        let (outcome, settled) = match staged {
+            Ok(Ok(copied)) => {
+                timing.stage_out_archive = Some(copied.size);
+                let outcome = Outcome {
+                    special_files: copied.special.iter().map(|rel| dir.join(rel)).collect(),
                     ..outcome
-                })
+                };
+                (outcome, Settled::Copied(copied, writes))
             }
             // A step that failed is judged by its exit code; its outputs are not read.
-            Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
-            Err(e) if crate::room::no_room(&e).is_some() => Err(e),
+            Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => (outcome, Settled::Lost),
+            Err(e) if crate::room::no_room(&e).is_some() => {
+                if let Err(error) = self
+                    .settle(&run, attempt, &outcome, timing, Settled::Lost)
+                    .await
+                {
+                    tracing::warn!(run = %run.id, error = %format!("{error:#}"),
+                        "a step Job is left to the reaper");
+                }
+                return Err(e);
+            }
             // After exit 0 a lost output is a fault, never a missing file: the pipeline reads no
             // output of a step with a sandbox error (`Outcome::ok`). The step ran, and its reason
             // says so.
-            Ok(Err(why)) => Ok(Outcome {
-                sandbox_error: Some(why.to_string()),
-                copy_back_failed: true,
-                ..outcome
-            }),
-            Err(e) => Ok(Outcome {
-                sandbox_error: Some(e.to_string()),
-                copy_back_failed: true,
-                ..outcome
-            }),
+            Ok(Err(why)) => (
+                Outcome {
+                    sandbox_error: Some(why.to_string()),
+                    copy_back_failed: true,
+                    ..outcome
+                },
+                Settled::Lost,
+            ),
+            Err(e) => (
+                Outcome {
+                    sandbox_error: Some(e.to_string()),
+                    copy_back_failed: true,
+                    ..outcome
+                },
+                Settled::Lost,
+            ),
+        };
+        self.settle(&run, attempt, &outcome, timing, settled)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Use a journaled attempt (ADR 0053, decision 5): check its log and archive against the
+    /// entry's digests, put its outputs in the run's directory, and send its log. `None` when they
+    /// do not check out before anything changed: the attempt then runs again.
+    #[allow(clippy::too_many_arguments)]
+    async fn restore(
+        &self,
+        dir: &Path,
+        run: &Run,
+        cmd: &Command,
+        entry: adopt::Entry,
+        writes: &[String],
+        log: &Sender<Vec<u8>>,
+        timing: &mut KubernetesAttemptTiming,
+    ) -> anyhow::Result<Option<Outcome>> {
+        let unusable = |why: String| {
+            tracing::warn!(run = %run.id, job = %entry.job, why,
+                "a journaled attempt cannot be used; it runs again");
+            Ok(None)
+        };
+        let bytes = match self
+            .staging
+            .get_bytes(&entry.log.key, entry.log.bytes)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => return unusable(format!("its log cannot be read: {e:#}")),
+        };
+        if bytes.len() as u64 != entry.log.bytes
+            || hex::encode(Sha256::digest(&bytes)) != entry.log.sha256
+        {
+            return unusable("its log is not the one journaled".into());
         }
+        let checked = match &entry.out {
+            None => None,
+            Some(out) if out.paths != writes => {
+                return unusable("it copied back other paths".into());
+            }
+            Some(out) => {
+                let codec = out.index.codec;
+                let max = self.settings.max_output_bytes;
+                let fetched = async {
+                    let digest = out.index.checked(codec, max, self.settings.chunk_bytes)?;
+                    let wire_size = digest.wire_digest(codec, max)?.size;
+                    std::fs::create_dir_all(self.staging_dir())?;
+                    let mut local = tempfile::NamedTempFile::new_in(self.staging_dir())?;
+                    self.fetch_chunks(run, &out.name, wire_size, local.as_file_mut())
+                        .await?;
+                    anyhow::Ok((local, digest))
+                }
+                .await;
+                match fetched {
+                    Ok(fetched) => Some((fetched, codec, max)),
+                    Err(e) => return unusable(format!("its outputs cannot be read: {e:#}")),
+                }
+            }
+        };
+        // What the volume holds under the step's paths is not what the run's directory will.
+        {
+            let mut vol = run.volume.lock().await;
+            vol.on_volume
+                .retain(|k, _| !writes.iter().any(|p| within(k, p)));
+            if let Some(known) = &mut vol.known {
+                known.retain(|k| !writes.iter().any(|p| places::overlaps(k, p)));
+            }
+        }
+        let mut special = Vec::new();
+        if let Some(((mut local, digest), codec, max)) = checked {
+            let r = match wire::verified(local.as_file_mut(), codec, &digest, max) {
+                Ok(r) => r,
+                Err(e) => {
+                    return unusable(format!("its outputs are not the ones journaled: {e:#}"));
+                }
+            };
+            // From here the run's directory changes: an error ends the attempt.
+            let items = self.apply_archive(dir, r, writes, cmd.max_file_bytes)?;
+            special = items
+                .iter()
+                .filter(|(_, item)| **item == Item::Other)
+                .map(|(rel, _)| rel.clone())
+                .collect();
+        }
+        for chunk in bytes.chunks(16 << 10) {
+            let _ = log.send(chunk.to_vec()).await;
+        }
+        crate::metrics::step_adopted("journal");
+        *timing = KubernetesAttemptTiming {
+            adopted: Some(AdoptedAttempt {
+                from: AdoptedFrom::Journal,
+                job: entry.job.clone(),
+                identity_sha256: entry.identity_sha256.clone(),
+            }),
+            ..entry.timing
+        };
+        Ok(Some(entry.outcome.outcome(dir, &special)))
+    }
+
+    /// Follow a step Job of the run that a stopped worker left, as [`KubeExecutor::run_on_volume`]
+    /// runs one: it counts as a live pod of the run already.
+    async fn follow_on_volume(
+        &self,
+        run: &Run,
+        name: &str,
+        uid: &str,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+        timing: &mut KubernetesAttemptTiming,
+    ) -> anyhow::Result<(Outcome, Option<k8s_openapi::api::core::v1::PodStatus>)> {
+        run.fenced()?;
+        let start = Instant::now();
+        let ran = self
+            .cluster
+            .follow_job(name, uid, wait, log, run.fast_terminal_poll)
+            .await;
+        timing.job_elapsed_ms = Some(elapsed_ms(start));
+        let ran = ran?;
+        if let Some(node) = ran.node {
+            run.volume.lock().await.node = Some(node);
+        }
+        Ok((ran.outcome, ran.ended))
+    }
+
+    /// Journal an attempt whose Job is kept (one with an identity) when it ended and what it wrote
+    /// was copied back and checked, then delete its Job. The run goes on only once the Job is
+    /// gone: a step Job a worker that takes up the run finds is one whose step still held its
+    /// paths, so that no later step changed what it read or wrote (ADR 0053, decision 8).
+    async fn settle(
+        &self,
+        run: &Run,
+        attempt: Attempt,
+        outcome: &Outcome,
+        timing: &KubernetesAttemptTiming,
+        settled: Settled,
+    ) -> anyhow::Result<()> {
+        let Some(identity) = attempt.identity else {
+            return Ok(());
+        };
+        let out = match settled {
+            Settled::Lost => None,
+            Settled::NotCopied => Some(None),
+            Settled::Copied(copied, paths) => Some(Some(adopt::CopiedOut {
+                name: copied.name,
+                paths,
+                index: copied.index,
+                special_files: copied.special,
+            })),
+        };
+        if let (Some(out), Some(log), Some(status), None, false) = (
+            out,
+            attempt.log,
+            attempt.ended,
+            &outcome.sandbox_error,
+            outcome.copy_back_failed,
+        ) {
+            let entry = adopt::Entry {
+                format: adopt::ENTRY_FORMAT.into(),
+                identity_sha256: identity,
+                job: attempt.job.clone(),
+                seq: attempt.seq,
+                outcome: adopt::Ended::of(outcome, status),
+                timing: timing.clone(),
+                log: adopt::Logged {
+                    key: String::new(),
+                    bytes: 0,
+                    sha256: String::new(),
+                },
+                out,
+            };
+            self.journal_attempt(run, entry, log).await;
+        }
+        self.forget_job(run, &attempt.job)
+            .await
+            .map_err(|e| e.context(format!("the step Job {} could not be deleted", attempt.job)))
+    }
+
+    /// Delete a kept step Job, while this worker may.
+    async fn forget_job(&self, run: &Run, name: &str) -> anyhow::Result<()> {
+        run.fenced()?;
+        self.cluster.delete_job(name).await
     }
 
     async fn run_with_memory_retry(
@@ -1559,6 +2307,50 @@ impl KubeExecutor {
     }
 }
 
+/// What a step's copy back brought: the archive's size, the special files among its paths
+/// (relative to the run), its checked index and the `collect` Job's name, under which it is staged.
+#[derive(Debug)]
+struct CopiedBack {
+    size: StageArchiveSize,
+    special: Vec<String>,
+    index: Index,
+    name: String,
+}
+
+/// What a resumed run found of an attempt before the step took its memory.
+enum Early {
+    None,
+    Journal,
+    Job(adopt::Orphan),
+}
+
+/// An attempt's Job, for its journal entry.
+struct Attempt {
+    /// `None` when the journal does not stand for the attempt: its Job was not kept.
+    identity: Option<String>,
+    job: String,
+    seq: u32,
+    /// Its log, when it was at most [`adopt::LOG_CAP`].
+    log: Option<Vec<u8>>,
+    /// How its pod ended, as the API server said ([`cluster::ended_status`]).
+    ended: Option<k8s_openapi::api::core::v1::PodStatus>,
+}
+
+/// What became of an attempt's outputs.
+enum Settled {
+    /// Not copied back: it wrote nothing, timed out, or did not run.
+    NotCopied,
+    /// Copied back and checked, from these paths.
+    Copied(CopiedBack, Vec<String>),
+    /// The copy back failed.
+    Lost,
+}
+
+/// Whether `p` is `k` or under it.
+fn within(p: &str, k: &str) -> bool {
+    p == k || (p.len() > k.len() && p.starts_with(k) && p[k.len()..].starts_with('/'))
+}
+
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -1658,6 +2450,11 @@ impl KubeExecutor {
         log: Sender<Vec<u8>>,
         policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
+        let slot_fault = match self.try_slot(&cmd, &log).await {
+            Some(Ok(outcome)) => return Ok(outcome),
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = self.settings.most_memory_of(&cmd)?;
         let mut timings = KubernetesStepTiming::default();
@@ -1667,6 +2464,7 @@ impl KubeExecutor {
         match result {
             Ok(mut outcome) => {
                 outcome.kubernetes_timing = Some(timings);
+                outcome.slot_fault = slot_fault;
                 Ok(outcome)
             }
             Err(error) => Err(KubernetesTimingError::new(error, timings).into()),
@@ -1686,7 +2484,47 @@ impl Executor for KubeExecutor {
         &self,
         batch: Vec<qed_verify::group::BatchCommand>,
     ) -> Vec<anyhow::Result<Outcome>> {
-        self.run_shared(batch).await
+        if self.slots.is_none() {
+            return self.run_shared(batch).await;
+        }
+        // A member with a slot plan tries a slot first; the rest share the batch pod as before.
+        let tried =
+            futures::future::join_all(batch.iter().map(|c| self.try_slot(&c.cmd, &c.log))).await;
+        let mut served = Vec::with_capacity(tried.len());
+        let mut faults = Vec::new();
+        let mut rest = Vec::new();
+        for (c, t) in batch.into_iter().zip(tried) {
+            match t {
+                Some(Ok(outcome)) => served.push(Some(outcome)),
+                t => {
+                    served.push(None);
+                    faults.push(t.and_then(Result::err));
+                    rest.push(c);
+                }
+            }
+        }
+        let mut ran = if rest.is_empty() {
+            Vec::new()
+        } else {
+            self.run_shared(rest).await
+        }
+        .into_iter()
+        .zip(faults);
+        served
+            .into_iter()
+            .map(|s| match s {
+                Some(outcome) => Ok(outcome),
+                None => match ran.next() {
+                    Some((result, fault)) => result.map(|mut o| {
+                        o.slot_fault = fault;
+                        o
+                    }),
+                    None => Err(anyhow::anyhow!(
+                        "the batch pod gave fewer outcomes than members"
+                    )),
+                },
+            })
+            .collect()
     }
 
     fn batches_share_a_sandbox(&self) -> bool {
@@ -1706,14 +2544,68 @@ impl Executor for KubeExecutor {
     }
 
     async fn finish(&self, work: &Path) {
-        let vol = self
-            .runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(work);
-        let Some(vol) = vol else { return };
+        // Only what was made under the registration of the run's fence goes: the calling task's,
+        // since a task finishes its run while it holds that registration, and no other task of
+        // this worker registers the run meanwhile (ADR 0053, decision 10). The registration itself
+        // ends when the task drops it, after it removed the run's directory.
+        let (vol, pending) = {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+            let registered = adopt::run_of(work).and_then(|id| fences.get(&id).cloned());
+            let ours = |made: Option<&Fence>| adopt::made_under(made, registered.as_ref());
+            let vol = match runs.get(work) {
+                Some(v) if !ours(v.fence.as_ref()) => {
+                    tracing::warn!(run = %v.id, "the run is another task's; it is left as it is");
+                    return;
+                }
+                Some(_) => runs.remove(work),
+                None => None,
+            };
+            let pending = match pending.get(work) {
+                Some(p) if !ours(p.fence.as_ref()) => None,
+                Some(_) => pending.remove(work),
+                None => None,
+            };
+            (vol, pending)
+        };
+        let Some(vol) = vol else {
+            // A run taken up that ended before its first step: the step Jobs it adopted go, and
+            // its volume is the reaper's.
+            if let Some(p) = pending
+                && p.fence.as_ref().is_none_or(|f| f.holds())
+            {
+                for o in p.orphans {
+                    crate::metrics::step_adopted("orphan");
+                    if let Err(e) = self.cluster.delete_job(&o.name).await {
+                        tracing::warn!(job = %o.name, error = %e, "an adopted Job stays until the reaper removes it");
+                    }
+                }
+            }
+            return;
+        };
+        // A worker whose lease may have run out leaves the run to the one that took it up.
+        if let Err(e) = vol.fenced() {
+            tracing::warn!(run = %vol.id, error = %e, "the run's Jobs and volume are left to the reaper");
+            return;
+        }
         // Keep the run observable during local cleanup, without claiming actual object drain.
         let _cleanup = self.assignments.cleanup(&vol.id);
+        // Step Jobs a stopped worker left that no step took up.
+        if let Some(adoption) = &vol.adoption {
+            let left: Vec<adopt::Orphan> = adoption
+                .orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for o in left {
+                crate::metrics::step_adopted("orphan");
+                if let Err(e) = self.cluster.delete_job(&o.name).await {
+                    tracing::warn!(job = %o.name, error = %e, "an adopted Job stays until the reaper removes it");
+                }
+            }
+        }
         let _known = vol.volume.lock().await;
         if let Err(e) = self.cluster.delete_volume(&vol.claim).await {
             tracing::warn!(claim = %vol.claim, error = %e, "the run's volume stays until the reaper removes it");

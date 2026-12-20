@@ -1,0 +1,128 @@
+# Measures what the step memory table asks against what a course check's steps use
+# (crates/qed-worker/src/step_memory.rs; docs/verification.md, "Step memory by environment"). It runs
+# a course check of each environment the table names on the fake cluster, under the pinned gVisor,
+# with production's verifier image, each step in a cgroup whose memory.max is its pod's limit. The
+# test fails when a step at the table's memory is ended for it. It runs on a push to any branch that
+# changes the table, the executor that sizes steps or the step commands, so a pull request that
+# changes them carries the peaks in the run's summary. It gates nothing: it has no pull_request
+# trigger and the merge train does not read it.
+name: Step memory
+
+on:
+  push:
+    paths:
+      - .github/workflows/step-memory.yaml
+      - crates/qed-worker/src/step_memory.rs
+      - crates/qed-worker/src/verify.rs
+      - crates/qed-worker/src/kube/**
+      - crates/qed-verify/src/**
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # Production's verifier on 19 Dec 2026 (stubbi/cloud deploy/apps/qed), the image the table was
+  # measured with. When stubbi/cloud pins another, set it here: this run then measures the table
+  # against it.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:2d769da48d24010aa266464c0761ae69e55c98726f996d48e829c5bce662207b
+
+jobs:
+  course:
+    name: course check under runsc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # pulls the verifier image from ghcr.io with this job's token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make room for the verifier image
+        run: scripts/free-runner-disk.sh
+
+      # As in CI: the verifier image is pulled with the job's token, never anonymously.
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Build the worker's tests
+        id: build
+        run: |
+          cargo test --locked -p qed-worker --lib --no-run
+          bin=$(cargo test --locked -p qed-worker --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "qed_worker") | .executable' | tail -1)
+          echo "bin=$bin" >>"$GITHUB_OUTPUT"
+
+      - name: Install the pinned runsc
+        run: |
+          runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
+          from pathlib import Path
+          from setup import install_runsc_tree, runsc
+          print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-step-memory-gvisor"), ("sudo", "install")))
+          ')"
+          "$runtime" --version
+          echo "RUNSC=$runtime" >>"$GITHUB_ENV"
+
+      - name: Unpack the verifier image
+        run: |
+          set -eux
+          sudo install -d -m 0755 /mnt/rootfs
+          c=$(docker create --platform linux/amd64 "$VERIFY")
+          docker export "$c" | sudo tar -x -C /mnt/rootfs
+          docker rm "$c"
+          docker image rm "$VERIFY"
+          sudo mount --bind /mnt/rootfs/opt /opt
+          sudo mount -o remount,bind,ro /opt
+          ls /opt/qed/environments
+
+      - name: A memory cgroup for the steps
+        run: |
+          set -eux
+          grep -qw memory /sys/fs/cgroup/cgroup.subtree_control
+          sudo mkdir /sys/fs/cgroup/qed-fake
+          echo +memory | sudo tee /sys/fs/cgroup/qed-fake/cgroup.subtree_control
+
+      - name: A course check of each measured environment
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          for environment in v4.36.0-core v4.33.1-core; do
+            sudo env QED_FAKE_CLUSTER_RUNSC="$RUNSC" QED_FAKE_CLUSTER_ROOTFS=/mnt/rootfs \
+              QED_FAKE_CLUSTER_CGROUP=/sys/fs/cgroup/qed-fake \
+              QED_TEST_ENV="/opt/qed/environments/env-$environment.json" \
+              "$BIN" kube::tests::course --nocapture --test-threads=1 2>&1 \
+              | tee "$RUNNER_TEMP/out/course-$environment.txt"
+          done
+
+      # The runner's own tools live under /opt too; its post steps need them back.
+      - name: Give /opt back to the runner
+        if: ${{ always() }}
+        run: if mountpoint -q /opt; then sudo umount --lazy /opt; fi
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Course checks under runsc'
+            echo '```'
+            grep -h -E '^course check|^  step |^test ' "$RUNNER_TEMP"/out/course-*.txt || true
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"

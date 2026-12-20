@@ -29,16 +29,28 @@ pub struct App {
     pub rekor: Option<Arc<dyn TransparencyLog>>,
     /// Qualified immutable public package storage and exact source policy.
     pub registry_packages: Option<crate::registry_packages::RegistryRuntime>,
-    /// What the replay of each library image the worker mounts is keyed by (ADR 0048).
-    pub library_identities:
-        std::collections::BTreeMap<String, Arc<crate::library_replay::Identity>>,
-    /// The library replay `QED_LIBRARY_REPLAY` asks for, when there is one the worker can run.
-    pub library_replay: Option<Arc<crate::library_replay::Runtime>>,
     /// Members of pair groups sent to run alone and not yet back in the queue (ADR 0046).
     pub sent_alone: crate::pair_group::SentAlone,
+    /// Where a pair's exports are parsed: children of this binary, so that what a parse used goes
+    /// back to the operating system (`QED_ANALYSIS`).
+    pub analyzer: Arc<qed_verify::pipeline::Analyzer>,
 }
 
 impl App {
+    pub(crate) fn verifier_paused(&self) -> bool {
+        self.kube.as_ref().is_some_and(|k| k.verifier_paused())
+    }
+
+    /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
+    /// 0053); 0 when this worker does not adopt step Jobs, which only the Kubernetes executor does.
+    pub fn adopt_secs(&self) -> i64 {
+        if self.kube.is_some() {
+            self.config.adopt_secs
+        } else {
+            0
+        }
+    }
+
     pub async fn new(config: Config) -> anyhow::Result<App> {
         let kube_executor = config.executor == "kube";
         let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
@@ -109,7 +121,29 @@ impl App {
                 Arc::new(LocalExecutor::new(sandbox))
             }
             "kube" => {
-                let k = Arc::new(crate::kube::KubeExecutor::new(&config).await?);
+                let mut k = crate::kube::KubeExecutor::new(&config).await?;
+                if config.adopt_secs > 0 {
+                    k = k.with_journal(
+                        Arc::new(crate::kube::PgJournal(pool.clone())),
+                        config.adopt_secs,
+                    );
+                }
+                // Slots stay off unless both settings name some (docs/operations.md, "Slots").
+                if config.slots.on() {
+                    let client = kube::Client::try_default().await?;
+                    let slots = crate::slots::Slots::new(
+                        config.slots.clone(),
+                        crate::slots::PodSettings::of(&k.settings),
+                        Arc::new(crate::slots::KubeSlotCluster::new(
+                            client,
+                            &k.settings.namespace,
+                        )),
+                        Arc::new(crate::slots::PgLeases(pool.clone())),
+                        crate::slots::kept_runs(&config.slots, config.max_runs)?,
+                    );
+                    k = k.with_slots(Arc::new(slots));
+                }
+                let k = Arc::new(k);
                 kube = Some(k.clone());
                 k
             }
@@ -134,9 +168,14 @@ impl App {
                 }
             }
         });
-        let library_identities = crate::library_replay::identities(&environments);
-        let library_replay =
-            crate::library_replay::Runtime::load(&config.library_replay, &library_identities);
+        let analyzer = if config.analysis_in_child {
+            qed_verify::pipeline::Analyzer::this_binary(
+                config.analysis_memory_bytes,
+                config.analyses_at_once,
+            )
+        } else {
+            qed_verify::pipeline::Analyzer::in_process()
+        };
         Ok(App {
             pool,
             config,
@@ -147,9 +186,8 @@ impl App {
             signer,
             rekor,
             registry_packages,
-            library_identities,
-            library_replay,
             sent_alone: Default::default(),
+            analyzer: Arc::new(analyzer),
         })
     }
 }
@@ -181,6 +219,19 @@ enum ClaimPolicy {
     Elastic(jobs::ElasticClasses),
 }
 
+// A pin change affects only verification on this worker. Keep polling for other jobs.
+pub(crate) fn claim_budget(
+    lease: crate::room::Lease,
+    reserved: u32,
+    paused: bool,
+) -> (Option<i64>, i64) {
+    if paused {
+        (Some(0), 0)
+    } else {
+        crate::lane::split(lease, reserved)
+    }
+}
+
 /// Take and run jobs within the configured local slot count and the latest
 /// global verify room. Wait for already claimed tasks before returning, or
 /// abort them on cancel: the caller then puts their leases back.
@@ -190,6 +241,7 @@ async fn job_loop(
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 ) {
     let slots = match &policy {
         ClaimPolicy::Fixed { slots, .. } => *slots,
@@ -225,30 +277,41 @@ async fn job_loop(
         if *stop.borrow() {
             break;
         }
-        let budget = room.borrow().budget();
+        // Room held for checks is never batch work's (`lane::split`).
+        let lease = *room.borrow();
+        let paused = app.verifier_paused();
+        let (budget, for_checks) = claim_budget(lease, app.config.interactive.reserved, paused);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
-            ClaimPolicy::Fixed { class, .. } => jobs::claim_within(
+            ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 std::slice::from_ref(class),
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|job| job.map(|job| (job, false))),
-            ClaimPolicy::Elastic(classes) => jobs::claim_elastic(
+            ClaimPolicy::Elastic(classes) => jobs::claim_elastic_reserving(
                 &app.pool,
                 &app.config.worker_id,
                 &kinds,
                 classes,
                 app.config.lease_secs,
                 budget,
+                for_checks,
             )
             .await
             .map(|claim| claim.map(|claim| (claim.job, claim.borrowed))),
         };
+        // Until a quota read succeeds, only non-verification jobs can be claimed. After
+        // that, a full cluster is a normal wait, even if the previous worker holds every slot.
+        if lease != crate::room::Lease::Unread {
+            crate::health::HEALTH
+                .claim_result(!paused && !app.verifier_paused() && claimed.is_ok());
+        }
         let delay = match claimed {
             Ok(Some((job, borrowed))) => {
                 if borrowed {
@@ -271,10 +334,18 @@ async fn job_loop(
                 std::future::pending::<()>().await;
             }
         };
+        // A new check wakes the loop; the delay is the fallback.
+        let woken = async {
+            match &wake {
+                Some(wake) => wake.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = room_changed => {}
+            _ = woken => {}
             Some(result) = running.join_next(), if matches!(policy, ClaimPolicy::Elastic(_)) && !running.is_empty() => report_job_exit(result),
             _ = tokio::time::sleep(delay) => {}
         }
@@ -336,7 +407,15 @@ async fn finish_job(
     if let Err(error) = result {
         let error = format!("{error:#}");
         tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
-        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+        if let Err(error) = jobs::fail(
+            &app.pool,
+            job.id,
+            &app.config.worker_id,
+            job.locked_at,
+            &error,
+        )
+        .await
+        {
             tracing::error!(%error, "recording a job failure failed");
         }
     }
@@ -359,14 +438,25 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
 }
 
 /// Put back every job this worker holds, without using their attempts (`jobs::release_held`). A
-/// member that a pair group sent to run alone goes back with its mark (ADR 0046).
+/// member that a pair group sent to run alone goes back with its mark (ADR 0046). When the worker
+/// adopts, the runs of the jobs are suspended for the next worker to take up (ADR 0053), and this
+/// worker changes nothing of theirs in the cluster from here on.
 pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
     let alone = app.sent_alone.held();
-    jobs::release_held(&app.pool, &app.config.worker_id, why, &alone).await
+    if let Some(k) = &app.kube {
+        k.revoke_fences();
+    }
+    jobs::release_held(
+        &app.pool,
+        &app.config.worker_id,
+        why,
+        &alone,
+        app.adopt_secs() > 0,
+    )
+    .await
 }
 
-/// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
-/// left behind. A run's own end deletes them first.
+/// Delete the Jobs, volumes and stale kernel pods left behind by a stopped worker.
 pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
     k.reap(|| running_runs(&app.pool)).await
 }
@@ -375,18 +465,29 @@ pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<us
 const ROOM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Start taking jobs: one loop per fixed class with slots, or one elastic loop over the same
-/// total slots, and the room's measurement every ten
-/// seconds until `stop`. The loops start at once and take every kind of job, but no verify job
-/// until the first measurement has ended: a worker that starts while an earlier one's runs still
-/// hold the quota leases only what is left, and one whose API server does not answer leases verify
-/// jobs without a limit after `ROOM_READ_TIMEOUT`. The set ends when the loops have finished their
-/// jobs, or aborted them after `cancel`.
+/// total slots, and the room's measurement every ten seconds until `stop`. A Kubernetes worker
+/// takes other jobs immediately but waits for a successful quota read before leasing verify jobs.
+/// Runs of an earlier worker can still hold the quota during a release. The set ends when the
+/// loops have finished their jobs, or aborted them after `cancel`.
 pub fn take_jobs(
     app: &Arc<App>,
     stop: tokio::sync::watch::Receiver<bool>,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> JoinSet<()> {
     take_jobs_reading(app, stop, cancel, ROOM_READ_EVERY, ROOM_READ_TIMEOUT)
+}
+
+/// [`take_jobs`], and the room the loops lease from as it is read: checks of submitted exports
+/// claim within the same room (`check_run::check_loop`).
+pub fn take_jobs_with_room(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> (
+    JoinSet<()>,
+    tokio::sync::watch::Receiver<crate::room::Lease>,
+) {
+    take_jobs_reading_room(app, stop, cancel, ROOM_READ_EVERY, ROOM_READ_TIMEOUT)
 }
 
 /// How often the worker reads the quotas.
@@ -399,15 +500,33 @@ fn take_jobs_reading(
     every: Duration,
     read_timeout: Duration,
 ) -> JoinSet<()> {
+    take_jobs_reading_room(app, stop, cancel, every, read_timeout).0
+}
+
+fn take_jobs_reading_room(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    every: Duration,
+    read_timeout: Duration,
+) -> (
+    JoinSet<()>,
+    tokio::sync::watch::Receiver<crate::room::Lease>,
+) {
     use crate::room::Lease;
     let mut loops = JoinSet::new();
     let first = if app.kube.is_some() {
         Lease::Unread
     } else {
+        crate::health::HEALTH.quota_ready();
         Lease::Any
     };
     crate::metrics::lease_budget(first.budget());
+    crate::step_memory::describe_metrics(&app.config.interactive.step_memory);
     let (room, rooms) = tokio::sync::watch::channel(first);
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots()).cloned() {
+        loops.spawn(slots.refill_loop(stop.clone()));
+    }
     if let Some(k) = app.kube.clone() {
         loops.spawn(room_loop(
             app.clone(),
@@ -418,6 +537,13 @@ fn take_jobs_reading(
             stop.clone(),
         ));
     }
+    // Each job loop claims verify jobs, so a new check wakes each (ADR 0055, decision 1).
+    let mut wakes = vec![];
+    let mut wake = || {
+        let w = Arc::new(tokio::sync::Notify::new());
+        wakes.push(w.clone());
+        Some(w)
+    };
     if let Some(classes) = &app.config.elastic_classes {
         if classes.total_slots() > 0 {
             loops.spawn(job_loop(
@@ -426,6 +552,7 @@ fn take_jobs_reading(
                 stop.clone(),
                 cancel.clone(),
                 rooms.clone(),
+                wake(),
             ));
         }
     } else {
@@ -440,37 +567,31 @@ fn take_jobs_reading(
                     stop.clone(),
                     cancel.clone(),
                     rooms.clone(),
+                    wake(),
                 ));
             }
         }
     }
-    if let Some(rt) = &app.library_replay {
-        loops.spawn(crate::library_replay::replay_loop(
-            app.clone(),
-            rt.clone(),
-            stop.clone(),
-            cancel.clone(),
-        ));
+    // One listener per worker wakes them.
+    if !wakes.is_empty() {
+        crate::lane::describe_metrics();
+        loops.spawn(crate::lane::listen(app.pool.clone(), wakes, stop.clone()));
     }
-    loops.spawn(release_other_holds(app.clone()));
-    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(), "taking jobs");
-    loops
+    loops.spawn(release_replay_holds(app.clone()));
+    tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(),
+        reserved_for_checks = app.config.interactive.reserved, "taking jobs");
+    (loops, rooms)
 }
 
-/// Let go the verify jobs held for a library replay that this worker does not run (ADR 0048): the
-/// setting was turned off or names another image. Those held for its own replay wait until the
-/// replay loop sees it end. A failure leaves them due when their hold runs out.
-async fn release_other_holds(app: Arc<App>) {
-    let pending = app
-        .library_replay
-        .as_ref()
-        .map(|rt| rt.identity.environment.clone());
-    match qed_core::db::library_replay::release_holds(&app.pool, pending.as_deref()).await {
+/// Let go every verify job still held for a library replay, once, when the worker starts. QED no
+/// longer replays library images (ADR 0058), so no worker holds a job, and one held by a worker of
+/// an earlier release is due at once instead of when its hold runs out. A failure leaves each due
+/// when its hold runs out, six hours at most after it was held
+/// (`db::library_replay::release_holds`).
+pub(crate) async fn release_replay_holds(app: Arc<App>) {
+    match qed_core::db::library_replay::release_holds(&app.pool).await {
         Ok(0) => {}
-        Ok(due) => tracing::info!(
-            due,
-            "verify jobs held for a library replay this worker does not run are due"
-        ),
+        Ok(due) => tracing::info!(due, "verify jobs held for a library replay are due"),
         Err(error) => tracing::warn!(error = %format!("{error:#}"),
             "the verify jobs held for a library replay could not be let go; each is due when its hold runs out"),
     }
@@ -490,7 +611,6 @@ async fn room_loop(
     let mut poll = tokio::time::interval(every);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut too_big = std::collections::BTreeSet::new();
-    let mut held_for_replay = false;
     loop {
         tokio::select! {
             _ = poll.tick() => {}
@@ -505,18 +625,14 @@ async fn room_loop(
         }
         crate::metrics::loop_progress("room");
         // A stop does not wait for a read in flight.
-        let (measured, reserved) = tokio::select! {
+        let measured = tokio::select! {
             measured = measure_room(&app, &k, &mut reading, &room, read_timeout) => measured,
             _ = stop.changed() => return,
         };
-        let now_held = measured
-            .as_ref()
-            .is_some_and(|m| m.runs > 0 && m.runs <= reserved);
-        if now_held && !held_for_replay {
-            tracing::warn!(room = ?measured.as_ref().map(|m| m.runs), reserved,
-                "the library replay keeps the room the quotas leave; no verify job is leased");
+        // A starting worker must not clear the previous worker's shared room reading.
+        if reading.last_good().is_none() {
+            continue;
         }
-        held_for_replay = now_held;
         // Logged when it starts, not on every read.
         let now_too_big: std::collections::BTreeSet<String> = measured
             .iter()
@@ -531,7 +647,7 @@ async fn room_loop(
         }
         too_big = now_too_big;
         // A reading stays current a little past the next one, and lapses without it.
-        match note_room(&app, measured.as_ref(), reserved, every.mul_f64(2.5)).await {
+        match note_room(&app, measured.as_ref(), every.mul_f64(2.5)).await {
             Ok(held) => crate::metrics::room_held_outside_qed(held),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "recording the room's reading failed")
@@ -542,14 +658,12 @@ async fn room_loop(
 
 /// Record what the room loop read for each class this worker takes (`jobs::note_room`): no room
 /// for a verify job, and why, or room. A verify job has no room when the quotas leave room for no
-/// run, or only for the one run the library replay keeps (`reserved`, ADR 0048). The reading stays
-/// current for `fresh_for`, and the batch status shows it on the jobs it keeps back. No job is
-/// ended for it. Returns whether something other than QED holds the room: the quotas leave room
-/// for no run, and no verify job runs.
+/// run. The reading stays current for `fresh_for`, and the batch status shows it on the jobs it
+/// keeps back. No job is ended for it. Returns whether something other than QED holds the room:
+/// the quotas leave room for no run, and no verify job runs.
 async fn note_room(
     app: &App,
     measured: Option<&crate::room::Room>,
-    reserved: u32,
     fresh_for: Duration,
 ) -> anyhow::Result<bool> {
     let classes: Vec<String> = app
@@ -561,7 +675,6 @@ async fn note_room(
         .collect();
     let why = match measured {
         Some(r) if r.runs == 0 => Some(crate::room::no_room_why(r)),
-        Some(r) if r.runs <= reserved => Some(replay_keeps_why(app)),
         _ => None,
     };
     let qed_runs =
@@ -569,29 +682,16 @@ async fn note_room(
     Ok(measured.is_some_and(|r| r.runs == 0) && !qed_runs)
 }
 
-/// Why verify jobs wait while the library replay keeps the one run the quotas leave room for.
-fn replay_keeps_why(app: &App) -> String {
-    let environment = app
-        .library_replay
-        .as_ref()
-        .map_or("a library image", |rt| rt.identity.environment.as_str());
-    format!(
-        "the quotas leave room for one run, and the library replay of {environment} keeps it \
-         while it has roots left"
-    )
-}
-
 /// Measure the room once, within `read_timeout`, and send the job loops what `reading` makes of
-/// it (`room::Reading`), less the run the library replay keeps: no limit when no quota limits
-/// what a run needs, or when no read has succeeded for a minute. The wait for room then keeps
-/// refused runs from using attempts. Returns the room and the runs the replay keeps of it.
+/// it (`room::Reading`). Keep `Lease::Unread` until a read succeeds. After that, a reading with
+/// no applicable quota or a minute without a fresh reading leaves only `QED_MAX_RUNS` as a cap.
 async fn measure_room(
     app: &App,
     k: &crate::kube::KubeExecutor,
     reading: &mut crate::room::Reading,
     room: &tokio::sync::watch::Sender<crate::room::Lease>,
     read_timeout: Duration,
-) -> (Option<crate::room::Room>, u32) {
+) -> Option<crate::room::Room> {
     let now = std::time::Instant::now();
     let read = tokio::time::timeout(read_timeout, k.room(|| running_runs(&app.pool))).await;
     let measured = match read.unwrap_or_else(|_| {
@@ -601,28 +701,30 @@ async fn measure_room(
         ))
     }) {
         Ok(measured) => {
+            crate::health::HEALTH.quota_ready();
             crate::metrics::room_read(chrono::Utc::now().timestamp());
+            if let Some(slots) = k.slots() {
+                slots.note_room(measured.clone());
+            }
             reading.read(now, measured)
         }
         Err(error) => {
-            let room = reading.failed(now);
+            let last = reading.failed(now);
             if reading.failures() == 1 {
                 tracing::warn!(error = %format!("{error:#}"),
-                    "reading the quotas failed; leasing keeps the last room for a minute, then is not limited");
+                    "reading the quotas failed; verification waits for the first successful read, then keeps the last reading for a minute");
             }
-            room
+            // None after a failed first read is not a successful reading of an empty quota list.
+            reading.last_good()?;
+            last
         }
     };
     crate::metrics::room(measured.as_ref());
-    // A library replay that has roots left holds one run's room, which verify jobs leave free.
-    let reserved = app.library_replay.as_ref().map_or(0, |rt| rt.reserved());
-    let lease = match &measured {
-        Some(r) => crate::room::Lease::Within(r.runs.saturating_sub(reserved)),
-        None => crate::room::Lease::Any,
-    };
+    // QED no longer replays a library (ADR 0058), so no run's room is reserved for one.
+    let lease = crate::room::lease_of(measured.as_ref(), app.config.max_runs, 0);
     crate::metrics::lease_budget(lease.budget());
     room.send_replace(lease);
-    (measured, reserved)
+    measured
 }
 
 /// Read metrics on a fixed cadence independent of signing and anchoring the log.
@@ -734,7 +836,10 @@ pub(crate) async fn keep_house(
             break;
         }
         keeper.progress();
-        match keeper.bounded(jobs::release_expired(&app.pool)).await {
+        match keeper
+            .bounded(jobs::release_expired(&app.pool, app.adopt_secs() > 0))
+            .await
+        {
             Some(Ok(n)) if n > 0 => {
                 tracing::info!(released = n, "released jobs whose lease ran out")
             }
@@ -777,16 +882,58 @@ pub(crate) async fn keep_house(
         }
         if last_reap.elapsed() >= REAP_INTERVAL {
             last_reap = std::time::Instant::now();
+            // Suspended runs nobody can take up any more go to the reaper (ADR 0053).
+            match keeper
+                .bounded(qed_core::db::runs::expire_suspended(
+                    &app.pool,
+                    app.adopt_secs(),
+                ))
+                .await
+            {
+                Some(Ok(n)) if n > 0 => {
+                    tracing::info!(abandoned = n, "abandoned suspended runs nobody took up");
+                    crate::metrics::runs_taken_up("expired", n);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "abandoning expired suspended runs failed")
+                }
+                None => tracing::warn!("abandoning expired suspended runs took too long"),
+            }
+            match keeper
+                .bounded(qed_core::db::runs::forget_journals(&app.pool))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "deleting the journals of ended runs failed")
+                }
+                None => tracing::warn!("deleting the journals of ended runs took too long"),
+            }
+            keeper.progress();
+            // Slot leases of runs recorded or abandoned long since (ADR 0055).
+            match keeper
+                .bounded(qed_core::db::slot_leases::prune(
+                    &app.pool,
+                    chrono::Utc::now() - SLOT_LEASES_KEPT,
+                ))
+                .await
+            {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => tracing::warn!(error = %e, "deleting old slot leases failed"),
+                None => tracing::warn!("deleting old slot leases took too long"),
+            }
+            keeper.progress();
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
-                        tracing::info!(removed = n, "removed Jobs and volumes of runs that ended")
+                        tracing::info!(removed = n, "removed resources of runs that ended")
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
-                        tracing::warn!(error = %format!("{e:#}"), "reaping Jobs and volumes failed")
+                        tracing::warn!(error = %format!("{e:#}"), "reaping run resources failed")
                     }
-                    None => tracing::warn!("reaping Jobs and volumes took too long; trying again"),
+                    None => tracing::warn!("reaping run resources took too long; trying again"),
                 }
                 keeper.progress();
             }
@@ -807,9 +954,9 @@ pub(crate) async fn keep_house(
             if serve {
                 match keeper.bounded(clean_work_root(&app, started)).await {
                     Some(Ok(Some(left))) => left.log("an earlier worker"),
-                    Some(Ok(None)) => tracing::info!(
-                        "the last removal of what earlier workers left in the work root still runs"
-                    ),
+                    Some(Ok(None)) => {
+                        still_cleaning(&app.config.work_root);
+                    }
                     Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"),
                         "removing what earlier workers left in the work root failed"),
                     None => tracing::warn!(
@@ -824,6 +971,10 @@ pub(crate) async fn keep_house(
     }
 }
 
+/// How long a slot lease is kept: far longer than any run, which records or abandons its leases
+/// with it.
+const SLOT_LEASES_KEPT: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
 /// After the grace period: for aborted job tasks to return, to put their jobs back, to remove what
 /// their runs left in the cluster, and then their work directories. With the default grace of
 /// 25 s the worker is gone within 50 s, before the kubelet's 60 s (stubbi/cloud
@@ -836,16 +987,17 @@ const CLEAN_WAIT: Duration = Duration::from_secs(5);
 /// Why a job went back when its worker stopped.
 const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
 
-/// Wait up to `grace` for the job loops, which were told to stop, to finish their jobs. Then abort
-/// the jobs still running (`cancel`), put back the jobs this worker holds without using their
-/// attempts, remove what their runs left in the cluster, and for `serve` the run directories in
-/// the work root whose runs are not running. Every wait is bounded. Returns whether jobs were
-/// still running at the end of `grace`.
+/// Wait up to `grace` for the job loops, which were told to stop, to finish their jobs, or until
+/// `cut_short` ends, such as at a second signal. Then abort the jobs still running (`cancel`), put
+/// back the jobs this worker holds without using their attempts, remove what their runs left in
+/// the cluster, and for `serve` the run directories in the work root whose runs are not running.
+/// Every wait is bounded. Returns whether jobs were still running at the end of the wait.
 pub async fn shut_down(
     app: &App,
     job_loops: &mut JoinSet<()>,
     cancel: &tokio::sync::watch::Sender<bool>,
     grace: Duration,
+    cut_short: impl std::future::Future<Output = ()>,
     serve: bool,
 ) -> bool {
     let drained = async {
@@ -855,7 +1007,10 @@ pub async fn shut_down(
             }
         }
     };
-    let late = tokio::time::timeout(grace, drained).await.is_err();
+    let late = tokio::select! {
+        waited = tokio::time::timeout(grace, drained) => waited.is_err(),
+        () = cut_short => true,
+    };
     if late {
         tracing::warn!("jobs still running after the grace period go back to the queue");
         let _ = cancel.send(true);
@@ -865,6 +1020,13 @@ pub async fn shut_down(
         .await;
     }
     release(app).await;
+    if let Some(slots) = app.kube.as_ref().and_then(|k| k.slots())
+        && tokio::time::timeout(CLEAN_WAIT, slots.clear())
+            .await
+            .is_err()
+    {
+        tracing::warn!("the slot pods were not all deleted at the stop");
+    }
     if serve {
         clean(app).await;
     }
@@ -973,9 +1135,31 @@ pub async fn clean_work_root(
     ))
 }
 
-/// The work roots a removal runs in now.
-static CLEANING: std::sync::LazyLock<std::sync::Mutex<HashSet<std::path::PathBuf>>> =
-    std::sync::LazyLock::new(Default::default);
+/// How long a removal in the work root runs before housekeeping logs at warn that it still runs.
+/// Until it ends no other removal starts, and the volume fills.
+const CLEANING_TOO_LONG: Duration = Duration::from_secs(600);
+
+/// Housekeeping found the last removal in `root` still running: logged at info, and at warn with
+/// its age once it has run longer than [`CLEANING_TOO_LONG`]. Returns whether it warned.
+fn still_cleaning(root: &Path) -> bool {
+    let age = Cleaning::age(root).unwrap_or_default();
+    let too_long = age > CLEANING_TOO_LONG;
+    if too_long {
+        tracing::warn!(
+            seconds = age.as_secs(),
+            "the removal of what earlier workers left in the work root does not end; nothing \
+             else is removed there until it does"
+        );
+    } else {
+        tracing::info!("the last removal of what earlier workers left in the work root still runs");
+    }
+    too_long
+}
+
+/// The work roots a removal runs in now, with when it started.
+static CLEANING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A removal under way in a work root; it ends when dropped.
 struct Cleaning(std::path::PathBuf);
@@ -984,9 +1168,17 @@ impl Cleaning {
     /// `None` while another removal runs in `root`.
     fn start(root: &Path) -> Option<Cleaning> {
         let mut roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
-        roots
-            .insert(root.to_path_buf())
-            .then(|| Cleaning(root.to_path_buf()))
+        if roots.contains_key(root) {
+            return None;
+        }
+        roots.insert(root.to_path_buf(), std::time::Instant::now());
+        Some(Cleaning(root.to_path_buf()))
+    }
+
+    /// How long the removal in `root` has run; `None` when none runs.
+    fn age(root: &Path) -> Option<Duration> {
+        let roots = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        roots.get(root).map(|started| started.elapsed())
     }
 }
 
@@ -1228,6 +1420,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_verifier_pin_pause_blocks_batch_and_interactive_verification_claims() {
+        use crate::room::Lease;
+        for lease in [Lease::Any, Lease::Within(8), Lease::Unread] {
+            assert_eq!(claim_budget(lease, 2, true), (Some(0), 0));
+            assert_eq!(claim_budget(lease, 2, false), crate::lane::split(lease, 2));
+        }
+    }
+
     /// 7 Dec 2026, 16:23: a new worker started while volumes of the old one's runs held the claim
     /// quota, leased as many runs as it had slots, and the quota refused them. The job loops lease
     /// within the room from their first claim on: here the quota allows 2 claims, a run that ended
@@ -1354,7 +1555,7 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(
-            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[])
+            jobs::release_held(&pool, &app.config.worker_id, "fixture stopped", &[], false)
                 .await
                 .unwrap(),
             4
@@ -1367,10 +1568,271 @@ mod tests {
         assert!(attempts.iter().all(|n| *n == 0));
     }
 
-    /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
-    /// until it times out: then leasing is not limited, as when the quota cannot be read.
+    /// A worker with the elastic claim of production on a quota of `runs` volumes whose steps never
+    /// finish, `held` runs held for checks, `batch` queued batch pairs (class M) and `classes`.
+    /// Waits until batch work runs `fills` runs.
+    async fn lane_fixture(
+        pool: &sqlx::PgPool,
+        root: &Path,
+        runs: i64,
+        held: u32,
+        batch: usize,
+        classes: &str,
+        fills: i64,
+    ) -> (
+        Arc<App>,
+        JoinSet<()>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let quota = Quota {
+            hard: [("persistentvolumeclaims".into(), runs)].into(),
+            used: [("persistentvolumeclaims".into(), 0)].into(),
+        };
+        let settings = crate::kube::spec::test_settings(&root.join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        let mut app = crate::testing::app(
+            pool,
+            root,
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            classes,
+        );
+        app.config.elastic_classes = Some(jobs::ElasticClasses::new(&app.config.classes).unwrap());
+        app.config.interactive.reserved = held;
+        let app = Arc::new(app);
+        for n in 0..batch {
+            crate::testing::pair(pool, &format!("batch:{n}")).await;
+        }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let loops = take_jobs(&app, stopped, cancelled);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running_in(pool, "priority >= 0").await < fills {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("batch work fills its part of the room");
+        // The listener has started; 200 ms let it LISTEN before the first check.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (app, loops, stop, cancel)
+    }
+
+    async fn running_in(pool: &sqlx::PgPool, band: &str) -> i64 {
+        sqlx::query_scalar(&format!(
+            "select count(*) from jobs where kind='verify' and state='running' and {band}"
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// How long a check queued now waits for a claim, up to `within`.
+    async fn claimed_after(pool: &sqlx::PgPool, name: &str, within: Duration) -> Option<Duration> {
+        let queued = std::time::Instant::now();
+        let (_, job) = crate::testing::check(pool, name).await;
+        while queued.elapsed() < within {
+            let state: String = sqlx::query_scalar("select state from jobs where id=$1")
+                .bind(job)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if state == "running" {
+                return Some(queued.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
+
+    async fn stop_fixture(
+        pool: &sqlx::PgPool,
+        app: &App,
+        mut loops: JoinSet<()>,
+        stop: tokio::sync::watch::Sender<bool>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    ) {
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        jobs::release_held(pool, &app.config.worker_id, "fixture stopped", &[], false)
+            .await
+            .unwrap();
+    }
+
+    /// Checks queued one by one, away from the 2 s poll's phase, and how long each waited for its
+    /// claim; the median.
+    async fn checks_claimed(pool: &sqlx::PgPool, n: usize) -> (Vec<Duration>, Duration) {
+        let mut waits = vec![];
+        for i in 0..n {
+            let waited = claimed_after(pool, &format!("check:{i}"), Duration::from_secs(5))
+                .await
+                .expect("a free run takes a check");
+            waits.push(waited);
+            tokio::time::sleep(Duration::from_millis(330)).await;
+        }
+        let mut sorted = waits.clone();
+        sorted.sort();
+        let median = sorted[sorted.len() / 2];
+        (waits, median)
+    }
+
+    /// ADR 0055, decision 1, with no room held (the default): checks borrow the slots batch work
+    /// leaves, as #319 decided, and the listener wakes the loop for each, well before the 2 s poll
+    /// that claimed them before. Once the room is full, a check waits for a run to end.
     #[tokio::test]
-    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_and_only_for_a_while() {
+    async fn a_free_run_takes_a_check_within_milliseconds() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        // Batch work's class reservation of 4 leaves 6 of the 10 runs free.
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let (waits, median) = checks_claimed(&pool, 6).await;
+        eprintln!("no room held, free runs: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 4);
+        assert_eq!(running_in(&pool, "priority < 0").await, 6);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None,
+            "no run ended"
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// The backend of this test's interactive listener other than `not`, within 10 s.
+    async fn listener_backend(pool: &sqlx::PgPool, not: Option<i32>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity
+                     where application_name = current_setting('application_name')
+                       and query ilike 'listen%' and pid <> pg_backend_pid()
+                       and pid is distinct from $1
+                     order by backend_start desc limit 1",
+                )
+                .bind(not)
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker listens")
+    }
+
+    /// The listener's connection ended by the server, as a failover or a restart of Postgres ends
+    /// it: the listener connects again, and a check is claimed within milliseconds once more.
+    #[tokio::test]
+    async fn after_its_connection_is_ended_the_listener_wakes_the_loops_again() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 10, 0, 8, "M=4,S=6", 4).await;
+        let first = listener_backend(&pool, None).await;
+        let ended: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(ended);
+        let ended_at = std::time::Instant::now();
+        let second = listener_backend(&pool, Some(first)).await;
+        eprintln!(
+            "listener backend {first} ended; {second} listens {:?} later",
+            ended_at.elapsed()
+        );
+        let (waits, median) = checks_claimed(&pool, 3).await;
+        eprintln!("after the listener connected again: checks claimed after {waits:?}");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// With room held for checks, batch work fills only the rest, and a check takes a held run at
+    /// once. Without, batch work fills the room and a check waits for a batch run to end: no slot
+    /// is kept empty for checks (#319).
+    #[tokio::test]
+    async fn held_room_takes_a_check_while_batch_work_fills_the_rest() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 0, 8, "M=8,S=2", 5).await;
+        let waited = claimed_after(&pool, "check:unheld", Duration::from_secs(3)).await;
+        eprintln!("no room held, batch work fills the room: check claimed after {waited:?}");
+        assert_eq!(waited, None, "no batch run ended");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 5);
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+        let root = tempfile::Builder::new()
+            .prefix("qed-lane-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let pool = crate::testing::pool().await.unwrap();
+        let (app, loops, stop, cancel) =
+            lane_fixture(&pool, root.path(), 5, 2, 8, "M=8,S=2", 3).await;
+        let (waits, median) = checks_claimed(&pool, 2).await;
+        eprintln!("2 of 5 runs held: checks claimed after {waits:?} (median {median:?})");
+        assert!(median < Duration::from_millis(300), "{waits:?}");
+        assert_eq!(running_in(&pool, "priority >= 0").await, 3);
+        assert_eq!(running_in(&pool, "priority < 0").await, 2);
+        assert_eq!(
+            claimed_after(&pool, "check:full", Duration::from_millis(600)).await,
+            None
+        );
+        stop_fixture(&pool, &app, loops, stop, cancel).await;
+    }
+
+    /// The API stops answering before we can ask Postgres about active runs. Exercise the
+    /// actual lease sent to the job loops without a database or a cluster.
+    #[tokio::test]
+    async fn a_quota_timeout_cannot_open_verification_before_the_first_reading() {
+        use crate::room::{Lease, Reading};
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Hanging), Arc::new(NoStaging), settings).unwrap();
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
+        let mut app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=4");
+        for cap in [None, Some(4)] {
+            app.config.max_runs = cap;
+            let (room, lease) = tokio::sync::watch::channel(Lease::Unread);
+            let mut reading = Reading::default();
+            let timeout = Duration::from_millis(1);
+            for _ in 0..2 {
+                measure_room(&app, &kube, &mut reading, &room, timeout).await;
+                assert_eq!(*lease.borrow(), Lease::Unread);
+            }
+            assert_eq!(reading.failures(), 2);
+        }
+    }
+
+    /// The job loops can still take other work while waiting for the first successful read.
+    #[tokio::test]
+    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_even_after_timeout() {
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -1424,10 +1886,7 @@ mod tests {
             (1, 0),
             "the other job is taken while the read hangs"
         );
-        assert_eq!(
-            after, 1,
-            "the verify job is taken once the read has timed out"
-        );
+        assert_eq!(after, 0, "a timeout leaves the verify job queued");
     }
 
     /// An App whose only quota is `quota`, with the job loops' steps stuck once they start.
@@ -1624,12 +2083,12 @@ mod tests {
         };
         run(sweep).await;
         assert!(
-            note_room(&app, Some(&no_room), 0, fresh).await.unwrap(),
+            note_room(&app, Some(&no_room), fresh).await.unwrap(),
             "a sweep is no run"
         );
         run(verify).await;
         assert!(
-            !note_room(&app, Some(&no_room), 0, fresh).await.unwrap(),
+            !note_room(&app, Some(&no_room), fresh).await.unwrap(),
             "a verify job is"
         );
         sqlx::query("update jobs set state = 'queued', locked_by = null where id = $1")
@@ -1637,9 +2096,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(note_room(&app, Some(&no_room), 0, fresh).await.unwrap());
+        assert!(note_room(&app, Some(&no_room), fresh).await.unwrap());
         assert!(
-            !note_room(&app, None, 0, fresh).await.unwrap(),
+            !note_room(&app, None, fresh).await.unwrap(),
             "no reading holds nothing"
         );
     }
@@ -1801,6 +2260,53 @@ mod tests {
         assert!(!work.join(format!("qed-run-{ended}")).exists());
     }
 
+    /// While a removal runs in the work root, as one housekeeping stopped waiting for does in its
+    /// thread, another removes nothing and returns `None`; the shutdown's clean then skips the
+    /// work root. Once the first ends, the next removes what is left.
+    #[tokio::test]
+    async fn cleaning_the_work_root_skips_while_a_removal_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Stuck), None, "M=1");
+        let ended: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'abandoned')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let work = &app.config.work_root;
+        std::fs::create_dir_all(work.join(format!("qed-run-{ended}/src"))).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+
+        let running = Cleaning::start(work).expect("no removal runs in a new work root");
+        assert!(Cleaning::start(work).is_none());
+        assert!(Cleaning::age(work).is_some());
+        assert_eq!(clean_work_root(&app, later).await.unwrap(), None);
+        assert!(work.join(format!("qed-run-{ended}/src")).exists());
+        // Housekeeping logs the removal at info, and at warn once it has run too long.
+        assert!(!still_cleaning(work));
+        if let Some(long_ago) =
+            std::time::Instant::now().checked_sub(CLEANING_TOO_LONG + Duration::from_secs(1))
+        {
+            CLEANING
+                .lock()
+                .unwrap()
+                .insert(work.to_path_buf(), long_ago);
+            assert!(still_cleaning(work));
+        }
+
+        drop(running);
+        assert_eq!(Cleaning::age(work), None);
+        let left = clean_work_root(&app, later).await.unwrap().unwrap();
+        assert_eq!(left.removed, 1);
+        assert!(!work.join(format!("qed-run-{ended}")).exists());
+        assert_eq!(Cleaning::age(work), None, "the removal ended");
+    }
+
     /// A job whose task panics goes back to the queue with what the panic said and uses its
     /// attempt, so that its lease ends now and its heartbeat stops; a job that always panics ends
     /// after its last attempt.
@@ -1840,18 +2346,17 @@ mod tests {
         );
         assert!(crate::metrics::task_panics("job") > panics);
         assert!(
-            !jobs::heartbeat(&pool, id, &app.config.worker_id, 120)
+            !jobs::heartbeat(&pool, id, &app.config.worker_id, None, 120)
                 .await
                 .unwrap(),
             "the lease is not renewed"
         );
     }
 
-    /// The room leaves one run, which the library replay keeps while it has roots left: verify
-    /// jobs are leased within nothing, and the jobs kept back say so. Without the replay they
-    /// have the room.
+    /// The job loops lease every run the quotas leave room for: no library replay keeps one
+    /// (ADR 0058), and a verify job kept back says only that the quotas leave no room.
     #[tokio::test]
-    async fn verify_jobs_say_when_the_library_replay_keeps_the_room() {
+    async fn verify_jobs_have_all_the_room_the_quotas_leave() {
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -1865,49 +2370,76 @@ mod tests {
         let kube = Arc::new(
             KubeExecutor::with(Arc::new(Quoted(one)), Arc::new(NoStaging), settings).unwrap(),
         );
-        let mut app = crate::testing::app(
+        let app = crate::testing::app(
             &pool,
             root.path(),
             Arc::new(Stuck),
             Some(kube.clone()),
             "M=4",
         );
-        let env = &app.environments.by_id["room-test"].0;
-        app.library_replay = Some(crate::library_replay::Runtime::pending_for(env));
-        let (_, job) = crate::testing::pair(&pool, "kept back").await;
+        let (_, job) = crate::testing::pair(&pool, "has the room").await;
         let (room, lease) = tokio::sync::watch::channel(crate::room::Lease::Unread);
         let mut reading = crate::room::Reading::default();
-        let (measured, reserved) =
-            measure_room(&app, &kube, &mut reading, &room, Duration::from_secs(5)).await;
-        assert_eq!((measured.as_ref().map(|m| m.runs), reserved), (Some(1), 1));
-        assert_eq!(*lease.borrow(), crate::room::Lease::Within(0));
+        // An earlier failure must not keep the worker from using this first successful read.
+        reading.failed(std::time::Instant::now());
+        let measured = measure_room(&app, &kube, &mut reading, &room, Duration::from_secs(5)).await;
+        assert_eq!(measured.as_ref().map(|m| m.runs), Some(1));
+        assert_eq!(*lease.borrow(), crate::room::Lease::Within(1));
         let fresh = Duration::from_secs(25);
         assert!(
-            !note_room(&app, measured.as_ref(), reserved, fresh)
-                .await
-                .unwrap(),
-            "QED's own replay holds the room"
+            !note_room(&app, measured.as_ref(), fresh).await.unwrap(),
+            "the quotas leave room"
         );
-        let why = jobs::room_wait_shown(&pool, job)
-            .await
-            .unwrap()
-            .and_then(|s| s.why);
-        assert_eq!(
-            why.as_deref(),
-            Some(
-                "waiting for room in QED's cluster: the quotas leave room for one run, and the \
-                 library replay of room-test keeps it while it has roots left"
-            )
-        );
-        // Roots done: the replay keeps nothing, and the job has the room.
-        app.library_replay.as_ref().unwrap().roots_done();
-        let (measured, reserved) =
-            measure_room(&app, &kube, &mut reading, &room, Duration::from_secs(5)).await;
-        assert_eq!(*lease.borrow(), crate::room::Lease::Within(1));
-        note_room(&app, measured.as_ref(), reserved, fresh)
+        assert_eq!(jobs::room_wait_shown(&pool, job).await.unwrap(), None);
+    }
+
+    /// A worker that starts lets go every verify job a worker of an earlier release held for a
+    /// library replay (ADR 0048, decision 7): QED no longer replays library images (ADR 0058), so
+    /// nothing else would before the hold runs out, six hours after it began.
+    #[tokio::test]
+    async fn a_worker_that_starts_lets_held_jobs_go() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            None,
+            "M=1",
+        ));
+        let (_, job) = crate::testing::pair(&pool, "held").await;
+        sqlx::query(
+            "with held as (
+                update jobs set run_after = now() + interval '6 hours' where id = $1
+                returning id, run_after)
+             insert into library_replay_holds (job_id, environment_id, until)
+             select id, 'v4.33.1-fc-9097e2f9', run_after from held",
+        )
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let due = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>("select run_after <= now() from jobs where id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(!due().await, "held");
+        release_replay_holds(app.clone()).await;
+        assert!(due().await, "due once the worker starts");
+        let holds: i64 = sqlx::query_scalar("select count(*) from library_replay_holds")
+            .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(jobs::room_wait_shown(&pool, job).await.unwrap(), None);
+        assert_eq!(holds, 0);
     }
 
     /// Housekeeping stamps the worker's liveness while every job slot is busy with a step that
@@ -1959,7 +2491,7 @@ mod tests {
         let _ = cancel.send(true);
         house.abort();
         while loops.join_next().await.is_some() {}
-        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[])
+        jobs::release_held(&pool, &app.config.worker_id, "test stopped", &[], false)
             .await
             .unwrap();
         assert!(stamped.is_ok(), "housekeeping stamped no progress");
@@ -2073,13 +2605,6 @@ mod tests {
         assert!(health.check().healthy);
     }
 
-    static SIGNING_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
-        SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        futures::FutureExt::boxed(std::future::pending())
-    }
-
     fn signing_panics(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
         futures::FutureExt::boxed(async { panic!("the signing pass broke") })
     }
@@ -2088,6 +2613,14 @@ mod tests {
     /// pass starts beside it, though one is due on every pass.
     #[tokio::test]
     async fn a_hung_signing_pass_does_not_hold_housekeeping() {
+        // `Keeper::sign` is a function pointer, which captures nothing, so the count is a static
+        // that only this test sees.
+        static SIGNING_PASSES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn signs_for_ever(_: Arc<App>) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+            SIGNING_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(std::future::pending())
+        }
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -2186,7 +2719,15 @@ mod tests {
         std::fs::create_dir_all(left.join("build")).unwrap();
         let _ = stop.send(true);
         let began = std::time::Instant::now();
-        let late = shut_down(&app, &mut loops, &cancel, Duration::from_millis(200), true).await;
+        let late = shut_down(
+            &app,
+            &mut loops,
+            &cancel,
+            Duration::from_millis(200),
+            std::future::pending(),
+            true,
+        )
+        .await;
         assert!(late, "the stuck job was still running at the deadline");
         assert!(began.elapsed() < Duration::from_secs(25));
         assert!(loops.is_empty());
