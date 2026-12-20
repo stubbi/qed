@@ -1500,7 +1500,7 @@ async fn a_worker_without_a_cluster_does_not_spin_waiting_for_room() {
 
 #[tokio::test]
 async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
-    use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind, Scope};
+    use qed_core::registry_entries::Scope;
     let s = setup_or_skip!(
         FakeKernels::new(false, vec![]),
         FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
@@ -1517,29 +1517,7 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
         .await
         .unwrap();
     *s.reader.1.lock().unwrap() = Some(|r| {
-        let c = &r.declarations[0];
-        let e = Entry {
-            environment: ENV.into(),
-            kind: EntryKind::Theorem,
-            levels: vec![],
-            constants: vec![Constant {
-                name: c.name.clone(),
-                kind: ConstantKind::Theorem,
-                type_sha256: "42".repeat(32),
-                value_sha256: Some("43".repeat(32)),
-                statement_sha256: Some(c.statement_sha256.clone()),
-            }],
-            lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
-            form: r.form.clone(),
-            library: vec![],
-            entries: vec![],
-            closure_sha256: c.closure_sha256.clone(),
-            axioms: c.axioms.clone(),
-            statement: false,
-            copy: false,
-        };
-        r.declarations[0].entry_sha256 = e.key();
-        r.entries.push(e);
+        add_test_entry(r);
     });
     let r = s.request().await;
     assert!(r.candidate.is_none());
@@ -1571,6 +1549,114 @@ async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
     );
     assert_eq!(
         count(&s.pool, "select count(*) from registry_modules").await,
+        1
+    );
+}
+
+fn add_test_entry(r: &mut Read) {
+    use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind};
+    let c = &r.declarations[0];
+    let e = Entry {
+        environment: ENV.into(),
+        kind: EntryKind::Theorem,
+        levels: vec![],
+        constants: vec![Constant {
+            name: c.name.clone(),
+            kind: ConstantKind::Theorem,
+            type_sha256: "42".repeat(32),
+            value_sha256: Some("43".repeat(32)),
+            statement_sha256: Some(c.statement_sha256.clone()),
+        }],
+        lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
+        form: r.form.clone(),
+        library: vec![],
+        entries: vec![],
+        closure_sha256: c.closure_sha256.clone(),
+        axioms: c.axioms.clone(),
+        statement: r.claim.conditional,
+        copy: false,
+    };
+    r.declarations[0].entry_sha256 = e.key();
+    r.entries.push(e);
+}
+
+fn make_challenge(r: &mut Read) {
+    r.target_sha256 = None;
+    r.declarations[0].axioms = vec!["sorryAx".into()];
+    r.claim = ReadClaim {
+        axioms: r.declarations[0].axioms.clone(),
+        conditional: true,
+        ..Default::default()
+    };
+    add_test_entry(r);
+}
+
+#[test]
+fn statements_cannot_be_substituted_or_sealed_as_proofs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut read = read_of(dir.path());
+    make_challenge(&mut read);
+    let mut req = request_in(ENV);
+    req.fresh = true;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    assert!(super::entries::statements_match(&req, &read));
+    for change in [
+        (|r: &mut Read| r.claim.theorem = Some("OMA.solution".into())) as fn(&mut Read),
+        |r| r.claim.conditional = false,
+        |r| r.entries[0].statement = false,
+        |r| r.declarations[0].name = "another".into(),
+        |r| r.entries[0].copy = true,
+        |r| r.claim.axioms.push("another".into()),
+        |r| r.declarations[0].axioms.clear(),
+        |r| r.entries.clear(),
+    ] {
+        let mut bad = read.clone();
+        change(&mut bad);
+        assert!(!super::entries::statements_match(&req, &bad));
+    }
+}
+
+#[tokio::test]
+async fn private_challenge_keeps_its_placeholder_in_the_sealed_evidence() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]])
+    );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(make_challenge);
+    let mut req = s.request().await;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    req.fresh = true;
+    let id = s.check(&req).await;
+    let evidence = qed_core::db::checks::evidence::get(&s.pool, s.owner, id, &[ENV.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = &evidence.attestation["claim"];
+    assert_eq!(claim["result"], "pass");
+    assert_eq!(claim["conditional"], true);
+    assert_eq!(claim["axioms"][0], "sorryAx");
+    assert!(claim["theorem"].is_null());
+    assert_eq!(
+        count(
+            &s.pool,
+            "select count(*) from registry_entries where statement"
+        )
+        .await,
         1
     );
 }

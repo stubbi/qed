@@ -330,3 +330,27 @@ fn private_entries_match_the_reading_and_reject_substitutions() {
         assert!(super::super::entries::verified(&ask, &r).is_err());
     }
 }
+
+#[test]
+fn challenge_requires_fresh_unique_named_statements_and_matching_entry_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, mut req, export) = sample(dir.path());
+    req.subject = Subject::Challenge {
+        statements: vec!["solution".into()],
+    };
+    req.fresh = true;
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    assert_eq!(ask.statements, ["solution"]);
+    for names in [vec![], vec![""], vec!["solution", "solution"]] {
+        req.subject = Subject::Challenge {
+            statements: names.into_iter().map(String::from).collect(),
+        };
+        assert!(request(&req, &table, &export, dir.path()).is_err());
+    }
+    req.subject = Subject::Module;
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    let mut r = read(&ask);
+    assert!(listed(&r, &["solution".into()]).is_err());
+    r.declarations[0].statement_entry = true;
+    assert!(super::super::entries::verified(&ask, &r).is_err());
+}

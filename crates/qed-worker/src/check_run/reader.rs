@@ -148,7 +148,12 @@ fn request(
     if !req.imports.is_empty() {
         return Err(unsupported());
     }
+    let mut statements = Vec::new();
     let target = match &req.subject {
+        Subject::Challenge { statements: names } if req.direct_challenge().is_some() => {
+            statements.clone_from(names);
+            None
+        }
         Subject::Module => None,
         Subject::Pair {
             target: Target::Library { name },
@@ -174,7 +179,7 @@ fn request(
         lean_githash: table.githash.clone(),
         registry_imports: BTreeMap::new(),
         registry: Vec::new(),
-        statements: Vec::new(),
+        statements,
         target,
         namespace: BTreeMap::new(),
         canonical_out: Some(work.join("canonical.export")),
@@ -269,8 +274,9 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
             && file_sha256(&canonical)? == r.canonical.sha256,
         "canonical export differs"
     );
-    let (declarations, digest) = listed(&r)?;
+    let (declarations, digest) = listed(&r, &ask.statements)?;
     let mut claim = ReadClaim {
+        conditional: !ask.statements.is_empty(),
         axioms: declarations
             .iter()
             .flat_map(|d| d.axioms.iter().cloned())
@@ -357,8 +363,12 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
 
 /// Entry summaries and declarations have the same order. One inductive entry can cover several
 /// names. The trailing copies already in the library are absent from the canonical export.
-fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
+fn listed(
+    r: &Reading,
+    statements: &[String],
+) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
     let mut declarations = Vec::new();
+    let mut requested: BTreeSet<_> = statements.iter().collect();
     let mut hashes = Vec::new();
     let mut seen = BTreeSet::new();
     let mut declared = r.declarations.iter();
@@ -376,7 +386,8 @@ fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
                     && seen.insert(name)
                     && d.entry == Some(index as u32)
                     && !d.left_out
-                    && !d.statement_entry
+                    && d.statement_entry == requested.remove(name)
+                    && (!d.statement_entry || (!d.copy && d.kind == "theorem"))
                     && is_sha256(&d.type_sha256)
                     && is_sha256(&d.statement_sha256)
                     && is_sha256(&d.closure_sha256),
@@ -400,7 +411,8 @@ fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
         }
     }
     ensure!(
-        r.canonical.declarations == declarations.len() as u64
+        requested.is_empty()
+            && r.canonical.declarations == declarations.len() as u64
             && declared.all(|d| d.copy
                 && d.left_out
                 && d.entry.is_none()
