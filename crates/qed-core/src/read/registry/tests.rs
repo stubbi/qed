@@ -6,6 +6,43 @@ use uuid::Uuid;
 use super::*;
 use crate::db::testdb;
 
+/// A run recorded before `kind` was added still has a public page and counts on the status page.
+/// Checks of submitted exports do neither, even if public.
+#[tokio::test]
+async fn public_verifications_include_older_runs_but_exclude_export_checks() {
+    let Some(pool) = testdb::pool().await else {
+        return;
+    };
+    let (old, export) = (Uuid::new_v4(), Uuid::new_v4());
+    let finished: DateTime<Utc> = sqlx::query_scalar(
+        "insert into verifications (id, kind, verifier_version, started_at, finished_at, result,
+                                    attestation, attestation_sha256)
+         values ($1, null, 'test', now() - interval '2 min', now() - interval '1 min', 'pass',
+                 '{}', 'old')
+         returning finished_at",
+    )
+    .bind(old)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into verifications (id, kind, verifier_version, started_at, finished_at, result,
+                                    attestation, attestation_sha256)
+         values ($1, 'export', 'test', now(), now(), 'pass', '{}', 'export')",
+    )
+    .bind(export)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    use crate::read::verifications::get;
+    assert!(get(&pool, old).await.unwrap().is_some());
+    assert!(get(&pool, export).await.unwrap().is_none());
+    let status = queue(&pool).await.unwrap();
+    assert_eq!(status.last_verification, Some(finished));
+    assert_eq!(status.verifications_last_day, 1);
+}
+
 /// A run that ended `mins_ago` minutes ago in `state` with `result`, or runs now when `mins_ago`
 /// is `None`.
 async fn run(

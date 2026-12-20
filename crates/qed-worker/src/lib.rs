@@ -11,7 +11,6 @@ pub mod health;
 pub mod ingest;
 pub mod kube;
 pub mod lane;
-pub mod library_replay;
 pub mod metrics;
 pub mod modules;
 pub mod pair_group;
@@ -23,6 +22,7 @@ pub mod registry_packages;
 pub mod registry_retry;
 pub mod room;
 pub mod signer;
+pub mod slots;
 pub mod step_memory;
 pub mod sweep;
 #[cfg(test)]

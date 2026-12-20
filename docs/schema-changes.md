@@ -3,6 +3,17 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
+
+New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or
+running with `payload->>'via' = 'verification-batch'`: the batch jobs in flight, at most the
+in-flight limits of the granted accounts together. Before it accepts a batch, `submit` counts the
+account's batch items in flight from it (`verification_batches::ACTIVE`), looking up each job's
+item and batch by key. The statement it replaces joined every item the account had ever sent, so
+its read grew with the account's history. No column, row or verdict changes. A plain build in the
+migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
+once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
@@ -30,9 +41,11 @@ and the credentials are unchanged: a grant is access, and a limit is a separate 
 New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
 `source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
 the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
-0448: new drafts wait for it, reads do not. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
+workers recording states) waits for the build and reads do not. No other lock is taken before
+it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
 
-## 0452_export_checks.sql (engine, 19 Dec 2026)
+## 0453_export_checks.sql (engine, 19 Dec 2026)
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
 exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
@@ -60,6 +73,42 @@ exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environm
 
 No existing verdict, run, candidate or attestation changes. The previous binary reads none of
 the new tables and never claims a check job.
+
+## 0450_registry_entries.sql (engine, 19 Dec 2026)
+
+Registry entries and registry modules of ADR 0056, decision 6 (docs/verification.md, "Registry
+entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `registry_module_closure`,
+`registry_entries`, `registry_module_entries`, `registry_constants`, `registry_library_refs`,
+`registry_bindings`, `registry_checks`, `registry_check_kernels`, `registry_trusted_checks` and
+`registry_run_imports`. Nothing else changes, and nothing is backfilled.
+
+- Lock behaviour: the tables are new and empty, so their indexes build at once. The foreign keys
+  take a SHARE ROW EXCLUSIVE lock on `environments`, `identities` and `verifications` until the
+  migration commits, which is milliseconds. `set local lock_timeout = '2s'` makes the migration
+  fail and be retried rather than queue writes to those tables behind a long transaction.
+- Writer: the worker, which appends and never updates or deletes (both are revoked from
+  `qed_worker_access`). The site reads. The signer has no access.
+- No row is written while `QED_EXPORT_CHECKS` names no environment, and it names none until ADR
+  0056's qualification gate passes. The previous binary reads none of these tables.
+- A module and an entry are once per scope: `(module_sha256, scope_owner)` and
+  `(entry_sha256, scope_owner)` are unique, with `nulls not distinct` for the public scope. A
+  lookup probes each scope on its own key, so another owner's private row is never read.
+- An entry may be in many modules of its scope: `registry_module_entries` lists each module's
+  entries in order, and a run that repeats an entry its scope holds lists the stored row again.
+- A namespace binds each name, and each display name (a name without its private prefix), once
+  whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
+  `(namespace_id, kind, name)` and `(display_name, namespace_id, kind)`, which leads with the
+  display name so that a lookup by name reads only the first.
+- A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
+  module is found through its `made` check, so a later run of a module the scope holds is recorded
+  against it. The module, the environment, the image and the kernels' results are read from the
+  run's sealed attestation, which must be the one `log_entries` holds for the run.
+- `registry_trusted_checks` is keyed by module, verifier, environment and library image.
+- `registry_run_imports` holds the registry modules each run of the export kind imported, so a
+  defect record finds a run that made no module.
+- Whether a module counts is computed when asked, from `registry_checks`, its kernels' verdicts,
+  `registry_trusted_checks` and the active defect records. Nothing is updated when a record
+  arrives or is withdrawn.
 
 ## 0448_web_project_pages.sql (site, 19 Dec 2026)
 

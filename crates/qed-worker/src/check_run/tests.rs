@@ -360,6 +360,7 @@ fn environment() -> EnvironmentRecord {
         verifier: "qed-verify test".into(),
         verifier_sha256: "ee".repeat(32),
         kernel_profile: "fc".into(),
+        library: qed_core::library_basis::LibraryRecord::of(ENV, Some(IMAGE)),
     }
 }
 

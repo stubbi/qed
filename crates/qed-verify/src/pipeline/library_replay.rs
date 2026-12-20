@@ -38,11 +38,12 @@ pub struct LibraryReplayRecord {
     pub attempt: Option<u32>,
     /// Runs of the root cut off without a record before this one: its worker stopped, whether it
     /// was told to or killed, or the cluster had no room for a step's retry with more memory. The
-    /// worker's replay loop sets it.
+    /// worker's replay loop set it until ADR 0058.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruptions: Option<u32>,
     /// The memory `check:modules` and each kernel step of this attempt asked for, in bytes (ADR
-    /// 0048, decision 2). The worker takes it from `QED_LIBRARY_REPLAY_MEMORY` by attempt.
+    /// 0048, decision 2). The worker took it from `QED_LIBRARY_REPLAY_MEMORY` by attempt until
+    /// ADR 0058 removed its replay loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
     /// The memory a step of this attempt asked for and the cluster had no room for, in bytes, when

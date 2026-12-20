@@ -203,7 +203,7 @@ pub fn decide(spec: &Value, attestation: &Attestation, files: &dyn SourceFiles) 
             Some(_) => {}
         }
     }
-    if listing::took_library_as_given(attestation) {
+    if listing::library_without_basis(attestation) {
         return Decision::Waiting {
             reason: "library_replay_required",
             detail: library_replay_required(&attestation.environment.id),
@@ -237,11 +237,27 @@ pub fn decide(spec: &Value, attestation: &Attestation, files: &dyn SourceFiles) 
     Decision::Publish { files }
 }
 
-/// Why an item whose run took its library's compiled modules as given waits, and what to do.
+/// Why an item whose run took its library's compiled modules as given, with no basis QED
+/// accepts for them, waits, and what to do. A run recorded before QED took the image as given
+/// (ADR 0058) names no basis and keeps waiting: QED does not run it again, since a batch item is
+/// its client's. A new run of the same files records the basis, when QED takes an image of the
+/// environment as given. QED no longer replays libraries (ADR 0058), so in any other environment
+/// nothing ends the wait.
 pub fn library_replay_required(environment: &str) -> String {
-    format!(
-        "its run took the compiled modules of {environment}'s library as given and names no replay of them, so it cannot be listed (ADR 0021). Once QED has replayed that library, submit the item again in a new batch and publish the new item"
-    )
+    let what = "its run took the compiled modules of {environment}'s library as given, and its record names neither a replay of that library nor QED's decision to take the library as given, so it cannot be listed (ADR 0021, ADR 0058).";
+    let what = what.replace("{environment}", environment);
+    if crate::library_basis::GIVEN
+        .iter()
+        .any(|g| g.environment == environment)
+    {
+        format!(
+            "{what} QED now takes that library as given, and a new run records that: submit the item again in a new batch and publish the new item"
+        )
+    } else {
+        format!(
+            "{what} QED takes no image of that environment as given and no longer replays libraries, so a new run of it cannot be listed either"
+        )
+    }
 }
 
 /// The public candidate's spec and external id: the item's spec with this source as its origin.
@@ -491,6 +507,51 @@ mod tests {
         assert!(matches!(
             decide(&spec(), &one, &repository()),
             Decision::NotListable { reason, .. } if reason == "unchecked"
+        ));
+    }
+
+    /// What a waiting item's client is told depends on whether QED takes the environment's
+    /// library as given: then a new batch lists, and otherwise nothing does.
+    #[test]
+    fn a_waiting_item_is_told_whether_a_new_batch_helps() {
+        let given = library_replay_required("v4.33.1-fc-9097e2f9");
+        assert!(
+            given.contains("submit the item again in a new batch"),
+            "{given}"
+        );
+        let other = library_replay_required("v4.40.0-mathlib-0000");
+        assert!(other.contains("no longer replays libraries"), "{other}");
+        assert!(!other.contains("submit the item again"), "{other}");
+    }
+
+    /// A pass on a library QED takes as given (ADR 0058) is published like any verified pass. The
+    /// same pass recorded before the decision names no basis and still waits.
+    #[test]
+    fn a_pass_on_a_library_taken_as_given_is_published() {
+        let image = crate::library_basis::tests::given_image();
+        let mut given = attestation("module");
+        given.environment.id = "v4.33.1-fc-9097e2f9".into();
+        given
+            .environment
+            .packages
+            .insert("mathlib".into(), "0df444a3".into());
+        given
+            .environment
+            .images
+            .insert("environment".into(), image.clone());
+        let before = given.clone();
+        given.environment.library =
+            crate::library_basis::LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        assert!(matches!(
+            decide(&spec(), &given, &repository()),
+            Decision::Publish { .. }
+        ));
+        assert!(matches!(
+            decide(&spec(), &before, &repository()),
+            Decision::Waiting {
+                reason: "library_replay_required",
+                ..
+            }
         ));
     }
 

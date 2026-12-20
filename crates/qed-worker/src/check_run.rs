@@ -82,7 +82,7 @@ const GAUGES: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(2);
 /// How often the queue's deadlines, promotions and lost checks are looked at.
 const HOUSEKEEPING: Duration = Duration::from_millis(500);
-/// The channel of `jobs_notify_export_check` (migration 0452).
+/// The channel of `jobs_notify_export_check` (migration 0453).
 pub const JOB_CHANNEL: &str = "qed_export_check_job";
 /// Checks one worker runs at once unless `QED_EXPORT_CHECK_RUNS` says otherwise.
 const DEFAULT_RUNS: usize = 4;
@@ -1064,6 +1064,10 @@ pub fn environment_record(
             .map(|p| hash(&p))
             .unwrap_or_default(),
         kernel_profile: env.kernel_profile.clone(),
+        library: qed_core::library_basis::LibraryRecord::of(
+            &env.id,
+            env.images.get(LIBRARY_ROLE).map(String::as_str),
+        ),
     }
 }
 

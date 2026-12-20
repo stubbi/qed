@@ -129,9 +129,13 @@ value outside it before it writes anything. A request without a credential count
 address, as before: 600 reads a minute, 300 MCP requests a minute, sign-in attempts and witness
 runs. Those protect the site, not an account. A request with a credential counts against its
 account and, as before, against its address too, so that a few accounts on one address get no
-more from it than before. Only an account whose `api_requests_per_minute` (for the API) or
-`mcp_requests_per_minute` (for MCP) is above the default counts against its own limits alone: the
-way to let one client past an address's 600 reads a minute is to raise its account.
+more from it than before. An account whose `api_requests_per_minute` (for the API) or
+`mcp_requests_per_minute` (for MCP) is above its plan's counts against its account and not
+against its address's reads or MCP requests: the way to let one client past an address's 600
+reads a minute is to raise its account. Raising the plan raises no account above it. One
+per-address count stays for every account: authentications, 600 a minute, of which a raised
+account's successful ones do not count; past that, the address's authentications are refused for
+the rest of the minute, the raised account's too.
 
 **Batch access is a grant, and a limit is a separate step.** Only an account with an enabled
 verification client grant can send batches (`issue-verification-token`, `docs/api.md`). Granting
@@ -160,8 +164,8 @@ The first command grants access and leaves the limits alone; the second raises t
 items in flight and the bytes with the items: at 100,000 items an hour, 10 in flight or 100 MiB
 an hour would refuse the batches first. Raise the API requests too: every batch post, status poll
 and evidence read with the credential counts against `api_requests_per_minute`, and 100,000 items
-an hour read one by one is about 1,700 a minute. Above the default, the account's requests no
-longer count against its address. `limits set` prints each value before and after.
+an hour read one by one is about 1,700 a minute. Above its plan's value, the account's requests no
+longer count against its address's reads. `limits set` prints each value before and after.
 `limits reset verification-run --note "run over" --by "the owner"` takes the account back to its
 plan. The account reads its own limits and use at `GET /api/v1/account/limits`.
 
@@ -221,6 +225,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
+| `QED_EXPORT_CHECKS` | none (off) | Environments, comma-separated ids, in which the worker records registry entries and registry modules from checked exports (ADR 0056, decision 6; "Registry entries" in verification.md). While it names none, nothing is written to the `registry_*` tables of `0450_registry_entries.sql` and every registry lookup finds nothing. Leave it unset until ADR 0056's qualification gate passes for the environment. |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
 | `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>] [path=<directory>] [licence=<SPDX id>] [name=<Name>]`. The cost class defaults to `M`. `path=` names the Lake project's directory (ADR 0009). `licence=` is recorded on a project that has none yet. `name=Mathlib` lists the repository under the registered project `mathlib`, shown as `Mathlib`. In lower case the name must follow ADR 0004's rule for registered names (a-z, 0-9 and `-`, no ending of `-` and 12 hex digits), and it cannot be combined with `path=`. A repository that already has a project keeps it, so give the name on its first line. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
@@ -234,12 +239,13 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives. `qed-worker serve` takes it as its own: it keeps `.qed-worker.json` there and removes what earlier workers left (see "Health") |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class. Omitted and zero classes are parked |
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
+| `QED_MAX_RUNS` | unset (the quotas decide) | The most verify runs at once across workers, batch and interactive together, 1 to 256, whatever room the `qed-verify` quotas leave. A library replay root counts as one of them. Slots are no runs and do not count against it; slots leave room for this many runs, each at its full need, and need it: with slots on and this unset the worker does not start. Set it when the quota is raised for slots, so that the runs stay within the node budget (stubbi/cloud#435). See "Waiting for room" in verification.md |
 | `QED_INTERACTIVE_RESERVED_RUNS` | `0` | Runs held for checks a person waits for (ADR 0055, decision 1), 0 to 32, across workers: course checks and drafts sent from the workspace, the API or MCP. Batch verify work leases the room less this many runs, a batch run taken up after a stop (ADR 0053) included; checks may take any free run. A held run stays empty while no check waits, so each costs batch work a run unless the `qed-verify` quota grows by a run with it. 0 holds none: checks borrow free slots as before. See "Room held for checks" in verification.md |
 | `QED_EXPORT_CHECKS` | unset (off) | Environment ids, separated by commas, in which QED checks submitted exports instead of compiling (ADR 0056). Unset or empty names none: the intake refuses every such request with `export_checks_off` and the worker starts no check loop. Name an environment only once ADR 0056's qualification gate passed for it and its reader, slots and kernels' export input are in the build. See "Checks of submitted exports" in verification.md |
 | `QED_EXPORT_CHECK_RUNS` | `4` | Checks of submitted exports one worker runs at once, 1 to 64; checks that ask for `kernel_time: "batch"` take at most a quarter of them, at least one. Each running check counts as a verify run in the room the worker leases. Only read while `QED_EXPORT_CHECKS` names an environment |
 | `QED_STEP_MEMORY_BY_ENVIRONMENT` | the measured table | What each step of a standalone source that imports nothing requests, by environment and role: `<environment>:<build\|export\|kernel>=<memory>,…` (512Mi to 64Gi each) replaces the measured table in `crates/qed-worker/src/step_memory.rs` (1Gi for each role in `v4.36.0-core` and `v4.33.1-core`; a request below `QED_STEP_MEMORY_MIN` is raised to it), `off` turns it off. Other runs, roles and environments keep `QED_STEP_MEMORY`. A step over its request runs once more at `QED_STEP_MEMORY`, then faults. See "Step memory by environment" in verification.md |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
-| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 25 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Keep this 25 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once, and starts no registry publication, DOI or paid review more; housekeeping and the metrics go on while the jobs drain. A second signal ends the wait at once, and a stop for a loop that failed waits at most 25 seconds. After the wait it aborts the jobs still running, puts them back without using an attempt (each counts an interruption), and removes their work directories, which takes at most 30 seconds more. With `QED_ADOPT_SECS` above 0 their runs are suspended and keep their step Jobs and volumes for the next worker (ADR 0053); otherwise the worker deletes them. Then the process exits, also while a local verification step still runs in a thread. Production sets it so that a release lets the runs under way end on the worker that started them: a run taken up by the next worker repeats its steps in the worker's own process, and repeats every step when the release moved the verifier pin, which changes each step's identity. Keep it plus that tail, and any later stop work, below the pod's `terminationGracePeriodSeconds` (stubbi/cloud `deploy/apps/qed/worker.yaml`) |
 | `QED_ADOPT_SECS` | 1800 | With the Kubernetes executor, how long the run of a job whose worker stopped (told to, or killed, once its lease ran out) waits to be taken up with its step Jobs and volume (ADR 0053). The next worker that claims the job resumes the run under its id: each attempt of a step that ended is read from the run's journal, and each step Job that still runs is followed and used if it exits 0, when its identity matches the attempt a fresh run would make; anything else runs again. Kept step Jobs stay `QED_ADOPT_SECS` after they end, besides the ordinary time to live. A suspended run that nobody took up is abandoned after this long, and the reaper removes what it left. 0 turns adoption off: a stop deletes its runs' Jobs and volumes as before. At most 86400 |
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
@@ -271,10 +277,18 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_PAIR_GROUP_WINDOW_SECS` | `30` | Longest wait of a group's batch for more members, 1 to 600 |
 | `QED_PAIR_GROUP_SETTLE_MS` | `2000` | Quiet time after which a group's waiting batches start, at most the window |
 | `QED_PAIR_GROUP_STEP_SECS` | `600` | A member command's limit in a batch pod, 60 to 1800; a member's limit is the lesser of this and its own. A member that reaches it before its own runs its pair again alone with the full limits. A batch pod may take the sum of its members' limits, 15 s each beyond them and 300 s for its start |
+| `QED_SLOT_ENVIRONMENTS` | empty (off) | Comma-separated environment ids whose kernel steps ready slots may serve (ADR 0055, Work 4; verification.md, "Slots"). Empty, or `QED_SLOT_SHARE` at 0, makes no slot pod: every step runs as a Job, as before. With slots on, `QED_MAX_RUNS` must be set. An empty `QED_SLOT_*` setting counts as unset. Kubernetes only |
+| `QED_SLOT_SHARE` | `0` | Percentage of runs, 0 to 100, picked by a hash of the run id, whose steps slots may serve. Raise it in steps while the slot metrics stay clean |
+| `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time) |
+| `QED_SLOT_MAX` | `12` | Slot pods, ready and busy, the worker holds, up to 64. Each counts against the `qed-verify` quota as a pod with `QED_SLOT_CPU` and `QED_SLOT_MEMORY`; the room for runs counts them as taken |
+| `QED_SLOT_MEMORY`, `QED_SLOT_CPU` | `1Gi`, `500m` | A slot pod's memory, requested at the limit, and CPU request (limit 2). A command that reaches the memory runs again as a Job; a step that asks for more (an advisory kernel's export memory) runs as a Job without trying a slot |
+| `QED_SLOT_INPUT_MIB` | `64` | The most a step's inputs may weigh in a slot, 1 to 256 MiB; a heavier step runs as a Job. The worker sends inputs one 1 MiB frame at a time and holds at most 64 MiB of slot inputs at once |
+| `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
+| `QED_SLOT_MAX_AGE_SECS` | `600` | A ready slot older than this, at least 60, is deleted and replaced |
+| `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot |
+| `QED_SLOT_PENDING_SECS` | `120` | A slot pod not running this long after its creation, 10 to 600, is deleted and the refill makes another; also one another worker process left. `activeDeadlineSeconds` counts from the pod's start only, so it never ends a pod that stays unscheduled |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
-| `QED_LIBRARY_REPLAY` | `off` | Kubernetes-only replay of one admitted library image's own modules (ADR 0048): `<environment-id>:<library-image-sha256>:<per-module\|shared>:<modules-per-root>`. The image must be the one `QED_ENVIRONMENT_IMAGES` pins and its verifier must declare `module_check_parts`; otherwise the worker logs an error and replays nothing. While roots can run the job loops lease one run fewer for each root that runs or could run, up to `QED_LIBRARY_REPLAY_RUNS`, and verify jobs of that environment wait for the replay without using an attempt while it is pending: until a set is sealed, a root fails or is stuck, or no root ended for six hours. Runs name the sealed set whether or not the setting is on. |
-| `QED_LIBRARY_REPLAY_MEMORY` | `10Gi,16Gi,20Gi` | The memory a library replay root's module check and kernel steps ask for on its first, second and third attempt (ADR 0048, decision 2): one to three Kubernetes quantities, none below the one before; a shorter list repeats its last. Each is bounded by `QED_RUN_MEMORY` and at least `QED_STEP_MEMORY_MIN`; the worker does not start with an amount above `QED_RUN_MEMORY`. The LimitRange of `qed-verify` must allow the largest. |
-| `QED_LIBRARY_REPLAY_RUNS` | `1` | Library replay roots that run at once, 1 to 32, each a run of its own that holds one run's room (ADR 0048, decision 9). The job loops lease that many runs fewer while roots can run, so keep it below the runs the `qed-verify` ResourceQuota admits, or raise the quota with it: verify jobs of other environments keep the rest. |
+| `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY`, `QED_LIBRARY_REPLAY_RUNS` | unset | Retired with the library replay (ADR 0058): QED no longer replays library images, so they change nothing. A worker that finds one set to anything but empty or `off` logs a warning naming it and starts as usual. Remove them from the deployment. |
 | `QED_REPLAY_MEMORY_CANARY` | unset | Proposed 5Gi trial for counted shared module replay in the runs `QED_SHARED_MODULE_REPLAY` selects with `canary:` or `env:`, with a 10Gi full limit. Any unsuccessful 5Gi attempt runs again in full at 10Gi, and only that result decides the check. Leave unset outside reviewed production qualification (ADRs 0026, 0047). |
 | `QED_RUN_STEPS` | `1` | Steps of one run at once, where their inputs are ready (ADR 0024). A run then holds up to this many pods |
 | `QED_RUN_MEMORY` | `QED_STEP_MEMORY` | What the steps of one run that run at once request together. At least `QED_STEP_MEMORY`, which the worker checks at start; at most what one node of the pool has free, since the steps share the run's volume and so its node |
@@ -316,6 +330,17 @@ the bytes read from its recorded object version.
   Containers receive neither a service account token nor a Secret. The step specifies CPU and
   memory requests, a memory limit and 1 GiB of ephemeral storage requested with an 8 GiB limit.
   Each `emptyDir` has a `sizeLimit`.
+- **Slot pods** (ADR 0055, Work 4; on only with `QED_SLOT_ENVIRONMENTS` and `QED_SLOT_SHARE`).
+  Bare pods named `qed-slot-…`, labelled `qed.so/step: slot`, under the same RuntimeClass, pool,
+  priority class and security as step pods, with one container `slot` that has `stdin` and
+  `stdinOnce`, no TTY, `restartPolicy: Never`, and no volume but an admitted environment image.
+  The worker's Role needs `pods` `create`, `get`, `list`, `watch` and `delete`, and `pods/attach`
+  `create` and `get`. The admission policy `qed-verify-sandboxed` admits them (stubbi/cloud#494).
+  Each slot pod is used once, so drop the per-pod series of `qed-slot-.+` pods from the
+  `kube_pod_status_phase` and `kubelet-cadvisor-qed-verify` scrapes before a large share. A worker
+  deletes its own slot pods when it stops, and at its first refill every one an earlier worker
+  process left: the worker runs one pod at a time (Recreate). With a second worker pod, a slot of
+  the other that this deletes faults, and its step runs as a Job.
 - **Work volume.** One claim per run. Each step mounts its inputs and outputs by `subPath`.
   The worker exchanges files with it through `collect` Jobs using pre-signed URLs.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
@@ -382,7 +407,7 @@ id: without it every open stream would read its check again on each change of an
 | `qed_export_check_refusals_total` | counter | `at`: `intake` (the site) or `check` (the worker); `code` |
 | `qed_export_check_room_waits_total` | counter | Attempts whose kernels the cluster had no room for: the check's job went back to wait for room |
 | `qed_export_check_queue_moved_total` | counter | Queued checks past their deadline whose wait was the cluster's: their deadline moved on |
-| `qed_runs_taken_up_total` | counter | `outcome`: `resumed` (the run of a job or library replay root whose worker stopped went on under its id, with the step Jobs it left), `abandoned` (the job's claim could not take it up: too late, another environment, inputs that changed, or Jobs that could not be read) or `expired` (housekeeping abandoned a suspended run after `QED_ADOPT_SECS`) (ADR 0053) |
+| `qed_runs_taken_up_total` | counter | `outcome`: `resumed` (the run of a job whose worker stopped went on under its id, with the step Jobs it left), `abandoned` (the job's claim could not take it up: too late, another environment, inputs that changed, or Jobs that could not be read) or `expired` (housekeeping abandoned a suspended run after `QED_ADOPT_SECS`) (ADR 0053) |
 | `qed_step_attempts_adopted_total` | counter | `from`: `journal` (an attempt of a run taken up read from its journal instead of running again), `job` (a step Job a stopped worker left, followed to its end) or `orphan` (such a Job no step took up, deleted). Every label is exposed at zero from start-up (ADR 0053) |
 | `qed_pair_group_members_total` | counter | Members that started in a pair group (ADR 0046) |
 | `qed_pair_group_reruns_alone_total` | counter | Members of pair groups that went back to the queue to run alone because a batch sharing a sandbox gave one of their commands no outcome of their own (ADR 0046); over `qed_pair_group_members_total`, the share that ran again alone |
@@ -395,7 +420,7 @@ id: without it every open stream would read its check again on each change of an
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
-| `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots` less the run a library replay keeps while it has roots left (ADR 0048); 0 before the first reading; -1 when leasing is not limited. At 0 with `qed_verify_run_slots` at 1, the replay keeps the one run the quotas leave, and the queued verify jobs say so |
+| `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots`, since no library replay keeps a run any more (ADR 0058); 0 before the first reading; -1 when leasing is not limited |
 | `qed_interactive_notifications_total` | counter | Notifications of a queued interactive verify job the worker's listener received |
 | `qed_interactive_listening` | gauge | 1 while the worker listens for new interactive verify jobs, 0 while its job loops only look every 2 s |
 | `qed_step_memory_sized_total` | counter | `environment`, `role`: steps of a small source run that requested their role's memory from the step memory table |
@@ -407,6 +432,13 @@ id: without it every open stream would read its check again on each change of an
 | `qed_worker_resident_memory_bytes` | gauge | `at`: `now` (`VmRSS`) or `peak` (`VmHWM`) of the worker process, read at each scrape (see "Memory") |
 | `qed_verify_staging_failures_total` | counter | `phase`: `prestage`, `reader_prestage`, `in` or `out`; `cause`: `storage` (a request to the staging bucket failed, the worker's own or the `collect` Job's), `outputs` (what the step left cannot be archived: a name that is not UTF-8, a file or outputs over the limit; the `collect` Job exits 4, or the worker refuses the archive), `volume` (the `collect` Job could not read or write the volume, exit 5), `collector` (the `collect` Job did not start, did not finish, or failed some other way) or `other` (an archive or index that does not check out, the worker's disk, the API server). Each is a copy to or from a run's volume that did not complete and faulted its step. A submitted file can cause `outputs` and `volume`, for example with a file it names in bytes that are not UTF-8 or makes unreadable; only `storage` says the bucket is unwell. A lost copy back after a step that exited non-zero is not counted: that step is judged by its exit code. Every pair of labels is exposed at zero from start-up |
 | `qed_fast_path_inactive` | gauge | `setting`, `reason`: 1 for each configured fast path setting that the worker's own pins keep from every run. `verifier_mismatch` (`QED_COMPARATOR_DERIVE_CANARY` is not `QED_VERIFY_IMAGE`), `library_not_admitted` (the `QED_SHARED_MODULE_REPLAY` scope names a library that `QED_ENVIRONMENT_IMAGES` does not), `replay_selector_inactive` and `comparator_derive_inactive` (a setting that depends on one of those). Set at start; no series means none (ADR 0047) |
+| `qed_slot_ready` | gauge | `role`, `pool`: ready slots of each pool (verification.md, "Slots") |
+| `qed_slot_refill_seconds` | histogram | `role`: from a slot pod's create to its container running |
+| `qed_slot_attach_round_trip_seconds` | histogram | `role`: from the attach to a leased slot to its result frame, the command's run included |
+| `qed_slot_exit_to_watch_seconds` | histogram | `role`: from a slot's result frame to the worker seeing its container's exit |
+| `qed_slot_leases_total` | counter | `role`, `outcome`: `served`, `none_ready` (no ready slot; the step ran as a Job), `too_large` (inputs over `QED_SLOT_INPUT_MIB`), `busy` (no share of the worker's slot input bytes within 10 s), `fault`, `budget` (the command reached a slot's limit and ran again as a Job), `not_zero` (the command did not exit 0; the step ran as a Job) or `claim_lost` |
+| `qed_slot_faults_total` | counter | `role`, `why`: where a slot failed, for example `attach`, `answer` (frames that do not check out), `exit` (the exit the watch saw is not the answer's), `watch`, `lease` or `refill` (a slot pod that did not start). Each faulted step ran again as a Job |
+| `qed_slot_step_paths_total` | counter | `path`: `slot` or `job`, for steps that had a slot plan while slots are on. Each step's record says which path served it |
 
 `qed_kubernetes_phase_seconds` observes each measured phase of each attempt once, including
 attempts that were retried. Like `qed_step_seconds`, its verdict label is the initially
@@ -456,6 +488,11 @@ setting that names it, and the runs it was meant for take the ordinary path. Spe
 check changes, so it warns and does not page. stubbi/cloud's CI already fails a verifier hand-off
 while `QED_COMPARATOR_DERIVE_CANARY` names another verifier, so this alert covers what reaches
 production anyway (ADR 0047).
+For slots, the slot metrics take the place of `QedVerificationPodPending`: a slot waits in
+`Running`, and the worker deletes one that is not running within `QED_SLOT_PENDING_SECS` (120 s). Warn when a pool runs dry
+while steps ask (`qed_slot_ready == 0` while `increase(qed_slot_leases_total{outcome="none_ready"}[15m]) > 0`
+for 15 minutes) or when `qed_slot_faults_total` rises by more than 5 in 15 minutes. Neither costs
+a verdict: each such step runs as a Job.
 Alert when requests to the staging bucket keep failing, `QedVerificationStagingFailing`: two or
 more in 15 minutes, for 5 minutes
 (`sum(increase_pure(qed_verify_staging_failures_total{job="qed", service="qed-worker", cause="storage"}[15m])) >= 2`).
@@ -522,7 +559,7 @@ during start-up for five minutes. A start-up that takes longer fails the probe.
 
 A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
 and uses its attempt; its lease ends with it. A loop the worker cannot do without that panics
-(housekeeping, a job loop, the room loop, the library replay) stops the worker the way SIGTERM
+(housekeeping, a job loop, the room loop) stops the worker the way SIGTERM
 does, and the process exits with status 1 for the kubelet to start it again. A side loop that
 panics (metrics, registry publication and retry, trust services) starts again after 10 seconds,
 doubling to 10 minutes while it keeps panicking; the worker stays healthy and goes on verifying.
@@ -630,39 +667,29 @@ limit, and starts with reason `killed`, mean the limit is too low.
   restart counter of each worker pod and leaves rollouts out. Look at the worker pod's restarts
   and its last state (`OOMKilled`, a failed liveness probe) and at its log before the restart.
   Ready jobs of one class with an old `oldest_ready_since` while others run point at that class:
-  parked in `QED_CLASSES`, or without room in the cluster. The Production check does not judge
-  library replays yet: `library_replays` lists every image with replay rows, also images the
-  worker pins no more, and nothing in the status tells an idle pinned image from a retired one.
-  The next step, once stubbi/qed#313 lands, reads its `library_replay_plans` row, which the worker
-  writes on every pass, and judges only a plan updated in the last 10 minutes.
-- **A library replay ends without a set, or takes long.** `GET /api/v1/status` shows each
-  replayed library image under `library_replays`: its roots by state under the current kernels,
-  whether a set is sealed, the worker's `plan` (its `state`, roots planned, split and left, runs at
-  once, the memory of each attempt, stuck roots with why, when it started and when a root last
-  ended), the verify jobs held for it, and up to ten roots that have not passed, fails and faults
-  first, with their attempts, interruptions, reasons, waits for room and the `evidence` of their
-  last record: each step's verdict, exit code, what ended a fault (`memory`, `exit_128`, `time`),
-  and the memory limit of each run in the cluster (ADR 0048). A `fail` is final and stops the
-  replay; its way back is a new key. A root of several targets that runs out of memory or time is
-  split into halves (`split: true`); a root that cannot be split and faulted on its 3 attempts is
-  `stuck`, with why, and no set can be sealed under this key. Its way back is a new key too; where
-  it ran out of memory, raise the last amount of `QED_LIBRARY_REPLAY_MEMORY`, `QED_RUN_MEMORY` and
-  the LimitRange of `qed-verify` before that. The plan is `stalled` when no root ended for six
-  hours, across worker restarts and releases: the held jobs run without a set until one does. A
-  worker that starts after no worker wrote the plan for ten minutes gives the replay six hours
-  from its start. Look at the roots' `room_waits` and
-  `qed_verify_run_slots`: a root whose steps ask for more memory than any node has free waits for
-  room, each wait an interruption, and once its 40 are used the attempt is a fault with
-  `refused_memory_bytes` and `refused_steps` in its `evidence`, and a root of several targets is
-  split. A quota's refusal is a plain wait for room and uses no interruption. While no root ended
-  for six hours, stuck or not, the replay holds room only for the roots that run. A panic in a
-  root's task stops the worker (`qed_worker_task_panics_total{task="loop"}`, and `/healthz`
-  answers 503); the next worker takes the root over once its lease runs out. A high
-  `interruptions` count points at worker restarts. The reason is cut at 400 characters and shows no URL; the
-  root's full record is in the blob store under the row's `record_sha256`.
-  `qed_library_replay_stuck{environment,root}` is 1 for each stuck root and
-  `qed_library_replay_pending_seconds{environment}` counts the seconds since the replay began
-  while no set is sealed.
+  parked in `QED_CLASSES`, or without room in the cluster.
+- **Library replays, after ADR 0058.** QED no longer replays library images. A run on the image
+  of `v4.33.1-fc-9097e2f9` counts its kernels on the library taken as given, and its record says so
+  (`environment.library`). `library_replays` in `GET /api/v1/status` keeps the record of the replay
+  that ran before (ADR 0048), with each image's `basis`; nothing in it changes now. Verify jobs a
+  worker of an earlier release held for a replay are let go when a worker starts: the log says
+  `verify jobs held for a library replay are due` with their count, and `queue.verify.held` and
+  `held_jobs` read 0 afterwards. If the database could not be reached then, each held job is due
+  when its hold runs out, six hours at most after it was held. A worker that still has a
+  `QED_LIBRARY_REPLAY` setting logs a warning naming it. The gauges
+  `qed_library_replay_roots{environment,state}`, `qed_library_replay_set{environment}`,
+  `qed_library_replay_stuck{environment,root}` and `qed_library_replay_pending_seconds{environment}`
+  are gone, and so is the log warning for a replay plan that is `stalled`. stubbi/cloud#499
+  removed every alert and rule that read them (`QedLibraryReplayMissing` and the other replay
+  alerts, and the rules `qed_library_replay_expected` and `qed_library_replay_pending`) and the
+  three settings, before the pin of this release; no alert fires when the gauges go. The worker
+  running before it is safe without the settings: it names the sealed set in a run from the
+  library images it mounts (`library_identities`), not from `QED_LIBRARY_REPLAY`, and its replay
+  is sealed. Once for each library image QED takes as given, a sweep queues one more run of each
+  public candidate whose latest run there passed but was recorded without a basis for the library
+  (`sweep` job, reason `library-given`, which names the image's digest); the worker logs `sweep`
+  with `enqueued`. It reads candidates 500 at a time. A change that swaps the digest `GIVEN` names
+  for an environment queues every public run that passed there on the old image once more.
 - **Jobs waiting for room.** A batch item `queued` with `waiting_for_room_since` and a candidate
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
@@ -684,10 +711,8 @@ limit, and starts with reason `killed`, mean the limit is too low.
 - **Many faults.** Look at the reason of the first faulted step. "out of memory: the step used all
   of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
-  has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`). A
-  library replay root's module check and kernel steps ask for the memory of the root's attempt
-  (`QED_LIBRARY_REPLAY_MEMORY`), bounded by `QED_RUN_MEMORY`, so their limit in the reason is that
-  (ADR 0048). Where that keeps happening, set
+  has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`).
+  Where that keeps happening, set
   `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at `QED_STEP_MEMORY` runs out, raise
   `QED_STEP_MEMORY` toward the namespace's LimitRange, and `QED_RUN_MEMORY` with it. A time limit
   means the class is wrong for the job. A reason that ends with "128 is the container runtime's
