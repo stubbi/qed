@@ -1387,3 +1387,18 @@ fn resident_pool_pins_do_not_mix_with_ordinary_slots() {
     spec.closure.clear();
     assert!(make(&spec).is_err());
 }
+
+#[tokio::test]
+async fn resident_rechecks_and_take_do_not_inflate_demand() {
+    let slots = slots(
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+    );
+    let mut spec = slots.pool_of(&plan("true"));
+    spec.resident_table = Some("b".repeat(64));
+    spec.closure = vec!["Init".into()];
+    assert!(!slots.demand_resident(&spec));
+    assert!(!slots.resident_ready(&spec));
+    assert!(slots.take(&spec).is_none());
+    assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
+}

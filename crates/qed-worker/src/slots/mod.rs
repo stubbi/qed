@@ -701,17 +701,22 @@ impl Slots {
         self.pools.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Take a ready slot of `spec`'s pool and count the step that asked. `None` when none is ready.
+    /// Take a ready slot. Resident demand was counted at lane selection. `None` when none is ready.
     fn take(&self, spec: &PoolSpec) -> Option<Ready> {
-        self.demand(spec, true).1
+        self.demand(spec, true, spec.resident_table.is_none()).1
     }
 
     /// Register the operator-selected pool without taking a partial set of kernels.
     pub(crate) fn demand_resident(&self, spec: &PoolSpec) -> bool {
-        spec.resident_table.is_some() && self.demand(spec, false).0
+        spec.resident_table.is_some() && self.demand(spec, false, true).0
     }
 
-    fn demand(&self, spec: &PoolSpec, take: bool) -> (bool, Option<Ready>) {
+    /// Recheck both pools without counting the same request again.
+    pub(crate) fn resident_ready(&self, spec: &PoolSpec) -> bool {
+        spec.resident_table.is_some() && self.demand(spec, false, false).0
+    }
+
+    fn demand(&self, spec: &PoolSpec, take: bool, count: bool) -> (bool, Option<Ready>) {
         let id = spec.id();
         let max_age = Duration::from_secs(self.settings.max_age_secs);
         let now = Instant::now();
@@ -724,7 +729,9 @@ impl Slots {
             asked: VecDeque::new(),
             refill: None,
         });
-        pool.asked.push_back(now);
+        if count {
+            pool.asked.push_back(now);
+        }
         while pool
             .asked
             .front()

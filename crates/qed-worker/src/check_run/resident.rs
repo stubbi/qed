@@ -166,6 +166,11 @@ impl Lane {
             .run_in(&claim, &plan, spec)
             .await
             .map_err(|_| anyhow::anyhow!("slot unavailable"))?;
+        // Keep the ended lease on the fault step even if parsing fails. The
+        // retry path voids every placement from the discarded attempt.
+        run.step
+            .outputs
+            .insert("slot".into(), serde_json::to_value(&served.placement)?);
         ensure!(
             served.outputs.len() == 1 && served.outputs[0].0 == "outcome",
             "missing outcome"
@@ -188,7 +193,7 @@ impl Lane {
             "inconsistent kernel outcome"
         );
         let mut outputs = steps::outputs(k);
-        outputs.insert("slot".into(), serde_json::to_value(&served.placement)?);
+        outputs.append(&mut run.step.outputs);
         outputs.insert("input_sha256".into(), hash.into());
         run.slot = Some(served.placement.pool);
         let step = &mut run.step;
@@ -250,7 +255,7 @@ impl Kernels for Lane {
         if kernels.len() != 2
             || !kernels.iter().all(|k| {
                 self.plan(k, j.read)
-                    .is_ok_and(|(_, spec)| self.slots.demand_resident(&spec))
+                    .is_ok_and(|(_, spec)| self.slots.resident_ready(&spec))
             })
         {
             return Attempted::default();

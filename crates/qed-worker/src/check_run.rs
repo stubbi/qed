@@ -442,7 +442,9 @@ impl Checker {
         } else if let Some(entries) = self.known(req, &read, &expected).await? {
             reused = entries;
         } else {
-            let mut attempt = rules::first(req, self.slots.ready_for(req, &read, run).await);
+            let ready =
+                req.first_path() == CheckPath::Lane && self.slots.ready_for(req, &read, run).await;
+            let mut attempt = rules::first(req, ready);
             loop {
                 path = attempt.path;
                 let Some(ran) = self
