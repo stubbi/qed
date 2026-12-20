@@ -17,12 +17,14 @@ program writes them from modules compiled from `deploy/lean/replay/fixtures` and
 writes them with code of its own.
 
     qed-canonical-dump SUBMISSION [ENTRY...] [--copy NAME]... [--leave-out NAME]...
-                       [--leave-out-unsafe-rec] [--forge-rec NAME] [--forge-ctor NAME]
+                       [--leave-out-unsafe-rec] [--forge-rec NAME] [--forge-ctor NAME] [--split]
     qed-canonical-dump --mutants SEED COUNT DIR < INPUT
 
 The first form writes one kernel input to standard output. The submission is the module
 `SUBMISSION`'s constants; each `ENTRY` module is one `entries` unit before it, in the order given.
-Each unit's declarations come in the canonical form's order (`canonicalOrder`).
+Each unit's declarations come in the canonical form's order (`canonicalOrder`). With `--split`
+the submission is one `submission` unit for each of its declarations, in that order, as the
+registry stores a submission's entries.
 The input's imports are the imports of those modules that are not entries, in order, each once.
 Every expression loses its metadata and every `let` is written as dependent, as `lean4export`
 writes them. `--copy` marks a theorem of an entry unit as a copy; `--leave-out` leaves a constant
@@ -63,6 +65,7 @@ structure DumpOptions where
   forgeRec : Option Name := none
   forgeCtor : Option Name := none
   leaveOutUnsafeRec : Bool := false
+  split : Bool := false
 
 def declsOf (o : DumpOptions) (consts : Array ConstantInfo) : Except String (Array Decl × Array Nat) := do
   let mut map : Std.HashMap Name ConstantInfo := {}
@@ -155,8 +158,13 @@ def dump (sub : Name) (entries : Array Name) (o : DumpOptions) : IO UInt32 := do
     let copies := (List.range decls.size).toArray.filter fun i => match decls[i]! with
       | .thm v => o.copies.contains v.name
       | _ => false
-    let lines ← IO.ofExcept (write decls)
-    units := units.push (if m == sub then "submission" else "entries", copies, lines)
+    if m == sub && o.split then
+      for d in decls do
+        let lines ← IO.ofExcept (write #[d])
+        units := units.push ("submission", #[], lines)
+    else
+      let lines ← IO.ofExcept (write decls)
+      units := units.push (if m == sub then "submission" else "entries", copies, lines)
   let stdout ← IO.getStdout
   stdout.putStrLn (headerLine imports units.size)
   for (kind, copies, lines) in units do
@@ -228,6 +236,7 @@ def parseArgs : List String → DumpOptions → Array Name → IO (DumpOptions �
   | "--forge-rec" :: n :: rest, o, ms => parseArgs rest { o with forgeRec := some n.toName } ms
   | "--forge-ctor" :: n :: rest, o, ms => parseArgs rest { o with forgeCtor := some n.toName } ms
   | "--leave-out-unsafe-rec" :: rest, o, ms => parseArgs rest { o with leaveOutUnsafeRec := true } ms
+  | "--split" :: rest, o, ms => parseArgs rest { o with split := true } ms
   | m :: rest, o, ms =>
     if m.startsWith "-" then throw <| IO.userError s!"unknown option {m}"
     else parseArgs rest o (ms.push m.toName)

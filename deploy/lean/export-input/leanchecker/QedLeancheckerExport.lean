@@ -1,4 +1,5 @@
 import Lean.Replay
+import Lean.Util.FoldConsts
 import Lean.Util.Path
 import Lean.Util.ReplaceExpr
 import QedModules
@@ -18,14 +19,18 @@ of the input's library imports, with Lean's own kernel:
 2. each `entries` unit in order: every inductive block through `Lean.Environment.replay`, which
    sends it to the kernel and compares each constructor and recursor the kernel generated with the
    unit's (rule 3); every other declaration without a check, since an entry counts only where every
-   counted kernel accepted it (decision 6); a theorem marked as a copy is left out where the
-   environment holds the same theorem (`QedModules.sameTheorem`);
-3. the `submission` unit through `Lean.Environment.replay`: every declaration to the kernel.
+   counted kernel accepted it (decision 6), and only if every constant it uses is in the
+   environment already; a theorem marked as a copy is left out where the environment holds the
+   same theorem (`QedModules.sameTheorem`);
+3. each `submission` unit in order through `Lean.Environment.replay`: every declaration to the
+   kernel. A submission is one unit per registry entry it would give, in the bytes the registry
+   stores, so that the lines a later import adds without a check are lines both kernels checked.
 
-Before it adds a unit it exits non-zero if the environment already holds one of the unit's names
-(rule 4), and after it has added a unit it exits non-zero unless the constants the environment
-gained are exactly the unit's, and unless its writer, given the constants the environment now holds
-under the unit's names, writes the unit's lines byte for byte (rule 1).
+Before it adds a unit it rejects the input if the environment already holds one of the unit's
+names (rule 4), and after it has added a unit unless every constant the unit declares is in the
+environment, and unless its writer, given the constants the environment now holds under the unit's
+names, writes the unit's lines byte for byte (rule 1). After the last unit it rejects the input
+unless the constants the environment gained are exactly the units' constants.
 
     qed-leanchecker-export                     # a cold slot and the one-shot step command
     qed-leanchecker-export --pool MODULE...    # a pool's slot: the closure is finalized first
@@ -33,12 +38,26 @@ under the unit's names, writes the unit's lines byte for byte (rule 1).
     qed-leanchecker-export --rewrite           # read and write back, for the differential tests
 
 Every mode but `--rewrite` prints `ready` once it may be given its input, then reads standard input
-to its end. Exit 0: every declaration was accepted and every rule held. Exit 1: the kernel or a
-rule rejected the input. Exit 2: the input is malformed, or names another closure than a pool's.
+to its end. Exit codes, which `qed-verify`'s `kernel_export` reads:
+
+- 0: every declaration was accepted and every rule held, and it printed `checked N declarations`;
+- 40 (`exitRejected`): the kernel or a rule rejected the input, and it printed
+  `qed-leanchecker-export found a problem in` and where. Lean itself never exits with 40: an
+  exception nothing catches exits with 1, a panic (with `LEAN_ABORT_ON_PANIC=1`) with a signal;
+- 41 (`exitMalformed`): the input is malformed, names another closure than a pool's, or its
+  closure lacks `Init.Prelude`;
+- 43 (`exitFault`): after `ready`, the input could not be read or its imports not loaded (a
+  module missing from `LEAN_PATH`, a broken module file): a fault of the run, no verdict;
+- 64 (`exitUsage`): the arguments are not a mode.
 -/
 
+def exitRejected : UInt32 := 40
+def exitMalformed : UInt32 := 41
+def exitFault : UInt32 := 43
+def exitUsage : UInt32 := 64
+
 /-- The names stage 2 of `env`'s constant map holds: every constant added after the import, which
-`finalizeImport` puts in stage 1 (`SMap.fromHashMap … false`). -/
+`finalizeImport` puts in stage 1 (`SMap.fromHashMap … false`). Read once, after the last unit. -/
 def addedNames (env : Kernel.Environment) : Std.HashSet Name :=
   env.constants.foldStage2 (fun s n _ => s.insert n) {}
 
@@ -96,15 +115,30 @@ def sameCopy : ConstantInfo → ConstantInfo → Bool
       t.type.equal (canonicalExpr p.type) && t.value.equal (canonicalExpr p.value)
   | _, _ => false
 
+/-- The constants `d` uses, in its types and values. -/
+def usedBy (d : Decl) : Array Name :=
+  d.constants.foldl (init := #[]) fun acc ci =>
+    acc ++ (#[ci.type] ++ (ci.value? (allowOpaque := true)).toArray).flatMap (·.getUsedConstants)
+
+/-- An entry's declaration enters without a check, so nothing else looks its constants up: each
+must be in the environment already, or a later unit could give it a meaning of its own. The kernel
+checks a block, and every constant it uses. -/
+def usesOnlyHeld (env : Kernel.Environment) (k : Nat) : Decl → IO Unit
+  | .block .. => pure ()
+  | d => do
+    for n in usedBy d do
+      unless (env.find? n).isSome do
+        throw <| IO.userError s!"unit {k}: {d.name} uses {n}, which the environment does not hold"
+
 def replayed (env : Kernel.Environment) (cs : Array ConstantInfo) : IO Kernel.Environment := do
   let mut m : Std.HashMap Name ConstantInfo := {}
   for ci in cs do m := m.insert ci.name ci
   return (← (Environment.ofKernelEnv env).replay m).toKernelEnv
 
 /-- Add unit `k` of the input to `env` under rules 1, 3 and 4. Returns the environment and the
-count of constants the unit added. -/
+names of the constants the unit added. -/
 def addUnit (env : Kernel.Environment) (k : Nat) (p : Part) (decls : Array Decl) :
-    IO (Kernel.Environment × Nat) := do
+    IO (Kernel.Environment × Array Name) := do
   let submission := p.kind == "submission"
   if submission && !p.copies.isEmpty then
     throw <| IO.userError "the submission marks a copy, which only an entry may be"
@@ -132,12 +166,12 @@ def addUnit (env : Kernel.Environment) (k : Nat) (p : Part) (decls : Array Decl)
       if (env.find? ci.name).isSome then
         throw <| IO.userError s!"while adding declaration '{ci.name}':\n{QedModules.alreadyDeclared ci.name}"
     keep := keep.push d
-  let before := addedNames env
   let mut env := env
   if submission then
     env ← replayed env (keep.foldl (fun acc d => acc ++ d.constants) #[])
   else
     for d in keep do
+      usesOnlyHeld env k d
       match d with
       | .block .. => env ← replayed env d.constants
       | .defn v => env ← match env.addDeclWithoutChecking (.defnDecl v) with
@@ -149,20 +183,14 @@ def addUnit (env : Kernel.Environment) (k : Nat) (p : Part) (decls : Array Decl)
       | .opaq v => env ← match env.addDeclWithoutChecking (.opaqueDecl v) with
         | .ok e => pure e
         | .error ex => kernelError ex
-  -- The environment gained exactly the unit's constants: no constant the kernel generated is
-  -- missing from the unit's lines.
-  let mut want := before
-  let mut count := 0
+  -- Every constant the unit keeps is in the environment now. That the environment gained no other
+  -- constant is checked once, after the last unit.
+  let mut names : Array Name := #[]
   for d in keep do
     for ci in d.constants do
-      want := want.insert ci.name
-      count := count + 1
-  let after := addedNames env
-  for n in after do
-    unless want.contains n do
-      throw <| IO.userError s!"unit {k}: the kernel added {n}, which the unit does not declare"
-  unless after.size == want.size do
-    throw <| IO.userError s!"unit {k}: the environment lacks a constant the unit declares"
+      unless (env.find? ci.name).isSome do
+        throw <| IO.userError s!"unit {k}: the environment lacks {ci.name}, which the unit declares"
+      names := names.push ci.name
   -- Rule 1.
   -- A copy left out is written as the unit has it: the environment's theorem is the same up to
   -- metadata, which the canonical form does not have.
@@ -178,7 +206,7 @@ def addUnit (env : Kernel.Environment) (k : Nat) (p : Part) (decls : Array Decl)
     let mut j := 0
     while written[j]? == p.lines[j]? do j := j + 1
     throw <| IO.userError s!"unit {k}: rule 1: line {j + 1} reads back as {written[j]?.getD "nothing"}, where the input has {p.lines[j]?.getD "nothing"}"
-  return (env, count)
+  return (env, names)
 
 def readStdin : IO ByteArray := do
   (← IO.getStdin).readBinToEnd
@@ -192,12 +220,12 @@ def sameModules (a b : Array Name) : Bool :=
 of the two export inputs' readers and writers. -/
 def rewrite : IO UInt32 := do
   match splitLines (← readStdin) >>= readInput with
-  | .error e => IO.eprintln s!"qed-leanchecker-export: {e}"; return 2
+  | .error e => IO.eprintln s!"qed-leanchecker-export: {e}"; return exitMalformed
   | .ok input =>
     let mut out := #[headerLine input.imports input.parts.size]
     for p in input.parts do
       match read p.lines >>= write with
-      | .error e => IO.eprintln s!"qed-leanchecker-export: {e}"; return 2
+      | .error e => IO.eprintln s!"qed-leanchecker-export: {e}"; return exitMalformed
       | .ok w =>
         out := out.push (partLine p.kind p.copies w.size) ++ w
     let stdout ← IO.getStdout
@@ -216,36 +244,63 @@ unsafe def check (mode : String) (mods : List String) : IO UInt32 := do
     discard <| imports.state roots
   IO.println "ready"
   (← IO.getStdout).flush
-  let input ← match splitLines (← readStdin) >>= readInput with
+  -- From here a failure that is not the kernel's verdict exits with `exitFault`, never with
+  -- `exitRejected`: an infrastructure fault must not read as the rejection of a valid proof.
+  let bytes ← match ← readStdin.toBaseIO with
+    | .ok b => pure b
+    | .error e => IO.eprintln s!"qed-leanchecker-export could not read its input: {e}"; return exitFault
+  let input ← match splitLines bytes >>= readInput with
     | .ok i => pure i
-    | .error e => IO.eprintln s!"qed-leanchecker-export: the input is malformed: {e}"; return 2
+    | .error e => IO.eprintln s!"qed-leanchecker-export: the input is malformed: {e}"; return exitMalformed
   let mut units : Array (Array Decl) := #[]
   let mut k := 0
   for p in input.parts do
     k := k + 1
     match read p.lines with
     | .ok ds => units := units.push ds
-    | .error e => IO.eprintln s!"qed-leanchecker-export: unit {k} is malformed: {e}"; return 2
+    | .error e => IO.eprintln s!"qed-leanchecker-export: unit {k} is malformed: {e}"; return exitMalformed
   let reqImports := input.imports.map ({ module := · } : Name → Import)
-  let s ← imports.state reqImports
+  let s ← match ← (imports.state reqImports).toBaseIO with
+    | .ok s => pure s
+    | .error e => IO.eprintln s!"qed-leanchecker-export could not load the input's imports: {e}"; return exitFault
+  -- Without Init.Prelude the environment lacks the constants every declaration builds on, and
+  -- rule 4 could not stop a unit from declaring them.
+  unless (moduleNames s).contains `Init.Prelude do
+    IO.eprintln "qed-leanchecker-export: the input's library closure does not hold Init.Prelude"
+    return exitMalformed
   let env ← match pool with
     | some (env, closure) =>
       unless sameModules closure (moduleNames s) do
         IO.eprintln "qed-leanchecker-export: the input's library closure is not the pool's"
-        return 2
+        return exitMalformed
       pure env
-    | none => finalizeImport s reqImports {} 0 false false (isModule := true)
+    | none =>
+      match ← (finalizeImport s reqImports {} 0 false false (isModule := true)).toBaseIO with
+      | .ok env => pure env
+      | .error e => IO.eprintln s!"qed-leanchecker-export could not finalize the import: {e}"; return exitFault
   let mut kenv := env.toKernelEnv
-  let mut count := 0
+  let mut declared : Std.HashSet Name := {}
   k := 0
   for p in input.parts, ds in units do
     k := k + 1
     match ← (addUnit kenv k p ds).toBaseIO with
-    | .ok (e, n) => kenv := e; count := count + n
+    | .ok (e, names) =>
+      kenv := e
+      for n in names do declared := declared.insert n
     | .error e =>
       IO.eprintln s!"qed-leanchecker-export found a problem in unit {k}:\n{e}"
-      return 1
-  IO.println s!"checked {count} declarations"
+      return exitRejected
+  -- The environment gained exactly the units' constants: no constant the kernel generated is
+  -- missing from the units' lines.
+  let gained := addedNames kenv
+  for n in gained do
+    unless declared.contains n do
+      IO.eprintln s!"qed-leanchecker-export found a problem in the input:\nthe kernel added {n}, which no unit declares"
+      return exitRejected
+  unless gained.size == declared.size do
+    IO.eprintln "qed-leanchecker-export found a problem in the input:\nthe environment lacks a constant a unit declares"
+    return exitRejected
+  IO.println s!"checked {declared.size} declarations"
   return 0
 
 unsafe def main (args : List String) : IO UInt32 := do
@@ -257,4 +312,4 @@ unsafe def main (args : List String) : IO UInt32 := do
   | "--generic" :: mods@(_ :: _) => check "generic" mods
   | _ =>
     IO.eprintln "usage: qed-leanchecker-export [--pool MODULE... | --generic MODULE... | --rewrite]"
-    return 2
+    return exitUsage

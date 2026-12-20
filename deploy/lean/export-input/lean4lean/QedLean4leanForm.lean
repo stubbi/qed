@@ -751,7 +751,8 @@ partial def splitInput (b : ByteArray) (i start : Nat) (out : Array String) : Ex
     | none => .error s!"line {out.size + 1} is not UTF-8"
   else splitInput b (i + 1) start out
 
-/-- The kernel input: its header, then each unit's header and lines. -/
+/-- The kernel input: its header, then each unit's header and lines: `entries` units, then at
+least one `submission` unit. -/
 def readInput (ls : Array String) : Except String KernelInput := do
   unless ls.size > 0 do throw "an empty input"
   let h ← (parseLine ls[0]!).bind (·.exactly ["format", "imports", "units"] "the header")
@@ -776,8 +777,10 @@ def readInput (ls : Array String) : Except String KernelInput := do
     let u ← (parseLine ls[pos]!).bind (·.exactly ["copies", "form", "kind", "lines"] s!"the header of unit {k + 1}")
     unless (← u[1]!.text) == "qed.canonical-export/v1" do throw s!"unit {k + 1} is in another form"
     let kind ← u[2]!.text
-    let want := if k + 1 == count then "submission" else "entries"
-    unless kind == want do throw s!"unit {k + 1} is {kind} where the input has {want}"
+    unless kind == "submission" || kind == "entries" do throw s!"unit {k + 1} is of kind {kind}"
+    if kind == "entries" && units.any (·.kind == "submission") then
+      throw s!"unit {k + 1}: entries after the submission began"
+    if k + 1 == count && kind != "submission" then throw s!"the last unit, {k + 1}, is not the submission's"
     let mut copies : Array Nat := #[]
     for c in (← u[0]!.items) do copies := copies.push (← c.nat)
     let n ← u[3]!.nat
