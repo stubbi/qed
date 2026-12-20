@@ -465,12 +465,35 @@ pub async fn record_with_intent(
         Subject::Pair(_) => "pair",
         Subject::Project(_) | Subject::Source(_) => "project",
     };
+    // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
+    // A run that took its library's compiled modules as given counts its kernels only when QED
+    // takes that library image as given (ADR 0058), or when the run names a replay of the image
+    // that QED holds (ADR 0048).
+    let without_basis = listing::takes_library_modules(a)
+        && !listing::library_given(a)
+        && match &a.library_replay {
+            Some(r) if listing::names_library_replay(a) => {
+                !super::library_replay::set_holds(&mut **tx, r).await?
+            }
+            _ => true,
+        };
+    let counted = if a.claim.result == RunResult::Pass && !without_basis {
+        listing::counted_kernels(a)
+    } else {
+        Vec::new()
+    };
+    // Whether a declaration with only the standard axioms would list as verified from this run:
+    // what a project-version DOI rests on (docs/dois.md). Fixed when the run is recorded, from the
+    // same counted kernels that judge its declarations. It is not a verdict.
+    let kernels_meet_listing_rule =
+        a.claim.result == RunResult::Pass && listing::judge(&[], &counted).status == "verified";
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
                                     reason, kernels, stats, attestation, attestation_sha256, kind, runner, subject_sha256,
-                                    run_id, visibility, candidate_input_generation, owner_id)
+                                    run_id, visibility, candidate_input_generation, owner_id,
+                                    kernels_meet_listing_rule)
          values ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7, $8, $9, $10, $11,
-                 $12, $13, $14, $15, $16, $17, $18, $19)
+                 $12, $13, $14, $15, $16, $17, $18, $19, $20)
          returning id",
     )
     .bind(candidate_id)
@@ -492,25 +515,9 @@ pub async fn record_with_intent(
     .bind(&visibility)
     .bind(candidate_input.map_or(0, |input| input.generation))
     .bind(trial_owner)
+    .bind(kernels_meet_listing_rule)
     .fetch_one(&mut **tx)
     .await?;
-    // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
-    // A run that took its library's compiled modules as given counts its kernels only when QED
-    // takes that library image as given (ADR 0058), or when the run names a replay of the image
-    // that QED holds (ADR 0048).
-    let without_basis = listing::takes_library_modules(a)
-        && !listing::library_given(a)
-        && match &a.library_replay {
-            Some(r) if listing::names_library_replay(a) => {
-                !super::library_replay::set_holds(&mut **tx, r).await?
-            }
-            _ => true,
-        };
-    let counted = if a.claim.result == RunResult::Pass && !without_basis {
-        listing::counted_kernels(a)
-    } else {
-        Vec::new()
-    };
     let judgements: Vec<Option<listing::Judgement>> = declarations
         .iter()
         .map(|d| {
@@ -1677,6 +1684,106 @@ mod tests {
         let mut none = given.clone();
         none.environment.library = None;
         assert_eq!(of_attestation(&none, false), RunLibrary::WithoutBasis);
+    }
+
+    /// `run` at another commit, sealed again.
+    fn at_commit(run: &Attestation, commit: &str) -> Attestation {
+        let mut a = run.clone();
+        if let Subject::Project(p) = &mut a.subject {
+            p.commit = commit.into();
+        }
+        a.run.run_id = Uuid::new_v4().to_string();
+        a.seal().unwrap()
+    }
+
+    /// A project version is due a DOI only from a run whose counted kernels met the listing rule
+    /// when it was recorded: the column the worker stores says what the listing of the run's
+    /// declarations says, in every case the listing tells apart (ADR 0021, ADR 0048, ADR 0058,
+    /// docs/dois.md).
+    #[tokio::test]
+    async fn a_project_version_is_due_a_doi_only_from_a_run_that_lists() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let local = crate::library_replay::tests::set();
+        crate::db::library_replay::tests::environment(&pool, &local.environment).await;
+        crate::db::library_replay::tests::environment(&pool, "v4.33.1-fc-9097e2f9").await;
+        let sealed_set = crate::library_replay::LibraryReplaySet {
+            modules_sha256: "e".repeat(64),
+            ..local.clone()
+        };
+        let sealed = sealed_replay(&pool, &sealed_set).await;
+        let mut one_family = v433(StepVerdict::Ok);
+        one_family.remove(1);
+        let runs = [
+            // No library: the listing rule holds.
+            (
+                "c1",
+                project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok)),
+                true,
+            ),
+            // Counted kernels of one family: unchecked.
+            ("c2", project_run("c2", "v4.33.1-core", one_family), false),
+            // A counted kernel rejected: the run did not pass.
+            (
+                "c3",
+                project_run("c3", "v4.33.1-core", v433(StepVerdict::Rejected)),
+                false,
+            ),
+            // A library taken as given with no basis: no named set, or one QED does not hold.
+            ("c4", at_commit(&library_run(&local, false), "c4"), false),
+            ("c5", at_commit(&library_run(&local, true), "c5"), false),
+            // A library with a basis: a sealed set QED holds (ADR 0048), or an image QED takes
+            // as given (ADR 0058).
+            ("c6", at_commit(&library_run(&sealed, true), "c6"), true),
+            (
+                "c7",
+                at_commit(&given_library_run(v433(StepVerdict::Ok)), "c7"),
+                true,
+            ),
+        ];
+        for (commit, a, meets) in &runs {
+            let name = format!("Demo.{commit}");
+            let v = record_run(&pool, pid, a, &[theorem_row(&name, None, "True")]).await;
+            let stored: Option<bool> = sqlx::query_scalar(
+                "select kernels_meet_listing_rule from verifications where id = $1",
+            )
+            .bind(v)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, Some(*meets), "{commit}");
+            let listed = theorem(&pool, &name)
+                .await
+                .is_some_and(|(status, _)| status == "verified");
+            assert_eq!(
+                listed, *meets,
+                "{commit}: the column says what the listing says"
+            );
+        }
+        let due = |pool: sqlx::PgPool| async move {
+            let mut due = crate::read::trust::versions_due_doi(&pool, 1000)
+                .await
+                .unwrap();
+            due.sort();
+            due
+        };
+        let want = |commits: &[&str]| -> Vec<(Uuid, String)> {
+            commits.iter().map(|c| (pid, c.to_string())).collect()
+        };
+        assert_eq!(due(pool.clone()).await, want(&["c1", "c6", "c7"]));
+
+        // A run recorded before the column existed is due nothing until it runs again.
+        sqlx::query(
+            "update verifications v set kernels_meet_listing_rule = null from builds b
+             where b.id = v.build_id and b.commit = 'c1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(due(pool.clone()).await, want(&["c6", "c7"]));
     }
 
     /// The set of `local`'s image, as the replay of ADR 0048 sealed it before ADR 0058.
