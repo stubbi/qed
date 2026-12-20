@@ -235,13 +235,16 @@ unsafe def check (fuel : Lean4Lean.FuelConfig) (mode : String) (mods : List Stri
         return 2
       pure env
     | none =>
-      -- Loading the requested modules succeeded. Here the kernel itself refuses
-      -- their combination, e.g. two definitions under the same name.
+      -- finalizeImport reports missing module data through the same exception
+      -- constructor as conflicting imports. Missing data gives no verdict.
       match Lean.Kernel.Environment.finalizeImport s wanted `_qed_export 0 with
       | .ok env => pure env
       | .error e =>
-        IO.eprintln (← (e.toMessageData {}).toString)
-        return 10
+        if let .other msg := e then
+          if msg.startsWith "import " && (msg.splitOn " failed, environment already contains '").length > 1 then
+            IO.eprintln msg
+            return 10
+        throw <| IO.userError (← (e.toMessageData {}).toString)
   let mut env := env
   let mut count := 0
   let mut k := 0

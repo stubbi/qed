@@ -66,6 +66,13 @@ class TheImageBuildRunsIt(unittest.TestCase):
         smoke = (ROOT / "scripts/smoke-image.sh").read_text()
         self.assertIn("test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export\n", smoke)
 
+    def test_only_a_conflict_is_a_verdict_during_import(self):
+        for kernel in [LEANCHECKER / "QedLeancheckerExport.lean", LEAN4LEAN / "QedLean4leanExport.lean"]:
+            code = kernel.read_text().split("let env ← match pool with", 1)[1].split("let mut count", 1)[0]
+            self.assertIn('msg.startsWith "import "', code)
+            self.assertIn(" failed, environment already contains '", code)
+            self.assertIn("throw ", code.split("return 10", 1)[1])
+
     def test_the_readers_share_no_code(self):
         form = (LEAN4LEAN / "QedLean4leanForm.lean").read_text()
         export = (LEAN4LEAN / "QedLean4leanExport.lean").read_text()
