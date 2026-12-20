@@ -77,6 +77,7 @@ fn args_of(pod: &Pod) -> qed_verify::slot::Args {
         kernel: after("--kernel"),
         binary: after("--binary").map(Into::into),
         mode: KernelMode::OneShot,
+        resident: None,
         closure: after("--closure"),
     }
 }

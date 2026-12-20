@@ -1,18 +1,10 @@
 //! The roles a slot serves, and how a slot runs a request's one command.
 //!
 //! A role says what a slot loads before its lease, which requests it admits, and its size caps.
-//! Every role runs the request's command as a child process: environment cleared but for the
-//! plan's, standard input empty, standard output and standard error read by the slot, `RLIMIT_CPU`
-//! at the plan's CPU seconds, no core dumps, in a process group of its own that the slot kills
-//! at the plan's wall limit. The inputs are sealed memory files the child reads through
-//! `/proc/self/fd/<n>`: a slot pod has no writable file system and no volume.
-//!
-//! The kernel role's resident mode (ADR 0056, decision 5: the kernel imports the pinned library
-//! closure once, before the lease, and checks one export against it) plugs in at
-//! [`KernelMode`]. Until the kernels' slot-mode functions exist, only the one-shot mode serves: the
-//! kernel reads a self-contained export, so the closure the pool names is empty, and the slot's
-//! trusted state is the kernel's binary, which it reads and hashes before its lease.
+//! One-shot roles start their child after the lease. Resident kernels import only pinned
+//! library modules before readiness. Their one request cannot supply a command or environment.
 
+mod resident;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -79,7 +71,7 @@ pub enum KernelMode {
     /// The kernel's own binary, once, on a self-contained export.
     OneShot,
     /// The kernel's slot mode, with the pool's library closure imported before the lease (ADR
-    /// 0056, decision 5). Not built yet: a slot started so refuses to start.
+    /// 0056, decision 5). Requires an explicit library profile and import list.
     Resident,
 }
 
@@ -110,6 +102,13 @@ pub(crate) fn from_args(args: &Args) -> anyhow::Result<Box<dyn Role>> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("a kernel slot needs --binary"))?;
             anyhow::ensure!(binary.is_absolute(), "--binary must be an absolute path");
+            if args.mode == KernelMode::Resident {
+                return Ok(Box::new(resident::Resident::new(args, kernel, binary)));
+            }
+            anyhow::ensure!(
+                args.resident.is_none(),
+                "resident settings in one-shot mode"
+            );
             Ok(Box::new(Kernel {
                 kernel,
                 binary,
