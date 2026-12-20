@@ -85,7 +85,17 @@ pub(super) fn verified(ask: &DeltaRequest, r: &Reading) -> anyhow::Result<Vec<En
     Ok(result)
 }
 
-fn imports(read: &Read) -> Vec<Import> {
+pub(super) fn imports(read: &Read) -> Vec<Import> {
+    if let Some(c) = &read.resolved {
+        return c
+            .header
+            .iter()
+            .map(|i| match &i.registry {
+                Some(h) => Import::Registry(h.clone()),
+                None => Import::Library(i.module.clone()),
+            })
+            .collect();
+    }
     read.library_modules
         .iter()
         .cloned()
@@ -178,7 +188,7 @@ pub(super) fn bind(
     ensure!(
         req.environment == FC
             && req.visibility == Visibility::Private
-            && req.imports.is_empty()
+            && super::imports::matches(req, read)
             && !req.namespace.is_empty()
             && kernels.len() == expected.len()
             && kernels.len() == 2,

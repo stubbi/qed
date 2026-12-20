@@ -30,6 +30,7 @@
 mod builds;
 pub mod closure_input;
 mod entries;
+mod imports;
 mod input;
 mod reader;
 mod resident;
@@ -186,7 +187,13 @@ impl Checker {
             environments.insert(id.clone(), record);
             kernels.insert(id.clone(), these);
         }
-        let reader = reader::Mounted::new(app.analyzer.clone(), &environments, &serving)?;
+        let reader = reader::Mounted::new(
+            app.analyzer.clone(),
+            &environments,
+            &serving,
+            app.pool.clone(),
+            &counted,
+        )?;
         let pods = Arc::new(steps::OneShotPods {
             cluster: app
                 .kube
@@ -297,6 +304,16 @@ impl Checker {
     ) -> anyhow::Result<Option<(CheckPath, Outcome)>> {
         let req = &check.request;
         let first = req.first_path();
+        if check.owner != req.owner {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    fault(Code::Fault, "stored owner differs from request".into()),
+                )
+                .await;
+        }
         // The gates again: the setting or a defect record may have changed while it waited.
         let Some(environment) = self.environments.get(&req.environment) else {
             return self
@@ -399,6 +416,19 @@ impl Checker {
         // The analysis is a counted step, whatever the reader says of it.
         read.step.counts = true;
         read.step.kind = StepKind::Analyze;
+        if !imports::matches(req, &read) {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    fault(
+                        Code::Fault,
+                        "registry resolution differs from request".into(),
+                    ),
+                )
+                .await;
+        }
         if read.image != image {
             let why = format!(
                 "the reader resolved names against {}, not the environment's image {image}",
@@ -454,6 +484,7 @@ impl Checker {
             &basis,
         )?;
         if !challenge
+            && req.imports.is_empty()
             && reuse::may_take(req)
             && let Some(hit) = self
                 .reuse
@@ -738,8 +769,12 @@ impl Checker {
             run_id: Some(run),
             verification_id: None,
         };
-        let registration = (result == RunResult::Pass && !read.entries.is_empty())
-            .then(|| (&self.serving, std::mem::take(&mut read.entries)));
+        let registration =
+            (result == RunResult::Pass && !read.entries.is_empty()).then(|| db::Registration {
+                serving: &self.serving,
+                imports: entries::imports(&read),
+                entries: std::mem::take(&mut read.entries),
+            });
         let verification = match db::record_with_entries(
             &self.pool,
             claim,
@@ -762,6 +797,7 @@ impl Checker {
         };
         // After the seal: entries and the table. Neither changes the verdict.
         if !challenge
+            && req.imports.is_empty()
             && result == RunResult::Pass
             && let Err(error) = self
                 .registry
@@ -772,6 +808,7 @@ impl Checker {
                 "the run's registry entries could not be recorded; its verdict stands");
         }
         if !challenge
+            && req.imports.is_empty()
             && reuse::may_answer(req)
             && reuse::may_record(result)
             && let Err(error) = self

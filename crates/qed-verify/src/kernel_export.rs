@@ -330,6 +330,71 @@ pub(crate) fn library_components(name: &str) -> Result<Vec<String>, RequestError
 }
 
 impl KernelRequest {
+    /// The mounted agent may submit only bounded, non-copy registry units
+    /// in FC. The worker resolves scope and counting. Both kernel transports
+    /// independently check the complete wire closure before starting a job.
+    pub(crate) fn mounted_input(&self, pool: &Pool) -> anyhow::Result<KernelInput> {
+        use anyhow::ensure;
+        use qed_core::library_replay::is_sha256;
+        let limits = qed_core::registry_entries::Limits::INITIAL;
+        ensure!(
+            self.imports.len() as u64 <= limits.imports
+                && self.registry_modules.len() as u64 <= limits.modules,
+            "too many modules"
+        );
+        if !self.registry_modules.is_empty() {
+            let image = pool
+                .image_digest
+                .strip_prefix("sha256:")
+                .unwrap_or_default();
+            ensure!(
+                pool.environment == "v4.33.1-fc-9097e2f9"
+                    && is_sha256(image)
+                    && qed_core::library_basis::basis_of_digest(&pool.environment, image)
+                        == qed_core::library_basis::Basis::Given
+                    && is_sha256(&pool.name_table_sha256),
+                "unqualified registry pool"
+            );
+            let mut count = 0;
+            let mut bytes = 0;
+            let names: std::collections::BTreeSet<_> = self
+                .registry_modules
+                .iter()
+                .map(|m| m.module.as_str())
+                .collect();
+            for m in &self.registry_modules {
+                ensure!(
+                    !m.entries.is_empty() && m.imports.len() as u64 <= limits.imports,
+                    "invalid registry module"
+                );
+                for e in &m.entries {
+                    ensure!(
+                        !e.copy
+                            && is_sha256(&e.entry_sha256)
+                            && !e.lines.is_empty()
+                            && !e.lines.iter().any(String::is_empty),
+                        "unsupported registry entry"
+                    );
+                    count += 1;
+                    bytes += check_lines("registry entry", &e.lines)?;
+                }
+            }
+            ensure!(
+                count <= limits.declarations
+                    && bytes + check_lines("export", &self.export.lines)? <= limits.bytes as usize,
+                "oversized closure"
+            );
+            ensure!(
+                self.imports
+                    .iter()
+                    .chain(self.registry_modules.iter().flat_map(|m| &m.imports))
+                    .all(|i| i.registry.is_some() || !names.contains(i.module.as_str())),
+                "ambiguous registry name"
+            );
+        }
+        Ok(self.kernel_input(pool)?)
+    }
+
     /// Check the request as a slot checks it (decision 5) and write the kernel input: the library
     /// imports of the header and of every registry module of its closure, then each entry of each
     /// registry module in import order as a unit of its own, then the submission.

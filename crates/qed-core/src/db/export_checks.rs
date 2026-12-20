@@ -1154,6 +1154,11 @@ pub async fn record(
 ) -> anyhow::Result<Option<Uuid>> {
     record_with_entries(pool, claim, id, run, a, end, None).await
 }
+pub struct Registration<'a> {
+    pub serving: &'a Serving,
+    pub imports: Vec<crate::registry_entries::Import>,
+    pub entries: Vec<crate::registry_entries::Entry>,
+}
 
 /// A passing private export and its new module commit together under the same job lock.
 /// Failed registration must not leave a successful check without the promised entries.
@@ -1164,7 +1169,7 @@ pub async fn record_with_entries(
     run: Uuid,
     a: &crate::attestation::Attestation,
     end: &End,
-    registration: Option<(&Serving, Vec<crate::registry_entries::Entry>)>,
+    registration: Option<Registration<'_>>,
 ) -> anyhow::Result<Option<Uuid>> {
     use crate::attestation::Subject;
     anyhow::ensure!(
@@ -1297,14 +1302,51 @@ pub async fn record_with_entries(
     if !end_claimed(&mut tx, claim, id, &end).await? {
         return Ok(None);
     }
-    if let Some((serving, entries)) = registration {
+    if !subject.imports.is_empty() {
+        anyhow::ensure!(
+            registration.is_some() || a.claim.result != crate::run::RunResult::Pass,
+            "passing imported pair requires registration"
+        );
+        super::registry_entries::record_sealed_imports(
+            &mut tx,
+            vid,
+            owner,
+            &a.environment.id,
+            &subject.imports,
+        )
+        .await?;
+    }
+    if let Some(Registration {
+        serving,
+        entries,
+        imports,
+    }) = registration
+    {
         use crate::registry_entries::{ExportChecks, Import, Limits};
+        let mut library = Vec::new();
+        let mut roots = std::collections::BTreeSet::new();
+        for i in &imports {
+            match i {
+                Import::Library(name) => {
+                    if !library.contains(name) {
+                        library.push(name.clone())
+                    }
+                }
+                Import::Registry(hash) => {
+                    roots.insert(hash.as_str());
+                }
+            }
+        }
+        let expected: std::collections::BTreeSet<_> =
+            subject.imports.iter().map(|i| i.hash.as_str()).collect();
         anyhow::ensure!(
             serving.serves(&a.environment.id)
-                && subject.imports.is_empty()
+                && library == subject.library_modules
+                && roots == expected
+                && expected.len() == subject.imports.len()
                 && a.claim.result == crate::run::RunResult::Pass
                 && !entries.is_empty(),
-            "private registration requires a passing, enabled direct export"
+            "private registration requires a passing, enabled export with matching imports"
         );
         let gate = ExportChecks::parse(&a.environment.id).map_err(anyhow::Error::msg)?;
         let module = super::registry_entries::NewModule {
@@ -1312,12 +1354,7 @@ pub async fn record_with_entries(
             lean_module: subject.module.clone(),
             namespace: subject.namespace.clone(),
             entries,
-            imports: subject
-                .library_modules
-                .iter()
-                .cloned()
-                .map(Import::Library)
-                .collect(),
+            imports,
         };
         super::registry_entries::record_module(&mut tx, &gate, &Limits::INITIAL, &module).await?;
     }

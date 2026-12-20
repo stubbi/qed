@@ -1818,6 +1818,33 @@ async fn record_check_in(
     Ok(())
 }
 
+/// Resolve the sealed roots in the verification owner's scope, even for
+/// rejected and faulted runs that did not create a registry module.
+pub(super) async fn record_sealed_imports(
+    tx: &mut Transaction<'_, Postgres>,
+    verification_id: Uuid,
+    owner: Uuid,
+    environment: &str,
+    roots: &[crate::export_check::Import],
+) -> anyhow::Result<()> {
+    let hashes: Vec<_> = roots.iter().map(|r| r.hash.clone()).collect();
+    let rows = probe_modules(&mut **tx, &hashes, Some(owner)).await?;
+    anyhow::ensure!(rows.len() == roots.len(), "missing registry root");
+    let mut ids = Vec::new();
+    for (row, root) in rows.iter().zip(roots) {
+        let module = module_ref(row);
+        anyhow::ensure!(
+            module.environment == environment
+                && module.module_sha256 == root.hash
+                && module.lean_module == root.module,
+            "registry root differs from sealed import"
+        );
+        ids.push(module.id);
+    }
+    record_run_imports(tx, verification_id, &ids).await?;
+    Ok(())
+}
+
 /// Record the registry modules a run of the export kind imported, so that [`touched_by`] finds
 /// the run when one of them stops counting. [`record_module`] records them for a run that made a
 /// module; the worker calls this for a run that made none. Every module must be one the run's

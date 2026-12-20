@@ -32,14 +32,15 @@ impl Given for Approved {
 }
 
 pub(super) struct Mounted {
+    resolver: Option<super::imports::Resolver>,
     analyzer: Arc<Analyzer>,
     tables: BTreeMap<String, Table>,
 }
 
-struct Table {
-    path: PathBuf,
-    sha256: String,
-    image: String,
+pub(super) struct Table {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+    pub(super) image: String,
     version: String,
     githash: String,
 }
@@ -49,12 +50,29 @@ impl Mounted {
         analyzer: Arc<Analyzer>,
         environments: &BTreeMap<String, EnvironmentRecord>,
         serving: &qed_core::export_check::Serving,
+        pool: sqlx::PgPool,
+        counted: &BTreeMap<String, Vec<(String, String)>>,
     ) -> anyhow::Result<Self> {
         let pins = std::env::var("QED_EXPORT_NAME_TABLES")
             .context("export checks need QED_EXPORT_NAME_TABLES")?;
         let tables = tables(&pins, environments).context("invalid QED_EXPORT_NAME_TABLES")?;
         check_mounts(&tables, serving)?;
-        Ok(Self { analyzer, tables })
+        let fc = super::entries::FC;
+        let resolver = if serving.serves(fc) {
+            Some(super::imports::Resolver::new(
+                pool,
+                tables.get(fc).context("missing FC table")?,
+                environments.get(fc).context("missing FC environment")?,
+                counted.get(fc).context("missing FC profile")?,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            analyzer,
+            tables,
+            resolver,
+        })
     }
 }
 
@@ -203,7 +221,34 @@ impl Reader for Mounted {
             .tables
             .get(&req.environment)
             .ok_or_else(|| ReadError::Fault("no pinned name table for this environment".into()))?;
-        let ask = request(req, table, export, work)?;
+        let (ask, loaded) = if req.imports.is_empty() {
+            (request(req, table, export, work)?, None)
+        } else {
+            let resolver = self
+                .resolver
+                .as_ref()
+                .ok_or_else(|| ReadError::Fault("no registry resolver".into()))?;
+            let modules = resolver.load(req).await?;
+            let mut base = req.clone();
+            base.imports.clear();
+            base.subject = Subject::Module;
+            let mut ask = request(&base, table, export, work)?;
+            let req = req.clone();
+            let work = work.to_owned();
+            let data = modules.clone();
+            let ask = tokio::task::spawn_blocking(move || {
+                super::imports::prepare(&req, &mut ask, &work, &data)?;
+                Ok::<_, anyhow::Error>(ask)
+            })
+            .await
+            .map_err(|e| ReadError::Fault(e.to_string()))?
+            .map_err(|_| ReadError::Refused {
+                code: "target_unknown".into(),
+                message: "The supplied imports do not resolve to an eligible statement.".into(),
+                next_step: "Use a statement entry in the supplied challenge.".into(),
+            })?;
+            (ask, Some(modules))
+        };
         let started_at = steps::now();
         // Only Analyzer::delta authenticates the table and applies the child's CPU and memory
         // limits. It refuses to run in process even with QED_ANALYSIS=in-process.
@@ -220,9 +265,25 @@ impl Reader for Mounted {
             Outcome::Read(r) => *r,
         };
         let req = req.clone();
-        tokio::task::spawn_blocking(move || checked(&req, ask, reading, started_at, usage))
-            .await
-            .map_err(|e| ReadError::Fault(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let resolved = if let Some(modules) = loaded {
+                let header = super::closure_input::imports(&reading, &req.imports, &modules)
+                    .map_err(|e| ReadError::Fault(e.to_string()))?;
+                Some((modules, header))
+            } else {
+                None
+            };
+            let mut read = checked(&req, ask, reading, started_at, usage)?;
+            if let Some((modules, header)) = resolved {
+                read.resolved = Some(Arc::new(
+                    super::imports::bind(&req, &read, header, &modules)
+                        .map_err(|e| ReadError::Fault(e.to_string()))?,
+                ));
+            }
+            Ok(read)
+        })
+        .await
+        .map_err(|e| ReadError::Fault(e.to_string()))?
     }
 }
 
@@ -242,7 +303,8 @@ fn checked(
         || r.export_bytes != req.export.bytes
         || r.export_bytes > delta::MAX_EXPORT_BYTES
         || r.name_table_sha256 != ask.name_table_sha256
-        || !r.registry_modules.is_empty()
+        || r.registry_modules.is_empty() != req.imports.is_empty()
+        || ask.sealed_registry.is_some() != !req.imports.is_empty()
         || r.library_imports.len() > delta::MAX_IMPORTS
     {
         return Err(ReadError::Fault(
@@ -327,6 +389,7 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
         .filter(|m| seen.insert(m.clone()))
         .collect();
     Ok(Read {
+        resolved: None,
         entries,
         canonical,
         canonical_sha256: r.canonical.sha256,

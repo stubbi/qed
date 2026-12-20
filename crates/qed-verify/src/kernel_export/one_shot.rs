@@ -83,15 +83,14 @@ impl CheckCommand {
         library.bind(root, &core, &reference.lean_githash)
     }
 
-    /// No registry entries are admitted over the mounted-image transport until the worker
-    /// has a visibility-checked, qualified resolver of registry closures.
+    /// Recompute the mounted closure against the operator's pool pins.
     pub fn check_imports(&self, request: &KernelRequest) -> anyhow::Result<()> {
-        if self.library_id.is_some() {
-            ensure!(
-                request.registry_modules.is_empty()
-                    && request.imports.iter().all(|i| i.registry.is_none()),
-                "registry imports are unavailable in kernel pods"
-            );
+        if let Some(id) = &self.library_id {
+            request.mounted_input(&super::Pool {
+                environment: id.clone(),
+                image_digest: self.image_digest.clone(),
+                name_table_sha256: self.name_table_sha256.clone(),
+            })?;
         }
         Ok(())
     }

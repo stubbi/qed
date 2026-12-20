@@ -54,17 +54,16 @@ impl Spec {
     }
 
     fn input(&self, request: &ke::KernelRequest) -> anyhow::Result<ke::KernelInput> {
-        ensure!(
-            request.registry_modules.is_empty()
-                && request.imports.iter().all(|i| i.registry.is_none())
-                && request.imports.iter().map(|i| &i.module).eq(&self.imports),
-            "resident imports differ"
-        );
-        Ok(request.kernel_input(&ke::Pool {
+        let input = request.mounted_input(&ke::Pool {
             environment: self.environment.clone(),
             image_digest: self.image_digest.clone(),
             name_table_sha256: self.name_table_sha256.clone(),
-        })?)
+        })?;
+        ensure!(
+            input.library_imports == self.imports,
+            "resident imports differ"
+        );
+        Ok(input)
     }
 }
 
@@ -280,6 +279,53 @@ mod tests {
         assert!(s.input(&r).is_err());
         r.library.name_table_sha256 = s.name_table_sha256.clone();
         r.export.lines.push("{}".into());
+        assert!(s.input(&r).is_err());
+    }
+
+    #[test]
+    fn both_transports_check_the_same_expanded_closure() {
+        let s = spec();
+        let mut r = example(&s);
+        let lines = vec!["{}".into()];
+        let mut m = ke::RegistryModule {
+            hash: String::new(),
+            environment: s.environment.clone(),
+            module: "Challenge".into(),
+            imports: std::mem::take(&mut r.imports),
+            entries: vec![ke::Entry {
+                name: "Challenge.t".into(),
+                entry_sha256: "d".repeat(64),
+                form: ke::CANONICAL_FORM.into(),
+                lines_sha256: ke::lines_sha256(&lines),
+                copy: false,
+                lines,
+            }],
+        };
+        m.hash = ke::registry_module_sha256(&m).unwrap();
+        r.imports.push(ke::Import {
+            module: m.module.clone(),
+            registry: Some(m.hash.clone()),
+        });
+        r.registry_modules.push(m);
+        let command = ke::CheckCommand {
+            env: "env.json".into(),
+            library_id: Some(s.environment.clone()),
+            kernel: "lean-4.33.1".into(),
+            request: "/dev/stdin".into(),
+            image_digest: s.image_digest.clone(),
+            name_table_sha256: s.name_table_sha256.clone(),
+            cpu_seconds: 30,
+        };
+        assert_eq!(s.input(&r).unwrap().library_imports, s.imports);
+        command.check_imports(&r).unwrap();
+        let mut changed = r.clone();
+        changed.registry_modules[0].entries[0].lines[0].push('x');
+        assert!(command.check_imports(&changed).is_err());
+        assert!(s.input(&changed).is_err());
+        let m = &mut r.registry_modules[0];
+        m.imports.reverse();
+        m.hash = ke::registry_module_sha256(m).unwrap();
+        r.imports[0].registry = Some(m.hash.clone());
         assert!(s.input(&r).is_err());
     }
 

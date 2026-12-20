@@ -1218,9 +1218,18 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
         )
         .await;
     let mut tx = fx.pool.begin().await.unwrap();
-    record_run_imports(&mut tx, pair_run, &[y.id])
-        .await
-        .unwrap();
+    record_sealed_imports(
+        &mut tx,
+        pair_run,
+        a,
+        E,
+        &[crate::export_check::Import {
+            module: "Lib.Y".into(),
+            hash: y.module_sha256.clone(),
+        }],
+    )
+    .await
+    .unwrap();
     record_run_imports(&mut tx, beside_run, &[w.id])
         .await
         .unwrap();

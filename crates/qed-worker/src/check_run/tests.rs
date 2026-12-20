@@ -101,6 +101,7 @@ pub(crate) fn read_of(work: &Path) -> Read {
     let canonical = work.join("canonical");
     std::fs::write(&canonical, b"canonical lines\n").unwrap();
     Read {
+        resolved: None,
         entries: Vec::new(),
         canonical,
         canonical_sha256: qed_core::sha256_hex(b"canonical lines\n"),
@@ -1659,4 +1660,22 @@ async fn private_challenge_keeps_its_placeholder_in_the_sealed_evidence() {
         .await,
         1
     );
+}
+
+#[tokio::test]
+async fn inconsistent_request_owner_faults_before_reading_private_data() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![])
+    );
+    let req = s.request().await;
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &req).await.unwrap() else {
+        panic!("missing check")
+    };
+    sqlx::query("update export_checks set request=jsonb_set(request,'{owner}',to_jsonb($1::uuid)) where id=$2")
+        .bind(Uuid::new_v4()).bind(id).execute(&s.pool).await.unwrap();
+    let job = s.claim().await;
+    s.checker().run(&job).await.unwrap();
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(count(&s.pool, "select count(*) from runs").await, 0);
 }

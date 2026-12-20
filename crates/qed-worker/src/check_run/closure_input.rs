@@ -16,6 +16,7 @@ use qed_verify::kernel_export as ke;
 pub struct Bound {
     pub request: ke::KernelRequest,
     pub registry_order: Vec<String>,
+    pub library_order: Vec<String>,
 }
 
 fn unit(row: &LoadedEntry, environment: &str) -> anyhow::Result<ke::Entry> {
@@ -253,6 +254,7 @@ pub fn bind(
         .map(|h| originals[h].to_string())
         .collect();
     Ok(Bound {
+        library_order: input.library_imports,
         request,
         registry_order,
     })
@@ -419,5 +421,74 @@ mod tests {
         assert!(header(&libs, &libs, req).is_err());
         assert!(header(&direct, &libs[..2], req).is_err());
         assert!(header(&direct, &libs, &[binding.clone(), binding]).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolved_statement_binds_both_paths_to_the_owner_and_immutable_input() {
+        use super::super::{
+            imports as registry, input,
+            tests::{read_of, request_in},
+        };
+        use qed_core::export_check::{Subject, Target};
+        let mut m = module("Challenge", vec![Import::Library("Init".into())]);
+        let row = &mut m.entries[0];
+        row.entry.statement = true;
+        row.entry.axioms = vec!["sorryAx".into()];
+        row.entry_sha256 = row.entry.key();
+        let target = row.entry_sha256.clone();
+        m.module_sha256 = ModuleKey {
+            environment: &m.environment,
+            image_digest: &m.image_digest,
+            lean_module: &m.lean_module,
+            imports: &m.imports,
+            entries: vec![(target.clone(), row.lines_sha256.clone())],
+        }
+        .sha256();
+        let mut req = request_in(&pool().environment);
+        req.fresh = true;
+        req.imports = vec![qed_core::export_check::Import {
+            module: m.lean_module.clone(),
+            hash: m.module_sha256.clone(),
+        }];
+        req.subject = Subject::Pair {
+            target: Target::Statement {
+                entry_sha256: target.clone(),
+            },
+            expected: vec!["OMA.solution".into()],
+            style: "statement".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut read = read_of(dir.path());
+        read.image = image();
+        read.library_modules.clear();
+        read.name_table_sha256 = pool().name_table_sha256;
+        read.target_sha256 = Some(target);
+        read.claim.target = Some("Challenge.t".into());
+        let imports = request(&m).imports;
+        let bound = registry::bind(&req, &read, imports.clone(), std::slice::from_ref(&m)).unwrap();
+        read.resolved = Some(std::sync::Arc::new(bound));
+        assert!(registry::matches(&req, &read));
+        assert_eq!(registry::libraries(&read), ["Init"]);
+        let first = input::encode(&read, pool()).await.unwrap();
+        let checked: ke::KernelRequest = serde_json::from_slice(&first).unwrap();
+        assert_eq!(
+            checked.kernel_input(&pool()).unwrap().library_imports,
+            ["Init"]
+        );
+        let mut other = req.clone();
+        other.owner = uuid::Uuid::new_v4();
+        assert!(!registry::matches(&other, &read));
+        other = req.clone();
+        other.fresh = false;
+        assert!(!registry::matches(&other, &read));
+        let mut bad = read.clone();
+        bad.target_sha256 = Some("0".repeat(64));
+        assert!(!registry::matches(&req, &bad));
+        assert!(registry::bind(&req, &bad, imports.clone(), std::slice::from_ref(&m)).is_err());
+        std::fs::write(&read.canonical, b"changed").unwrap();
+        assert!(registry::bind(&req, &read, imports, &[m]).is_err());
+        assert_eq!(input::encode(&read, pool()).await.unwrap(), first);
+        read.canonical_sha256 = "0".repeat(64);
+        assert!(input::encode(&read, pool()).await.is_err());
     }
 }

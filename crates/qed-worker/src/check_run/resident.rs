@@ -1,4 +1,4 @@
-//! Opt-in library-only lane. The operator fixes an ordered list of public modules.
+//! Opt-in lane with a fixed library closure. The operator fixes an ordered list of public modules.
 //! No request can cause an arbitrary module name to appear in a pod or create a new pool.
 use super::{
     Serving,
@@ -22,6 +22,7 @@ use qed_verify::{
 };
 use std::{sync::Arc, time::Duration};
 
+const MAX_WIRE_BYTES: usize = 4 << 20;
 const FC: &str = "v4.33.1-fc-9097e2f9";
 
 pub(super) fn configured(
@@ -123,7 +124,7 @@ impl Lane {
         ensure!(
             j.limit == Limit::Check
                 && j.request.environment == FC
-                && self.imports == j.read.library_modules
+                && self.imports == super::imports::libraries(j.read)
                 && j.fence.is_some(),
             "invalid resident lane"
         );
@@ -143,19 +144,24 @@ impl Lane {
             )
             .await
             .map_err(anyhow::Error::msg)?;
-        ensure!(shot.stdin.len() <= 4 << 20, "resident request too large");
+        ensure!(
+            shot.stdin.len() <= MAX_WIRE_BYTES,
+            "resident request too large"
+        );
         let req: ke::KernelRequest = serde_json::from_slice(&shot.stdin)?;
-        let hash = req
-            .kernel_input(&ke::Pool {
-                environment: FC.into(),
-                image_digest: format!(
-                    "sha256:{}",
-                    qed_core::library_replay::image_sha256(&j.read.image)
-                        .context("library digest")?
-                ),
-                name_table_sha256: j.read.name_table_sha256.clone(),
-            })?
-            .sha256;
+        let verified_input = req.kernel_input(&ke::Pool {
+            environment: FC.into(),
+            image_digest: format!(
+                "sha256:{}",
+                qed_core::library_replay::image_sha256(&j.read.image).context("library digest")?
+            ),
+            name_table_sha256: j.read.name_table_sha256.clone(),
+        })?;
+        ensure!(
+            verified_input.library_imports == self.imports,
+            "warm library closure differs"
+        );
+        let hash = verified_input.sha256;
         plan.inputs.push(PlanInput {
             name: "request".into(),
             source: PlanSource::Bytes(shot.stdin),
@@ -225,9 +231,13 @@ impl Kernels for Lane {
     async fn ready_for(&self, req: &Request, read: &Read, run: uuid::Uuid) -> bool {
         if self.pair.try_lock().is_err()
             || req.environment != FC
-            || !req.imports.is_empty()
-            || read.library_modules != self.imports
+            || !super::imports::matches(req, read)
+            || super::imports::libraries(read) != self.imports
             || read.canonical_bytes > 1 << 20
+            || read
+                .resolved
+                .as_ref()
+                .is_some_and(|r| r.wire.len() > MAX_WIRE_BYTES)
             || !self.slots.settings.chosen(FC, &run.to_string())
         {
             return false;

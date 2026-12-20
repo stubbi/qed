@@ -288,6 +288,7 @@ async fn no_child_or_missing_or_changed_table_gives_no_reading() {
     let (table, req, export) = sample(dir.path());
     let path = table.path.clone();
     let mut reader = Mounted {
+        resolver: None,
         analyzer: Arc::new(Analyzer::in_process()),
         tables: BTreeMap::new(),
     };
