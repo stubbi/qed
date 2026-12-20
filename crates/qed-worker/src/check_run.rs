@@ -27,6 +27,7 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+mod builds;
 mod entries;
 mod input;
 mod reader;
@@ -162,6 +163,19 @@ impl Checker {
                     .map_err(|error| {
                         error.context(format!("register the mounted export profile for {id}"))
                     })?;
+                if id == entries::FC {
+                    for (name, binary) in &binaries {
+                        let command = env
+                            .kernels
+                            .iter()
+                            .find(|k| k.counts && k.name == *name)
+                            .and_then(|k| k.export_input.as_ref())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("missing counted export command for {name}")
+                            })?;
+                        builds::profile(name, binary, command, &record.lean_githash)?;
+                    }
+                }
                 counted.insert(id.clone(), binaries);
             }
             let these = steps::counted(&env.kernels);

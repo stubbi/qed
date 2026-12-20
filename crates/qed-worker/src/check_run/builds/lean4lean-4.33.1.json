@@ -1,0 +1,61 @@
+{
+  "build": {
+    "schema": "qed.kernel-build/v1",
+    "kernel": "lean4lean-4.33.1",
+    "platform": "linux/amd64",
+    "toolchain": {
+      "lean": "v4.33.1",
+      "revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+      "archive_sha256": "890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235"
+    },
+    "build_image": "ghcr.io/stubbi/qed-mirror/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "recipe_sha256": "fd0389368a7f669c7d9cca6bbcc5188b126bcd4bf81588eb5e3f1363efa479d9",
+    "inputs": {
+      "deploy/lean/build-lean4lean-view-report.sh": "7f49e4c49f2ec90b8ef3e2a7068cb6d7a8fc26bbf45031eb0a1d05b2fddcc2b7",
+      "deploy/lean/export-input/build.sh": "4aa772527715b2ff1dbff58f8e04df619e19b3323dd9068c5d789840746756ee",
+      "deploy/lean/export-input/lean4lean/QedLean4leanExport.lean": "81f500424b97fbffd959b8f9ef69937d853521a744255904e3cf3da347e0d41a",
+      "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean": "e00b029518f323c19a8c2e29769c823205db72e14aa1b50d1e621f1ce22e5779",
+      "deploy/lean/replay/QedModules.lean": "b5e4d50750e944a1b1ebbdd5df0c8051e83293fadc219841218177f881c833b3",
+      "deploy/lean/replay/lean4lean-replay.sha256": "26d0f4649f580678ee6e5b4bda1ca60a74c7bd555501862bc35121a32be16797",
+      "deploy/lean/replay/lean4lean.patch": "553ea33643f84df7468becc8b5f2bac1a5f7722dcd5b40ca416f49c6468ab618",
+      "deploy/lean/view-report/QedLean4leanViewReport.lean": "d2fc35a0b1def57b99552444ac9b76f04484d9284c4bda736a4ac0f0f647add3",
+      "deploy/lean/view-report/QedViewObservation.lean": "79ac40827e242281076c0c42479432425c26c2ee9236be7d767077c54c10d8b3"
+    },
+    "export_input": {
+      "argv": [
+        "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export",
+        "--config:whnf=1000000000",
+        "--config:lazyDelta=1000000000"
+      ],
+      "parser": {
+        "source": "stubbi/qed",
+        "path": "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean",
+        "sha256": "e00b029518f323c19a8c2e29769c823205db72e14aa1b50d1e621f1ce22e5779"
+      }
+    },
+    "lean4lean_revision": "8a3735aa0b6674445a04ec48a75fdbdd3343020a",
+    "lake_manifest": {
+      "version": "1.2.0",
+      "packagesDir": ".lake/packages",
+      "packages": [
+        {
+          "url": "https://github.com/leanprover-community/batteries",
+          "type": "git",
+          "subDir": null,
+          "scope": "",
+          "rev": "4488d40d070b9700d4d5a6aa342f0d40c31b2a2d",
+          "name": "batteries",
+          "manifestFile": "lake-manifest.json",
+          "inputRev": "v4.33.0",
+          "inherited": false,
+          "configFile": "lakefile.toml"
+        }
+      ],
+      "name": "lean4lean",
+      "lakeDir": ".lake",
+      "fixedToolchain": false
+    }
+  },
+  "binary_sha256": "352ccaedcca97ad6b0cf36178c918378d9c198be90999c37506956dc1023b6df",
+  "identity_sha256": "3436cf2f84d4a0b6fc63c769df4e3e5c10e63a09998c610c2c8a146f2585c902"
+}

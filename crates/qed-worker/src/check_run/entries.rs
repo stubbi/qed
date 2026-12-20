@@ -196,20 +196,19 @@ pub(super) fn bind(
             .find(|(n, _)| n == name)
             .context("unknown kernel")?
             .1;
-        // The build identity is the immutable verifier image containing the export
-        // binary. Its binary identity is measured separately from the mounted profile.
-        let build = image_sha256(&step.image).context("unpinned checker build")?;
+        image_sha256(&step.image).context("unpinned checker image")?;
+        let parser = step
+            .outputs
+            .get("parser")
+            .and_then(|v| v.as_str())
+            .context("missing export parser")?;
+        let build = super::builds::identity(name, binary, parser)?;
         ensure!(
             step.kind == StepKind::Kernel
                 && step.counts
                 && step.exit_code == Some(0)
                 && step.signal.is_none()
-                && is_sha256(binary)
-                && step
-                    .outputs
-                    .get("parser")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.is_empty()),
+                && is_sha256(binary),
             "missing counted checker evidence"
         );
         step.outputs
