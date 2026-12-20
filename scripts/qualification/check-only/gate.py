@@ -1035,6 +1035,9 @@ def registered_entries(status, result, environment):
             statements.add(entry["names"][0])
     if statements != set(result["attestation"]["subject"]["asks"].get("statements", [])):
         raise ValueError("registered statements differ from the requested challenge")
+    result["definitions"] = sorted(e["names"][0] for e in status["entries"]
+                                   if e.get("kind") == "definition" and e["statement"] is False
+                                   and len(e["names"]) == 1)
     result["statements"] = sorted(statements)
     return by_name
 
@@ -1271,7 +1274,31 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
     return results
 
 
-def cohort_target(baseline, modules):
+def reduction_target(name, owner, directory, item):
+    """Match a catalogue reduction hypothesis to its named safe definition of type Sort 0."""
+    if (not directory or not item or not owner or not re.fullmatch(r"OMAReductions\.R_[A-Za-z0-9_]+", owner)
+            or not re.fullmatch(re.escape("OMA." + owner.split(".")[1]) + r"\.H[1-9][0-9]*", name)):
+        return False
+    sha = item.get("sha256")
+    if not digest(sha) or item.get("file") != f"{sha}.ndjson":
+        return False
+    path = Path(directory) / item["file"]
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as f:
+        raw = f.read((16 << 20) + 1)
+    if len(raw) > 16 << 20 or len(raw) != item.get("bytes") or corpus.sha256(raw) != sha:
+        return False
+    delta = corpus.Closure(raw.decode())
+    found = [d["def"] for d in delta.decls if "def" in d
+             and corpus.show_name(delta.parts(d["def"]["name"])) == name]
+    if len(found) != 1 or found[0].get("safety") != "safe":
+        return False
+    root = found[0]["type"]
+    return delta.exprs[root] == {"ie": root, "sort": 0} and type(delta.exprs[root]["sort"]) is int
+
+
+def cohort_target(baseline, modules, directory=None, item=None):
     """A missing catalogue entry must never silently become a library target."""
     name = name_of(baseline.get("target"))
     if not name:
@@ -1279,8 +1306,13 @@ def cohort_target(baseline, modules):
     owner = baseline.get("target_module")
     if not modules and (not owner or owner.split(".")[0] not in OMA_LIBS):
         return {"library": name}
-    matches = [r["entries"][name] for mod, r in modules.items()
-               if (not owner or owner == mod) and name in r.get("statements", []) and name in r["entries"]]
+    try:
+        matches = [r["entries"][name] for mod, r in modules.items()
+                   if (not owner or owner == mod) and name in r["entries"]
+                   and (name in r.get("statements", []) or
+                        (name in r.get("definitions", []) and reduction_target(name, owner, directory, item)))]
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError, OverflowError) as err:
+        raise LookupError(f"cannot resolve the prepared target for {name}") from err
     if len(matches) != 1:
         raise LookupError(f"no unique statement entry for {name}")
     return {"entry": matches[0]}
@@ -1385,7 +1417,8 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                 if header is None:
                     raise LookupError("missing solution import header")
                 imports = {m: h for m, h in imports.items() if m in header}
-                target = cohort_target(pair["baseline"], modules)
+                owner = pair["baseline"].get("target_module")
+                target = cohort_target(pair["baseline"], modules, prepared_dir, rec["modules"].get(owner))
             except LookupError as err:
                 return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
                         "why_not": [str(err)], "baseline": pair["baseline"]}
@@ -2062,7 +2095,8 @@ def check_cohort_record(row, meta, subject, modules, args, prepared):
         name = "QedSubmission"
         namespace += "/" + corpus.sha256(proof.encode())
         dependencies = {m: modules[m] for m in pair["challenge"]}
-        target = cohort_target(pair["baseline"], dependencies)
+        owner = pair["baseline"].get("target_module")
+        target = cohort_target(pair["baseline"], dependencies, args.prepared, prepared.get((None, owner)))
         if subject["asks"] != asked_for({"target": target}):
             raise ValueError(f"{proof}: different expected theorem or target")
         if row["result"]["outcome"] == "pass":
