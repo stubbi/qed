@@ -299,7 +299,10 @@ class Actions(unittest.TestCase):
         self.assertNotIn("if", test)
         doc = [s for s in steps(job) if s.get("run") == "cargo test --workspace --locked --doc"]
         self.assertEqual(len(doc), 1)
-        self.assertEqual(expression(doc[0]["if"]), "matrix.shard == 1")
+        self.assertEqual(expression(doc[0]["if"]), "!cancelled() && matrix.shard == 1")
+        # A failing test stops no other test: nextest runs the rest of the shard.
+        nextest = tomllib.loads((ROOT / ".config" / "nextest.toml").read_text())
+        self.assertIs(nextest["profile"]["ci"]["fail-fast"], False)
         self.assertEqual(job["env"]["DATABASE_URL"], "postgres://qed:qed@localhost:5432/qed")
         self.assertIn("postgres", job["services"])
 

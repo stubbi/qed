@@ -508,6 +508,10 @@ MUTATIONS = [
     ("a failing shard cancels the others before they report", CI,
      "    strategy:\n      fail-fast: false\n      matrix:\n        shard:",
      "    strategy:\n      matrix:\n        shard:", "test_pipeline"),
+    ("a failing test stops the rest of its shard", ".config/nextest.toml",
+     "fail-fast = false", "fail-fast = true", "test_pipeline"),
+    ("a failing test skips the documentation tests", CI,
+     "        if: ${{ !cancelled() && matrix.shard == 1 }}\n", "        if: matrix.shard == 1\n", "test_pipeline"),
     ("the documentation tests no longer run", CI,
      "        run: cargo test --workspace --locked --doc\n", "        run: \"true\"\n",
      "test_pipeline"),
@@ -601,6 +605,7 @@ def copy():
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
+    shutil.copytree(ROOT / ".config", scratch / ".config")
     shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
     for crate in ("qed-core", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)

@@ -60,7 +60,8 @@ jobs:
 
   # Format, lints, licences and advisories, the web scripts' own tests, and the tests that need the
   # runner itself: the batch pod's sandboxes under bubblewrap and the slots under runsc. They run
-  # beside the test shards. On main it also keeps the compilation that every Rust job restores.
+  # beside the test shards. Each check runs even when one before it failed, so a run reports every
+  # failure at once. On main it also keeps the compilation that every Rust job restores.
   rust-checks:
     name: rust checks
     runs-on: ubuntu-24.04
@@ -78,7 +79,8 @@ jobs:
           rustup default "$RUST_VERSION"
 
       # Cargo checks fingerprints against the current sources. Cache loss only costs compilation.
-      # Pull requests only restore the cache. Only successful pushes to main save it.
+      # Pull requests only restore the cache. Only successful pushes to main save it. It holds the
+      # dependencies' compilation only: a fresh checkout recompiles the workspace's own crates anyway.
       - name: Restore Cargo compilation
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
@@ -88,27 +90,35 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+          key: cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          # v1 held the workspace's own compilation too; it serves until main saved a v2.
+          restore-keys: |
+            cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+            cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
       - name: Install cargo-deny
         run: scripts/install-ci-tools.sh cargo-deny
 
       - name: Format
+        if: ${{ !cancelled() }}
         run: cargo fmt --all --check
 
       - name: Lint
+        if: ${{ !cancelled() }}
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Licences and advisories
+        if: ${{ !cancelled() }}
         run: cargo deny --locked check
 
       - name: Check live run interactions
+        if: ${{ !cancelled() }}
         run: |
           node --check web/static/site.js
           node web/tests/live-run.test.mjs
 
       - name: Check the landing renderer and interactions
+        if: ${{ !cancelled() }}
         run: |
           python3 scripts/build-hero.py --check
           node --check web/static/landing.js
@@ -121,9 +131,11 @@ jobs:
       # bubblewrap, as the runner's user, which is not root, and under a directory that no sandbox
       # covers by default, as a run's directory in a pod is not. A test that would skip fails here.
       - name: Install the verifier image's bubblewrap
+        if: ${{ !cancelled() }}
         run: scripts/install-ci-tools.sh bubblewrap
 
       - name: Test the batch pod's sandboxes
+        if: ${{ !cancelled() }}
         env:
           QED_REQUIRE_SANDBOX_TESTS: "1"
         run: |
@@ -136,6 +148,7 @@ jobs:
       # does (crates/qed-worker/src/slots/runsc.rs). The job's summary keeps what each round trip
       # took. The test must run here: a run that skipped it fails.
       - name: Serve steps in slots under runsc
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
@@ -171,6 +184,19 @@ jobs:
             du -sh target
           fi
 
+      # Each job extracts the cache before it compiles; most of target is the workspace's own test
+      # binaries, which every job builds again. Leave the dependencies only.
+      - name: Drop the workspace's own compilation
+        if: ${{ !cancelled() }}
+        run: |
+          packages=()
+          while read -r name; do packages+=(--package "$name"); done < <(
+            cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+          # An empty list would clean everything.
+          ((${#packages[@]} > 0))
+          cargo clean --locked "${packages[@]}"
+          du -sh target
+
       - name: Save Cargo compilation
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
@@ -184,7 +210,9 @@ jobs:
 
   # Every test of the workspace (cargo-nextest, .config/nextest.toml), dealt round-robin into four
   # shards. Each shard restores the compilation, builds every test binary, runs its slice against
-  # a database of its own, and the first also runs the documentation tests.
+  # a database of its own, and the first also runs the documentation tests. A failing test stops
+  # neither the other tests of its shard (the profile's fail-fast = false), nor the documentation
+  # tests, nor the other shards (fail-fast: false): a run reports every failure at once.
   rust-test:
     name: rust test (${{ matrix.shard }}/4)
     strategy:
@@ -235,8 +263,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+          key: cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          # v1 held the workspace's own compilation too; it serves until main saved a v2.
+          restore-keys: |
+            cargo-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+            cargo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
       - name: Install cargo-nextest
         run: scripts/install-ci-tools.sh cargo-nextest
@@ -262,7 +293,7 @@ jobs:
 
       # cargo-nextest runs no documentation tests; cargo test does, once.
       - name: Test the documentation examples
-        if: matrix.shard == 1
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: cargo test --workspace --locked --doc
 
   # The workflows, the scripts and the Dockerfiles that take a change to production, and the tests
