@@ -1481,6 +1481,42 @@ class Client(unittest.TestCase):
             self.assertTrue(other.sent("PUT"))
             self.assertFalse(primary.calls)
 
+    def test_named_reduction_hypothesis_needs_matching_prop_export_and_owner(self):
+        module, name = "OMAReductions.R_x", "OMA.R_x.H1"
+        baseline = {"target": name, "target_module": module}
+        reg = {"entries": {name: "c" * 64}, "definitions": [name], "statements": []}
+        with tempfile.TemporaryDirectory() as temp:
+            for prop in (True, False):
+                delta = corpus.Delta(tuple(module.split(".")), [("Init",)])
+                delta.add_def(name, delta.sort(0) if prop else delta.const("Nat"), delta.const("True"))
+                raw = delta.text().encode()
+                sha = corpus.sha256(raw)
+                item = {"sha256": sha, "bytes": len(raw), "file": sha + ".ndjson"}
+                path = Path(temp) / item["file"]
+                path.write_bytes(raw)
+                if prop:
+                    self.assertEqual(gate.cohort_target(baseline, {module: reg}, temp, item),
+                                     {"entry": "c" * 64})
+                else:
+                    with self.assertRaises(LookupError):
+                        gate.cohort_target(baseline, {module: reg}, temp, item)
+                for b, r in (({"target": name}, reg), (baseline, {**reg, "definitions": []})):
+                    with self.assertRaises(LookupError):
+                        gate.cohort_target(b, {module: r}, temp, item)
+                # A correctly addressed malformed export must leave just this pair incomplete.
+                malformed = b'{"bad":'
+                h = corpus.sha256(malformed)
+                bad = {"file": h + ".ndjson", "sha256": h, "bytes": len(malformed)}
+                (Path(temp) / bad["file"]).write_bytes(malformed)
+                with self.assertRaisesRegex(LookupError, "cannot resolve"):
+                    gate.cohort_target(baseline, {module: reg}, temp, bad)
+                if prop:
+                    self.assertEqual(gate.cohort_target(baseline, {module: reg}, temp, item),
+                                     {"entry": "c" * 64})
+                path.write_bytes(raw + b" ")
+                with self.assertRaises(LookupError):
+                    gate.cohort_target(baseline, {module: reg}, temp, item)
+
     def test_cohort_names_only_the_sorry_theorems_and_pins_the_entry(self):
         delta = corpus.Delta(("QedGate", "X"), [("Init",)])
         for name, value in (("main", "sorryAx"), ("other", "True.intro")):
