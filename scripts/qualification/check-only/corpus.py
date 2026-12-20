@@ -1180,14 +1180,16 @@ def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, le
         if not prelude and "Init" not in imports:
             imports = ["Init", *imports]
         if use_delta:
-            raw = tc.work / root / f"{rel}.delta.ndjson"
-            writable(raw.parent)
-            code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=lp, stdout=raw, root=root)
-            if code != 0:
-                why = exit_why(code, "export")
-                out[mod] = (None, None, f"qed-export --delta exited {code}: {err[-800:]}", why)
-                continue
-            out[mod] = (None, raw.read_text(), None, None)
+            # The compiler can write into its mount. Keep host stdout outside
+            # that tree so a module cannot redirect this write via a symlink.
+            with tempfile.TemporaryDirectory() as capture:
+                raw = Path(capture) / "export.ndjson"
+                code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=lp, stdout=raw, root=root)
+                if code != 0:
+                    why = exit_why(code, "export")
+                    out[mod] = (None, None, f"qed-export --delta exited {code}: {err[-800:]}", why)
+                    continue
+                out[mod] = (None, raw.read_text(), None, None)
             continue
         closure = tc.work / root / f"{rel}.closure.ndjson"
         describe = tc.work / root / f"{rel}.describe.jsonl"

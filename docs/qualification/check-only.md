@@ -89,15 +89,14 @@ neither runs here nor is listed.
   one `pending` case, lean4lean `ba5cc53`'s recursor, needs its Lean source reviewed into
   `corpus/lean` first. Until it is, the class `others` cannot pass, and so neither can the gate.
 
-Exports are in the delta format of `qed-export --delta` (`qed.delta-export/v1`,
-`docs/export-format.md` once feat/export-delta merges). Until the pinned image's `qed-export` has
-`--delta`, `corpus.py` cuts the delta from `qed-export`'s whole export of the module, as Work 1
-measured it: the module's own declarations, and an `extern` line for each constant they name.
+The pinned workflow and cohort preparation require native `qed-export --delta`
+(`qed.delta-export/v1`, `docs/export-format.md`). For exploratory runs on older images,
+`corpus.py` without `--require-delta` can still derive a delta from a closure export.
 `index.json` records which way the corpus was made, each export's SHA-256 and size, and every case
 it could not make with the reason.
 
 ```console
-$ python3 scripts/qualification/check-only/corpus.py build --image "$VERIFY" \
+$ python3 scripts/qualification/check-only/corpus.py build --require-delta --image "$VERIFY" \
     --tiers synthetic,core --out /tmp/corpus
 ```
 

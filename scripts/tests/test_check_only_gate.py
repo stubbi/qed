@@ -1576,6 +1576,10 @@ class Client(unittest.TestCase):
                         "QedSubmission": (None, delta, None, None)}) as compile_unit:
                 self.assertEqual(gate.cmd_prepare(args), 0)
                 pinned.assert_called_once_with(root, gate.COHORT_COMMIT)
+                corpus.Toolchain.return_value.has_delta.return_value = False
+                with self.assertRaisesRegex(SystemExit, "requires native"):
+                    gate.cmd_prepare(args)
+                compile_unit.assert_called_once()
                 self.assertEqual(compile_unit.call_args.kwargs["sources"]["QedSubmission"], source)
             prepared = json.loads((args.out / "prepared-0.json").read_text())
             self.assertEqual(args.out.stat().st_mode & 0o077, 0)
@@ -1896,11 +1900,12 @@ class FCImage(unittest.TestCase):
                 source = compile_unit.call_args.kwargs['sources']['QedGate.AxSorryLib']
                 self.assertIn('import FormalConjectures.Arxiv.«0805.3777».TensorRank\n',source)
 
-    def test_native_delta_creates_module_parent(self):
+    def test_nested_delta_output_is_outside_the_compiler_mount(self):
         with tempfile.TemporaryDirectory() as root:
             tc = corpus.Toolchain("fixture", Path(root))
             def run(argv, stdout=None, **kwargs):
                 if stdout:
+                    self.assertFalse(stdout.is_relative_to(tc.work / "root"))
                     stdout.write_text("delta")
                 return 0, ""
             tc.run = run
