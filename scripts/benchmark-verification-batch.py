@@ -3,13 +3,15 @@
 
 The baseline and prepared requests come from an independent source observer. This tool
 never publishes proofs or changes source repositories. It refuses to invent unmatched
-measurements and refuses a replayed batch for a fresh benchmark.
+measurements and refuses a replayed batch for a fresh benchmark. Alternatively, --smoke
+submits just the verifier's good and wrong-statement fixtures as private checks.
 """
 import argparse
 import datetime as dt
 import json
 import hashlib
 import math
+import os
 import re
 import statistics
 import sys
@@ -176,13 +178,21 @@ def validate_evidence(row, item, value):
     target = comparison["theorems"][0] if same_name else comparison["target"]
     candidate = target if same_name else comparison["result"]
     candidates = [] if same_name else [candidate]
+    if subject["source"] != "verification-requests" or subject["external_id"] != item["id"]:
+        raise RuntimeError("sealed evidence identifies a different private candidate")
     if (subject["kind"] != "pair" or subject["inputs"] != manifest["files"]
             or subject["target"] != target or subject["target_module"] != comparison["module"]
             or subject["candidates"] != candidates or claim.get("target") != target
             or claim.get("polarity") != item.get("polarity")):
         raise RuntimeError("sealed subjects, ordered inputs, comparison or polarity differ")
-    if item["verdict"] == "pass" and claim.get("theorem") != candidate:
-        raise RuntimeError("sealed result theorem differs from the requested comparison")
+    if item["verdict"] == "pass":
+        if claim.get("theorem") != candidate:
+            raise RuntimeError("sealed result theorem differs from the requested comparison")
+        # A disproof can be a valid QED pass even when our observer requested a proof.
+        if not same_name and (item.get("requested_polarity") != comparison["polarity"]
+                              or claim.get("polarity") not in ("proof", "disproof")
+                              or item.get("matches_requested_claim") is not (claim["polarity"] == comparison["polarity"])):
+            raise RuntimeError("claim match disagrees with the requested polarity")
     return {"verification_id": value["verification_id"], "attestation_sha256": value["attestation_sha256"],
             "digest_verified": True, "step_timings": attested_step_timings(att),
             "environment_qualified": qualified, "images": env.get("images", {}),
@@ -192,6 +202,62 @@ def validate_evidence(row, item, value):
 MAX_BATCH_ITEMS = 100
 MAX_BATCH_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_BATCH_BODY_BYTES = 10 * 1024 * 1024
+
+# ADR 0058 and deploy/verify/environments/env-v4.33.1-core.json. A new image or
+# counted profile requires a deliberate update of the smoke's expectations.
+SMOKE_ENV = "v4.33.1-fc-9097e2f9"
+SMOKE_IMAGE = "ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef"
+SMOKE_KERNELS = ["kernel:lean-4.33.1", "kernel:lean4lean-4.33.1"]
+
+
+def smoke_batch():
+    """Two private source pairs with known results, independent of the benchmark cohort."""
+    repo = Path(__file__).resolve().parents[1]
+    root = repo / "crates/qed-verify/tests/fixtures"
+    recipe = repo / "deploy/environments" / SMOKE_ENV
+    packages = dict(line.split() for line in (recipe / "pins.tsv").read_text().splitlines())
+    packages["formal_conjectures"] = "9097e2f90e66d2f6244209cb1c07f7120d17ec53"
+    batch = {"schema": "qed.verification-batch/v1", "request_id": str(uuid.uuid4()), "items": []}
+    checks = {}
+    for key in ("good", "wrong_statement"):
+        def source(name):
+            path = f"{key}/{name}.lean"
+            return {"path": path, "text": (root / path).read_bytes().decode("utf-8")}
+
+        payload = {"kind": "pair", "challenge": [dict(source("Statement"), module="QedStatement")],
+                   "solution": source("Proof"), "comparison": {
+                       "kind": "statement", "module": "QedStatement", "target": "QED.Statement.main",
+                       "result": "QED.solution", "polarity": "proof"}}
+        batch["items"].append({"key": key, "environment": SMOKE_ENV, "input": payload})
+        checks[key] = {"input_manifest": {
+            "files": pair_files(payload), "comparison": payload["comparison"],
+            "environment": {"id": SMOKE_ENV, "toolchain": "leanprover/lean4:v4.33.1",
+                            "lean_githash": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6", "packages": packages,
+                            "kernel_profile": "v4.33-module-replay+v4.36-advisory"}}}
+    return batch, checks
+
+
+def validate_smoke(item, att):
+    """Check the intended proof and statement rejection against the reviewed library image."""
+    env, claim = att["environment"], att["claim"]
+    library = env.get("library") or {}
+    if (env["images"]["environment"] != SMOKE_IMAGE or library.get("image") != SMOKE_IMAGE
+            or library.get("basis") != "given" or not digest(env["verifier_sha256"])):
+        raise RuntimeError("smoke evidence does not bind this item and the approved library image")
+    counted = [s for s in att["steps"] if s["counts"] is True]
+    analysis = [s for s in counted if s["kind"] == "analyze" and s["name"] == "analyze"]
+    if item["key"] == "good":
+        kernels = sorted(s["name"] for s in counted if s["kind"] == "kernel")
+        if (item["verdict"] != "pass" or item.get("matches_requested_claim") is not True
+                or claim["polarity"] != "proof" or claim["conditional"] is not False
+                or not set(claim["axioms"]) <= {"propext", "Classical.choice", "Quot.sound"}
+                or len(analysis) != 1 or analysis[0]["verdict"] != "ok"
+                or kernels != SMOKE_KERNELS or any(claim["kernels"].get(k) != "ok" for k in kernels)
+                or any(s["verdict"] != "ok" for s in counted if s["kind"] == "kernel")):
+            raise RuntimeError("good fixture needs a matching pass from both counted kernels")
+    elif (item["key"] != "wrong_statement" or item["verdict"] != "fail" or len(analysis) != 1
+          or analysis[0]["verdict"] != "rejected" or not analysis[0]["reason"].startswith("statement mismatch:")):
+        raise RuntimeError("wrong_statement fixture must fail for a statement mismatch")
 
 
 def encoded(value):
@@ -226,6 +292,27 @@ def partition_batch(batch, max_items=MAX_BATCH_ITEMS, max_source=MAX_BATCH_SOURC
     return parts
 
 
+def batch_plan(batch, account):
+    """Check the entire hourly budget before spending any of it. Reserve no server capacity."""
+    if account.get("batch_access") is not True:
+        raise ValueError("this account lacks verification batch access")
+
+    def available(name):
+        entry = account.get("limits", {}).get(name, {})
+        limit, used = entry.get("limit"), entry.get("used")
+        if type(limit) is not int or type(used) is not int or not 0 <= used < limit:
+            raise ValueError(f"{name} is unavailable or exhausted")
+        return limit - used
+
+    capacity = available("batch_items_in_flight")
+    if len(batch["items"]) > available("batch_items_per_hour"):
+        raise ValueError("insufficient remaining batch_items_per_hour for the entire run")
+    parts = partition_batch(batch, max_items=min(MAX_BATCH_ITEMS, capacity))
+    if sum(len(encoded(part)) for part in parts) > available("batch_bytes_per_hour"):
+        raise ValueError("insufficient remaining batch_bytes_per_hour for the entire run")
+    return parts, capacity
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -250,7 +337,7 @@ def request(opener, origin, token, path, body=None, timeout=60):
             if delay > 0 and math.isfinite(delay):
                 return 429, {"retry_after": delay}
             return 429, {"retry_after": 2.0}
-        raise RuntimeError(f"QED HTTP {error.code} for {path}") from None
+        raise RuntimeError(f"QED HTTP {error.code} for {path.partition('/')[0]}") from None
 
 
 def retry_request(opener, origin, token, path, deadline, body=None, request_fn=request):
@@ -258,13 +345,13 @@ def retry_request(opener, origin, token, path, deadline, body=None, request_fn=r
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"benchmark deadline reached during {path}")
+            raise TimeoutError(f"benchmark deadline reached during {path.partition('/')[0]}")
         code, value = request_fn(opener, origin, token, path, body, timeout=min(60, remaining))
         if code != 429:
             return code, value
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"benchmark deadline reached during {path}")
+            raise TimeoutError(f"benchmark deadline reached during {path.partition('/')[0]}")
         time.sleep(min(value["retry_after"], remaining))
 
 
@@ -311,15 +398,20 @@ def compare(baseline, status, evidence, observed=None, submitted=None):
     }
 
 
+def private_report(path):
+    """Both finished and partial reports carry private batch and verification identifiers."""
+    return open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval, timeout,
-                  out_path, request_fn=request):
+                  out_path, request_fn=request, capacity=MAX_BATCH_ITEMS):
     began = time.monotonic()
     deadline = began + timeout
     statuses, identities, observed, submitted, submissions = {}, {}, {}, {}, []
     evidence, terminal = {}, []
     stage = "submission"
     try:
-        for part in parts:
+        def submit(part):
             part_start = time.monotonic() - began
             code, status = retry_request(opener, origin, token, "verification-batches",
                                          deadline, part, request_fn)
@@ -342,10 +434,20 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
             observe_finished(status, observed, submit_end)
             submissions.append({"id": batch_id, "items": len(ids), "submit_started_seconds": part_start,
                                 "submit_roundtrip_seconds": submit_end - part_start})
-            print(f"Accepted batch {batch_id} ({len(ids)} items) after {submit_end - part_start:.3f} s", flush=True)
-        submission_burst_seconds = time.monotonic() - began
-        stage = "polling"
-        while len(observed) != len(by_key):
+            print(f"Accepted {len(ids)} item{'s' if len(ids) != 1 else ''} after {submit_end - part_start:.3f} s", flush=True)
+
+        while len(statuses) < len(parts) or len(observed) < len(by_key):
+            # Keep polling work in flight rather than using a stream of 429s as a scheduler.
+            if len(statuses) < len(parts):
+                part = parts[len(statuses)]
+                if len(part["items"]) > capacity:
+                    raise ValueError("a batch exceeds the available in-flight capacity")
+                if len(submitted) - len(observed) + len(part["items"]) <= capacity:
+                    stage = "submission"
+                    submit(part)
+                    submission_burst_seconds = time.monotonic() - began
+                    continue
+            stage = "polling"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("batch burst is not complete")
@@ -373,15 +475,25 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
                 if item["verdict"] in ("pass", "fail") and not item.get("verification_id"):
                     raise RuntimeError("terminal mathematical verdict lacks its evidence")
                 if item.get("verification_id"):
-                    path = f"verification-batches/{batch_id}/items/{item['id']}/verification"
+                    query = urllib.parse.urlencode({"verification_id": item["verification_id"]})
+                    path = f"verification-batches/{batch_id}/items/{item['id']}/verification?{query}"
                     code, value = retry_request(opener, origin, token, path, deadline, request_fn=request_fn)
                     if code != 200:
                         raise RuntimeError("could not confirm the benchmark run's sealed evidence")
                     evidence[item["id"]] = dict(validate_evidence(by_key[item["key"]], item, value),
-                                                batch_id=batch_id, item_id=item["id"])
+                                                batch_id=batch_id, item_id=item["id"], attestation=value["attestation"])
+                    if baseline is None:
+                        validate_smoke(item, value["attestation"])
         if len(terminal) != len(by_key) or {item["key"] for item in terminal} != set(by_key):
             raise RuntimeError("QED returned a different set of benchmark items")
         evidence_time = time.monotonic() - began
+        if baseline is None:
+            if len(evidence) != 2 or set(by_key) != {"good", "wrong_statement"}:
+                raise RuntimeError("private smoke requires both sealed fixture results")
+            return {"mode": "private_smoke", "server": origin, "batch_ids": list(statuses),
+                    "environment": SMOKE_ENV, "elapsed_seconds": evidence_time,
+                    "results": {item["key"]: {"verdict": item["verdict"],
+                                              "evidence": evidence[item["id"]]} for item in terminal}}
         rows, summary = compare(by_key, {"items": terminal}, evidence, observed, submitted)
         return {"batch_ids": list(statuses), "server": origin, "observed_batch_seconds": final_time,
                 "submissions": submissions, "submission_burst_seconds": submission_burst_seconds,
@@ -397,7 +509,7 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
     except Exception as error:
         partial = out_path.with_name(out_path.name + ".incomplete.json")
         try:
-            with partial.open("x") as f:
+            with private_report(partial) as f:
                 json.dump({"incomplete": True, "phase": stage, "error_type": type(error).__name__,
                            "elapsed_seconds": time.monotonic() - began, "submissions": submissions,
                            "observed": observed, "submitted": submitted, "statuses": statuses,
@@ -408,11 +520,26 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
         raise
 
 
+def console_summary(report):
+    """Progress and CI logs must never include private batch or evidence identifiers."""
+    if report.get("mode") == "private_smoke":
+        return {"elapsed_seconds": report["elapsed_seconds"],
+                "verdicts": {name: result["verdict"] for name, result in report["results"].items()}}
+    return {key: report[key] for key in (
+        "observed_batch_seconds", "submission_burst_seconds", "evidence_collection_seconds",
+        "all_evidence_observed_seconds", "poll_interval_seconds", "source_cohort_count", "paired_count",
+        "comparable_count", "qed_fault_count", "verdict_matches", "sealed_evidence_count", "summary",
+    )}
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Use --smoke or both --batch and --baseline. Both modes require --token-file and a new "
+        "--out file. The current account limits must cover the whole run's hourly usage."))
     parser.add_argument("--server", default="https://qedsquare.com")
-    parser.add_argument("--batch", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true", help=f"check two private source pairs on {SMOKE_ENV}")
+    parser.add_argument("--batch", type=Path)
+    parser.add_argument("--baseline", type=Path)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=7200)
@@ -420,28 +547,41 @@ def main():
     args = parser.parse_args()
     origin = args.server.rstrip("/")
     url = urllib.parse.urlsplit(origin)
-    if url.scheme != "https" or url.username or url.password or url.query or url.fragment or url.path:
+    if not url.hostname or url.scheme != "https" or url.username or url.password or url.query or url.fragment or url.path:
         parser.error("use an HTTPS server origin")
-    if args.out.exists():
-        parser.error("output already exists")
+    if args.out.exists() or args.out.with_name(args.out.name + ".incomplete.json").exists():
+        parser.error("output or incomplete state already exists")
     if args.timeout <= 0:
         parser.error("timeout must be positive")
     if not 0.25 <= args.poll_interval_seconds <= 5.0:
         parser.error("poll interval must be between 0.25 and 5 seconds")
-    baseline = json.loads(args.baseline.read_text())
-    batch = json.loads(args.batch.read_text())
-    by_key = validate(baseline, batch)
+    if args.smoke:
+        if args.batch or args.baseline:
+            parser.error("--smoke uses only the built-in fixtures")
+        baseline = None
+        batch, by_key = smoke_batch()
+    else:
+        if not args.batch or not args.baseline:
+            parser.error("benchmarking requires both --batch and --baseline")
+        baseline = json.loads(args.baseline.read_text())
+        batch = json.loads(args.batch.read_text())
+        by_key = validate(baseline, batch)
     token = args.token_file.read_text().strip()
-    if not token.startswith("qedv_") or len(token) != 69:
+    if not re.fullmatch(r"qedv_[0-9a-fA-F]{64}", token):
         parser.error("use a scoped verification-client credential")
-    parts = partition_batch(batch)
     opener = urllib.request.build_opener(NoRedirect())
+    deadline = time.monotonic() + args.timeout
+    code, account = retry_request(opener, origin, token, "account/limits", deadline, request_fn=request)
+    if code != 200:
+        raise RuntimeError("could not read current QED account limits")
+    parts, capacity = batch_plan(batch, account)
     output = run_benchmark(opener, origin, token, baseline, by_key, parts,
-                           args.poll_interval_seconds, args.timeout, args.out)
-    with args.out.open("x") as f:
+                           args.poll_interval_seconds, deadline - time.monotonic(), args.out,
+                           request_fn=request, capacity=capacity)
+    with private_report(args.out) as f:
         json.dump(output, f, indent=2)
         f.write("\n")
-    print(json.dumps({k: v for k, v in output.items() if k not in ("rows", "incompatible")}, indent=2))
+    print(json.dumps(console_summary(output), indent=2))
 
 
 if __name__ == "__main__":
