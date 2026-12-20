@@ -63,6 +63,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/checks"),
     ("get", "/api/v1/checks"),
     ("get", "/api/v1/checks/{id}"),
+    ("get", "/api/v1/checks/{id}/verification"),
     ("get", "/api/v1/checks/{id}/events"),
     ("post", "/api/v1/native/projects/{project}/drafts"),
     ("get", "/api/v1/native/drafts/{id}"),
@@ -210,6 +211,7 @@ pub fn document(origin: &str) -> Value {
     let native_revision = s.inp::<qed_source::Revision>();
     let check_request = s.inp::<qed_source::check::CheckRequest>();
     let check_reply = s.out::<crate::checks::CheckReply>();
+    let check_verification = s.out::<qed_core::db::checks::evidence::Evidence>();
     let check_list = s.out::<crate::checks::CheckList>();
     let export_reply = s.out::<crate::checks::ExportReply>();
     let native_draft = s.out::<crate::native::DraftReply>();
@@ -572,6 +574,19 @@ pub fn document(origin: &str) -> Value {
                                       "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                       "404": err("No such check of this account"),
                                       "429": err("The account used its API requests for this window")}))
+        }},
+        "/api/v1/checks/{id}/verification": {"get": {
+            "tags": ["checks"], "operationId": "getCheckVerification",
+            "summary": "Read the sealed attestation and log entry of your private export check",
+            "description": "Supply the check id, including for a batch item. Only an ended check with its own seal in a served environment granted to this credential has a record here. Verify the entry against a signed log head before relying on it.",
+            "security": [{"qedAccessToken": []}, {"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Check id")],
+            "responses": with(json!({"200": json_body("The private verification and its log entry", check_verification.clone()),
+                                      "401": err("A current QED access token or verification client credential is required"),
+                                      "403": err("QED takes no checks of submitted exports (export_checks_off)"),
+                                      "404": err("No sealed verification available for this check and credential"),
+                                      "429": err("The account used its API requests for this window"),
+                                      "503": err("QED could not read or validate the verification")}))
         }},
         "/api/v1/checks/{id}/events": {"get": {
             "tags": ["checks"], "operationId": "followCheck",

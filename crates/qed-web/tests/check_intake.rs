@@ -2,6 +2,8 @@
 //! checks and their account's cap, batch items, MCP, and the intake's throughput.
 
 mod common;
+#[path = "check_intake/verification.rs"]
+mod verification;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -267,6 +269,7 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         "/api/v1/checks".to_string(),
         format!("/api/v1/checks/{}", Uuid::new_v4()),
         format!("/api/v1/checks/{}/events", Uuid::new_v4()),
+        format!("/api/v1/checks/{}/verification", Uuid::new_v4()),
         format!("/api/v1/exports/{}", sha(&bytes)),
     ] {
         let r = site
@@ -290,14 +293,18 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         .collect();
     assert!(names.contains(&"push_native_draft"), "{names:?}");
     assert!(
-        !names.contains(&"check_export") && !names.contains(&"get_check"),
+        !names.contains(&"check_export")
+            && !names.contains(&"get_check")
+            && !names.contains(&"get_check_verification"),
         "{names:?}"
     );
-    let got = mcp_call(&site.app, &auth, "get_check", json!({"id": Uuid::new_v4()})).await;
-    assert_eq!(
-        got["result"]["structuredContent"]["error"]["code"],
-        "export_checks_off"
-    );
+    for name in ["get_check", "get_check_verification"] {
+        let got = mcp_call(&site.app, &auth, name, json!({"id": Uuid::new_v4()})).await;
+        assert_eq!(
+            got["result"]["structuredContent"]["error"]["code"],
+            "export_checks_off"
+        );
+    }
     let connect = site.app.get("/connect.md").await.body;
     assert!(connect.contains("Not on yet"), "{connect}");
 

@@ -419,6 +419,7 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/checks"),
         ("get", "/api/v1/checks"),
         ("get", "/api/v1/checks/{id}"),
+        ("get", "/api/v1/checks/{id}/verification"),
         ("get", "/api/v1/checks/{id}/events"),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),

@@ -285,7 +285,7 @@ pub fn tools_for(st: &AppState) -> Vec<Tool> {
 }
 
 /// The tools of checks of submitted exports, listed only while they are on.
-pub const CHECK_TOOLS: [&str; 2] = ["check_export", "get_check"];
+pub const CHECK_TOOLS: [&str; 3] = ["check_export", "get_check", "get_check_verification"];
 
 pub fn tools() -> Vec<Tool> {
     vec![
@@ -435,7 +435,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Read a private draft")),
         Tool::new(
             "check_export",
-            "Check Lean declarations you compiled yourself: send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_verification with its verification_id.",
+            "Check Lean declarations you compiled yourself: send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_check_verification with the check id if it has its own seal.",
             input::<CheckExportArgs>(),
         )
         .with_title("Check a compiled export")
@@ -449,6 +449,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a check")
         .with_raw_output_schema(output::<checks::CheckReply>())
         .with_annotations(read_only("Read a check")),
+        Tool::new(
+            "get_check_verification",
+            "Read the sealed attestation and log entry of your private export check. Supply the check id. A reused answer has no seal of its own. Requires the account token or a client credential granted this environment.",
+            input::<NativeIdArgs>(),
+        )
+        .with_title("Read a check verification")
+        .with_raw_output_schema(output::<qed_core::db::checks::evidence::Evidence>())
+        .with_annotations(read_only("Read a check verification")),
         Tool::new(
             "get_native_run",
             "Read the steps and verdict of an exact verification run for a draft you own. Requires a QED access token in the HTTP Authorization header.",
@@ -807,6 +815,11 @@ impl QedMcp {
                 let owner = checks::authenticate(st, headers, ip).await?;
                 let a: NativeIdArgs = read_args(name, args)?;
                 done(checks::check_reply(st, &owner, a.id).await?)
+            }
+            "get_check_verification" => {
+                let owner = checks::authenticate(st, headers, ip).await?;
+                let a: NativeIdArgs = read_args(name, args)?;
+                done(checks::verification_reply(st, &owner, a.id).await?)
             }
             "get_native_run" => {
                 let owner = native::authenticate(st, headers, ip).await?;

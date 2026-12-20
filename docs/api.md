@@ -224,7 +224,7 @@ here is off unless QED takes checks in the environment: until then every request
 
 These endpoints take a QED access token (`qed_…`) or a verification client credential
 (`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
-not list `check_export` and `get_check`.
+not list `check_export`, `get_check` or `get_check_verification`.
 
 Limits per account, in the database (`account_limits`), the same for every account until QED's
 owner raises one account's; `GET /api/v1/account/limits` shows yours:
@@ -257,6 +257,16 @@ MiB for each of its uploads at once on each site process; its next upload then a
 | `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
 | `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. Once it ended, `registry_module` is the registry module its run made (`module_sha256`, what a later check names in `imports`, with `lean_module`, `namespace`, `visibility` and `entry_count`), or null when it registered nothing, and `entries` lists that module's entries in order, each with its `entry_sha256` (`qed.entry/v1`, what a pair's `target` names), its `names` (the main one first), `kind` and `statement`. The list of checks and a batch's status list at most 256 entries a check; read the check for the rest. |
 | `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
+| `GET /api/v1/checks/{id}/verification` | Your private check’s own sealed attestation and log entry. Use its check id, including for a batch item. |
+
+The response carries `check_id`, `verification_id`, `attestation`, `attestation_sha256`,
+`log_seq`, `entry_sha256` and `prev`. Check the seal, compare the exact inputs and claim to
+your request and follow the log from that entry to a signed head before relying on the result.
+A successful read can return a failure or a fault. Only a passing claim gives a positive result.
+The credential must cover the check’s account and environment. Missing, inaccessible and
+unsealed checks all answer 404. A reused answer has no seal of its own. Use `fresh` when you need
+a new run. If QED cannot validate a record it returns 503. Private records stay off the public
+verification route.
 
 Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is

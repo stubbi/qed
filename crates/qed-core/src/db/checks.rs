@@ -7,6 +7,8 @@
 //! deadline, and queues the check's job. Intake calls it once it has checked decision 1's limits on
 //! the export, the source and the registry closure.
 
+pub mod evidence;
+
 use chrono::{DateTime, Utc};
 use qed_source::check::{CheckRequest, CheckSpec, ExportSummary, Style, Target};
 use serde::Serialize;
@@ -149,7 +151,7 @@ pub struct Check {
     /// Until when a queued check waits for a place; it then ends with `in_flight_cap`.
     pub deadline: Option<DateTime<Utc>>,
     pub run_id: Option<Uuid>,
-    /// The sealed verification, once the check ended with one: GET /api/v1/verifications/{id}.
+    /// For a check with its own seal, GET /api/v1/checks/{id}/verification with the check id.
     pub verification_id: Option<Uuid>,
     pub export_sha256: String,
     pub source_sha256: Option<String>,

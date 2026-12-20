@@ -914,6 +914,38 @@ pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<Check
     Ok(reply(check))
 }
 
+/// Only the owner can read a check's own seal, and only in a served, granted environment.
+/// The public verification route remains restricted to public records.
+pub async fn verification_reply(
+    st: &AppState,
+    owner: &Owner,
+    id: Uuid,
+) -> Result<db::evidence::Evidence, ApiError> {
+    read(st)?;
+    let environments: Vec<String> = st
+        .checks
+        .serving
+        .environments()
+        .filter(|env| owner.granted(env))
+        .map(str::to_owned)
+        .collect();
+    db::evidence::get(&st.db, owner.id, id, &environments)
+        .await
+        .map_err(|_| {
+            tracing::error!(check = %id, "could not read or validate a private verification");
+            ApiError::unavailable(
+                "QED could not verify this record.",
+                "Retry later. Do not rely on this check until its verification is available.",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "QED could not find a sealed verification for this check.",
+                "Use the id of your own ended check. A reused answer has no seal of its own.",
+            )
+        })
+}
+
 /// Why an upload was not taken. The sender's doing is charged against the account's budget
 /// ([`charge`]): refused for what it is (a limit of the scan, the budget, a SHA-256 other than its
 /// address), or stopped for how it came, with the reason. QED's own failure is not.
@@ -1109,12 +1141,16 @@ async fn owns(st: &AppState, owner: Uuid, namespace: &str) -> Result<(), ApiErro
     }
 }
 
+impl Owner {
+    fn granted(&self, environment: &str) -> bool {
+        self.environments
+            .as_ref()
+            .is_none_or(|e| e.iter().any(|e| e == environment))
+    }
+}
+
 fn gate(st: &AppState, owner: &Owner, environment: &str) -> Result<(), ApiError> {
-    let granted = owner
-        .environments
-        .as_ref()
-        .is_none_or(|e| e.iter().any(|e| e == environment));
-    if st.checks.enabled(environment) && granted {
+    if st.checks.enabled(environment) && owner.granted(environment) {
         Ok(())
     } else {
         Err(off(Some(environment)))
@@ -1536,6 +1572,18 @@ pub async fn get(
     Ok(no_store(
         StatusCode::OK,
         check_reply(&st, &owner, id).await?,
+    ))
+}
+
+/// `GET /api/v1/checks/{id}/verification`.
+pub async fn verification(
+    State(st): State<Shared>,
+    owner: Owner,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    Ok(no_store(
+        StatusCode::OK,
+        verification_reply(&st, &owner, id).await?,
     ))
 }
 
