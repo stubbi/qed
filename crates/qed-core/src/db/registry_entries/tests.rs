@@ -1906,3 +1906,142 @@ fn references_to_earlier_entries_resolve_in_one_pass() {
         Some(("T2".to_string(), keys[1].clone()))
     );
 }
+
+/// Round 3, the first Low. A run recorded as a re-check makes no module: when its re-check was
+/// committed before, and when it commits while `record_module` waits on its row. Nothing of
+/// either attempt stays.
+#[tokio::test]
+async fn a_run_recorded_as_a_recheck_makes_no_module() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let x = fx.add(draft(a, "public", "alice/lib", "Lib.X", "X")).await;
+    let d = draft(a, "public", "alice/again", "Lib.X", "X");
+    let checked = || attestation(E, IMAGE, &x.module_sha256, &d.kernels);
+
+    let settled = fx.run(a, "public", &checked()).await;
+    let mut tx = fx.pool.begin().await.unwrap();
+    record_check(&mut tx, &fx.gate, x.id, settled)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let r = fx.record(&d.new_module(settled)).await;
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("re-check")),
+        "{r:?}"
+    );
+
+    // record_module reads no check of the run, then waits on the re-check's uncommitted row.
+    let racing = fx.run(a, "public", &checked()).await;
+    let mut check_tx = fx.pool.begin().await.unwrap();
+    record_check(&mut check_tx, &fx.gate, x.id, racing)
+        .await
+        .unwrap();
+    let pool = fx.pool.clone();
+    let commit_once_waiting = async move {
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                 where wait_event_type = 'Lock' and query like 'insert into registry_checks%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        check_tx.commit().await.unwrap();
+    };
+    let m = d.new_module(racing);
+    let (r, ()) = tokio::join!(fx.record(&m), commit_once_waiting);
+    assert!(
+        matches!(r, Err(RecordError::Verification(ref w)) if w.contains("re-check")),
+        "{r:?}"
+    );
+    let bound: i64 = sqlx::query_scalar(
+        "select count(*) from registry_bindings b
+         join registry_namespaces n on n.id = b.namespace_id where n.name = 'alice/again'",
+    )
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bound, 0);
+}
+
+/// Round 3, the second Low. Two records into one namespace at once whose names print alike in
+/// crossing orders (`_private.A.0.n0` and `n0`, `n1` and `_private.B.0.n1`, and so on): bindings
+/// go in display-name order, so one records and the other is refused with `NameBound`, never a
+/// deadlock.
+#[tokio::test]
+async fn two_records_into_one_namespace_never_deadlock_on_bindings() {
+    let fx = fixture!();
+    let a = fx.alice;
+    // The namespace exists, so neither record waits on making it.
+    fx.add(draft(a, "private", "alice/ns", "Seed", "seed"))
+        .await;
+    let named = |module: &str, private_when_even: bool| {
+        let mut d = draft(a, "private", "alice/ns", module, "unused");
+        d.entries = (0..2000)
+            .map(|i| {
+                let name = if (i % 2 == 0) == private_when_even {
+                    format!("_private.{module}.0.n{i}")
+                } else {
+                    format!("n{i}")
+                };
+                theorem(&name, 64)
+            })
+            .collect();
+        d
+    };
+    let (one, two) = (
+        fx.seal(&named("A", true)).await,
+        fx.seal(&named("B", false)).await,
+    );
+    let (r1, r2) = tokio::join!(fx.record(&one), fx.record(&two));
+    let outcomes = [&r1, &r2].map(|r| match r {
+        Ok(_) => "recorded".to_string(),
+        Err(RecordError::NameBound(_)) => "name bound".to_string(),
+        Err(e) => format!("{e:?}"),
+    });
+    let mut sorted = outcomes.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["name bound", "recorded"], "{outcomes:?}");
+}
+
+/// Round 3, the third Low. A declaration name or library constant name longer than an index
+/// entry holds is refused by name, not by the database's index error.
+#[tokio::test]
+async fn a_name_too_long_to_index_is_refused_by_name() {
+    let fx = fixture!();
+    let a = fx.alice;
+    let name = |bytes: usize| format!("N.{}", "x".repeat(bytes - 2));
+    let longest = fx
+        .seal(&draft(
+            a,
+            "private",
+            "alice/long",
+            "Long",
+            &name(MAX_INDEXED_NAME_BYTES),
+        ))
+        .await;
+    fx.record(&longest).await.unwrap();
+    for bytes in [MAX_INDEXED_NAME_BYTES + 1, 3000] {
+        let d = fx
+            .seal(&draft(a, "private", "alice/long", "Longer", &name(bytes)))
+            .await;
+        let r = fx.record(&d).await;
+        assert!(
+            matches!(r, Err(RecordError::Invalid(ref w)) if w.contains("1024 bytes")),
+            "{bytes}: {r:?}"
+        );
+    }
+    let mut library = draft(a, "private", "alice/long", "Lib", "short");
+    library.entries[0].library[0].name = name(3000);
+    let library = fx.seal(&library).await;
+    let r = fx.record(&library).await;
+    assert!(
+        matches!(r, Err(RecordError::Invalid(ref w)) if w.contains("1024 bytes")),
+        "{r:?}"
+    );
+}
