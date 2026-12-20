@@ -64,17 +64,20 @@ from that environment, one command after another with `Elab.async` off, and retu
 messages, the goals at a position and timings as JSON. The file is the one QED checks:
 `Course::file` composes it on the server (decision 4).
 
-### 3. Two builds until the numbers decide
+### 3. The build without threads
 
-| build | memory | a page needs | known first check |
-| --- | --- | --- | --- |
-| `threads` | shared, 4 Lean workers | cross-origin isolation (COOP and COEP) | 127 ms (lean.cau.li) |
-| `single` | not shared | nothing | 54 to 79 s, before patch 4 |
+CI built and benched both builds on 20 Dec 2026 (run 50645459602, a GitHub runner, Node.js 24,
+the 108 files of the 54 tasks without `needs`, each checked twice):
 
-Cross-origin isolation breaks the episode's YouTube player in Safari and Firefox. Chrome and Edge
-embed it with `<iframe credentialless>`. CI builds both and benches both (decision 6). The
-owner chooses between them, and between isolating only task pages or every course page, with
-those numbers in hand.
+| build | start | `Init` import | first check | p50 | p95 | slowest | wasm memory | process memory |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `threads` (4 workers) | 3.0 s | 0.77 s | 266 ms | 7 ms | 187 ms | 343 ms | 397 MiB | 1.9 GiB |
+| `single` | 2.0 s | 0.87 s | 252 ms | 6 ms | 176 ms | 282 ms | 397 MiB | 760 MiB |
+
+Every solution was accepted in both. With patch 4, the build without threads is as fast as the
+one with them, starts sooner and needs less memory, and a page needs no cross-origin isolation,
+which would break the episode's YouTube player in Safari and Firefox. The site uses `single`.
+`build.sh` keeps `threads` so that a later toolchain can be measured again.
 
 ### 4. The rules in the browser are QED's rules
 
@@ -110,13 +113,21 @@ course file twice in one session) must show, on a GitHub runner under Node.js:
 The bench reports each one. A budget it misses is reported to the owner with the numbers before
 the site work (Work 3) starts.
 
+On 20 Dec 2026 `single` met the first three and missed the download: 92.8 MiB with brotli, 11 MB
+of it the module and 82 MiB the library. Unpacked, the library is 270 MiB, of which 188 MiB are
+`.olean.private` files. A file without a header imports every `Init` module with `import all`
+(`importModulesCore` at level `private`), so Lean reads all three parts of each and its `.ir`;
+none can be left out without changing what the file sees. xz at its strongest setting gets the
+library to 78 MiB, which saves 4 MiB. The decision on the download is the owner's.
+
 ## Consequences
 
-- A learner hears from Lean about a second after they stop typing, once Lean has loaded. Failed
+- Once Lean has loaded, a learner hears from it about half a second after they stop typing: the
+  page waits 250 ms, and no check in the bench took longer than 0.3 s. Failed
   tries never reach the servers, so most course checks QED runs are proofs that hold.
 - QED still checks every submitted file in full. Nothing about verdicts, squares or certificates
   changes.
-- The first visit to a task downloads the bundle: about 45 MB for the build of lean.cau.li, cached
+- The first visit to a task downloads the bundle: 93 MiB for Lean v4.36.0 (decision 6), cached
   afterwards. Phones are the open risk; Save-Data gets a button that names the size first.
 - QED carries four patches on Lean until upstream ships a wasm build, and rebuilds the bundle
   when the course moves to a new toolchain. `build.sh` refuses a toolchain other than the
