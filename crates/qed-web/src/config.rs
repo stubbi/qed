@@ -69,6 +69,9 @@ pub struct Config {
     /// The environments QED takes checks of submitted exports in (`QED_EXPORT_CHECKS`, ids
     /// separated by commas; ADR 0056). None, the default: off. It names no environment by itself.
     pub export_checks: qed_core::export_check::Serving,
+    /// Uploads of exports one process streams at once (`QED_EXPORT_UPLOADS`, 1 to 16; 2 by
+    /// default, [`crate::checks::UPLOADS`]). An account streams at most one less.
+    pub export_uploads: usize,
 }
 
 /// The blob store the worker writes logs, exports and attestations to.
@@ -204,6 +207,15 @@ impl Config {
             export_checks: qed_core::export_check::Serving::parse(
                 var(qed_core::export_check::Serving::VAR).as_deref(),
             )?,
+            export_uploads: match var("QED_EXPORT_UPLOADS") {
+                None => crate::checks::UPLOADS,
+                Some(v) => match v.trim().parse::<usize>() {
+                    Ok(n) if (1..=16).contains(&n) => n,
+                    _ => anyhow::bail!(
+                        "QED_EXPORT_UPLOADS must be a whole number from 1 to 16, not {v:?}"
+                    ),
+                },
+            },
         })
     }
 
@@ -235,6 +247,7 @@ impl Config {
             resend_key: None,
             mail_from: "QED <sign-in@mail.qedsquare.com>".into(),
             export_checks: qed_core::export_check::Serving::default(),
+            export_uploads: crate::checks::UPLOADS,
         }
     }
 
@@ -285,5 +298,18 @@ mod tests {
         assert!(!config.production);
         assert!(config.export_checks.is_off());
         assert!(config.log_keys.iter().any(|(id, _)| id == DEV_LOG_KEY_ID));
+    }
+
+    #[test]
+    fn the_upload_slots_of_a_process_are_a_setting() {
+        let with = |v: &str| {
+            let v = v.to_string();
+            Config::from_lookup(move |name| (name == "QED_EXPORT_UPLOADS").then(|| v.clone()))
+        };
+        assert_eq!(Config::from_lookup(|_| None).unwrap().export_uploads, 2);
+        assert_eq!(with("6").unwrap().export_uploads, 6);
+        for wrong in ["0", "17", "two"] {
+            assert!(with(wrong).is_err(), "{wrong}");
+        }
     }
 }

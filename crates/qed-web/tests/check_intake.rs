@@ -1074,7 +1074,7 @@ async fn an_account_uploads_as_many_at_once_as_its_limit_and_waits_for_its_own_s
         return;
     };
     let site = site_with(&db.pool, true, |c| {
-        c.uploads = Arc::new(tokio::sync::Semaphore::new(1));
+        c.set_upload_slots(1);
         c.upload_wait = Duration::from_millis(300);
         c.upload_floor = NO_FLOOR;
     })
@@ -1144,7 +1144,7 @@ async fn an_account_uploads_as_many_at_once_as_its_limit_and_waits_for_its_own_s
 
     // Raised to 2: two at once; a third waits, then is told to come back.
     let site = reopen(&site, |c| {
-        c.uploads = Arc::new(tokio::sync::Semaphore::new(4));
+        c.set_upload_slots(4);
         c.upload_wait = Duration::from_millis(300);
         c.upload_floor = NO_FLOOR;
     })
@@ -1159,6 +1159,94 @@ async fn an_account_uploads_as_many_at_once_as_its_limit_and_waits_for_its_own_s
     release_two.notify_one();
     assert_eq!(one.await.unwrap().status, StatusCode::CREATED);
     assert_eq!(two.await.unwrap().status, StatusCode::CREATED);
+
+    // In a process of 2 slots the raised account still streams one at once, so another account
+    // always finds a slot.
+    let site = reopen(&site, |c| {
+        c.set_upload_slots(2);
+        c.upload_wait = Duration::from_millis(300);
+        c.upload_floor = NO_FLOOR;
+    })
+    .await;
+    let (one, release_one) = holding(&site, &alice, export("four").as_bytes()).await;
+    let r = put(&site.app, &alice, export("five").as_bytes()).await;
+    assert_eq!(code(&r), "uploads_busy", "{}", r.body);
+    assert!(r.body.contains("1 export "), "{}", r.body);
+    let r = put(&site.app, &bob, export("six").as_bytes()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    release_one.notify_one();
+    assert_eq!(one.await.unwrap().status, StatusCode::CREATED);
+    db.drop().await;
+}
+
+/// A charge of `owner`'s uploads, newest last.
+async fn charges(pool: &sqlx::PgPool, owner: Uuid) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "select bytes, reason from check_upload_charges where owner_id = $1 order by created_at, id",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_upload_read_and_refused_or_broken_off_is_charged() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site(&db.pool, true).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    // Read whole, then refused: another SHA-256 than its address, a limit of the scan.
+    let bytes = export("t").into_bytes();
+    let r = site
+        .app
+        .req_bytes(
+            "PUT",
+            &format!("/api/v1/exports/{}", sha(b"other")),
+            &[("authorization", &alice)],
+            bytes.clone(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let olean = b"olean\x00\x01 compiled".to_vec();
+    let r = put(&site.app, &alice, &olean).await;
+    assert_eq!(code(&r), "compiled_file_refused", "{}", r.body);
+    assert_eq!(
+        charges(&db.pool, alice_id).await,
+        vec![
+            (bytes.len() as i64, "upload_refused".to_string()),
+            (olean.len() as i64, "upload_refused".to_string()),
+        ]
+    );
+    // An upload taken records its export and is charged nothing more.
+    assert_eq!(
+        put(&site.app, &alice, &bytes).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(charges(&db.pool, alice_id).await.len(), 2);
+
+    // Broken off after its first chunk: charged its Content-Length.
+    let (bob, bob_id) = token(&db.pool, "bob", "b").await;
+    let broken = Body::from_stream(futures::stream::iter(vec![
+        Ok(Bytes::from(export("u").into_bytes())),
+        Err(std::io::Error::other("connection reset")),
+    ]));
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/exports/{}", sha(b"u")))
+        .header("host", "qedsquare.com")
+        .header("authorization", &bob)
+        .header("content-length", "50000")
+        .body(broken)
+        .unwrap();
+    let response = site.app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        charges(&db.pool, bob_id).await,
+        vec![(50_000, "upload_broken".to_string())]
+    );
     db.drop().await;
 }
 

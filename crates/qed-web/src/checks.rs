@@ -48,12 +48,19 @@ use crate::ratelimit::Limit;
 use crate::state::{AppState, Shared};
 use qed_core::db::account_limits::{Limit as AccountLimit, Limits as AccountLimits};
 
-/// Uploads one process streams at once. Each holds at most one line of the export (1 MiB) and its
-/// parsed values (`MAX_LINE_VALUES`, a few MiB), the depth of each expression (4 bytes each), and
-/// what the blob store needs to send it, at most the export (16 MiB): two keep the site's 256 MiB
-/// well clear. Each account streams as many at once as its `export_uploads_at_once` allows (1 by
-/// default).
+/// Uploads one process streams at once, unless `QED_EXPORT_UPLOADS` says otherwise. Each holds at
+/// most one line of the export (1 MiB) and its parsed values (`MAX_LINE_VALUES`, a few MiB), the
+/// depth of each expression (4 bytes each), and what the blob store needs to send it, at most the
+/// export (16 MiB): two keep the site's 256 MiB well clear. Raise it only with the pod's memory.
+/// Each account streams as many at once as its `export_uploads_at_once` allows (1 by default),
+/// and never all of a process's: at most one less than the process's slots ([`at_once`]).
 pub const UPLOADS: usize = 2;
+/// How long a stopping process waits for the checks it is making and recording
+/// ([`Checks::tasks`]) once its requests are answered.
+pub const TASKS_GRACE: Duration = Duration::from_secs(10);
+/// How often a write after a check was made (its `Idempotency-Key`, its batch item) is tried
+/// before the request fails: without it a resend could make the check again.
+const RECORD_ATTEMPTS: u32 = 4;
 /// How long a whole upload may take: 16 MiB at 140 KB a second. Well under the proxy's 600 s, so
 /// a slow sender frees its slot.
 pub const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
@@ -95,8 +102,10 @@ pub struct Checks {
     pub store: Option<Arc<dyn BlobStore>>,
     /// Where an upload is written while it streams, before it goes to the store.
     pub staging: PathBuf,
-    /// The process's upload slots ([`UPLOADS`]).
+    /// The process's upload slots: [`UPLOADS`], or `QED_EXPORT_UPLOADS`
+    /// ([`Checks::set_upload_slots`]).
     pub uploads: Arc<Semaphore>,
+    pub upload_slots: usize,
     /// The uploads this process reads, by account.
     pub uploading: Arc<Uploads>,
     /// [`UPLOAD_WAIT`], [`UPLOAD_DEADLINE`] and [`UPLOAD_FLOOR`]; tests change them.
@@ -106,6 +115,91 @@ pub struct Checks {
     /// Tests only: where a check made waits after its creation, before it is recorded, to show
     /// that a request dropped then still records it.
     pub pause_after_create: Option<Arc<Pause>>,
+    /// The tasks that make and record checks, which a stopping process waits for.
+    pub tasks: Arc<Tasks>,
+}
+
+/// Tasks that must finish once started: each makes a check and records it. A stopping process
+/// waits for them ([`Tasks::wait`]), and a batch stops between its items ([`Tasks::stopping`]).
+#[derive(Default)]
+pub struct Tasks {
+    running: AtomicU64,
+    stopping: std::sync::atomic::AtomicBool,
+    ended: Notify,
+}
+
+struct Running(Arc<Tasks>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+        self.0.ended.notify_waiters();
+    }
+}
+
+impl Tasks {
+    /// Run `task` on its own, counted until it ends.
+    pub fn spawn<F>(self: &Arc<Self>, task: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let running = Running(self.clone());
+        tokio::spawn(async move {
+            let _running = running;
+            task.await
+        })
+    }
+
+    /// Whether the process is stopping: a batch makes no further item.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Stop, and wait up to `grace` for the tasks running to end. True if none is left.
+    pub async fn wait(&self, grace: Duration) -> bool {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        let give_up = Instant::now() + grace;
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.running.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(give_up, ended).await.is_err() {
+                return self.running.load(Ordering::Acquire) == 0;
+            }
+        }
+    }
+}
+
+/// `write` until it succeeds, at most [`RECORD_ATTEMPTS`] times, a little longer apart each time:
+/// the record of a check made, which a resend reads so as not to make it again.
+async fn record<F, Fut>(what: &str, mut write: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut pause = Duration::from_millis(100);
+    let mut attempt = 1;
+    loop {
+        match write().await {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt >= RECORD_ATTEMPTS => {
+                tracing::error!(what, error = %e, "recording a check made failed");
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::warn!(what, attempt, error = %e, "recording a check made failed; trying again");
+                tokio::time::sleep(pause).await;
+                pause *= 3;
+                attempt += 1;
+            }
+        }
+    }
 }
 
 /// A point a test holds the intake at: `reached` each time it gets there, then it waits for a
@@ -147,12 +241,21 @@ impl Checks {
             store: None,
             staging: std::env::temp_dir(),
             uploads: Arc::new(Semaphore::new(UPLOADS)),
+            upload_slots: UPLOADS,
             uploading: Arc::new(Uploads::default()),
             upload_wait: UPLOAD_WAIT,
             upload_deadline: UPLOAD_DEADLINE,
             upload_floor: UPLOAD_FLOOR,
             pause_after_create: None,
+            tasks: Arc::new(Tasks::default()),
         }
+    }
+
+    /// Stream at most `slots` uploads at once in this process (`QED_EXPORT_UPLOADS`), at least 1.
+    pub fn set_upload_slots(&mut self, slots: usize) {
+        let slots = slots.max(1);
+        self.uploads = Arc::new(Semaphore::new(slots));
+        self.upload_slots = slots;
     }
 
     /// On in what `serving` names, storing in `store`.
@@ -433,6 +536,12 @@ fn retry_after<'a>(
         .max(1)
 }
 
+/// How many uploads an account whose `export_uploads_at_once` is `limit` streams at once in a
+/// process of `slots`: never all of them, so one account cannot fill a process; at least 1.
+pub fn at_once(limit: usize, slots: usize) -> usize {
+    limit.min(slots.saturating_sub(1)).max(1)
+}
+
 /// One of the account's upload slots and one of the process's, until dropped.
 pub struct Slot {
     _permit: OwnedSemaphorePermit,
@@ -474,7 +583,10 @@ fn uploads_busy(message: String, retry: u64) -> ApiError {
 /// account's `export_uploads_at_once` in this process (1 by default) and one of the process's
 /// [`UPLOADS`], waiting up to [`UPLOAD_WAIT`] for both. Busy answers say when a slot likely frees.
 pub async fn slot(st: &AppState, owner: Uuid, declared: Option<u64>) -> Result<Slot, ApiError> {
-    let at_once = db::uploads_at_once(&st.db, owner).await?;
+    let at_once = at_once(
+        db::uploads_at_once(&st.db, owner).await?,
+        st.checks.upload_slots,
+    );
     let uploads = &st.checks.uploading;
     let deadline = st.checks.upload_deadline;
     let give_up = Instant::now() + st.checks.upload_wait;
@@ -546,6 +658,12 @@ pub async fn slot(st: &AppState, owner: Uuid, declared: Option<u64>) -> Result<S
 
 /// The bytes `owner` may still upload today (`upload_bytes_per_day`). None left answers
 /// `upload_budget`.
+///
+/// Nothing is reserved: uploads of one account that start at once each read against what was left
+/// when it started. So an account can pass its budget by at most what its uploads in flight hold:
+/// one less than its uploads at once per process ([`at_once`]) times the site's pods times 16 MiB
+/// (16 MiB on the 3 pods of today at the default of 1), plus 256 KiB for each check request whose
+/// new source is counted at once. The next upload of the day then answers `upload_budget`.
 async fn budget(st: &AppState, owner: Uuid, wanted: u64) -> Result<u64, ApiError> {
     let limit = limits_of(st, owner)
         .await
@@ -645,6 +763,33 @@ pub async fn put_export(
     }
     let left = budget(&st, owner.id, declared.unwrap_or(0)).await?;
     let slot = slot(&st, owner.id, declared).await?;
+    // Every upload that records no export is charged, so holding a slot is never free: one stopped
+    // at its declared length, one read and refused at the bytes read.
+    match take(&st, owner.id, &sha256, request, left, &slot).await {
+        Ok(response) => Ok(response),
+        Err(Failed::Stopped(e, reason)) => {
+            charge(&st, owner.id, declared.unwrap_or(MAX_EXPORT_BYTES), reason).await;
+            Err(e)
+        }
+        Err(Failed::Refused(e)) => {
+            let read = slot.progress().load(Ordering::Relaxed);
+            if read > 0 {
+                charge(&st, owner.id, read, "upload_refused").await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Read, scan, store and record an upload of `owner`'s in its `slot`.
+async fn take(
+    st: &AppState,
+    owner: Uuid,
+    sha256: &str,
+    request: Request,
+    left: u64,
+    slot: &Slot,
+) -> Result<Response, Failed> {
     let deadline = st.checks.upload_deadline;
     let received = tokio::time::timeout(
         deadline,
@@ -658,35 +803,32 @@ pub async fn put_export(
     )
     .await;
     let (summary, file) = match received {
-        Ok(Ok(received)) => received,
-        Ok(Err(Failed::Refused(e))) => return Err(e),
-        Ok(Err(Failed::Stopped(e, reason))) => {
-            charge(&st, owner.id, declared, reason).await;
-            return Err(e);
-        }
+        Ok(received) => received?,
         Err(_) => {
-            charge(&st, owner.id, declared, "upload_timeout").await;
-            return Err(ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
+            return Err(Failed::Stopped(
+                ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "upload_timeout",
+                    format!("The upload took longer than {} s.", deadline.as_secs()),
+                    "Send the export again from a faster connection; 16 MiB must arrive within the time. The upload counted against this account's bytes a day.",
+                ),
                 "upload_timeout",
-                format!("The upload took longer than {} s.", deadline.as_secs()),
-                "Send the export again from a faster connection; 16 MiB must arrive within the time. The upload counted against this account's bytes a day.",
             ));
         }
     };
     if summary.sha256 != sha256 {
-        return Err(ApiError::bad_request(
+        return Err(Failed::Refused(ApiError::bad_request(
             format!(
                 "The export's bytes hash to {}, not to the SHA-256 in the address.",
                 summary.sha256
             ),
             "Send the file unchanged to PUT /api/v1/exports/{its SHA-256}.",
-        ));
+        )));
     }
     let Some(store) = st.checks.store.as_ref() else {
-        return Err(off(None));
+        return Err(off(None).into());
     };
-    let stored = store.put_file(file.path()).await.map_err(|e| {
+    let stored = store.put_file_always(file.path()).await.map_err(|e| {
         tracing::error!(error = %e, "storing an uploaded export failed");
         ApiError::unavailable(
             "QED could not store the export.",
@@ -698,9 +840,12 @@ pub async fn put_export(
         return Err(ApiError::unavailable(
             "QED could not store the export.",
             "Send the upload again in a minute.",
-        ));
+        )
+        .into());
     }
-    let created = db::record_export(&st.db, owner.id, &summary).await?;
+    let created = db::record_export(&st.db, owner, &summary)
+        .await
+        .map_err(ApiError::from)?;
     Ok(no_store(
         if created {
             StatusCode::CREATED
@@ -747,13 +892,16 @@ pub async fn upload_inline(
     let Some(store) = st.checks.store.as_ref() else {
         return Err(off(None));
     };
-    store.put(export.as_bytes().to_vec()).await.map_err(|e| {
-        tracing::error!(error = %e, "storing an inline export failed");
-        ApiError::unavailable(
-            "QED could not store the export.",
-            "Send it again in a minute.",
-        )
-    })?;
+    store
+        .put_always(export.as_bytes().to_vec())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "storing an inline export failed");
+            ApiError::unavailable(
+                "QED could not store the export.",
+                "Send it again in a minute.",
+            )
+        })?;
     db::record_export(&st.db, owner.id, &summary).await?;
     Ok(summary)
 }
@@ -778,10 +926,8 @@ impl From<ApiError> for Failed {
     }
 }
 
-/// Charge `owner` for an upload QED stopped reading: its declared length, or 16 MiB without one,
-/// so holding a slot with a slow or broken upload is never free.
-async fn charge(st: &AppState, owner: Uuid, declared: Option<u64>, reason: &str) {
-    let bytes = declared.unwrap_or(MAX_EXPORT_BYTES);
+/// Charge `owner` `bytes` for an upload that recorded no export, so holding a slot is never free.
+async fn charge(st: &AppState, owner: Uuid, bytes: u64, reason: &str) {
     if let Err(e) = db::charge_upload(&st.db, owner, bytes, reason).await {
         tracing::error!(%owner, error = %e, "charging a stopped upload failed");
     }
@@ -849,10 +995,11 @@ async fn receive(
                 "upload_broken",
             )
         })?;
-        scanner.feed(&chunk).map_err(refused)?;
+        // Counted before the scan, so a chunk the scan refuses is charged too.
         read += chunk.len() as u64;
         in_window += chunk.len() as u64;
         progress.store(read, Ordering::Relaxed);
+        scanner.feed(&chunk).map_err(refused)?;
         if read > budget {
             return Err(Failed::Refused(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1090,7 +1237,7 @@ async fn store_source(st: &AppState, owner: Uuid, check: Uuid, source: &str) {
     let Some(store) = st.checks.store.as_ref() else {
         return;
     };
-    if let Err(e) = store.put(source.as_bytes().to_vec()).await {
+    if let Err(e) = store.put_always(source.as_bytes().to_vec()).await {
         tracing::error!(%check, error = %e, "storing a check's source failed");
         let sha256 = qed_core::sha256_hex(source.as_bytes());
         if let Err(e) = db::forget_source(&st.db, owner, &sha256).await {
@@ -1141,7 +1288,7 @@ pub async fn submit_keyed(
     let task = {
         let (st, owner, key) = (st.clone(), owner.id, key.map(str::to_string));
         let source = request.fields.source.clone();
-        tokio::spawn(async move {
+        st.checks.tasks.clone().spawn(async move {
             let created = match runs::create(&st.db, &st.checks.serving, &made).await {
                 Ok(created) => created,
                 Err(e) => {
@@ -1155,7 +1302,10 @@ pub async fn submit_keyed(
             };
             pause(&st).await;
             if let Some(key) = &key {
-                db::keyed_made(&st.db, owner, key, created.id()).await?;
+                record("idempotency key", || {
+                    db::keyed_made(&st.db, owner, key, created.id())
+                })
+                .await?;
             }
             save_source(&st, owner, created.id(), &source).await;
             let check = db::get(&st.db, owner, created.id())
@@ -1194,8 +1344,10 @@ async fn intake(
 /// and so is a source past the account's bytes a day. It runs in a task of its own, so a client
 /// that goes away mid-request leaves no item made and unsettled.
 pub async fn make_batch_checks(st: &Shared, owner: Uuid, batch: Uuid) -> Result<(), ApiError> {
-    let st = st.clone();
-    tokio::spawn(async move { make_batch(&st, owner, batch).await })
+    let task = st.clone();
+    st.checks
+        .tasks
+        .spawn(async move { make_batch(&task, owner, batch).await })
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "making a batch's checks failed");
@@ -1210,6 +1362,10 @@ async fn make_batch(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiEr
     let claimed = db::claim(&st.db, owner, batch).await?;
     let mut made: Vec<(Uuid, String)> = Vec::new();
     for item in claimed {
+        // A stopping process makes no further item; a resend makes the rest once their claim ends.
+        if st.checks.tasks.stopping() {
+            break;
+        }
         let Some(export) = db::export(&st.db, owner, &item.request.export_sha256).await? else {
             db::settle(
                 &st.db,
@@ -1242,7 +1398,10 @@ async fn make_batch(st: &AppState, owner: Uuid, batch: Uuid) -> Result<(), ApiEr
         match runs::create(&st.db, &st.checks.serving, &request).await {
             Ok(created) => {
                 pause(st).await;
-                db::settle(&st.db, batch, item.ordinal, Ok(created.id())).await?;
+                record("batch item", || {
+                    db::settle(&st.db, batch, item.ordinal, Ok(created.id()))
+                })
+                .await?;
                 if record_source(st, owner, created.id(), &source).await {
                     made.push((created.id(), item.request.fields.source));
                 }
@@ -1498,6 +1657,56 @@ pub async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An account never takes every upload slot of a process, whatever its limit.
+    #[test]
+    fn an_account_streams_at_most_one_less_than_the_process_slots() {
+        assert_eq!(at_once(1, 2), 1);
+        assert_eq!(at_once(2, 2), 1);
+        assert_eq!(at_once(64, 2), 1);
+        assert_eq!(at_once(2, 4), 2);
+        assert_eq!(at_once(8, 4), 3);
+        assert_eq!(at_once(4, 1), 1);
+    }
+
+    /// A write after a check was made is tried again until it succeeds, a few times at most.
+    #[tokio::test]
+    async fn a_record_of_a_check_made_is_tried_again() {
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let failing_twice = || async {
+            if tries.fetch_add(1, Ordering::Relaxed) < 2 {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(record("test", failing_twice).await.is_ok());
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        tries.store(0, Ordering::Relaxed);
+        let never = || async {
+            tries.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(sqlx::Error::PoolTimedOut)
+        };
+        assert!(record("test", never).await.is_err());
+        assert_eq!(tries.load(Ordering::Relaxed), RECORD_ATTEMPTS);
+    }
+
+    /// A stopping process waits for the checks being made, up to its grace, and says it is
+    /// stopping.
+    #[tokio::test]
+    async fn a_stopping_process_waits_for_the_checks_it_makes() {
+        let tasks = Arc::new(Tasks::default());
+        let release = Arc::new(Notify::new());
+        let held = release.clone();
+        let task = tasks.spawn(async move { held.notified().await });
+        assert!(!tasks.stopping());
+        assert!(!tasks.wait(Duration::from_millis(50)).await);
+        assert!(tasks.stopping());
+        release.notify_one();
+        assert!(tasks.wait(Duration::from_secs(5)).await);
+        task.await.unwrap();
+        assert!(Arc::new(Tasks::default()).wait(Duration::ZERO).await);
+    }
 
     /// A busy answer's `Retry-After` is when the first upload in the way likely ends: at the rate
     /// it kept, by its deadline at the latest, and by its deadline when it gave no length.

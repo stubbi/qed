@@ -80,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::var(name).ok()
     })?;
     let export_checks = cfg.export_checks.clone();
+    let export_uploads = cfg.export_uploads;
     let mut state = AppState::new(db, cfg);
     state.registry_packages = registry_packages;
     if !export_checks.is_off() {
@@ -88,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
             Some(store) => {
                 tracing::info!(environments = ?export_checks.environments().collect::<Vec<_>>(), "taking checks of submitted exports");
                 state.checks = qed_web::checks::Checks::on(export_checks, store.clone());
+                state.checks.set_upload_slots(export_uploads);
             }
             None => tracing::warn!(
                 "QED_EXPORT_CHECKS names environments, but no blob store is configured (QED_ARTIFACTS_BUCKET or QED_BLOB_DIR); checks of submitted exports stay off"
@@ -120,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let changes = Arc::clone(&st.changes);
+    let check_tasks = Arc::clone(&st.checks.tasks);
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
@@ -137,6 +140,11 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await?;
+    // A check made and not yet recorded (its Idempotency-Key, its batch item) is finished, so a
+    // resend does not make it again; a batch makes no further item.
+    if !check_tasks.wait(qed_web::checks::TASKS_GRACE).await {
+        tracing::warn!("stopping while checks were still being made and recorded");
+    }
     Ok(())
 }
 

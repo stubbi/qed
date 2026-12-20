@@ -239,10 +239,15 @@ owner raises one account's; `GET /api/v1/account/limits` shows yours:
 An upload waits up to 5 s for one of the account's slots and one of the process's; a slot still
 busy then answers `429` `uploads_busy`, with `Retry-After` the seconds until the upload in its way
 likely ends. Send it again then (`qed push --check` waits the longer of that and its own backoff).
-An upload takes at most 120 s and sends at least 256 KiB in every 5 s; QED stops reading one that
-does not (`408` `upload_timeout`, `upload_too_slow`) or that breaks off, and charges it its
-`Content-Length`, or 16 MiB without one, against the day's bytes. An upload that no check used is
-forgotten after 7 days.
+An upload takes at most 120 s and sends at least 256 KiB in every 5 s. Every upload that records
+no export counts against the day's bytes: one QED stops reading because it does not keep that pace
+(`408` `upload_too_slow`, `upload_timeout`) or breaks off counts its `Content-Length`, or 16 MiB
+without one, and one QED reads and refuses (a limit, the budget, a SHA-256 other than its address)
+counts the bytes it read. An account never streams all of a site process's uploads at once: at most
+one less, whatever its `export_uploads_at_once`. Uploads that start at once each read against what
+was left when they started, so an account can pass its day's bytes by what those hold, at most 16
+MiB for each of its uploads at once on each site process; its next upload then answers
+`upload_budget`. An upload that no check used is forgotten after 7 days.
 
 | Endpoint | Result |
 | --- | --- |

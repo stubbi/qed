@@ -507,8 +507,9 @@ pub async fn forget_source(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<(
     Ok(())
 }
 
-/// Charge `owner` `bytes` of its daily upload budget for an upload QED stopped reading, and why:
-/// `upload_too_slow`, `upload_timeout` or `upload_broken`.
+/// Charge `owner` `bytes` of its daily upload budget for an upload that recorded no export, and
+/// why: `upload_too_slow`, `upload_timeout` or `upload_broken` (stopped), or `upload_refused`
+/// (read and refused).
 pub async fn charge_upload(
     pool: &PgPool,
     owner: Uuid,

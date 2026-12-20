@@ -13,12 +13,14 @@ environment.
   source counts against the account's upload bytes of the last day; a resend counts nothing. The
   site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
   store, since a sealed check's record names its source.
-- `check_upload_charges`: an upload the site stopped reading (too slow, past its deadline, broken
-  off), charged its declared length or 16 MiB against the day's bytes. The site inserts; the sweep
+- `check_upload_charges`: an upload that recorded no export, charged against the day's bytes: one
+  the site stopped reading (too slow, past its deadline, broken off) at its declared length or 16
+  MiB, one it read and refused at the bytes read (`upload_refused`). The site inserts; the sweep
   deletes rows older than 7 days.
 - `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
   (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
-  process. Adding a column with a constant default rewrites nothing.
+  process. Adding a column with a constant default rewrites nothing. The migration sets a
+  `lock_timeout` of 5 s, so it fails rather than queue reads of limits; run it again then.
 
 No verdict, run, candidate or attestation changes. The previous binary reads none of these.
 
