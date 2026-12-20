@@ -263,6 +263,13 @@ async fn the_same_owner_is_answered_from_an_identical_verdict() {
     assert_eq!(again.state, "failed");
     assert_eq!(again.reason.as_deref(), Some("it does not compile"));
     assert!(again.reused_from.is_some());
+
+    worker(&pool, "w1", "v2").await;
+    let changed = push(&pool, &alice, "teaching", &proof).await;
+    assert_eq!(changed.id, same.id);
+    assert_eq!(changed.state, "queued");
+    assert!(changed.reused_from.is_none());
+    assert_eq!(jobs_of(&pool, changed.id).await, 1);
 }
 
 /// A private verdict of one account answers no one else, and the other account's draft takes

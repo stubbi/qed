@@ -750,3 +750,15 @@ async fn a_source_run_answers_the_next_identical_draft() {
         Some(verification)
     );
 }
+
+#[tokio::test]
+async fn claims_pause_without_a_current_route_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = offline(root.path());
+    app.route_lease = Some(Mutex::new(None));
+    assert!(app.verifier_paused());
+    app.route_lease = Some(Mutex::new(Some(std::time::Instant::now() + PUBLISH_EVERY)));
+    assert!(!app.verifier_paused());
+    app.route_lease = Some(Mutex::new(Some(std::time::Instant::now())));
+    assert!(app.verifier_paused());
+}

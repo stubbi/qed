@@ -17,6 +17,8 @@ use tokio::task::{JoinError, JoinSet};
 use crate::config::{Blobs, Config, Environments, LogKey};
 
 pub struct App {
+    /// Production claims require a recent, successful route publication.
+    pub route_lease: Option<std::sync::Mutex<Option<std::time::Instant>>>,
     pub pool: PgPool,
     pub config: Config,
     pub environments: Environments,
@@ -39,6 +41,12 @@ pub struct App {
 impl App {
     pub(crate) fn verifier_paused(&self) -> bool {
         self.kube.as_ref().is_some_and(|k| k.verifier_paused())
+            || self.route_lease.as_ref().is_some_and(|lease| {
+                lease
+                    .lock()
+                    .expect("route lease")
+                    .is_none_or(|deadline| std::time::Instant::now() >= deadline)
+            })
     }
 
     /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
@@ -177,6 +185,7 @@ impl App {
             qed_verify::pipeline::Analyzer::in_process()
         };
         Ok(App {
+            route_lease: Some(std::sync::Mutex::new(None)),
             pool,
             config,
             environments,

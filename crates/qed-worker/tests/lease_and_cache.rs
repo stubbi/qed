@@ -311,6 +311,7 @@ impl Harness {
         });
         std::fs::create_dir_all(root.join("work")).unwrap();
         let app = App {
+            route_lease: None,
             registry_packages: None,
             // The worker's own binary parses each pair's exports, as in production.
             analyzer: Arc::new(qed_verify::pipeline::Analyzer::child(

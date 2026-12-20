@@ -124,6 +124,7 @@ pub fn app(
     })
     .unwrap();
     App {
+        route_lease: None,
         pool: pool.clone(),
         config,
         environments: environment(root),

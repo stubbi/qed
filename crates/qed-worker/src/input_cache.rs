@@ -300,8 +300,19 @@ pub const PUBLISH_EVERY: Duration = Duration::from_secs(15);
 
 /// Publish the routes this worker serves.
 pub async fn publish(app: &App) -> anyhow::Result<()> {
-    let routes = routes(app).await?;
+    // Start the local deadline before the database clock records the heartbeat.
+    // Leave one publish interval of margin for a claim already in flight.
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(cache::LIVE_SECS as u64) - PUBLISH_EVERY;
+    let mut routes = routes(app).await?;
+    let denied = app.kube.as_ref().is_some_and(|k| k.verifier_paused());
+    if denied {
+        routes.clear();
+    }
     cache::publish_routes(&app.pool, &app.config.worker_id, &binary_sha256(), &routes).await?;
+    if let Some(lease) = &app.route_lease {
+        *lease.lock().expect("route lease") = (!denied).then_some(deadline);
+    }
     Ok(())
 }
 

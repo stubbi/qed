@@ -279,14 +279,22 @@ async fn draft_at(
             Some(p) => p,
             None => owner_priority(&mut tx, owner.id).await?,
         };
-        // A fresh request for a draft the cache answered gives it a run of its own. The draft is
-        // locked before its job is queued ([`queue`]).
-        if reuse == Reuse::Never && input_cache::reused_from(&mut tx, id).await?.is_some() {
-            sqlx::query("select 1 from candidates where id = $1 for update")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            queue(&mut tx, id, priority, extra).await?;
+        // Acquire the cache lock before the candidate, in supersession order.
+        if let Some(previous) = input_cache::reused_from(&mut tx, id).await? {
+            let current = match reuse {
+                Reuse::Allowed => input_cache::lookup_source(&mut tx, owner.id, revision).await?,
+                Reuse::Never => None,
+            };
+            if current.is_none_or(|hit| hit.verification_id != previous.verification_id) {
+                sqlx::query("select 1 from candidates where id = $1 for update")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                // A concurrent recheck may already have run to completion.
+                if input_cache::reused_from(&mut tx, id).await?.is_some() {
+                    queue(&mut tx, id, priority, extra).await?;
+                }
+            }
         }
         sqlx::query(
             "update jobs set priority = case when $4 then least(priority, $2) else priority end,
@@ -434,7 +442,11 @@ async fn queue(
 }
 
 pub async fn draft(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Draft, Error> {
-    let mut connection = pool.acquire().await?;
+    // Read state and provenance from the same snapshot during a concurrent rerun.
+    let mut connection = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *connection)
+        .await?;
     // A draft answered from the cache has no run until a fresh request queues one; its
     // verification is the one that answered it.
     let mut draft: Draft = sqlx::query_as(
@@ -461,6 +473,7 @@ pub async fn draft(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Draft, Error>
             draft.verification_id = Some(reused.verification_id);
         }
     }
+    connection.commit().await?;
     Ok(draft)
 }
 
