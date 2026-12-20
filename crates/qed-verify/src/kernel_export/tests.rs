@@ -176,6 +176,14 @@ fn a_copy_is_exactly_one_theorem_declaration_until_its_ordinal_is_authenticated(
         rehash(m);
     });
     assert!(matches!(e, RequestError::CopyShape { lines: 3, .. }), "{e}");
+    let e = refusal(|r| {
+        let m = &mut r.registry_modules[1];
+        let copy = &mut m.entries[1];
+        copy.lines.truncate(1);
+        copy.lines_sha256 = lines_sha256(&copy.lines);
+        rehash(m);
+    });
+    assert!(matches!(e, RequestError::CopyShape { lines: 1, .. }), "{e}");
 }
 
 #[test]
