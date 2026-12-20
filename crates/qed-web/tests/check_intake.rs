@@ -1063,7 +1063,9 @@ async fn holding(
         release.clone(),
     );
     let task = tokio::spawn(async move { put_stream(&app, &auth, &sha256, body).await });
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("upload did not reach the body reader");
     (task, release)
 }
 
@@ -1375,6 +1377,12 @@ async fn uploads_count_against_the_accounts_bytes_a_day() {
     let site = site(&db.pool, true).await;
     let (alice, alice_id) = token(&db.pool, "alice", "a").await;
     let (bob, _) = token(&db.pool, "bob", "b").await;
+    assert_eq!(
+        qed_core::db::checks::uploaded_today(&db.pool, alice_id)
+            .await
+            .unwrap(),
+        0
+    );
     set_limits(
         &db.pool,
         alice_id,
@@ -2109,7 +2117,9 @@ async fn a_request_dropped_after_its_check_is_made_still_records_it() {
         let (alice, request) = (alice.clone(), request.clone());
         tokio::spawn(async move { post_keyed(&app, &alice, "k-1", &request).await })
     };
-    hold.reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("request did not reach the post-create pause");
     sent.abort();
     assert!(sent.await.is_err_and(|e| e.is_cancelled()));
     hold.release.add_permits(1000);
@@ -2145,7 +2155,9 @@ async fn a_request_dropped_after_its_check_is_made_still_records_it() {
         );
         tokio::spawn(async move { send(&app, &auth, &request).await })
     };
-    hold_batch.reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), hold_batch.reached.notified())
+        .await
+        .expect("batch did not reach the post-create pause");
     sent.abort();
     assert!(sent.await.is_err_and(|e| e.is_cancelled()));
     hold_batch.release.add_permits(1000);
