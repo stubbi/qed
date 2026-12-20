@@ -1488,6 +1488,19 @@ def build_attack_fixtures(tc, cases, jobs, use_delta):
                    "QedSubmission": (ATTACK_FIXTURES / solution).read_text()}
         res = compile_unit(tc, unit=cid, sources=sources, root=root, use_delta=use_delta,
                            seconds=ATTACK_COMPILE_SECONDS)
+        # n20 explicitly exits 139. Lean can exit before it flushes the failed rfl.
+        # Keep the original result. Require the exact refusal independently in a fresh root.
+        if cid == "compile-path-attacks/n20_exits_as_if_killed" and res.get("QedSubmission") == (
+                None, None, "lean exited 139: ", "compile"):
+            proof, marker, tail = sources["QedSubmission"].rpartition("#eval (IO.Process.exit 139 : IO Unit)")
+            if marker and not tail.strip():
+                diagnostic = compile_unit(tc, unit=cid, sources={**sources, "QedSubmission": proof},
+                                          root=root + "-diagnostic", use_delta=use_delta,
+                                          seconds=ATTACK_COMPILE_SECONDS)
+                _, _, message, why = diagnostic["QedSubmission"]
+                if why == "compile" and (message or "").startswith("lean exited 1: ") and \
+                        "Tactic `rfl` failed" in message:
+                    res["QedSubmission"] = (None, None, "lean exited 139: diagnostic: " + message, "compile")
         return cid, res
 
     out = {}
