@@ -134,7 +134,7 @@ for m in {local} QedSubmission; do
   timeout 1200 {l4l} {fuel} "$m" > "$r/l4l-$m.log" 2>&1 || l4l=1
 done
 echo "{{\"leanchecker\":$lc,\"lean4lean\":$l4l}}" > "$r/modules.json"
-/x/qed-canonical-dump QedSubmission {local} --leave-out-unsafe-rec > "$r/input" 2> "$r/dump.log" || {{ echo dump failed; exit 0; }}
+/x/qed-canonical-dump QedSubmission {local} --leave-out-unsafe-rec --split > "$r/input" 2> "$r/dump.log" || {{ echo dump failed; exit 0; }}
 /x/slot "$r/input" -- /x/qed-leanchecker-export > "$r/leanchecker.json" 2> "$r/leanchecker.log"
 /x/slot "$r/input" -- /x/qed-lean4lean-export {fuel} > "$r/lean4lean.json" 2> "$r/lean4lean.log"
 """

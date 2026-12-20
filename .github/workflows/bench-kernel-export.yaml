@@ -68,6 +68,64 @@ jobs:
           path: ${{ runner.temp }}/bin
           retention-days: 7
 
+  reader:
+    # deploy/lean/export-input/reader-parity.sh outside the image build: QED's reader (qed-verify
+    # read-delta, built here) against the compiled fixtures and both export inputs; then once more
+    # with a mutant of the reader's writer (an application's function and argument swapped), which
+    # it must catch.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUST_VERSION: 1.100.1
+      LEAN_VERSION: 4.33.1
+      LEAN_SHA256: 890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235
+      LEAN4EXPORT_COMMIT: 15f6055e299ad5b89345e533cc2192f4cc00f659
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: export-input-bin
+          path: ${{ runner.temp }}/bin
+      - name: Install Lean, build qed-export
+        run: |
+          set -eux
+          curl -fsSL -o "$RUNNER_TEMP/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "${LEAN_SHA256}  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
+          export PATH="$RUNNER_TEMP/lean/bin:$PATH"
+          git clone --quiet https://github.com/leanprover/lean4export "$RUNNER_TEMP/lean4export"
+          git -C "$RUNNER_TEMP/lean4export" checkout --quiet "$LEAN4EXPORT_COMMIT"
+          sh deploy/lean/build.sh "leanprover/lean4:v${LEAN_VERSION}" "$RUNNER_TEMP/qed-export" "$RUNNER_TEMP/lean4export"
+          chmod 755 "$RUNNER_TEMP"/bin/*
+      - name: Build qed-verify
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --locked --release -p qed-verify
+          mkdir -p "$RUNNER_TEMP/verify" && cp target/release/qed-verify "$RUNNER_TEMP/verify/"
+      - name: Reader parity
+        run: |
+          export PATH="$RUNNER_TEMP/lean/bin:$RUNNER_TEMP/qed-export/bin:$RUNNER_TEMP/verify:$PATH"
+          sh deploy/lean/export-input/reader-parity.sh "$RUNNER_TEMP/bin/qed-canonical-dump" \
+            "$RUNNER_TEMP/bin/qed-leanchecker-export" "$RUNNER_TEMP/bin/qed-lean4lean-export" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Reader parity with a mutant of the reader's writer
+        run: |
+          grep -c 'ExprKey::App(f, a) => format!(r#""app":{{"arg":{a},"fn":{f}}}"#)' crates/qed-verify/src/canonical.rs
+          sed -i 's|ExprKey::App(f, a) => format!(r#""app":{{"arg":{a},"fn":{f}}}"#)|ExprKey::App(f, a) => format!(r#""app":{{"arg":{f},"fn":{a}}}"#)|' crates/qed-verify/src/canonical.rs
+          git diff --stat
+          cargo build --locked --release -p qed-verify
+          export PATH="$RUNNER_TEMP/lean/bin:$RUNNER_TEMP/qed-export/bin:$PWD/target/release:$PATH"
+          if sh deploy/lean/export-input/reader-parity.sh "$RUNNER_TEMP/bin/qed-canonical-dump" \
+            "$RUNNER_TEMP/bin/qed-leanchecker-export" "$RUNNER_TEMP/bin/qed-lean4lean-export" > "$RUNNER_TEMP/mutant.log" 2>&1; then
+            echo "the mutant passed" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1
+          fi
+          { echo "the mutant (app fn and arg swapped in canonical.rs) is caught:"; tail -n 3 "$RUNNER_TEMP/mutant.log"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
   parity:
     needs: build
     runs-on: ubuntu-24.04
@@ -118,7 +176,7 @@ jobs:
         timeout-minutes: 170
         run: python3 scripts/bench/kernel-export/parity.py parity --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" --repo /mnt/b/oma --bin "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/out" --count 24 --budget 140
       - name: Slot memory at 1, 8 and 32 slots
-        if: ${{ !cancelled() }}
+        if: false
         timeout-minutes: 80
         run: python3 scripts/bench/kernel-export/parity.py slots --verify "$VERIFY" --env-dir "/mnt/b/env/$ENVID" --bin "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/out" --slots 1,8,32
       - name: Summary
