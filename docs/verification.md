@@ -56,6 +56,69 @@ It takes one fact from git without a hash: whether the commit is on a branch or 
 repository. Neither that nor anything else of the step decides a verdict. A published item's
 verdict is its private run's, whose sealed attestation the public verification carries.
 
+### Exports a client compiled
+
+A check of a submitted export (ADR 0056) moves the build to the client: the client compiles its
+module and runs `qed-export --delta`, and QED compiles nothing. The trust boundary moves with it.
+The export is untrusted bytes in every case, as an export from a sandboxed build step is; the
+exporter on the client is untrusted, as the client is. Nothing the client says decides a verdict:
+not its export's header, not the types its `extern` lines give, not its source.
+
+What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-web/src/checks.rs`):
+
+- it reads the body as it arrives, through `qed_source::check::Scanner`, and holds at most one line
+  (1 MiB, at most 65,536 JSON values, counted before the line is parsed) and four bytes per
+  expression; it stops at the first limit of decision 1 the bytes pass (16 MiB, 1 MiB a line,
+  20,000 new declarations, 256 imports, expressions nested deeper than 16,384 levels, JSON nested
+  deeper than 32 levels), before it reads further;
+- an account streams as many uploads at once as its `export_uploads_at_once` (1 by default), two
+  at most stream in one site process (`QED_EXPORT_UPLOADS`), the MCP tool's inline export
+  included, an account never all of them, and an upload waits up to 5 s for both; an upload takes
+  at most 120 s and sends at least 256 KiB in every 5 s, and every upload that records no export
+  is charged against the account's bytes a day, so holding a slot is never free: one QED stops
+  reading for its time or pace, or that breaks off, its declared length (16 MiB without one), one
+  it reads and refuses the bytes it read; an account uploads at most its bytes a day, each check's
+  source counted the first time the account sends it, and passes them by at most what its uploads
+  in flight hold, since nothing is reserved;
+- it refuses a body that starts like a compiled module (`olean`), and a request with any field it
+  does not know, so no compiled file reaches QED by this path;
+- it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
+  in the blob store under that hash;
+- it parses each line as JSON only to count and bound it. It resolves no name and trusts no type.
+
+A check (`POST /api/v1/checks`, a batch item of `kind: "export"`, the MCP tool `check_export`)
+names an export its own account uploaded, and every limit of decision 1 is applied before any work:
+the export with the registry closure of its imports, summed from the sizes each registry module
+recorded (`db::registry_entries::closure`). Its namespace must be its account's: the first part is
+the account's name, and no other account holds the namespace in the registry
+(`namespace_not_owned`), so a check cannot bind names where another account's do. Its `module` is
+the one the export's header names (`module_mismatch`), as the record and the reuse key name it. A
+pair's target entry is read in the scope the check is made in, as its imports are: a statement
+entry the account may see (`target_unknown`, `target_not_statement`). The source is stored for
+display once the check is made, once per account by its SHA-256 (`check_sources`), and never
+compiled or read by any step; it stays in the blob store, which deletes nothing, because a sealed
+check's record names it and its page shows it. The check is made and recorded, with its
+`Idempotency-Key` or its batch item, in a task of its own, so a client that goes away mid-request
+leaves nothing half done; that record is tried four times, and a stopping site process waits 10 s
+for those tasks and makes no further batch item.
+
+The blob store deletes nothing. An export or a source that no check used stays in it after its
+row is swept, so the store grows by at most each account's upload bytes a day (1 GiB by default).
+Removing objects nothing names is a follow-up. The worker then reads the stored export again with QED's reader, resolves every
+name against the library's name table and the registry, and has the counted kernels check the
+declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
+submitted and say that QED checked the export, never that it compiled the source.
+
+An ended check answers what it registered (`db::checks::get`): the registry module its run made,
+found through the run's `made` row of `registry_checks`, or null, and that module's entries in
+order, each with its `entry_sha256` and names, read from `registry_module_entries`,
+`registry_entries` and `registry_constants`. Only the account's own modules and public ones are
+read. A list of checks and a batch's status show at most 256 entries a check, so an answer stays
+small; the check's own answer shows them all.
+
+Everything here is off unless `QED_EXPORT_CHECKS` names the environment; while it names none, every
+request of this kind answers `export_checks_off` and nothing is recorded.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -1818,6 +1881,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Submitted export (ADR 0056) | at intake, while it streams: 16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports; with its registry closure, 16 MiB, 20,000 declarations and 256 registry modules; the source 256 KiB; 2 uploads at once per site process | same |
 
 ## Re-verification
 

@@ -14,6 +14,27 @@ its read grew with the account's history. No column, row or verdict changes. A p
 migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
 once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
 
+## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
+
+Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
+column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
+  source counts against the account's upload bytes of the last day; a resend counts nothing. The
+  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
+  store, since a sealed check's record names its source.
+- `check_upload_charges`: an upload that recorded no export, charged against the day's bytes: one
+  the site stopped reading (too slow, past its deadline, broken off) at its declared length or 16
+  MiB, one it read and refused at the bytes read (`upload_refused`). The site inserts; the sweep
+  deletes rows older than 7 days.
+- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
+  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
+  process. Adding a column with a constant default rewrites nothing. The migration sets a
+  `lock_timeout` of 5 s, so it fails rather than queue reads of limits; run it again then.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
@@ -44,6 +65,29 @@ the limit holds across site replicas. A plain build in the migration's transacti
 0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
 workers recording states) waits for the build and reads do not. No other lock is taken before
 it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+
+## 0456_check_intake.sql (engine, 19 Dec 2026)
+
+The migration sets `lock_timeout` to 2 s for its foreign keys and indexes.
+
+Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
+compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing is written while
+`QED_EXPORT_CHECKS` names no environment.
+
+- `check_exports`: one row per export an account uploaded, as the intake scan found it (the bytes
+  are in the blob store). The site inserts, and its hourly sweep deletes rows no check used for 7
+  days; the bytes stay in the store. Index `check_exports_owner_uploaded` sums an account's bytes
+  of the last day.
+- `verification_batch_checks`: the check items of a verification batch with the check made for
+  each, or the refusal that made none. The site inserts, and updates `claimed_at` (a process's
+  claim, two minutes) and the settlement.
+- `check_requests`: the check an `Idempotency-Key` made. The site inserts, updates and deletes; the
+  sweep removes rows older than 7 days.
+- Index `export_checks_owner_created` on `export_checks (owner_id, created_at desc, id desc)`, for
+  an account's list and its batch checks in flight. `export_checks` is new and empty in 0453, so it
+  builds at once.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
 
 ## 0453_export_checks.sql (engine, 19 Dec 2026)
 

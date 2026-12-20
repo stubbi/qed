@@ -412,6 +412,14 @@ async fn answers_match_the_generated_schemas() {
             "get",
             "/api/v1/verification-batches/{id}/items/{item}/verification",
         ),
+        // Checks of submitted exports need a token and QED_EXPORT_CHECKS: tests/check_intake.rs
+        // calls each and compares its answers with these schemas.
+        ("put", "/api/v1/exports/{sha256}"),
+        ("get", "/api/v1/exports/{sha256}"),
+        ("post", "/api/v1/checks"),
+        ("get", "/api/v1/checks"),
+        ("get", "/api/v1/checks/{id}"),
+        ("get", "/api/v1/checks/{id}/events"),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
         ("get", "/api/v1/native/drafts/{id}/events"),
@@ -722,6 +730,14 @@ async fn answers_match_the_generated_schemas() {
         ),
         ("get_account_limits", json!({})),
     ];
+    // Checks of submitted exports are off here (QED_EXPORT_CHECKS names no environment), so their
+    // tools are not listed; tests/check_intake.rs lists and calls them while on.
+    for name in qed_web::mcp::CHECK_TOOLS {
+        assert!(
+            tools.iter().all(|t| t["name"] != name),
+            "{name} is listed while checks are off"
+        );
+    }
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
         let n = t["name"].as_str().unwrap_or("");

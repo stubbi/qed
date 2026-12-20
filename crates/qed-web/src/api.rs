@@ -287,6 +287,7 @@ const PARAMS: &[(&str, &[&str])] = &[
             "target",
         ],
     ),
+    ("/checks", &["state", "cursor", "limit"]),
     ("/modules/{key}", &["verification_id"]),
     ("/modules/{key}/compiled", &["verification_id"]),
     (

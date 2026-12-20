@@ -32,6 +32,9 @@ pub enum Error {
     /// An item has no publication to withdraw.
     #[error("item {0} has not been requested for publication")]
     NotPublished(String),
+    /// A check item names an export its client did not upload (ADR 0056, Work 7).
+    #[error("item {0} names an export this client did not upload")]
+    ExportNotUploaded(String),
     #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
@@ -69,7 +72,10 @@ pub(crate) const RECENT: &str = "select coalesce(sum(item_count),0)::bigint, coa
 /// item and batch by key. It never reads an account's finished items, so the read does not grow
 /// with its history. The lateral subquery with its limit cannot be flattened, so no plan joins
 /// the whole of `verification_batch_items` instead.
-pub(crate) const ACTIVE: &str = "select count(*) from jobs j
+/// A batch export waits for admission in `verification_batch_checks`. Once admitted it starts
+/// immediately, even if its job waits for room. Only non-batch checks enter the 'queued' state
+/// in `export_checks`. Both counts below read partial indexes, independent of ended checks.
+pub(crate) const ACTIVE: &str = "select (select count(*) from jobs j
     cross join lateral (
         select b.owner_id from verification_batch_items i
         join verification_batches b on b.id = i.batch_id
@@ -77,7 +83,9 @@ pub(crate) const ACTIVE: &str = "select count(*) from jobs j
         limit 1
     ) item
     where j.state in ('queued', 'running') and j.payload->>'via' = 'verification-batch'
-      and item.owner_id = $1";
+      and item.owner_id = $1)
+    + (select count(*) from export_checks where owner_id = $1 and via = 'batch' and state = 'started')
+    + (select count(*) from verification_batch_checks c join verification_batches b on b.id = c.batch_id where b.owner_id = $1 and c.settled_at is null)";
 
 pub(super) fn token_hash(token: &str) -> Result<String, Error> {
     let valid = token
@@ -141,6 +149,11 @@ fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Er
                 "M",
             )
         }
+        Input::Export(_) => {
+            return Err(
+                anyhow::anyhow!("a check item is recorded as a check, not a candidate").into(),
+            );
+        }
         Input::Project {
             repository,
             commit,
@@ -193,7 +206,12 @@ pub struct ItemStatus {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct BatchStatus {
     pub id: Uuid,
+    /// The items QED builds and checks: sources, pairs and projects.
     pub items: Vec<ItemStatus>,
+    /// The items that are checks of submitted exports (`kind: "export"`, ADR 0056), in item
+    /// order. Present only when the batch has some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<super::checks::BatchCheck>,
 }
 
 /// Serialize admission and operator changes per client across replicas without
@@ -333,7 +351,17 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         .bind(client.owner_id).bind(request_id).bind(digest).bind(count as i32).bind(bytes.len() as i64).fetch_one(&mut *tx).await?;
     sqlx::query("insert into sources(id,name,kind) values ('verification-requests','Private verification requests','submissions') on conflict (id) do nothing")
         .execute(&mut *tx).await?;
+    let mut checks = Vec::new();
     for (ordinal, item) in batch.items.iter().enumerate() {
+        if let Input::Export(spec) = &item.input {
+            checks.push(super::checks::BatchItem {
+                ordinal: ordinal as i32,
+                key: &item.key,
+                environment: &item.environment,
+                spec,
+            });
+            continue;
+        }
         let candidate = Uuid::new_v4();
         let (spec, kind, class) = spec(item, candidate)?;
         let expected = match &item.input {
@@ -372,6 +400,9 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
         sqlx::query("insert into verification_batch_items(batch_id,ordinal,client_key,candidate_id,job_id,origin,contributors) values ($1,$2,$3,$4,$5,$6,$7)")
             .bind(id).bind(ordinal as i32).bind(&item.key).bind(candidate).bind(job).bind(origin).bind(serde_json::to_value(&item.contributors).map_err(anyhow::Error::from)?).execute(&mut *tx).await?;
     }
+    if let Some(key) = super::checks::record_batch(&mut tx, client.owner_id, id, &checks).await? {
+        return Err(Error::ExportNotUploaded(key));
+    }
     tx.commit().await?;
     Ok((id, true))
 }
@@ -400,7 +431,8 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
         where b.id = $1 and b.owner_id = $2 and c.payload->>'environment' = any($3) order by i.ordinal"))
         .bind(id).bind(owner).bind(&environments).fetch_all(pool).await?;
-    if items.is_empty() {
+    let checks = super::checks::of_batch(pool, owner, id, &environments).await?;
+    if items.is_empty() && checks.is_empty() {
         return Err(Error::Missing);
     }
     let mut items = items;
@@ -408,7 +440,7 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
     for item in &mut items {
         item.publication = shown.remove(&item.key);
     }
-    Ok(BatchStatus { id, items })
+    Ok(BatchStatus { id, items, checks })
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
@@ -773,6 +805,49 @@ mod tests {
         assert!(
             after < before + 800,
             "{before} -> {after} shared blocks: {plan}"
+        );
+
+        // The account also has 20,000 ended exports and one active batch export. The other
+        // account's active REST checks distinguish the batch index from all started checks.
+        // Give every started check its own job, as admission does. A single repeated job ID
+        // compresses into a tiny index and rewards scanning every other account's active work.
+        sqlx::query(
+            "insert into environments(id, toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "with slots as (
+                 select n, case when n <= 0 then gen_random_uuid() end as job_id
+                 from generate_series(-3000,20000) n
+             ), jobs_created as (
+                 insert into jobs(id, kind, state, cost_class, payload)
+                 select job_id, 'export_check', 'queued', 'S', '{}' from slots where job_id is not null
+             )
+             insert into export_checks(owner_id, environment_id, request, export_sha256,
+                     via, kernel_time, visibility, state, path, job_id, outcome, ended_at)
+             select case when n < 0 then $2 else $1 end, 'test', '{}', repeat('a',64),
+                    case when n < 0 then 'rest' else 'batch' end, 'check', 'private',
+                    case when n <= 0 then 'started' else 'ended' end, 'batch',
+                    job_id,
+                    case when n > 0 then 'pass' end, case when n > 0 then now() end
+             from slots",
+        )
+        .bind(bench)
+        .bind(run)
+        .execute(&pool)
+        .await?;
+        sqlx::query("analyze export_checks").execute(&pool).await?;
+        let count: i64 = sqlx::query_scalar(ACTIVE)
+            .bind(bench)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 51);
+        let (with_exports, plan) = active_blocks(&pool, bench).await?;
+        assert!(plan.contains("export_checks_batch_started"), "{plan}");
+        assert!(
+            with_exports < after + 100,
+            "{after} -> {with_exports} shared blocks: {plan}"
         );
         Ok(())
     }

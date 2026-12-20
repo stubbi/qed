@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("QED_VERSION");
 
 #[cfg(test)]
 mod build_version;
+pub mod checks;
 
 pub mod account_limits;
 pub mod api;
@@ -124,6 +125,20 @@ pub fn app(st: Shared) -> Router {
             "/verification-batches/{id}/items/{item}/verification",
             get(verification_batches::evidence),
         )
+        .route(
+            "/exports/{sha256}",
+            get(checks::get_export).put(checks::put_export),
+        )
+        .route(
+            "/checks",
+            get(checks::list)
+                .post(checks::post)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    checks::MAX_REQUEST_BYTES,
+                )),
+        )
+        .route("/checks/{id}", get(checks::get))
+        .route("/checks/{id}/events", get(checks::events))
         .route("/native/projects/{project}/drafts", post(native::push))
         .route("/native/drafts/{id}", get(native::status))
         .route("/native/drafts/{id}/events", get(native::events))

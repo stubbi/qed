@@ -54,6 +54,8 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `push_native_draft` | Upload a private Lean draft | false | Queue the exact revision for an account |
 | `get_native_draft` | Read a private draft | true | Check the status of a draft you own |
+| `check_export` | Check a compiled export | false | Check declarations you compiled yourself: the delta export of your module (`lake env qed-export --delta Module`, at most 1 MiB inline, or `export_sha256` of an upload) with its source, module, namespace and, for a pair, target and expected names. QED's counted kernels check the export; QED compiles nothing. Off unless QED takes checks in the environment (`export_checks_off`) |
+| `get_check` | Read a check | true | A check you made: `queued` over your account's cap (60 s at most, then `in_flight_cap`), `started`, or `ended` with its `outcome` and `verification_id`, the `registry_module` its run made (or null) and that module's `entries`, each with its `entry_sha256` and `names` |
 | `get_native_run` | Read a private verification | true | Get the steps of one run on a draft you own |
 | `publish_native_draft` | Publish a verified revision | false | Release the exact passing verification of a draft you own |
 | `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
@@ -74,7 +76,13 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
 `message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
-Every tool has `destructiveHint: false`. Authenticate draft and publish tools with
+Search first: a theorem QED lists needs no new check. To check what you compiled, send its export
+with `check_export` and read the answer with `get_check`; to have QED compile it, send the source
+with `push_native_draft`. The two check tools are listed only while QED takes checks in some
+environment (`QED_EXPORT_CHECKS`); until then `tools/list` leaves them out and a call answers
+`export_checks_off`.
+
+Every tool has `destructiveHint: false`. Authenticate draft, check and publish tools with
 `Authorization: Bearer <QED access token>` in the client's HTTP configuration.
 A token stays in the request header. Use the same revision JSON as `qed snapshot` for
 `push_native_draft` and pass the verification ID from `get_native_draft` to publish.
@@ -103,6 +111,8 @@ get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
 push_native_draft	false	Upload a private Lean draft
 get_native_draft	true	Read a private draft
+check_export	false	Check a compiled export
+get_check	true	Read a check
 get_native_run	true	Read a private verification
 publish_native_draft	false	Publish a verified revision
 get_native_release	true	Read a public QED release

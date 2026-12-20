@@ -11,6 +11,7 @@ mod address_tests;
 pub mod avatars;
 pub mod backup;
 pub mod batch_publications;
+pub mod checks;
 pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
