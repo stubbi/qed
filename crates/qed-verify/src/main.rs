@@ -187,6 +187,30 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
+    /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
+    /// command of ADR 0056 (decisions 5 and 12). Only 0 (accepted) and 1 (rejected) are verdicts.
+    /// Other exits mean refusal (2), disabled (3), malformed input (4), a kernel crash (5),
+    /// a command error (64) or a CPU timeout (124).
+    ExportCheck {
+        #[arg(long)]
+        env: PathBuf,
+        /// The counted kernel, by its name in the environment (`lean-4.33.1`).
+        #[arg(long)]
+        kernel: String,
+        /// The request, JSON.
+        #[arg(long)]
+        request: PathBuf,
+        /// The library image digest the worker checks this environment against.
+        #[arg(long)]
+        image_digest: String,
+        /// The SHA-256 of that image's library name table.
+        #[arg(long)]
+        name_table_sha256: String,
+        /// CPU seconds the kernel has after it gets the request (decision 4).
+        #[arg(long, default_value_t = qed_verify::kernel_export::KERNEL_CPU_SECONDS)]
+        cpu_seconds: u64,
+    },
     /// Build the library name table of a pinned image (docs/export-format.md) from the output of
     /// `qed-export --library` on standard input. Trusted: run it on the image's own library.
     NameTable {
@@ -454,6 +478,31 @@ fn main() -> anyhow::Result<()> {
         // Single-threaded, without the runtime: all its address space is for the parse.
         pipeline::analyze::child_main();
     }
+    if let Cmd::ExportCheck {
+        env,
+        kernel,
+        request,
+        image_digest,
+        name_table_sha256,
+        cpu_seconds,
+    } = &cli.cmd
+    {
+        let code = match export_check(
+            env,
+            kernel,
+            request,
+            image_digest,
+            name_table_sha256,
+            *cpu_seconds,
+        ) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("export-check: {e:#}");
+                64
+            }
+        };
+        std::process::exit(code);
+    }
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
@@ -493,9 +542,73 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
+/// `qed-verify export-check`: see [`Cmd::ExportCheck`].
+fn export_check(
+    env: &std::path::Path,
+    kernel: &str,
+    request: &std::path::Path,
+    image_digest: &str,
+    name_table_sha256: &str,
+    cpu_seconds: u64,
+) -> anyhow::Result<i32> {
+    use qed_verify::kernel_export as ke;
+    let env = qed_verify::env::Environment::read(env)?;
+    if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "code": "export_checks_off",
+                "message": format!(
+                    "checks of submitted exports are off for {}: {} does not name it",
+                    env.id,
+                    ke::SWITCH
+                ),
+            })
+        );
+        return Ok(3);
+    }
+    let spec = env
+        .kernels
+        .iter()
+        .find(|k| k.name == kernel && k.counts)
+        .ok_or_else(|| anyhow::anyhow!("{} has no counted kernel {kernel}", env.id))?;
+    // A pod can read its inherited stdin even when its uid cannot reopen the runtime's pipe.
+    use std::io::Read;
+    let reader: Box<dyn Read> = if request == std::path::Path::new("/dev/stdin") {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(request)?)
+    };
+    const MAX_REQUEST_BYTES: u64 = 64 << 20;
+    let mut bytes = Vec::new();
+    reader.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_REQUEST_BYTES,
+        "kernel request exceeds 64 MiB"
+    );
+    let request: ke::KernelRequest = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    let pool = ke::Pool {
+        environment: env.id.clone(),
+        image_digest: image_digest.into(),
+        name_table_sha256: name_table_sha256.into(),
+    };
+    let limits = ke::Limits {
+        cpu_seconds,
+        wall_seconds: 4 * cpu_seconds,
+    };
+    let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(outcome.verdict.command_exit())
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) | Cmd::Slot { .. } => {
+        Cmd::Analyze
+        | Cmd::Measure { .. }
+        | Cmd::ComparatorDerive(_)
+        | Cmd::ExportCheck { .. }
+        | Cmd::Slot { .. } => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {
