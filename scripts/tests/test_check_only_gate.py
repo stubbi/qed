@@ -1872,3 +1872,30 @@ class LocalRun(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FCImage(unittest.TestCase):
+    def test_delta_probe_requires_the_delta_usage_message(self):
+        tc = object.__new__(corpus.Toolchain)
+        with patch.object(tc, 'run', return_value=(2, 'usage: qed-export --delta MODULE')) as run:
+            self.assertTrue(tc.has_delta())
+            run.assert_called_once_with([corpus.QED_EXPORT, '--delta'], root='tools')
+        with patch.object(tc, 'run', return_value=(2, 'unknown option --delta')):
+            self.assertFalse(tc.has_delta())
+
+    def test_dotted_arxiv_component_is_passed_intact(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = Path(root)
+            obj = env / "lib/lean/FormalConjectures/Arxiv/0805.3777/TensorRank.olean"
+            obj.parent.mkdir(parents=True)
+            obj.touch()
+            tc = corpus.Toolchain("fixture", env / 'work', env)
+            def run(argv, stdout, **kwargs):
+                self.assertEqual(argv[4:], ['FormalConjectures','Arxiv','0805.3777','TensorRank'])
+                stdout.write_text('SomeTheorem\n')
+                return 0, ''
+            tc.run = run
+            with patch.object(corpus,'compile_unit',return_value={'QedGate.AxSorryLib':(None,'raw',None,None)}) as compile_unit:
+                corpus.library_export(tc, 'sorry-lemma', env, True, {})
+                source = compile_unit.call_args.kwargs['sources']['QedGate.AxSorryLib']
+                self.assertIn('import FormalConjectures.Arxiv.«0805.3777».TensorRank\n',source)

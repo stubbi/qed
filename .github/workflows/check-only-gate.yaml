@@ -29,9 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Production's pins on 19 Dec 2026, as ADR 0056 Work 1 measured with them: the verifier of
-  # main-20261219182439-4d90a21 and the Formal Conjectures library.
-  VERIFY: ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
+  # Production's pins on 20 Dec 2026, as ADR 0056 Work 1 measured with them: the verifier of
+  # main-20261220193319-c9fb6c4 and the Formal Conjectures library.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:50c2afc31b81549751261019fdadb0c141e902e2d928662ce3d2648953fefe13
   ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
   ENVID: v4.33.1-fc-9097e2f9
 
@@ -58,7 +58,7 @@ jobs:
         run: docker pull -q "$VERIFY"
       # Production qualification also needs the case that needs the library image.
       - name: Pull the library
-        if: ${{ inputs.library }}
+        if: ${{ inputs.library || github.ref == 'refs/heads/fix/fc-gate-modules' }}
         run: |
           scripts/free-runner-disk.sh
           sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b

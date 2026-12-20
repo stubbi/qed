@@ -1115,8 +1115,9 @@ class Toolchain:
 
     def has_delta(self):
         """Whether the image's qed-export writes delta exports (feat/export-delta)."""
-        code, err = self.run([QED_EXPORT, "--help"], root="tools")
-        return "--delta" in err
+        # --help is an unknown option, even in images with delta support.
+        code, err = self.run([QED_EXPORT, "--delta"], root="tools")
+        return code == 2 and "usage: qed-export --delta MODULE" in err
 
 
 def writable(p):
@@ -1423,22 +1424,23 @@ def library_export(tc, kind, env_dir, use_delta, found):
     if kind != "sorry-lemma":
         return None, f"unknown library case {kind}"
     lib = env_dir / "lib" / "lean"
-    mods = sorted(str(p.relative_to(lib).with_suffix("")).replace("/", ".")
+    # Directory names like Arxiv/0805.3777 are single string components.
+    mods = sorted(p.relative_to(lib).with_suffix("").parts
                   for p in (lib / "FormalConjectures").rglob("*.olean"))
-    mods = [m for m in mods if not m.startswith(("FormalConjectures.Util", "FormalConjectures.ForMathlib"))]
+    mods = [m for m in mods if m[1] not in ("Util", "ForMathlib")]
     tools = writable(tc.work / "tools")
     shutil.copy(LEAN_DIR / "tools/FindNames.lean", tools / "FindNames.lean")
     os.chmod(tools / "FindNames.lean", 0o644)
     name = None
     for m in mods[:LIBRARY_CANDIDATES]:
         out = tools / "sorry.txt"
-        code, err = tc.run([LEAN, "--run", "/work/tools/FindNames.lean", "sorry", m], stdout=out,
+        code, err = tc.run([LEAN, "--run", "/work/tools/FindNames.lean", "sorry", *m], stdout=out,
                            root="tools", seconds=600)
         if code == 0 and out.read_text().strip():
-            name, module = out.read_text().strip(), m
+            name, module = out.read_text().strip(), show_name(m)
             break
     if name is None:
-        return None, f"no theorem resting on sorryAx in the first {LIBRARY_CANDIDATES} modules"
+        return None, f"no theorem resting on sorryAx in {min(len(mods), LIBRARY_CANDIDATES)} modules"
     found["library_sorry_theorem"] = name
     found["library_sorry_module"] = module
     text = (f"import {module}\n-- A Formal Conjectures statement, which rests on sorryAx, used as a lemma.\n"
