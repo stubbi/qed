@@ -1870,10 +1870,6 @@ class LocalRun(unittest.TestCase):
             self.assertFalse(rep["gate"]["passed"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FCImage(unittest.TestCase):
     def test_delta_probe_requires_the_delta_usage_message(self):
         tc = object.__new__(corpus.Toolchain)
@@ -1899,3 +1895,18 @@ class FCImage(unittest.TestCase):
                 corpus.library_export(tc, 'sorry-lemma', env, True, {})
                 source = compile_unit.call_args.kwargs['sources']['QedGate.AxSorryLib']
                 self.assertIn('import FormalConjectures.Arxiv.«0805.3777».TensorRank\n',source)
+
+    def test_native_delta_creates_module_parent(self):
+        with tempfile.TemporaryDirectory() as root:
+            tc = corpus.Toolchain("fixture", Path(root))
+            def run(argv, stdout=None, **kwargs):
+                if stdout:
+                    stdout.write_text("delta")
+                return 0, ""
+            tc.run = run
+            result = corpus.compile_unit(tc, "sample", {"A.B": "def b := 1"}, "root", True)
+            self.assertEqual(result["A.B"], (None, "delta", None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1235,6 +1235,8 @@ def build(args):
     tc = Toolchain(args.image, Path(args.work)) if args.image else None
     tc_lib = Toolchain(args.image, Path(args.work), args.env_dir) if args.image and args.env_dir else None
     use_delta = bool(tc and tc.has_delta())
+    if getattr(args, "require_delta", False) and not use_delta:
+        raise SystemExit("Pinned verifier did not advertise native --delta support")
     if not tc:
         index["made_by"] = "no Lean-derived exports: no verifier image given"
     elif use_delta:
@@ -1433,6 +1435,7 @@ def library_export(tc, kind, env_dir, use_delta, found):
     shutil.copy(LEAN_DIR / "tools/FindNames.lean", tools / "FindNames.lean")
     os.chmod(tools / "FindNames.lean", 0o644)
     name = None
+    diagnostic = ""
     for m in mods[:LIBRARY_CANDIDATES]:
         out = tools / "sorry.txt"
         code, err = tc.run([LEAN, "--run", "/work/tools/FindNames.lean", "sorry", *m], stdout=out,
@@ -1440,8 +1443,12 @@ def library_export(tc, kind, env_dir, use_delta, found):
         if code == 0 and out.read_text().strip():
             name, module = out.read_text().strip(), show_name(m)
             break
+        if not diagnostic:
+            detail = err.strip() or out.read_text(errors="replace").strip()
+            if detail or code not in (0, 1):
+                diagnostic = f" ({show_name(m)} exited {code}, {detail[-500:]})"
     if name is None:
-        return None, f"no theorem resting on sorryAx in {min(len(mods), LIBRARY_CANDIDATES)} modules"
+        return None, f"no theorem resting on sorryAx in {min(len(mods), LIBRARY_CANDIDATES)} modules{diagnostic}"
     found["library_sorry_theorem"] = name
     found["library_sorry_module"] = module
     text = (f"import {module}\n-- A Formal Conjectures statement, which rests on sorryAx, used as a lemma.\n"
@@ -1521,6 +1528,7 @@ def main(argv=None):
     b = sub.add_parser("build", help="make the corpus's exports and index.json")
     b.add_argument("--out", required=True)
     b.add_argument("--work", default="/tmp/qed-gate-work")
+    b.add_argument("--require-delta", action="store_true", help="refuse closure conversion")
     b.add_argument("--image", default="", help="the pinned verifier image, for the core tier")
     b.add_argument("--env-dir", default="", help="the library image's directory, for the library tier")
     b.add_argument("--tiers", default="synthetic,core")
