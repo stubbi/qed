@@ -235,7 +235,17 @@ unsafe def check (mode : String) (mods : List String) : IO UInt32 := do
         IO.eprintln "qed-leanchecker-export: the input's library closure is not the pool's"
         return 2
       pure env
-    | none => finalizeImport s reqImports {} 0 false false (isModule := true)
+    | none =>
+      -- Only a conflicting pair of imports is a rejection. File reads and unrelated
+      -- exceptions still fail the run without attributing a verdict to the input.
+      match ← (finalizeImport s reqImports {} 0 false false (isModule := true)).toBaseIO with
+      | .ok env => pure env
+      | .error e =>
+        let msg := toString e
+        if msg.startsWith "import " && (msg.splitOn " failed, environment already contains '").length > 1 then
+          IO.eprintln msg
+          return 10
+        throw e
   let mut kenv := env.toKernelEnv
   let mut count := 0
   k := 0

@@ -234,7 +234,14 @@ unsafe def check (fuel : Lean4Lean.FuelConfig) (mode : String) (mods : List Stri
         IO.eprintln "qed-lean4lean-export: the input's library closure is not the pool's"
         return 2
       pure env
-    | none => kernelEnv s wanted
+    | none =>
+      -- Loading the requested modules succeeded. Here the kernel itself refuses
+      -- their combination, e.g. two definitions under the same name.
+      match Lean.Kernel.Environment.finalizeImport s wanted `_qed_export 0 with
+      | .ok env => pure env
+      | .error e =>
+        IO.eprintln (← (e.toMessageData {}).toString)
+        return 10
   let mut env := env
   let mut count := 0
   let mut k := 0

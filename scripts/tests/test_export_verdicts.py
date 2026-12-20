@@ -88,6 +88,7 @@ case "$case" in
   *"--forge-ctor "*) fail "${case##*--forge-ctor }" ;;
 esac
 [ "$library" = lib-s ] && [ "$case" = QedLibX ] && fail QedLibX.x
+[ "$library" = lib ] && [ "$case" = QedLibX ] && { echo "missing QedLibC" >&2; exit 1; }
 if [ "$forged" = yes ]; then
   case "$case" in
     QedBad) fail QedBad.t ;;
@@ -228,6 +229,8 @@ exit {check}
             "QedOnIndB QedIndB --forge-rec QedB.rec in lib: fails",
             "QedOnIndB QedIndB --forge-ctor QedB.a in lib: fails",
             "QedO1 in lib: fails",
+            "QedR in lib: fails",
+            "QedLibX in lib: missing",
             "QedLibX in lib-e: ok",
             "QedLibX in lib-s: fails",
             "QedTree in lib: malformed",
@@ -243,6 +246,7 @@ exit {check}
         for name, variant in [
             ("malformed as rejected", MALFORMED_AS_REJECTED),
             ("passes everything", PASSES_EVERYTHING),
+            ("missing is refusal", kernel(hook='[ "$library" = lib ] && [ "$case" = QedLibX ] && fail QedLibC')),
             ("a forged recursor", PASSES_A_FORGED_RECURSOR),
             ("a forged constructor of an entry", PASSES_A_FORGED_ENTRY_CONSTRUCTOR),
             ("outside the closure", PASSES_OUTSIDE_THE_CLOSURE),

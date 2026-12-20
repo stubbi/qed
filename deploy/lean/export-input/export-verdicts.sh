@@ -18,7 +18,8 @@
 #   (`already been declared '<name>'`, rule 4);
 # - `malformed`: exit 2 (an input no export input reads, or a closure other than a pool's);
 # - `rejected`: exit 10 or 2 (a line one reader reads and another refuses to).
-# Exit 1 is Lean's uncaught exception. It always stops the build.
+# - `missing`: exit 1 only for a deliberately absent library module, which gives no verdict.
+# Exit 1 from any verdict test stops the build.
 # Every input that passes is also read and written back with `--rewrite`, which must give its bytes.
 # The image build runs this, so an export input that judges a case otherwise stops the build.
 set -eu
@@ -102,6 +103,10 @@ check() { # <want> <what> <dump arguments>...
         [ "$status" -eq 10 ] || fail "it did not refuse with exit 10"
         printf '%s\n' "$out" | grep -qF "already been declared '$what'" || fail "it did not name $what"
         ;;
+      missing)
+        [ "$status" -eq 1 ] || fail "a missing library did not fault with exit 1"
+        printf '%s\n' "$out" | grep -qF "$what" || fail "it did not name the missing module $what"
+        ;;
       malformed)
         [ "$status" -eq 2 ] || fail "it did not refuse the input with exit 2"
         ;;
@@ -177,6 +182,8 @@ check fails QedLibX.x QedLibX
 # differs in S (decisions 2 and 6), and re-checks the entry in S (decision 8).
 check ok "an entry from another image, which only intake refuses" QedLibF QedLibX
 library=lib
+# Neither image of QedLibC is on the path. This is a fault, unlike conflicting imports.
+check missing QedLibC QedLibX
 
 # Lines the canonical form does not have, and spellings it does not have.
 edit='s/{"thm":{/{"axiom":{/'
