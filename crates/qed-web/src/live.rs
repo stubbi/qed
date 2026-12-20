@@ -157,7 +157,7 @@ impl Changes {
 }
 
 /// The channel a check of a submitted export announces its changes on, with its id
-/// (`migrations/0452_export_checks.sql`).
+/// (`migrations/0453_export_checks.sql`).
 pub const EXPORT_CHECK_CHANNEL: &str = "qed_export_check";
 
 /// Listen on `jobs::CHECK_CHANNEL` and [`EXPORT_CHECK_CHANNEL`] for as long as the process runs,
