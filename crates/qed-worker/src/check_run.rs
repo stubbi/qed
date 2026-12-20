@@ -27,6 +27,7 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+pub mod closure_input;
 mod input;
 mod reader;
 pub mod seams;
