@@ -327,7 +327,7 @@ class ProductionCheck(unittest.TestCase):
 
     def test_requires_the_advertised_worker_to_claim_active_work_after_the_release_grace(self):
         self.record(self.released)
-        self.assertPasses(self.check(61), "worker revision 1111111 claimed verification work")
+        self.assertPasses(self.check(61), "worker revision 1111111 claimed work")
 
         def wrong_worker(body, now):
             body["workers"][0]["name"] = "worker-aaaaaaaaaaaa-aabbcc"
@@ -499,4 +499,3 @@ class ProductionCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -152,7 +152,7 @@ freshness() {
 
 freshness
 
-# Whether active verification work has recently been claimed by the advertised worker build.
+# Whether the advertised build has recently claimed any job during verification activity.
 # A worker record remains visible for a day, so only a claim inside the release grace is evidence
 # that the deployed build is taking work. Idle systems and a rollout inside its grace are not
 # judged. The image revision is seven hex digits; release worker IDs include its first twelve.
@@ -210,7 +210,7 @@ worker_revision() {
     | length
   ' <<<"$status" 2>/dev/null || true)"
   if [[ "$recent" =~ ^[1-9][0-9]*$ ]]; then
-    say "ok: worker revision $revision claimed verification work within the last $LAG_MINUTES minutes."
+    say "ok: worker revision $revision claimed work within the last $LAG_MINUTES minutes."
   elif [[ "$active" == running ]] && jq -e --arg revision "$revision" --argjson since "$((now - LAG_MINUTES * 60))" '
     any(.workers[]; .name | test("^worker-" + $revision + "[0-9a-f]{5}-"))
     and all(.workers[]; (.last_locked_at | fromdateiso8601) < $since)
@@ -223,4 +223,3 @@ worker_revision() {
 
 worker_revision
 finish
-

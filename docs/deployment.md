@@ -165,7 +165,9 @@ The response identifies the running commit and image references. Compare those w
 the deployed pins when checking a rollout. When runnable verification work is ready or running,
 the production check requires a worker ID for the advertised worker image revision to
 have claimed work within the release grace. It waits through that grace for a rollout and
-does not require claims while verification is idle.
+does not require claims while verification is idle. If only running jobs remain and every
+claim predates the window, the result is inconclusive. Claim times include maintenance jobs.
+They indicate worker activity and cannot establish which build verified a particular proof.
 
 ## CLI releases
 
@@ -301,4 +303,3 @@ is present on that repository's default branch.
 
 Before enabling public traffic, run a verification on the held deployment and check
 its attestation. Verify the public site, API, and MCP server after activation.
-
