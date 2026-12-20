@@ -24,6 +24,8 @@ use crate::export::{
 use crate::name_table::{Decl, Resolution, Table, resolve};
 use crate::pretty;
 
+pub mod sealed;
+
 /// The answer's schema.
 pub const SCHEMA: &str = "qed.delta-reading/v1";
 
@@ -223,6 +225,9 @@ pub struct DeltaRequest {
     /// registry (the analysis child).
     #[serde(default)]
     pub registry: Vec<RegistryModule>,
+    /// Private, owner-resolved inputs for the bounded child only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_registry: Option<sealed::File>,
     /// The submission's theorems that are statement entries (decision 3).
     #[serde(default)]
     pub statements: Vec<String>,
@@ -489,6 +494,22 @@ pub enum Outcome {
     Fault {
         message: String,
     },
+}
+
+/// Only the analysis child may decode stored canonical units.
+pub(crate) fn read_child(req: &DeltaRequest) -> Outcome {
+    let registry = match &req.sealed_registry {
+        Some(file) => match sealed::resolve(req, file) {
+            Ok(r) => r,
+            Err(e) => {
+                return Outcome::Fault {
+                    message: format!("invalid sealed registry input: {e:#}"),
+                };
+            }
+        },
+        None => InMemoryRegistry::new(req.registry.clone()),
+    };
+    read(req, &registry)
 }
 
 /// Read the delta export `request` names, with registry modules from `registry`.
@@ -1896,6 +1917,7 @@ mod tests {
                 lean_githash: "abc".into(),
                 registry_imports: BTreeMap::new(),
                 registry: vec![],
+                sealed_registry: None,
                 statements: vec![],
                 target: None,
                 namespace: BTreeMap::new(),
@@ -2616,6 +2638,37 @@ mod tests {
             serde_json::from_value(row["entry"].clone()).unwrap();
         let key = &r.entries[0].entry_sha256;
         let target = RegistryEntry::from_target(&entry, key, &req, Some("expired".into())).unwrap();
+        let imports = vec![qed_core::registry_entries::Import::Library("Lib".into())];
+        let hash = qed_core::registry_entries::ModuleKey {
+            environment: &req.environment,
+            image_digest: &req.image,
+            lean_module: "R",
+            imports: &imports,
+            entries: vec![(entry.key(), entry.lines_sha256())],
+        }
+        .sha256();
+        let module = sealed::Module {
+            hash: hash.clone(),
+            name: "R".into(),
+            imports,
+            entries: vec![entry.clone()],
+        };
+        let path = s.dir.path().join("sealed.json");
+        let bytes = serde_json::to_vec(&[module]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = sealed::File {
+            path: path.clone(),
+            sha256: qed_core::sha256_hex(&bytes),
+        };
+        let mut ask = req.clone();
+        ask.registry_imports.insert("R".into(), hash.clone());
+        let registry = sealed::resolve(&ask, &file).unwrap();
+        assert_eq!(registry.module(&hash).unwrap().entries[0].binders, "13");
+        ask.image.push('x');
+        assert!(sealed::resolve(&ask, &file).is_err());
+        ask.image.clone_from(&req.image);
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(sealed::resolve(&ask, &file).is_err());
         assert_eq!(target.binders, "13");
         assert_eq!(target.statement_sha256, r.declarations[0].statement_sha256);
         assert!(target.statement);

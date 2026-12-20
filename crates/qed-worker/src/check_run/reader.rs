@@ -174,6 +174,7 @@ fn request(
         lean_githash: table.githash.clone(),
         registry_imports: BTreeMap::new(),
         registry: Vec::new(),
+        sealed_registry: None,
         statements: Vec::new(),
         target,
         namespace: BTreeMap::new(),
