@@ -1,4 +1,4 @@
-name: FC library name table candidate
+name: Reproduce the FC library name table
 on:
   push:
     branches: [bench/qed-fc-table-build]
@@ -7,7 +7,7 @@ on:
       - scripts/qualification/name-table/**
 permissions: {}
 jobs:
-  candidate:
+  reproduce:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -15,6 +15,8 @@ jobs:
       packages: read
     env:
       VERIFY: ghcr.io/stubbi/qed-verify@sha256:a0523e6fea8fd8445a951ded1b256bfcc2458d52d476a645dcef67a8315e5973
+      # Reviewed candidate from run 50572456896, job 156047293633.
+      PIN: "v4.33.1-fc-9097e2f9:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef:f9f1ddd2fb148c85488fd707b68a21b0a413949e97f6e988e08ea546847703fc"
       COMMIT: 44bc3a00c89a6c516f36aabfda4120af860cba27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,9 +34,16 @@ jobs:
           docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
           trap 'docker logout ghcr.io' EXIT
           python3 scripts/qualification/name-table/build.py prepare "$VERIFY" "$COMMIT"
-      - name: Build and probe the candidate in a networkless container
+      - name: Rebuild and probe the pinned table in a networkless container
         run: |
           set -euo pipefail
           df -h /
-          python3 scripts/qualification/name-table/build.py build "$VERIFY" "$RUNNER_TEMP/candidate"
-          sha256sum "$RUNNER_TEMP/candidate/"*.candidate
+          python3 scripts/qualification/name-table/build.py build "$VERIFY" "$RUNNER_TEMP/reproduced" --pin "$PIN"
+          cd "$RUNNER_TEMP/reproduced"
+          echo "${PIN##*:}  v4.33.1-fc-9097e2f9.bin" | sha256sum --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fc-table-${{ github.sha }}
+          path: ${{ runner.temp }}/reproduced/v4.33.1-fc-9097e2f9.bin
+          if-no-files-found: error
+          retention-days: 7
