@@ -589,6 +589,8 @@ MUTATIONS = [
      "      - name: Build, push, smoke test, sign and attest the image\n        id: publish\n        if: steps.gate.outputs.publish == 'true'",
      "      - name: Build, push, smoke test, sign and attest the image\n        id: publish\n        if: needs.gate.outputs.publish == 'true'",
      "test_pipeline"),
+    ("the gate breaks same-second ties by API order", "scripts/workflow-runs.sh",
+     "max_by(.run_number)", ".[-1]", "test_workflow_runs"),
     ("the gate publishes a commit no pull request merged", GATE,
      '[[ -n "$pr" ]] || fail', '[[ -n "$pr" ]] || publish true', "test_check_merged_pr"),
     ("the gate ignores the required jobs", GATE,
