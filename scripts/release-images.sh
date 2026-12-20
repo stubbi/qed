@@ -2,14 +2,19 @@
 #
 # Chooses the images a release of <commit> publishes and writes images=<names> to $GITHUB_OUTPUT,
 # in the order of IMAGES. Every image is published, except one with inputs of its own
-# (<NAME>_PATHS, such as VERIFY_PATHS for verify) none of which changed since the newest successful
-# release that DEPLOY_WORKFLOW recorded in DEPLOY_ENVIRONMENT (scripts/last-deploy.sh). Every
-# attestation names the verify image's digest, so a release that changes only the site must not
-# make a new one (docs/decisions/0007-verify-image-runtime.md).
+# (<NAME>_PATHS: WORKER_PATHS for worker, VERIFY_PATHS for verify) none of which changed since the
+# newest successful release that DEPLOY_WORKFLOW recorded in DEPLOY_ENVIRONMENT
+# (scripts/last-deploy.sh). Every attestation names the verify image's digest, and a new worker pin
+# stops the runs under way, so a release that changes only the site must make neither
+# (docs/decisions/0007-verify-image-runtime.md, docs/deployment.md "Worker inputs"). A run started
+# by hand, or run again, publishes the worker whatever changed, as before; the verifier follows its
+# inputs either way. stubbi/cloud's hand-off makes the final choice against what it has pinned: it
+# keeps a pinned worker or verifier whose inputs did not change since that pin's commit, even when
+# a release publishes one, and refuses a release that leaves one out whose inputs did change.
 #
 # When no release succeeded yet, the recorded commit is not an ancestor of <commit> here, or the
-# records cannot be read, every image is published: a verifier released again needlessly is
-# better than one left out.
+# records cannot be read, every image is published: an image released again needlessly is better
+# than one left out.
 #
 #   GH_TOKEN=<token> scripts/release-images.sh <full commit>
 #
@@ -46,8 +51,11 @@ if [[ -n "$since" ]] && ! { git cat-file -e "$since^{commit}" 2>/dev/null &&
   since=""
 fi
 
+routine=0
+if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch && "${GITHUB_RUN_ATTEMPT:-1}" == 1 ]]; then routine=1; fi
+
 # Manual requests retain the explicit rebuild behaviour. Routine web releases need only web.
-if [[ -n "$since" && "${GITHUB_EVENT_NAME:-}" != workflow_dispatch && "${GITHUB_RUN_ATTEMPT:-1}" == 1 ]]; then
+if [[ -n "$since" ]] && ((routine)); then
   scope="$(python3 "$(dirname "${BASH_SOURCE[0]}")/web-change.py" "$since" "$SHA")"
   known=1
   for name in $IMAGES; do case "$name" in web | worker | verify) ;; *) known=0 ;; esac; done
@@ -65,6 +73,11 @@ chosen=()
 for name in $IMAGES; do
   [[ "$name" =~ ^[a-z]+$ ]] || usage "'$name' in IMAGES is not an image name"
   inputs="${name^^}_PATHS"
+  if [[ "$name" == worker ]] && ! ((routine)); then
+    echo "worker: a run started by hand or run again publishes it."
+    chosen+=("$name")
+    continue
+  fi
   if [[ -n "$since" && -n "${!inputs:-}" ]]; then
     status=0
     paths_changed "${!inputs}" "$since" "$SHA" || status=$?
