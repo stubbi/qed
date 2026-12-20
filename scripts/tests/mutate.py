@@ -558,6 +558,25 @@ MUTATIONS = [
      """runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" ||""", "true ||", "test_check_merged_pr"),
     ("ship.sh labels a pull request that conflicts with main", "scripts/ship.sh",
      '[[ "$mergeable" != false ]] ||', "true ||", "test_ship"),
+    # Private source pairs
+    ("the batch client prints private identifiers", "scripts/benchmark-verification-batch.py",
+     "print(json.dumps(console_summary(output), indent=2))", "print(json.dumps(output, indent=2))",
+     "test_benchmark_verification"),
+    ("the benchmark accepts another private candidate", "scripts/benchmark-verification-batch.py",
+     'or subject["external_id"] != item["id"]', 'or False', "test_benchmark_verification"),
+    ("the batch client ignores work already in flight", "scripts/benchmark-verification-batch.py",
+     "return limit - used", "return limit", "test_benchmark_verification"),
+    ("the batch client sends more than its in-flight allowance", "scripts/benchmark-verification-batch.py",
+     "if len(submitted) - len(observed) + len(part[\"items\"]) <= capacity:", "if True:", "test_benchmark_verification"),
+    ("the batch client fetches the latest evidence instead of its attempt", "scripts/benchmark-verification-batch.py",
+     "/verification?{query}", "/verification", "test_benchmark_verification"),
+    ("the benchmark trusts a wrong polarity match", "scripts/benchmark-verification-batch.py",
+     'or item.get("matches_requested_claim") is not (claim["polarity"] == comparison["polarity"])',
+     'or False', "test_benchmark_verification"),
+    ("the smoke accepts a pass missing one kernel", "scripts/benchmark-verification-batch.py",
+     "kernels != SMOKE_KERNELS", "False", "test_benchmark_verification"),
+    ("the smoke accepts an unrelated failure", "scripts/benchmark-verification-batch.py",
+     'not analysis[0]["reason"].startswith("statement mismatch:")', 'False', "test_benchmark_verification"),
     # Production check
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),
@@ -590,7 +609,7 @@ def copy():
     shutil.copytree(ROOT / "crates" / "qed-core" / "src", scratch / "crates" / "qed-core" / "src")
     # The verify image's smoke test reads these.
     fixtures = Path("crates/qed-verify/tests/fixtures")
-    for name in ("good", "projects"):
+    for name in ("good", "wrong_statement", "projects"):
         shutil.copytree(ROOT / fixtures / name, scratch / fixtures / name)
     return scratch
 

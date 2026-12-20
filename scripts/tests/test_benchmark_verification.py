@@ -1,9 +1,11 @@
 """Check that benchmark comparisons bind independent source and evidence."""
 import copy
 import importlib.util
+import io
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "benchmark", pathlib.Path(__file__).resolve().parents[1] / "benchmark-verification-batch.py"
@@ -59,13 +61,15 @@ class VerificationBenchmarkTests(unittest.TestCase):
         baseline, batch = self.fixture()
         row = baseline[0]
         manifest = row["input_manifest"]
-        item = {"environment": "test", "verification_id": "run", "verdict": "pass", "polarity": "proof"}
+        item = {"id": "candidate", "environment": "test", "verification_id": "run", "verdict": "pass", "polarity": "proof",
+                "requested_polarity": "proof", "matches_requested_claim": True}
         step = {"idx": 0, "name": "kernel:lean", "kind": "kernel", "sandbox": "job:gvisor-qed", "verdict": "ok", "counts": True,
                 "started_at": row["started_at"], "finished_at": row["finished_at"],
                 "wall_ms": 59000, "cpu_ms": 100, "peak_memory_bytes": 0}
         evidence = self.seal({"verification_id": "run", "attestation_sha256": "e" * 64, "attestation": {
             "attestation_sha256": "e" * 64, "environment": copy.deepcopy(manifest["environment"]),
-            "subject": {"kind": "pair", "inputs": copy.deepcopy(manifest["files"]), "target": "x",
+            "subject": {"kind": "pair", "source": "verification-requests", "external_id": "candidate",
+                        "inputs": copy.deepcopy(manifest["files"]), "target": "x",
                         "target_module": "Challenge", "candidates": ["y"]},
             "claim": {"result": "pass", "polarity": "proof", "theorem": "y", "target": "x"}, "steps": [step]}})
         result = benchmark.validate_evidence(row, item, evidence)
@@ -74,6 +78,14 @@ class VerificationBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["step_timings"][0]["step_elapsed_seconds"], 60)
         self.assertEqual(result["step_timings"][0]["sandbox_reported_ms"], 59000)
         self.assertEqual(result["step_timings"][0]["sandbox"], "job:gvisor-qed")
+        with self.assertRaises(RuntimeError):
+            benchmark.validate_evidence(row, dict(item, requested_polarity=None), evidence)
+        disproof = copy.deepcopy(evidence)
+        disproof["attestation"]["claim"]["polarity"] = "disproof"
+        self.seal(disproof)
+        with self.assertRaises(RuntimeError):
+            benchmark.validate_evidence(row, dict(item, polarity="disproof"), disproof)
+        benchmark.validate_evidence(row, dict(item, polarity="disproof", matches_requested_claim=False), disproof)
         tampered = copy.deepcopy(evidence)
         tampered["attestation"]["steps"][0]["wall_ms"] = 0
         with self.assertRaises(RuntimeError):
@@ -89,6 +101,7 @@ class VerificationBenchmarkTests(unittest.TestCase):
                 **evidence["attestation"], "environment": early_fault["attestation"]["environment"]
             }))
         for group, key, value in [("subject", "target", "z"), ("claim", "theorem", "z"),
+                                  ("subject", "source", "other"), ("subject", "external_id", "other"),
                                   ("environment", "packages", {}), ("subject", "inputs", [])]:
             altered = copy.deepcopy(evidence)
             altered["attestation"][group][key] = value
@@ -164,11 +177,12 @@ class VerificationBenchmarkTests(unittest.TestCase):
                 return 202, {"id": "batch-" + key, "items": [{
                     "key": key, "id": "item-" + key, "state": "finished", "verdict": "pass",
                     "verification_id": "run-" + key, "environment": "test", "polarity": "proof",
+                    "requested_polarity": "proof", "matches_requested_claim": True,
                     "accepted_at": row["created_at"], "started_at": row["started_at"],
                     "finished_at": row["finished_at"],
                 }]}
             key = path.split("/")[1].removeprefix("batch-")
-            self.assertEqual(path, f"verification-batches/batch-{key}/items/item-{key}/verification")
+            self.assertEqual(path, f"verification-batches/batch-{key}/items/item-{key}/verification?verification_id=run-{key}")
             evidence_retries[key] = evidence_retries.get(key, 0) + 1
             if key == "1" and evidence_retries[key] == 1:
                 return 429, {"retry_after": 0.0001}
@@ -177,7 +191,8 @@ class VerificationBenchmarkTests(unittest.TestCase):
             env = dict(manifest["environment"], images={"verify": "v", "environment": "e"})
             return 200, self.seal({"verification_id": "run-" + key, "attestation_sha256": "e" * 64,
                 "attestation": {"attestation_sha256": "e" * 64, "environment": env,
-                    "subject": {"kind": "pair", "inputs": manifest["files"], "target": "x",
+                    "subject": {"kind": "pair", "source": "verification-requests", "external_id": "item-" + key,
+                                "inputs": manifest["files"], "target": "x",
                                 "target_module": "Challenge", "candidates": ["y"]},
                     "claim": {"result": "pass", "target": "x", "polarity": "proof", "theorem": "y"}, "steps": []}})
 
@@ -186,6 +201,11 @@ class VerificationBenchmarkTests(unittest.TestCase):
             result = benchmark.run_benchmark(None, "https://example.test", "token", [row0, row1],
                                              manifests, parts, 0.001, 10, out, fake)
         self.assertEqual(result["batch_ids"], ["batch-0", "batch-1"])
+        summary = benchmark.console_summary(result)
+        self.assertEqual(summary["comparable_count"], 2)
+        self.assertEqual(summary["summary"], result["summary"])
+        for private in ["server", "batch_ids", "submissions", "rows", "incompatible"]:
+            self.assertNotIn(private, summary)
         self.assertEqual(result["comparable_count"], 2)
         self.assertEqual(evidence_retries, {"0": 1, "1": 2})
         for r in result["rows"]:
@@ -193,6 +213,138 @@ class VerificationBenchmarkTests(unittest.TestCase):
             self.assertEqual(r["evidence"]["item_id"], r["item_id"])
             self.assertEqual(r["evidence"]["images"]["environment"], "e")
             self.assertGreaterEqual(r["qed_client_total_seconds"], 0)
+
+    @staticmethod
+    def account():
+        return {"batch_access": True, "limits": {
+            "batch_items_in_flight": {"limit": 3, "used": 2},
+            "batch_items_per_hour": {"limit": 12, "used": 10},
+            "batch_bytes_per_hour": {"limit": 5000, "used": 25},
+        }}
+
+    def test_limit_plan_covers_all_submissions_and_charges_each_envelope(self):
+        batch, _ = benchmark.smoke_batch()
+        account = self.account()
+        parts, capacity = benchmark.batch_plan(batch, account)
+        self.assertEqual(capacity, 1)
+        self.assertEqual([len(part["items"]) for part in parts], [1, 1])
+        self.assertNotEqual(parts[0]["request_id"], parts[1]["request_id"])
+        self.assertEqual(benchmark.batch_plan(batch, account)[0], parts)
+        with self.assertRaises(ValueError):
+            benchmark.batch_plan(batch, dict(account, batch_access=False))
+        for name, changes in [
+            ("batch_items_per_hour", {"used": 11}), ("batch_items_per_hour", {"used": None}),
+            ("batch_items_in_flight", {"used": 3}), ("batch_items_in_flight", {"used": -1}),
+            ("batch_items_in_flight", {"limit": True, "used": 0}),
+            ("batch_bytes_per_hour", {"limit": 25 + len(benchmark.encoded(batch))}),
+        ]:
+            broken = self.account()
+            broken["limits"][name].update(changes)
+            with self.subTest(name=name, changes=changes), self.assertRaisesRegex(ValueError, name):
+                benchmark.batch_plan(batch, broken)
+
+    def smoke_result(self, key, checks):
+        manifest = checks[key]["input_manifest"]
+        good = key == "good"
+        item = {"id": "item-" + key, "key": key, "state": "finished", "environment": benchmark.SMOKE_ENV,
+                "verification_id": "v-" + key, "verdict": "pass" if good else "fail",
+                "polarity": "proof" if good else None, "matches_requested_claim": True if good else None,
+                "requested_polarity": "proof"}
+        step = {"kind": "analyze", "idx": 0, "name": "analyze", "counts": True,
+                "verdict": "ok" if good else "rejected", "reason": "" if good else "statement mismatch: x",
+                "sandbox": "job:gvisor-qed", "started_at": "2026-12-19T12:00:00Z",
+                "finished_at": "2026-12-19T12:00:01Z", "wall_ms": 1000, "cpu_ms": 10, "peak_memory_bytes": 64}
+        kernels = ["kernel:lean-4.33.1", "kernel:lean4lean-4.33.1"]
+        steps = [step] + [dict(step, name=name, idx=i, kind="kernel", reason="", verdict="ok")
+                          for i, name in enumerate(kernels, 1)]
+        image = benchmark.SMOKE_IMAGE
+        att = {"subject": {"kind": "pair", "source": "verification-requests", "external_id": item["id"],
+                           "target": "QED.Statement.main", "target_module": "QedStatement",
+                           "candidates": ["QED.solution"], "inputs": manifest["files"]},
+               "environment": dict(copy.deepcopy(manifest["environment"]), images={"environment": image},
+                                   library={"image": image, "basis": "given"}, verifier_sha256="b" * 64),
+               "claim": {"result": item["verdict"], "polarity": item["polarity"], "target": "QED.Statement.main",
+                         "conditional": False, "axioms": [], "theorem": "QED.solution" if good else None,
+                         "kernels": dict.fromkeys(kernels, "ok")}, "steps": steps}
+        return item, self.seal({"verification_id": item["verification_id"], "attestation": att})
+
+    def test_smoke_submits_only_two_private_pairs_within_the_remaining_capacity(self):
+        _, checks = benchmark.smoke_batch()
+        pins = checks["good"]["input_manifest"]["environment"]["packages"]
+        self.assertEqual(len(pins), 10)
+        self.assertEqual(pins["mathlib"], "0df444a360eaa60ab8c11dca51a86af692955474")
+        calls = []
+
+        def fake(_opener, _origin, _token, path, body=None, timeout=60):
+            calls.append(path)
+            if path == "account/limits":
+                self.assertIsNone(body)
+                return 200, self.account()
+            if path == "verification-batches":
+                entry, = body["items"]
+                key = entry["key"]
+                self.assertEqual(entry["environment"], benchmark.SMOKE_ENV)
+                self.assertEqual(benchmark.pair_files(entry["input"]), checks[key]["input_manifest"]["files"])
+                return 202, {"id": key, "items": [{"key": key, "id": "item-" + key, "state": "queued"}]}
+            self.assertIsNone(body)
+            key = path.split("/")[1]
+            item, evidence = self.smoke_result(key, checks)
+            if path == f"verification-batches/{key}":
+                return 200, {"id": key, "items": [item]}
+            self.assertEqual(path, f"verification-batches/{key}/items/item-{key}/verification?verification_id=v-{key}")
+            return 200, evidence
+
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "smoke.json"
+            token = pathlib.Path(td) / "token"
+            token.write_text("qedv_" + "1" * 64)
+            argv = ["benchmark", "--server", "https://example.test", "--smoke", "--out", str(out),
+                    "--token-file", str(token)]
+            with mock.patch("sys.argv", argv), mock.patch.object(benchmark, "request", fake), \
+                    mock.patch.object(benchmark.time, "sleep"), mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+                benchmark.main()
+            result = benchmark.json.loads(out.read_text())
+            console = log.getvalue()
+            for private in ["item-good", "item-wrong_statement", "v-good", "v-wrong_statement",
+                            "Accepted batch good", "Accepted batch wrong_statement", benchmark.SMOKE_IMAGE,
+                            result["results"]["good"]["evidence"]["attestation_sha256"]]:
+                self.assertNotIn(private, console)
+            summary = benchmark.json.loads(console[console.index("{"):])
+            self.assertEqual(summary, {"elapsed_seconds": result["elapsed_seconds"],
+                                       "verdicts": {"good": "pass", "wrong_statement": "fail"}})
+            proof = result["results"]["good"]["evidence"]
+            self.assertEqual(benchmark.attestation_digest(proof["attestation"]), proof["attestation_sha256"])
+            self.assertEqual(result["mode"], "private_smoke")
+            self.assertNotIn("summary", result)
+            self.assertEqual(result["results"]["good"]["verdict"], "pass")
+            self.assertEqual(result["results"]["wrong_statement"]["verdict"], "fail")
+            self.assertNotIn(token.read_text(), out.read_text())
+            self.assertEqual(out.stat().st_mode & 0o077, 0)
+        self.assertEqual(calls[:5], ["account/limits", "verification-batches", "verification-batches/good",
+                                     "verification-batches", "verification-batches/wrong_statement"])
+        self.assertEqual(len(calls), 7)
+
+    def test_smoke_refuses_changed_pins_unrelated_failures_and_unearned_passes(self):
+        _, checks = benchmark.smoke_batch()
+        for key, path, value in [
+            ("good", ["environment", "packages", "Qq"], "d" * 40),
+            ("good", ["environment", "lean_githash"], "d" * 40),
+            ("good", ["environment", "library", "basis"], "replayed"),
+            ("good", ["subject", "external_id"], "other"),
+            ("good", ["claim", "axioms"], ["sorryAx"]),
+            ("good", ["steps", 1, "counts"], False),
+            ("good", ["steps", 2, "verdict"], "not_applicable"),
+            ("wrong_statement", ["steps", 0, "verdict"], "fault"),
+            ("wrong_statement", ["steps", 0, "reason"], "source did not compile"),
+        ]:
+            item, value_record = self.smoke_result(key, checks)
+            changed = value_record["attestation"]
+            for field in path[:-1]:
+                changed = changed[field]
+            changed[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                benchmark.validate_evidence(checks[key], item, self.seal(value_record))
+                benchmark.validate_smoke(item, value_record["attestation"])
 
     def test_submission_or_evidence_failure_retains_partial_state(self):
         baseline, batch = self.fixture()
@@ -214,7 +366,9 @@ class VerificationBenchmarkTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     benchmark.run_benchmark(None, "https://example.test", "token", [row], {"0": row},
                                              parts, 0.001, 10, out, fake)
-                saved = benchmark.json.loads((out.with_name("result.json.incomplete.json")).read_text())
+                partial = out.with_name("result.json.incomplete.json")
+                saved = benchmark.json.loads(partial.read_text())
+                self.assertEqual(partial.stat().st_mode & 0o077, 0)
                 self.assertEqual(saved["phase"], failure_phase)
                 self.assertEqual(saved["submissions"][0]["id"], "batch")
                 self.assertTrue(saved["incomplete"])
