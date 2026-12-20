@@ -108,7 +108,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
     tokio::spawn(qed_web::seo::send_changed_pages(st.clone()));
-    tokio::spawn(sweep_check_uploads(st.clone()));
+    if st.checks.any() {
+        tokio::spawn(sweep_check_uploads(st.clone()));
+    }
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -146,20 +148,19 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hourly, release the quota of abandoned items even if checks have since been disabled.
-/// While checks are on, every replica can also clean up unused uploads and old keys.
+/// Hourly, remove uploads no check used for a week and old idempotency keys of check requests
+/// (`db::checks::sweep`). Every replica runs it; a delete another one made is a no-op.
 async fn sweep_check_uploads(st: Arc<AppState>) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
         tick.tick().await;
-        match qed_core::db::checks::sweep(&st.db, st.checks.any()).await {
+        match qed_core::db::checks::sweep(&st.db).await {
             Ok(swept) => tracing::info!(
                 exports = swept.exports,
                 keys = swept.requests,
-                expired_items = swept.expired_items,
-                "swept check requests"
+                "swept unused check uploads"
             ),
-            Err(e) => tracing::warn!(error = %e, "sweeping check requests failed"),
+            Err(e) => tracing::warn!(error = %e, "sweeping unused check uploads failed"),
         }
     }
 }

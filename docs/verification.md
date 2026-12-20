@@ -94,24 +94,16 @@ the account's name, and no other account holds the namespace in the registry
 (`namespace_not_owned`), so a check cannot bind names where another account's do. Its `module` is
 the one the export's header names (`module_mismatch`), as the record and the reuse key name it. A
 pair's target entry is read in the scope the check is made in, as its imports are: a statement
-entry the account may see (`target_unknown`, `target_not_statement`). The source is for display.
-No verification step reads or compiles it. One database transaction records the check, its job
-if started, its source receipt (`check_sources`, once per account by SHA-256), and the check id
-on its `Idempotency-Key` or batch item. A new receipt commits only after the blob store confirms
-the source's SHA-256. The site writes without probing other accounts' objects. It allows up to
-four creation transactions per process. Each counts new bytes under the account lock before
-writing. The source write and each database lock wait have a 2 s limit. A database statement
-has 5 s. A storage error rolls back that item and releases the claim for a retry. A process
-that lost the claim on that key or item rolls the transaction back. A retry after a crash can
-therefore recover the committed check or make it once. A stopping site process waits 10 s for
-its tasks and starts no further batch item. The hourly retention sweep marks an unsettled batch
-item older than seven days `batch_item_expired` unless a process still holds the claim. This
-releases its place in the client's quota even if checks have since been disabled. It never
-changes an existing check or verdict.
+entry the account may see (`target_unknown`, `target_not_statement`). The source is stored for
+display once the check is made, once per account by its SHA-256 (`check_sources`), and never
+compiled or read by any step; it stays in the blob store, which deletes nothing, because a sealed
+check's record names it and its page shows it. The check is made and recorded, with its
+`Idempotency-Key` or its batch item, in a task of its own, so a client that goes away mid-request
+leaves nothing half done; that record is tried four times, and a stopping site process waits 10 s
+for those tasks and makes no further batch item.
 
-The blob store deletes nothing. A sealed check names its source and its page shows it.
-An unused export stays after its row is swept. A write that reaches storage before a failed
-commit can also leave unreferenced bytes. A retry writes them to the same content address.
+The blob store deletes nothing. An export or a source that no check used stays in it after its
+row is swept, so the store grows by at most each account's upload bytes a day (1 GiB by default).
 Removing objects nothing names is a follow-up. The worker then reads the stored export again with QED's reader, resolves every
 name against the library's name table and the registry, and has the counted kernels check the
 declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
@@ -1029,12 +1021,12 @@ limit less what is left behind, divided by what one run needs (`room::room`). Th
 verify job only while fewer verify jobs run, across all workers, than that room
 (`jobs::claim_within`). Each claim of a verify job takes a Postgres advisory lock first, so two
 workers cannot both take the last place. The job loops start at once and take every other kind of
-job, but no verify job until the first measurement has ended, so a worker that starts while an
-earlier one's runs still hold the quota leases only what is left. A read that takes more than 10 s
-counts as failed, so leasing never waits on the API server for longer. When a read fails, the last
-measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
-not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
-more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
+job, but on Kubernetes they take no verify job until the first successful measurement. A worker
+that starts while an earlier one's runs still hold the quota leases only what is left. A read
+that takes more than 10 s counts as failed. After the first success, the last measurement stands
+for a minute. When it expires or no quota limits what a run needs, only `QED_MAX_RUNS` limits the
+room. The wait for room still keeps refused runs from using attempts. When one run needs more than
+a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 `QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
 leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It

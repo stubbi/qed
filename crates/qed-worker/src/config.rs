@@ -96,9 +96,9 @@ pub struct Config {
     pub head_interval_secs: u64,
     /// Explicit 300-second signing cadence, at most one anchor attempt per pass.
     pub fast_signing_cadence: bool,
-    /// `/healthz`, for the kubelet (`QED_HTTP`).
+    /// `/healthz` and `/readyz` for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
-    /// `/metrics` and `/healthz` (`QED_METRICS`).
+    /// `/metrics`, `/healthz` and `/readyz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
     /// Whether a pair's exports are parsed in a child process of this binary (`QED_ANALYSIS`:
@@ -532,6 +532,18 @@ pub(crate) fn environment_root(id: &str) -> PathBuf {
     Path::new("/opt/env").join(id)
 }
 
+/// A release's first claim is visible at /api/v1/status even while its predecessor drains.
+/// Keep the per-process nonce so workers built from the same commit never share leases.
+fn default_worker_id(commit: Option<&str>) -> String {
+    let nonce = uuid::Uuid::new_v4().simple();
+    match commit {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            format!("worker-{}-{nonce}", &sha[..12])
+        }
+        _ => format!("worker-{nonce}"),
+    }
+}
+
 impl Config {
     pub fn allows_replay_memory_canary(&self, env: &Environment, spec: &Spec) -> bool {
         self.replay_memory_canary
@@ -836,7 +848,7 @@ impl Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
             worker_id: var("QED_WORKER_ID")
-                .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4().simple())),
+                .unwrap_or_else(|| default_worker_id(qed_core::build::BuildInfo::current().commit)),
             environments_dir: PathBuf::from(
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
@@ -1169,6 +1181,23 @@ impl Environments {
 mod tests {
     use super::*;
     use qed_verify::env::KernelInput;
+
+    #[test]
+    fn release_claims_identify_the_build_and_still_distinguish_replicas() {
+        let commit = Some("0123456789abcdef0123456789abcdef01234567");
+        let a = default_worker_id(commit);
+        assert!(a.starts_with("worker-0123456789ab-"));
+        assert_ne!(a, default_worker_id(commit));
+        assert_eq!(default_worker_id(None).len(), 39);
+        assert_eq!(default_worker_id(Some("invalid")).len(), 39);
+        let config = Config::from_env_values(|key| match key {
+            "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+            "QED_WORKER_ID" => Some("dedicated".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.worker_id, "dedicated");
+    }
 
     /// The settings of the replay ADR 0058 removed change nothing: a worker with the production
     /// values starts, on any executor, and names them so that they can be removed.

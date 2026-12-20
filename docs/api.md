@@ -258,7 +258,7 @@ here is off unless QED takes checks in the environment: until then every request
 
 These endpoints take a QED access token (`qed_…`) or a verification client credential
 (`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
-not list `check_export`, `get_check` or `get_check_verification`.
+not list `check_export` and `get_check`.
 
 Limits per account, in the database (`account_limits`), the same for every account until QED's
 owner raises one account's; `GET /api/v1/account/limits` shows yours:
@@ -283,9 +283,6 @@ was left when they started, so an account can pass its day's bytes by what those
 MiB for each of its uploads at once on each site process; its next upload then answers
 `upload_budget`. An upload that no check used is forgotten after 7 days.
 
-If QED cannot store a check's source, it returns `503` with `Retry-After`. Retry the same
-request with the same key or batch request ID. Earlier items in the batch keep their checks.
-
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
@@ -294,26 +291,12 @@ request with the same key or batch request ID. Earlier items in the batch keep t
 | `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
 | `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. Once it ended, `registry_module` is the registry module its run made (`module_sha256`, what a later check names in `imports`, with `lean_module`, `namespace`, `visibility` and `entry_count`), or null when it registered nothing, and `entries` lists that module's entries in order, each with its `entry_sha256` (`qed.entry/v1`, what a pair's `target` names), its `names` (the main one first), `kind` and `statement`. The list of checks and a batch's status list at most 256 entries a check; read the check for the rest. |
 | `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
-| `GET /api/v1/checks/{id}/verification` | Your private check’s own sealed attestation and log entry. Use its check id, including for a batch item. |
-
-The response carries `check_id`, `verification_id`, `attestation`, `attestation_sha256`,
-`log_seq`, `entry_sha256` and `prev`. Check the seal, compare the exact inputs and claim to
-your request and follow the log from that entry to a signed head before relying on the result.
-A successful read can return a failure or a fault. Only a passing claim gives a positive result.
-The credential must cover the check’s account and environment. If the grant narrows, check
-lists and batch status omit items outside it. A stream ends when its grant no longer covers the
-check. Missing, inaccessible and
-unsealed checks all answer 404. A reused answer has no seal of its own. Use `fresh` when you need
-a new run. If QED cannot validate a record it returns 503. Private records stay off the public
-verification route.
 
 Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
 refused whole if any item is over a limit, binds names in another account's namespace, or names
 an export the client did not upload; the batch status lists each check under `checks`. Sending the
-same batch request again, even twice at once, makes each item's check once. Retry a pending
-item with the original batch request. After seven days the hourly sweep closes an abandoned
-item with `batch_item_expired`. Upload its export again and submit it in a new batch.
+same batch request again, even twice at once, makes each item's check once.
 
 ## Search and read
 
@@ -564,7 +547,7 @@ It gives counts and times only and names no private run.
   time of each in `first_seen`. No table records a start: a worker counts from its first claim in
   the last day whose job still names it. Only the last day's claims are read, so a worker running
   since before the day counts in `last_day` too, and a worker whose claims were all put back or
-  taken over is missed. Every release starts a new worker.
+  taken over is missed. A release that moves the worker or the verifier starts a new worker.
 - `indexnow` says whether the site sends changed theorem pages to IndexNow, how many wait
   (counted up to 100,000) and how long the oldest has waited. A page IndexNow refuses stays
   queued, so a small `oldest_queued_seconds` while `enabled` means pages are being taken. It is

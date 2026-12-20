@@ -106,7 +106,6 @@ fn token<'a>(state: &Shared, headers: &'a HeaderMap) -> Result<&'a str, ApiError
 pub(crate) struct Admission {
     token: String,
     owner: Uuid,
-    environments: Vec<String>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl FromRequestParts<Shared> for Admission {
@@ -129,7 +128,7 @@ impl FromRequestParts<Shared> for Admission {
             return Err(ApiError::limited(&decision, "batch submissions a minute"));
         }
         let token = token(state, &parts.headers)?.to_owned();
-        let (owner, environments) = db::client(&state.db, &token).await.map_err(api_error)?;
+        let owner = db::owner(&state.db, &token).await.map_err(api_error)?;
         let permit = SLOTS
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
             .clone()
@@ -147,7 +146,6 @@ impl FromRequestParts<Shared> for Admission {
         Ok(Self {
             token,
             owner,
-            environments,
             _permit: permit,
         })
     }
@@ -180,8 +178,7 @@ pub(crate) async fn post(
     // and while the kind is off in an item's environment the batch is refused whole.
     let checks = batch.items.iter().any(|i| i.input.is_export());
     if checks {
-        crate::checks::admissible_batch(&state, admission.owner, admission.environments, &batch)
-            .await?;
+        crate::checks::admissible_batch(&state, admission.owner, &batch).await?;
     }
     let (id, created) = db::submit(&state.db, token, &batch)
         .await

@@ -150,12 +150,12 @@ The judge takes nothing the harness says about itself as evidence of a verdict:
   record. `one-starts` needs `items`, each with `started`. `enabled` needs `environment` with
   `serves_export_checks` and `held_for_library_replay`.
 
-Today every capability in `local-steps.json` is `ready: false` and no command is set, because the
-work they need is on branches that have not merged: the reader's delta mode (feat/export-delta),
-the kernels' export input (feat/kernel-export-input), slots (feat/kernel-slots), registry entries
-(feat/registry-entries), the run kind (feat/check-run) and the intake (feat/check-intake). As each
-merges, its pull request or the next sets `ready` and the command. Until then the local run
-records every case as not runnable, with what it waits for.
+Every capability in `local-steps.json` is still `ready: false`. The branch names identify
+the components that each adapter needs. Several components have merged, including the slot
+manager, registry entries, worker and intake. Their local adapters still need commands that
+implement the protocol above. Until a command is configured, the local run records the
+affected cases as unavailable. Production qualification also requires the sealed record
+endpoint for private checks (PR #375).
 
 ```console
 $ python3 scripts/qualification/check-only/gate.py run --mode local --corpus /tmp/corpus --out /tmp/gate

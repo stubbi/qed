@@ -72,7 +72,7 @@ qed publish &lt;draft-id&gt; --verification &lt;verification-id&gt; --token-file
           <p class="cn-caption">If you compiled it yourself, check the export instead. QED's kernels check what you compiled, and QED compiles nothing. Run it in your Lake project; the namespace starts with your account's name.</p>
           <pre class="cn-cmd" tabindex="0"><code>qed push --check Proof.lean --environment &lt;environment&gt; --namespace &lt;you&gt;/proof-1 --token-file qed-token</code></pre>
           {%- else %}
-          <p class="cn-caption">Checking an export you compiled yourself is not on yet. Until it is, <code>check_export</code>, <code>get_check</code> and <code>get_check_verification</code> are not listed, <code>qed push --check</code> answers <code>export_checks_off</code>, and you send the source as above.</p>
+          <p class="cn-caption">Checking an export you compiled yourself is not on yet. Until it is, <code>check_export</code> and <code>get_check</code> are not listed, <code>qed push --check</code> answers <code>export_checks_off</code>, and you send the source as above.</p>
           {%- endif %}
         </section>
 
