@@ -1,7 +1,7 @@
 //! `/{handle}`: the page of an account, or of a GitHub owner whose repositories QED verified,
 //! unclaimed until someone signs in as that owner. A side column says who it is; the main column
-//! has tabs at `?tab=`: the overview, results, projects and certificates, and the lists of
-//! followers and follows. `cite.bib`, `cite.json` and `feed.xml` under the profile's address give
+//! has tabs at `?tab=`: the overview, results and projects, and the lists of followers and
+//! follows. `cite.bib`, `cite.json` and `feed.xml` under the profile's address give
 //! its citation and its newest results.
 
 mod cite;
@@ -26,7 +26,7 @@ use crate::util;
 pub struct ProfileQuery {
     /// Where a list starts: the cursor of the previous page's last entry.
     pub after: Option<String>,
-    /// The tab: `results`, `projects`, `certificates`, `followers` or `following`.
+    /// The tab: `results`, `projects`, `followers` or `following`.
     pub tab: Option<String>,
 }
 
@@ -46,7 +46,6 @@ pub enum Sub {
     Overview,
     Results,
     Projects,
-    Certificates,
     Followers,
     Following,
     CiteBib,
@@ -57,10 +56,9 @@ pub enum Sub {
 impl Sub {
     /// The tabs and files by name. A tab's name is its `?tab=` value and was the last segment of
     /// its old address `/{handle}/{tab}`; a file's is the last segment of its address.
-    const NAMES: [(&'static str, Sub); 8] = [
+    const NAMES: [(&'static str, Sub); 7] = [
         ("results", Sub::Results),
         ("projects", Sub::Projects),
-        ("certificates", Sub::Certificates),
         ("followers", Sub::Followers),
         ("following", Sub::Following),
         ("cite.bib", Sub::CiteBib),
@@ -536,9 +534,9 @@ async fn is_own(st: &AppState, who: &Who, headers: &HeaderMap) -> bool {
         .is_some_and(|me| me.id == a.id)
 }
 
-/// The tabs, with `current` marked. Certificates shows only when the account has some.
-fn tab_links(who: &Who, current: Sub, certificates: usize) -> Vec<TabLink> {
-    let mut tabs = vec![
+/// The tabs, with `current` marked.
+fn tab_links(who: &Who, current: Sub) -> Vec<TabLink> {
+    vec![
         TabLink {
             label: "Overview",
             count: None,
@@ -557,24 +555,7 @@ fn tab_links(who: &Who, current: Sub, certificates: usize) -> Vec<TabLink> {
             href: Sub::Projects.path(&who.page),
             current: current == Sub::Projects,
         },
-    ];
-    if certificates > 0 {
-        tabs.push(TabLink {
-            label: "Certificates",
-            count: Some(util::n(certificates as i64)),
-            href: Sub::Certificates.path(&who.page),
-            current: current == Sub::Certificates,
-        });
-    }
-    tabs
-}
-
-/// The certificates the account shows, or none for an owner.
-async fn badges(st: &AppState, who: &Who) -> Vec<super::certificates::Badge> {
-    match &who.account {
-        Some(a) => super::certificates::badges(st, a.id).await,
-        None => Vec::new(),
-    }
+    ]
 }
 
 /// Structured data and search-engine rules shared by the pages of a profile. A profile is
@@ -695,13 +676,7 @@ mod tests {
             assert_eq!(sub.path("/ada"), format!("/ada/{s}"));
             assert_eq!(Sub::tab(s), None);
         }
-        for s in [
-            "results",
-            "projects",
-            "certificates",
-            "followers",
-            "following",
-        ] {
+        for s in ["results", "projects", "followers", "following"] {
             let sub = Sub::tab(s).expect(s);
             assert_eq!(Sub::file(s), None);
             assert_eq!(sub.path("/ada"), format!("/ada?tab={s}"));

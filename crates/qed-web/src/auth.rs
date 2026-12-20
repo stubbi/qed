@@ -28,7 +28,7 @@ const STATE_COOKIE: (&str, &str) = ("__Host-qed-oauth", "qed-dev-oauth");
 const PENDING_COOKIE: (&str, &str) = ("__Host-qed-pending", "qed-dev-pending");
 const CODE_COOKIE: (&str, &str) = ("__Host-qed-code", "qed-dev-code");
 /// Where to go after a sign-in: `settings` when settings asked for a fresh one, or a path on this
-/// site that a page asked to return to, such as a course episode.
+/// site that a page asked to return to, such as the workspace.
 const NEXT_COOKIE: (&str, &str) = ("__Host-qed-next", "qed-dev-next");
 
 /// A path on this site to return to after signing in: plain characters only, no scheme, host,
@@ -314,7 +314,7 @@ pub async fn get(
         set_cookie(&st, &mut r, NEXT_COOKIE, "settings", 600);
         return r;
     }
-    // `/auth?next=/learn/…` comes back to that page once signed in.
+    // `/auth?next=/workspace` comes back to that page once signed in.
     let next = q.next.as_deref().and_then(safe_next);
     match current(&st, &headers).await {
         Some(_) if next.is_some() => private(Redirect::to(next.unwrap_or("/")).into_response()),

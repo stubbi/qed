@@ -38,8 +38,8 @@ Runs carry no type of their own: they are evidence for a theorem page.
 
 ## Sitemaps
 
-`/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, Explore, About, Press, Connect and the
-course), `/sitemaps/profiles-{n}.xml`, `/sitemaps/theorems-{n}.xml`, `/sitemaps/projects-{n}.xml`
+`/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, Explore, About, Press, Connect and
+Lean versions), `/sitemaps/profiles-{n}.xml`, `/sitemaps/theorems-{n}.xml`, `/sitemaps/projects-{n}.xml`
 and `/sitemaps/releases-{n}.xml`. A profile is listed when QED
 verified a result of its projects, the same rule as its `noindex`; each profile file is a range of
 handles that held 45,000 profiles when the files were cut. Each shard is a range of listed

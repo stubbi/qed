@@ -104,8 +104,10 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     // 99,892 bytes before and 107,448 after, with the replaced theorem and step rules deleted
     // (19,904 to 21,588 bytes with gzip -9). Spaced like the rest of the file and with the Copy
     // menu's rows, 107,873 (21,334 with gzip -9). With the Lean versions rules beside them, served
-    // 108,949 bytes (21,513 with gzip -9); the budget is that and about 150.
-    assert!(css.bytes < 109_100, "stylesheet: {} bytes", css.bytes);
+    // 108,949 bytes (21,513 with gzip -9). 109,100 until the course pages were removed with
+    // their rules: the file was 108,766 bytes before and 87,894 after (21,500 to 17,018 bytes with
+    // gzip -9), served 87,949; the budget is that and about 150.
+    assert!(css.bytes < 88_100, "stylesheet: {} bytes", css.bytes);
     // The site script loads, deferred, since the hero field has the suggestions of every other
     // search field. Served 33,765 bytes then, most of it for other pages. 34,000 until search
     // inside a project (readable addresses) sent the project with suggestions and kept it in the

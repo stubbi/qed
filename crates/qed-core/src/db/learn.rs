@@ -1,5 +1,9 @@
-//! Learners of the course on `/learn`: watched episodes, checked Lean files, solved tasks and
-//! certificates (`migrations/0314_native_learn.sql`, docs/learn.md).
+//! Learners of the course that was on `/learn`: watched episodes, checked Lean files, solved
+//! tasks and certificates (`migrations/0314_native_learn.sql`; ADR 0014).
+//!
+//! The site no longer serves the course (ADR 0014, withdrawn 20 Dec 2026), so nothing sends new
+//! checks or reads this module from `qed-web`. It stays with its tables until the stored rows are
+//! decided on, and with the queue's learner share it is removed in one change.
 //!
 //! A learner's file is checked by the verification pipeline like any native revision, as a
 //! private draft of the course's identity. When the task fixes declarations (`expect`), QED also

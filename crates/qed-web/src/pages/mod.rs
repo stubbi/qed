@@ -1,7 +1,6 @@
 //! Server-rendered pages. Each page builds a view model from `qed_core::read` and renders an
 //! Askama template from `web/templates`.
 
-pub mod certificates;
 pub mod discussion;
 pub mod docs;
 pub mod doi;
@@ -9,7 +8,6 @@ pub mod explore;
 pub mod feed;
 pub mod home;
 pub mod keys;
-pub mod learn;
 pub mod press;
 pub mod profile;
 pub mod project;

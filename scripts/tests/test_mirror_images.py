@@ -19,8 +19,6 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 WORKFLOWS = {p.name: yaml.safe_load(p.read_text()) for p in sorted(WORKFLOW_DIR.glob("*.y*ml"))}
 LIST = ROOT / "scripts" / "ci" / "mirrored-images.txt"
 DOCKERFILES = sorted(ROOT.glob("deploy/*/Dockerfile")) + sorted(ROOT.glob("deploy/*/*.Dockerfile"))
-# Scripts no workflow runs: the course check's stack runs on a developer's Mac.
-LOCAL_ONLY = {"course-stack.sh"}
 SOURCE = re.compile(r"^([a-z0-9.-]+\.[a-z]+/[a-z0-9._/-]+):([A-Za-z0-9._-]+)@sha256:([0-9a-f]{64})$")
 COPY = re.compile(r"^(ghcr\.io/stubbi/qed-mirror/[a-z0-9._/-]+):([A-Za-z0-9._-]+)$")
 # Registries that refuse anonymous pulls past a limit or a quota. ghcr.io is not among them.
@@ -66,7 +64,7 @@ def code(path):
 
 
 def pipeline_scripts():
-    return [p for p in sorted((ROOT / "scripts").rglob("*.sh")) if p.name not in LOCAL_ONLY]
+    return sorted((ROOT / "scripts").rglob("*.sh"))
 
 
 class Pulls(unittest.TestCase):
@@ -85,9 +83,6 @@ class Pulls(unittest.TestCase):
             self.assertIsNone(THIRD_PARTY.search(json.dumps(workflow)), file)
         for path in DOCKERFILES + pipeline_scripts():
             self.assertIsNone(THIRD_PARTY.search(code(path)), path)
-        for file in WORKFLOWS:
-            for name in LOCAL_ONLY:
-                self.assertNotIn(name, (WORKFLOW_DIR / file).read_text(), f"{file} runs {name}")
 
     def test_every_dockerfile_pulls_its_frontend_and_bases_from_ghcr(self):
         for path in DOCKERFILES:

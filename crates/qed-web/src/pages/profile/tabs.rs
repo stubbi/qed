@@ -1,5 +1,5 @@
-//! The lists under a profile: results, projects, certificates, followers and following. Each is
-//! a page of its own with the side column and the tabs.
+//! The lists under a profile: results, projects, followers and following. Each is a page of its
+//! own with the side column and the tabs.
 
 use askama::Template;
 use axum::http::HeaderMap;
@@ -7,7 +7,6 @@ use qed_core::db::follows::{self, Person};
 use qed_core::read::owners;
 use qed_core::read::theorems::{self, RecentFilter, RecentKey, Sort};
 
-use super::super::certificates::Badge;
 use super::super::explore::Card;
 use super::super::{Chrome, Meta, PageError, PageResult, html};
 use super::{ProfileQuery, Side, Sub, TabLink, Who};
@@ -46,7 +45,6 @@ pub enum Body {
         next: Option<String>,
     },
     Projects(Vec<ProjectView>),
-    Certificates(Vec<Badge>),
     People {
         people: Vec<PersonView>,
         next: Option<String>,
@@ -95,8 +93,6 @@ pub(super) async fn page(
         )
     };
     let own = super::is_own(st, who, headers).await;
-    let mut badges = super::badges(st, who).await;
-    let certificates = badges.len();
     let name = who.name();
     let path = sub.path(&who.page);
     let mut caption = None;
@@ -184,17 +180,6 @@ pub(super) async fn page(
                 Body::Projects(projects),
             )
         }
-        Sub::Certificates => {
-            if badges.is_empty() {
-                return Err(not_found());
-            }
-            (
-                "Certificates".to_string(),
-                format!("Certificates of {}", super::title_name(&name, &who.login)),
-                format!("Course certificates {name} earned on QED and chose to show."),
-                Body::Certificates(std::mem::take(&mut badges)),
-            )
-        }
         Sub::Followers => {
             let people = follows::followers_page(
                 &st.db,
@@ -246,7 +231,7 @@ pub(super) async fn page(
     let page = ListPage {
         meta,
         chrome: Chrome::new(st, "profile"),
-        tabs: super::tab_links(who, sub, certificates),
+        tabs: super::tab_links(who, sub),
         side,
         heading,
         caption,

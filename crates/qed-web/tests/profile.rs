@@ -162,15 +162,10 @@ async fn reserved_logins_keep_the_at_page() {
         attr(&p.body, "<link rel=\"canonical\" href=\""),
         Some("https://qedsquare.com/@learn")
     );
-    // The site's own page keeps the name: the course index redirects to its course.
-    let course = a.get("/learn").await;
-    assert_eq!(course.status, StatusCode::SEE_OTHER);
-    assert!(
-        !course.headers[header::LOCATION]
-            .to_str()
-            .unwrap()
-            .contains('@')
-    );
+    // The reserved name is nobody's profile at the root, the owner's included.
+    let root = a.get("/learn").await;
+    assert_eq!(root.status, StatusCode::NOT_FOUND);
+    assert!(!root.body.contains("pf-name"));
     db.drop().await;
 }
 
@@ -557,11 +552,7 @@ async fn profiles_can_be_cited_and_followed_in_a_feed_reader() {
     assert!(page.contains("href=\"/ada-l/cite.bib\""));
     assert!(page.contains("href=\"/ada-l/feed.xml\""));
 
-    for missing in [
-        "/ada-l/nothing",
-        "/ada-l?tab=certificates",
-        "/nobody-here?tab=results",
-    ] {
+    for missing in ["/ada-l/nothing", "/nobody-here?tab=results"] {
         assert_eq!(
             a.get(missing).await.status,
             StatusCode::NOT_FOUND,
@@ -569,9 +560,9 @@ async fn profiles_can_be_cited_and_followed_in_a_feed_reader() {
         );
     }
     // Pages of the site keep their addresses under the profile routes.
-    let course = a.get("/learn/lean-4-from-scratch").await;
-    assert_eq!(course.status, StatusCode::OK);
-    assert!(!course.body.contains("pf-name"));
+    let pages = a.get("/sitemaps/pages.xml").await;
+    assert_eq!(pages.status, StatusCode::OK);
+    assert!(!pages.body.contains("pf-name"));
     db.drop().await;
 }
 

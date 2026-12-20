@@ -34,10 +34,6 @@
             {%- endfor %}
           </ul>
           {%- endif %}
-          {%- when Body::Certificates with (badges) %}
-          <div class="pf-badges">
-            <ul>{% for b in badges %}<li><a href="{{ b.href }}" aria-label="{{ b.label }}"><span class="pf-badge" aria-hidden="true"><span class="pf-bmark">L4<i></i></span><span class="pf-bstrip">{% for _ in 0..b.squares %}<i></i>{% endfor %}</span></span><span class="pf-btext"><span class="pf-bname">{{ b.name }}</span><span class="pf-bdetail">{{ b.detail }}</span></span></a></li>{% endfor %}</ul>
-          </div>
           {%- when Body::People with { people, next, empty } %}
           {%- if people.is_empty() %}
           <p class="pf-caption">{{ empty }}</p>

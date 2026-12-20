@@ -1,6 +1,6 @@
-//! What a person follows at the screen, sent as it changes (ADR 0055, decision 4): a course check
-//! on `/learn/{course}/checks/{id}/events` and a native draft on
-//! `/api/v1/native/drafts/{id}/events`, as server-sent events.
+//! What a person follows at the screen, sent as it changes (ADR 0055, decision 4): a check on
+//! `/api/v1/checks/{id}/events` and a native draft on `/api/v1/native/drafts/{id}/events`, as
+//! server-sent events.
 //!
 //! The database announces each change of a candidate's state and of its run's steps on
 //! `jobs::CHECK_CHANNEL` (migration 0441). One connection per web process listens ([`listen`]),
@@ -8,7 +8,7 @@
 //! also reads again every few seconds, for where a queued check stands and in case a notification
 //! or the connection was lost; a page that cannot open a stream asks as before.
 //!
-//! Streams are bounded: [`PER_FOLLOWER`] for one learner or account and [`PER_PROCESS`] in all
+//! Streams are bounded: [`PER_FOLLOWER`] for one account and [`PER_PROCESS`] in all
 //! ([`Changes::open`]). A stream checks every [`RECHECK_READS`] reads that whoever opened it still
 //! may, and every stream ends at once when the process stops ([`Changes::stop`]). A page or client
 //! refused a stream, or whose stream ended early, asks as before.
@@ -39,7 +39,7 @@ pub const LONGEST: Duration = Duration::from_secs(30 * 60);
 pub const QUEUED_EVERY: Duration = Duration::from_secs(2);
 pub const RUNNING_EVERY: Duration = Duration::from_secs(5);
 
-/// The streams one learner or account may hold open at once: as many as the checks it may have in
+/// The streams one account may hold open at once: as many as the checks it may have in
 /// flight (ADR 0055, decision 1). One more is refused with 429.
 pub const PER_FOLLOWER: usize = 4;
 
@@ -76,7 +76,7 @@ impl Default for Changes {
 /// Why a stream was not opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// Its learner or account holds [`PER_FOLLOWER`] streams already: 429.
+    /// Its account holds [`PER_FOLLOWER`] streams already: 429.
     Follower,
     /// The process holds [`PER_PROCESS`] streams already: 503.
     Process,
@@ -104,7 +104,7 @@ impl Drop for Slot {
 }
 
 impl Changes {
-    /// At most `per_process` streams in all and `per_follower` for each learner or account.
+    /// At most `per_process` streams in all and `per_follower` for each account.
     pub fn with_limits(per_process: usize, per_follower: usize) -> Changes {
         // A stream that falls this far behind reads again (`RecvError::Lagged`).
         let (tx, _) = broadcast::channel(4096);
@@ -126,7 +126,7 @@ impl Changes {
         let _ = self.tx.send(candidate);
     }
 
-    /// The place of one more stream of `follower` (`owner:<id>`, `learner:<id>`), or why there is
+    /// The place of one more stream of `follower` (`owner:<id>`), or why there is
     /// none.
     pub fn open(&self, follower: &str) -> Result<Slot, Refused> {
         if *self.stop.borrow() {

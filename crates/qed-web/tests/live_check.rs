@@ -1,8 +1,8 @@
-//! A course check and a native draft followed as server-sent events (ADR 0055, decision 4): an
-//! event at once, then one for each change the database announces, well before the stream would
-//! read again by itself, and the end with the verdict. A stranger gets the JSON's 404, and nothing
-//! is stored. Streams are bounded per learner or account and per process, end when the site
-//! stops, when the token that opened one is revoked, and when a draft waits for its owner.
+//! A native draft followed as server-sent events (ADR 0055, decision 4): an event at once, then
+//! one for each change the database announces, well before the stream would read again by
+//! itself, and the end with the verdict. A stranger gets the JSON's 404, and nothing is stored.
+//! Streams are bounded per account and per process, end when the site stops, when the token that
+//! opened one is revoked, and when a draft waits for its owner.
 
 mod common;
 
@@ -19,8 +19,6 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 use uuid::Uuid;
-
-const COURSE: &str = "/learn/lean-4-from-scratch";
 
 /// Server-sent events from a response body, one at a time.
 struct Events {
@@ -140,37 +138,6 @@ async fn draft(site: &App, pool: &sqlx::PgPool, account: &str) -> (String, Strin
     (auth, sha, id)
 }
 
-/// A course check sent from a new browser: its guest cookie and the check's id.
-async fn course_check(site: &App) -> (String, Uuid) {
-    let sent = site
-        .req(
-            "POST",
-            &format!("{COURSE}/checks"),
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("origin", "https://qedsquare.com"),
-                ("accept", "application/json"),
-            ],
-            Some("task=1.1.1&proof=%20%20rfl"),
-        )
-        .await;
-    assert_eq!(sent.status, StatusCode::ACCEPTED, "{}", sent.body);
-    let guest = sent
-        .headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("__Host-qed-learner="))
-        .map(|v| v.split(';').next().unwrap_or("").to_string())
-        .expect("a guest cookie");
-    let id = serde_json::from_str::<Value>(&sent.body).unwrap()["id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()
-        .unwrap();
-    (guest, id)
-}
-
 /// How long the next event takes after `change` commits.
 async fn after(
     events: &mut Events,
@@ -270,84 +237,7 @@ async fn a_draft_is_followed_as_it_changes_until_its_verdict() -> anyhow::Result
     Ok(())
 }
 
-#[tokio::test]
-async fn a_course_check_is_followed_as_it_changes() -> anyhow::Result<()> {
-    let Some(db) = fresh_db().await else {
-        eprintln!("DATABASE_URL is required for the live check test");
-        return Ok(());
-    };
-    let site = site(&db.pool).await;
-    let body = "task=1.1.1&proof=%20%20rfl";
-    let sent = site
-        .req(
-            "POST",
-            &format!("{COURSE}/checks"),
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("origin", "https://qedsquare.com"),
-                ("accept", "application/json"),
-            ],
-            Some(body),
-        )
-        .await;
-    assert_eq!(sent.status, StatusCode::ACCEPTED, "{}", sent.body);
-    let guest = sent
-        .headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("__Host-qed-learner="))
-        .map(|v| v.split(';').next().unwrap_or("").to_string())
-        .expect("a guest cookie");
-    let id: Uuid = serde_json::from_str::<Value>(&sent.body)?["id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()?;
-    let url = format!("{COURSE}/checks/{id}/events");
-
-    let (status, _, _) = open(&site, &url, &[]).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, headers, mut events) = open(&site, &url, &[("cookie", &guest)]).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
-    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
-    let (name, first) = events.next(Duration::from_secs(10)).await.unwrap();
-    assert_eq!(name, "check");
-    assert_eq!(first["state"], "queued", "{first}");
-    assert_eq!(first["ahead"], 0, "{first}");
-    let json = site
-        .req(
-            "GET",
-            &format!("{COURSE}/checks/{id}"),
-            &[("cookie", &guest), ("accept", "application/json")],
-            None,
-        )
-        .await;
-    assert_eq!(serde_json::from_str::<Value>(&json.body)?, first);
-
-    // The lane claims the check's job: the page hears it at once.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let candidate: Uuid =
-        sqlx::query_scalar("select candidate_id from learner_checks where id = $1")
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await?;
-    let (took, _, running) = after(
-        &mut events,
-        &db.pool,
-        "update jobs set state = 'running', locked_by = 'w', locked_at = now()
-         where idempotency_key = 'verify:' || $1 || ':native'",
-        candidate,
-    )
-    .await;
-    eprintln!("course check: claim announced after {took:?}");
-    assert_eq!(running["state"], "running", "{running}");
-    assert!(took < Duration::from_secs(1), "{took:?}");
-    db.drop().await;
-    Ok(())
-}
-
-/// One learner or account holds at most `PER_FOLLOWER` streams; one more is refused with 429, and
+/// One account holds at most `PER_FOLLOWER` streams; one more is refused with 429, and
 /// a stream that ends gives its place back. A process holds at most its own number in all; one
 /// more is refused with 503. Each refusal says when to try again, and the page polls meanwhile.
 #[tokio::test]
@@ -393,15 +283,15 @@ async fn streams_are_bounded_per_follower_and_per_process() -> anyhow::Result<()
     assert_eq!(status, StatusCode::OK);
     open_streams.push(events);
 
-    // A learner is bounded the same way, on its own.
-    let (guest, check) = course_check(&site).await;
-    let check_url = format!("{COURSE}/checks/{check}/events");
-    let mut checks = vec![];
+    // Another account is bounded the same way, on its own.
+    let (other, _, other_id) = draft(&site, &db.pool, "bob").await;
+    let other_url = format!("/api/v1/native/drafts/{other_id}/events");
+    let mut others = vec![];
     for i in 0..PER_FOLLOWER {
-        let (status, headers, events) = open(&site, &check_url, &[("cookie", &guest)]).await;
+        let (status, headers, events) = open(&site, &other_url, &[("authorization", &other)]).await;
         if i < 2 {
             assert_eq!(status, StatusCode::OK);
-            checks.push(events);
+            others.push(events);
         } else {
             // The process holds PER_FOLLOWER + 2 streams in all: the rest are refused with 503.
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -410,17 +300,12 @@ async fn streams_are_bounded_per_follower_and_per_process() -> anyhow::Result<()
     }
     drop(open_streams.drain(..2));
     for _ in 0..2 {
-        let (status, _, events) = open(&site, &check_url, &[("cookie", &guest)]).await;
+        let (status, _, events) = open(&site, &other_url, &[("authorization", &other)]).await;
         assert_eq!(status, StatusCode::OK);
-        checks.push(events);
+        others.push(events);
     }
     let refused = site
-        .req(
-            "GET",
-            &check_url,
-            &[("cookie", &guest), ("accept", "application/json")],
-            None,
-        )
+        .req("GET", &other_url, &[("authorization", &other)], None)
         .await;
     assert_eq!(
         refused.status,
@@ -429,7 +314,7 @@ async fn streams_are_bounded_per_follower_and_per_process() -> anyhow::Result<()
         refused.body
     );
     let body: Value = serde_json::from_str(&refused.body)?;
-    assert_eq!(body["error"], "too_many_streams", "{body}");
+    assert_eq!(body["error"]["code"], "too_many_streams", "{body}");
     db.drop().await;
     Ok(())
 }

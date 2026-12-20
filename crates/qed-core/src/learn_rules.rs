@@ -1,10 +1,10 @@
 //! What QED must find in a course task's checked file before the task counts as solved.
 //!
-//! The course definition (`web/courses/*.json`, read by `qed-web`) states these requirements
-//! per task. They live in the domain crate, beside the verification records they are judged
-//! against, so every service reads one definition. Nothing here judges what a statement means:
-//! where a task asks for the learner's own statement, Lean must prove it equivalent to the
-//! course's ([`Equivalent`]).
+//! The course definition (`web/courses/*.json`, read by `qed-web` until the course left the site,
+//! ADR 0014) stated these requirements per task. They live in the domain crate, beside the
+//! verification records they are judged against, so every service reads one definition. Nothing
+//! here judges what a statement means: where a task asks for the learner's own statement, Lean
+//! must prove it equivalent to the course's ([`Equivalent`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;

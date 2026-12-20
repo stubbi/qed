@@ -1,1 +1,0 @@
-{%- if !requirements.is_empty() %}<p class="lr-small lr-asked">To solve it: {% for r in requirements %}{% if !loop.first %} · {% endif %}{{ r.text }}{% if !r.code.is_empty() %}<code>{{ r.code }}</code>{% endif %}{{ r.tail }}{% endfor %}</p>{% endif %}
