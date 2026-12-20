@@ -318,6 +318,7 @@ fn fake_kernel(dir: &std::path::Path, script: &str) -> KernelSpec {
         standard_axioms_only: false,
         family: Some("lean".into()),
         own: true,
+        reader: None,
         export_input: Some(ExportInputSpec {
             argv: vec!["/bin/sh".into(), path.display().to_string()],
             parser: ParserSpec {

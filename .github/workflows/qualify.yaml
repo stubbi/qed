@@ -1,0 +1,71 @@
+# Qualifies every core environment of main in the verify image built from it
+# (scripts/qualify-environments.sh): each kernel must accept its release's own Init, and the attack
+# and statement corpora must pass. A pull request qualifies the environments it changes and the
+# newest one, and runs the corpora alone in the others; this run also replays the older ones after
+# each change to the verifier, its corpora, the verify image or the Lean tools. It has no schedule:
+# a scheduled run of about two hours does not fit the Actions budget
+# (scripts/tests/test_actions_budget.py). Run it by hand with workflow_dispatch.
+name: Qualify environments
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/qualify.yaml
+      - crates/qed-verify/**
+      - deploy/verify/**
+      - deploy/lean/**
+      - scripts/qualify-environments.sh
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  # Each run qualifies all of main; a later commit supersedes an earlier one.
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    name: Qualify every core environment
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: read # pulls BuildKit, the base images and the Rust image from ghcr.io with this job's token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make room for the verify image
+        run: scripts/free-runner-disk.sh
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      - name: Install buildx with the pinned BuildKit
+        run: scripts/install-ci-tools.sh buildx
+
+      - name: Build the verify image
+        id: build
+        timeout-minutes: 90
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          tag="main-$(date -u +%Y%m%d%H%M%S)-${SHA::7}"
+          scripts/build-image.sh verify "$SHA" "$tag" load
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+      - name: Allow bubblewrap a user namespace
+        run: scripts/install-ci-tools.sh bubblewrap
+
+      - name: Qualify every core environment
+        timeout-minutes: 140
+        env:
+          SHA: ${{ github.sha }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" all "$SHA"

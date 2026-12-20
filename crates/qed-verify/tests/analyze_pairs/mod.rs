@@ -150,6 +150,7 @@ fi"#
         standard_axioms_only,
         family: Some(name.into()),
         own: false,
+        reader: None,
         export_input: None,
     };
     let env = Environment {

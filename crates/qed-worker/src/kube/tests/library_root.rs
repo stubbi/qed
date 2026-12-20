@@ -74,6 +74,7 @@ fn environment(root: &Path, shared: bool) -> Environment {
         standard_axioms_only: false,
         family: Some(name.into()),
         own: true,
+        reader: None,
         export_input: None,
     };
     Environment {

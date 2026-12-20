@@ -26,7 +26,7 @@ is a second line.
 This program loads compiled modules, which are untrusted on a client. It runs no code the modules
 registered: they are imported without their environment extensions, and nothing is pretty-printed.
 
-deploy/lean/build.sh builds this file for toolchains before v4.36 only.
+deploy/lean/build.sh builds this file for toolchains before v4.35 only.
 -/
 import Lean
 

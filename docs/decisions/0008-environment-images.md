@@ -117,8 +117,8 @@ Two other ways were considered:
   descriptors, and a Job before the worker can start. Mounting the signed images gives the trusted
   side the same bytes the steps run, with no new code on the trust boundary.
 
-The cost: a node that runs the worker pulls the verify image, about 7 GB unpacked, and each
-environment image.
+The cost: a node that runs the worker pulls the verify image, about 7 GB unpacked (about 15 GB
+with four toolchains; docs/deployment.md, "Image size"), and each environment image.
 
 ### 4. Admitted by digest
 

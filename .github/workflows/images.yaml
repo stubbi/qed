@@ -174,8 +174,8 @@ jobs:
     needs: gate
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.rerun != ''
     runs-on: ubuntu-24.04
-    # The slowest CI job may take 150 minutes.
-    timeout-minutes: 170
+    # The slowest CI job may take 180 minutes.
+    timeout-minutes: 195
     concurrency:
       group: images-rerun-ci
       cancel-in-progress: false
@@ -485,7 +485,7 @@ jobs:
     needs: [gate, preflight, release]
     if: needs.gate.outputs.publish == 'true' && contains(format(' {0} ', needs.release.outputs.images), ' verify ')
     runs-on: ubuntu-24.04
-    # The verify image is about 7 GB: building, pushing, scanning and attesting it takes most of this.
+    # The verify image is about 15 GB: building, pushing, scanning and attesting it takes most of this.
     timeout-minutes: 150
     # One release of this image at a time, never cancelled. GitHub keeps one waiting job per group
     # and replaces it with each newer one. The job checks again inside the group, so it publishes

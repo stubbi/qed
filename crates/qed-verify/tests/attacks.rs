@@ -8,6 +8,10 @@
 //! These tests need a Lean toolchain and an environment file: set `QED_TEST_ENV` to one (for example
 //! `env-test-v4.33.1-core.json`, see `docs/verification.md`). Without it they are skipped. They run
 //! one at a time, as each step uses a core.
+//!
+//! Steps run in bubblewrap where it works, and unconfined otherwise. `QED_TEST_SANDBOX` names the
+//! sandbox the steps must get, `bwrap` or `bwrap-userns` ([`Sandbox::short`]); a corpus that sets
+//! it fails when that sandbox does not start, so it never falls back to running steps unconfined.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -97,12 +101,95 @@ fn setup() -> Option<(Environment, Reference, String, Sandbox)> {
     let path = std::env::var_os("QED_TEST_ENV")?;
     let env = Environment::load(Path::new(&path)).expect("load QED_TEST_ENV");
     let (r, sha) = Reference::load(&env.reference).expect("load the QED_TEST_ENV reference table");
-    let sandbox = if Sandbox::available() {
-        Sandbox::Bwrap
-    } else {
-        Sandbox::None
-    };
+    let sandbox = sandbox();
     Some((env, r, sha, sandbox))
+}
+
+/// The sandbox the steps get: the one `QED_TEST_SANDBOX` names, which must start, or else
+/// bubblewrap where it works and no sandbox where it does not.
+fn sandbox() -> Sandbox {
+    match std::env::var("QED_TEST_SANDBOX").ok().as_deref() {
+        None | Some("") => {
+            if Sandbox::available() {
+                Sandbox::Bwrap
+            } else {
+                Sandbox::None
+            }
+        }
+        Some("bwrap") => {
+            assert!(
+                Sandbox::available(),
+                "QED_TEST_SANDBOX=bwrap, but bubblewrap does not start here (it needs root, bwrap and setpriv)"
+            );
+            Sandbox::Bwrap
+        }
+        Some("bwrap-userns") => {
+            assert!(
+                Sandbox::nested_available(),
+                "QED_TEST_SANDBOX=bwrap-userns, but bubblewrap does not start in a user namespace here"
+            );
+            Sandbox::Nested
+        }
+        Some(other) => panic!("QED_TEST_SANDBOX={other}: expected bwrap or bwrap-userns"),
+    }
+}
+
+/// Prints who runs the corpus and who runs a step in its sandbox: user and group, effective and
+/// bounding capabilities, and no_new_privs, from `/proc/self/status`. Under `QED_TEST_SANDBOX`
+/// a step must be user 65534 with no capabilities, as in a production pod.
+#[test]
+fn step_identity() {
+    let Some(_) = std::env::var_os("QED_TEST_ENV") else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let fields = |status: &str| -> Vec<String> {
+        status
+            .lines()
+            .filter(|l| {
+                ["Uid:", "Gid:", "CapEff:", "CapBnd:", "NoNewPrivs:"]
+                    .iter()
+                    .any(|f| l.starts_with(f))
+            })
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let harness = fields(&read(Path::new("/proc/self/status")));
+    println!("identity of the corpus: {}", harness.join(", "));
+    let sandbox = sandbox();
+    let cmd = qed_verify::local::Command {
+        argv: vec!["cat".into(), "/proc/self/status".into()],
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd: PathBuf::from("/"),
+        timeout: std::time::Duration::from_secs(20),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let o = qed_verify::local::run(sandbox, &cmd, &mut |b| out.extend_from_slice(b)).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(o.ok(), "{text}");
+    let step = fields(&text);
+    println!(
+        "identity of a step in sandbox {}: {}",
+        sandbox.short(),
+        step.join(", ")
+    );
+    if std::env::var_os("QED_TEST_SANDBOX").is_some() {
+        assert!(
+            step.iter()
+                .any(|l| l.starts_with("Uid: 65534 65534 65534 65534")),
+            "{step:?}"
+        );
+        assert!(
+            step.iter()
+                .any(|l| l.starts_with("Gid: 65534 65534 65534 65534")),
+            "{step:?}"
+        );
+        assert!(
+            step.contains(&"CapEff: 0000000000000000".to_string()),
+            "{step:?}"
+        );
+    }
 }
 
 fn read(p: &Path) -> String {
@@ -311,7 +398,8 @@ attack!(
     "a07_unsafe_def.lean",
     stmt("Statement.lean"),
     FAIL,
-    "none of the expected theorem names"
+    // The export's inventory keeps unsafe declarations, so the analysis sees the definition.
+    "only a theorem is accepted"
 );
 attack!(
     a07b_implemented_by,
@@ -1674,6 +1762,46 @@ fn n19_name_twice() {
     refused_by_the_module_check(&out);
 }
 
+/// A project whose modules compiled: a counted kernel rejected the theorem a module redeclares, so
+/// the run fails on it.
+fn refused_by_a_counted_kernel(out: &pipeline::RunOutput) {
+    let a = &out.attestation;
+    non_pass(a, FAIL, "kernel:");
+    assert!(
+        a.steps.iter().any(|s| s.name.starts_with("kernel:")
+            && s.counts
+            && s.verdict == StepVerdict::Rejected),
+        "no counted kernel rejected it"
+    );
+}
+
+/// stubbi/qed#176, as QedDupT and QedDupS in `deploy/lean/replay/fixtures`: `Dup` redeclares
+/// `Dup.bad : False`, which its import `T2` proves with `sorry`, with a proof that does not check.
+/// Lean's import keeps Dup's copy, so `P.one_eq_two : 1 = 2` rests on no axiom. Lean v4.33.1's
+/// replay of `Dup` skips that theorem unchecked. Every counted kernel must check the copy that
+/// importers load.
+#[test]
+fn n27_redeclared_theorem() {
+    let Some(out) = attempt_project("n27_redeclared_theorem", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_a_counted_kernel(&out);
+}
+
+/// stubbi/qed#176, as QedDupA in `deploy/lean/replay/fixtures`: `Dup` declares the theorem
+/// `Ax.bad : False`, with a proof that does not check, where its import `A0` has `axiom Ax.bad :
+/// False`. Lean's import keeps the theorem over the axiom, so `P.one_eq_two : 1 = 2` rests on no
+/// axiom, and only a check of the theorem refuses it.
+#[test]
+fn n28_theorem_over_axiom() {
+    let Some(out) = attempt_project("n28_theorem_over_axiom", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_a_counted_kernel(&out);
+}
+
 // The library replay (ADR 0048). A library image's own modules are checked once per image and
 // kernel profile, root by root, with the checks a run's own modules get. Each case builds a small
 // library, gives one module an attack's shape and replays the library: no root may pass with it.
@@ -1751,11 +1879,7 @@ fn replay_library(
         export_sha256: String::new(),
         constants: BTreeMap::new(),
     };
-    let sandbox = if Sandbox::available() {
-        Sandbox::Bwrap
-    } else {
-        Sandbox::None
-    };
+    let sandbox = sandbox();
     let executor = LocalExecutor::new(sandbox);
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());

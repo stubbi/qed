@@ -555,6 +555,7 @@ fn environment(root: &Path) -> Result<(Environment, ToolchainManifest, RegistryB
             standard_axioms_only: false,
             family: None,
             own: counts,
+            reader: (input == KernelInput::Export).then(|| "fixture-export".to_string()),
             export_input: None,
         });
     }
@@ -958,6 +959,14 @@ async fn run(mode: Mode, shape: Shape) -> Result<()> {
     for kernel in &env.kernels {
         let s = step(&out, &format!("kernel:{}", kernel.name));
         assert_eq!(s.counts, kernel.counts);
+        // Only a kernel whose environment names its reader records one: v4.33.1's fresh kernels
+        // record none and are judged as before (qed_core::listing::CountedKernel::reader).
+        assert_eq!(
+            s.outputs.get("reader").and_then(|v| v.as_str()),
+            kernel.reader.as_deref(),
+            "{}",
+            kernel.name
+        );
         if mode == Mode::ReplayRejected && kernel.name == "lean-4.33.1" {
             assert_eq!(s.verdict, StepVerdict::Rejected);
         } else {

@@ -29,7 +29,7 @@ imported without their environment extensions, and nothing is pretty-printed. QE
 with its own code and with the kernels.
 
 This file is a template: `@IMPORTS@` and `@OPEN@` are filled in per toolchain by deploy/lean/build.sh.
-`--delta` and `--library` are QedDelta.lean's, which build.sh builds for toolchains before v4.36; for
+`--delta` and `--library` are QedDelta.lean's, which build.sh builds for toolchains before v4.35; for
 later ones it builds a QedDelta that says so and exits 2.
 -/
 @IMPORTS@

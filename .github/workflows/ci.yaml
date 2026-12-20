@@ -345,9 +345,10 @@ jobs:
       matrix:
         image: [web, worker, verify]
     runs-on: ubuntu-24.04
-    # The verify image builds two Lean toolchains' tools and qed-verify, and loads about 7 GB.
-    # The optional library qualification uses the same loaded verifier image.
-    timeout-minutes: ${{ matrix.image == 'verify' && 150 || 90 }}
+    # The verify image builds four Lean toolchains' tools and qed-verify, and loads about 15.5 GB
+    # uncompressed. Its qualification runs the corpora in every core environment when the verifier
+    # changes. The optional library qualification uses the same loaded verifier image.
+    timeout-minutes: ${{ matrix.image == 'verify' && 180 || 90 }}
     permissions:
       contents: read
       actions: read # proves that the ancestor baseline passed the complete CI contract
@@ -400,6 +401,25 @@ jobs:
           scripts/build-image.sh "$IMAGE" "$SHA" "$tag" load
           scripts/smoke-image.sh "$IMAGE" "ghcr.io/stubbi/qed-$IMAGE:$tag" "$SHA" "$tag"
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+      # A core environment that is added or changed, or whose kernels a changed pin of the
+      # Dockerfile builds, and the newest one when another input of the verify image changes, must
+      # accept its release's own Init and Lean with every counted kernel and pass the attack and
+      # statement corpora in the image just built; every other core environment then passes the
+      # corpora. The corpora run as user 65534 and put each step in a nested bubblewrap sandbox,
+      # which Ubuntu's AppArmor allows only for a program it names.
+      - name: Allow bubblewrap a user namespace
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
+        run: scripts/install-ci-tools.sh bubblewrap
+
+      - name: Qualify the changed core environments
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
+        timeout-minutes: 120
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"
 
       - name: Select shared import qualification
         id: qualify

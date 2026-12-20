@@ -184,6 +184,7 @@ fi"#
             standard_axioms_only: false,
             family: Some(name.into()),
             own,
+            reader: None,
             export_input: None,
         };
         let env = Environment {

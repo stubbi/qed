@@ -196,6 +196,7 @@ fn counted_profile(kernels: &[KernelSpec], record: &EnvironmentRecord) -> anyhow
             name: k.name.clone(),
             family: k.family.clone().unwrap_or_else(|| k.name.clone()),
             own: k.own,
+            reader: input.parser.id(),
             parser: Some(input.parser.id()),
             standard_axioms_only: k.standard_axioms_only,
         });

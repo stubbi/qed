@@ -1398,6 +1398,25 @@ mod tests {
         );
     }
 
+    /// v4.33.1's counted kernels both load compiled modules through Lean's own import and record
+    /// no reader, as no run before readers did: each reads as its family's own, so a recorded
+    /// v4.33.1 run lists as before, conditional declarations included (owner decision of
+    /// 19 Dec 2026; docs/verification.md, "Readers").
+    #[test]
+    fn a_v4_33_1_run_without_readers_lists_as_before() {
+        let a = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        assert!(a.steps.iter().all(|s| !s.outputs.contains_key("reader")));
+        let k = crate::listing::counted_kernels(&a);
+        assert_eq!(
+            crate::listing::judge(&["propext".into()], &k).status,
+            "verified"
+        );
+        assert_eq!(
+            crate::listing::judge(&["Demo.big".into()], &k).status,
+            "conditional"
+        );
+    }
+
     /// A run that replayed only its own modules on top of a library's compiled modules lists
     /// nothing: no kernel of the run checked the library (ADR 0021). Fresh replay in the same
     /// environment, and module replay without a library, are judged as before.

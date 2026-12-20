@@ -171,6 +171,23 @@
   },
   "l01_library_private_part_adds_false": {
    "not_applicable": "Library replay. Export mode replays no library module: it reads every library constant from the name table that trusted code builds from the pinned library image (docs/export-format.md on feat/export-delta), so a library module's parts, swapped constants or names declared twice never reach a check."
+  },
+  "step_identity": {
+   "not_applicable": "Checks the process UID, capabilities and no_new_privs of a sandboxed build step. This is a runtime isolation test with no proof export. It remains required in the sandbox corpus."
+  },
+  "n27_redeclared_theorem": {
+   "cases": [
+    "shadowing/copy-other-proof",
+    "shadowing/two-modules-one-name"
+   ],
+   "note": "The export reader must reject a second proof under an imported theorem name, including conflicting definitions across modules. The compile corpus separately covers the Lean module loader."
+  },
+  "n28_theorem_over_axiom": {
+   "cases": [
+    "shadowing/entry-name",
+    "shadowing/two-modules-one-name"
+   ],
+   "note": "The export reader rejects redeclaring an imported name, including a theorem over an axiom. The .olean import precedence itself is tested by the compile corpus."
   }
  }
 }

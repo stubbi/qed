@@ -363,8 +363,11 @@ words the registry uses and names that query in `corrected_query`; `as_typed=tru
 off. Then `matched` says whether the theorems found match every word or only some.
 
 `kernel_verdicts` has one item per kernel of the run, with `counts: false` for an advisory kernel.
-Which kernels count depends on the Lean version: all six on Lean 4.36 and later; Lean 4.33.1's own
-kernel and lean4lean on Lean 4.33.1, where the five Lean 4.36 kernels run as advisory kernels. A
+Which kernels count depends on the Lean version: Lean 4.33.1's own kernel and lean4lean on Lean
+4.33.1, where the five Lean 4.36 kernels run as advisory kernels; on Lean 4.35.0, Lean's kernel, its
+paranoid mode, con-ron and QED's own builds of lean4lean and con-leche, with nanoda and the shipped
+lean4lean and con-leche advisory; all six on Lean 4.36.0; on Lean 4.37.1, Lean's kernel, its
+paranoid mode, nanoda and con-ron, with the shipped lean4lean and con-leche advisory. A
 Lean 4.33.1 run therefore has seven items: Lean 4.33.1's kernel takes the "Lean default" place, and
 Lean 4.36's own kernel follows the six as "Lean default 4.36". `kernels_advisory` counts every
 advisory kernel that ran.

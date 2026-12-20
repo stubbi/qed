@@ -46,8 +46,16 @@ pair v4.33.1-core
 project v4.36.0-core accepted
 project v4.36.0-core weaker
 pair v4.36.0-core
+project v4.35.0-core accepted
+project v4.35.0-core weaker
+pair v4.35.0-core
+project v4.37.1-core accepted
+project v4.37.1-core weaker
+pair v4.37.1-core
 project v4.33.1-core linked
 project v4.36.0-core linked
+project v4.35.0-core linked
+project v4.37.1-core linked
 wait
 """
 
@@ -496,7 +504,96 @@ MUTATIONS = [
      '', "test_export_inventory"),
     # The verify image's smoke test
     ("the smoke test judges verifications before they end", "scripts/smoke-image.sh",
-     "project v4.36.0-core linked\nwait\n", "project v4.36.0-core linked\n", "test_smoke_image"),
+     "project v4.37.1-core linked\nwait\n", "project v4.37.1-core linked\n", "test_smoke_image"),
+    ("the smoke test verifies no pair in a new toolchain", "scripts/smoke-image.sh",
+     "pair v4.37.1-core\n", "", "test_smoke_image"),
+    # The qualification of a new or changed core environment
+    ("the qualification ignores a failed replay", "scripts/qualify-environments.sh",
+     '2>"$work/logs/$env.$root.replay.log" || return 1', '2>"$work/logs/$env.$root.replay.log" || true',
+     "test_qualify_environments"),
+    ("the qualification passes a replay in which a kernel did not run", "scripts/qualify-environments.sh",
+     '      ([.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable") | .name]\n'
+     '        | sort) == ([$e[0].kernels[] | select(.counts and .input == "export") | "kernel:" + .name] | sort)\n'
+     '      and ', "      ", "test_qualify_environments"),
+    ("the qualification replays Init alone", "scripts/qualify-environments.sh",
+     "roots=(Init Lean)\n", "roots=(Init)\n", "test_qualify_environments"),
+    ("the qualification needs every kernel to accept, advisory ones too", "scripts/qualify-environments.sh",
+     '      and all(.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable");',
+     '      and all(.steps[] | select(.kind == "kernel" and .verdict != "not_applicable");',
+     "test_qualify_environments"),
+    ("the qualification takes an advisory kernel's step for a counted one", "scripts/qualify-environments.sh",
+     '      ([.steps[] | select(.kind == "kernel" and .counts and .verdict != "not_applicable") | .name]',
+     '      ([.steps[] | select(.kind == "kernel" and .verdict != "not_applicable") | .name]',
+     "test_qualify_environments"),
+    ("the qualification runs the replays side by side", "scripts/qualify-environments.sh",
+     'for env in "${envs[@]}"; do\n  replay "$env" || failed+=("$env")\ndone\n',
+     'rpids=()\nfor env in "${envs[@]}"; do\n  replay "$env" &\n  rpids+=("$!")\ndone\n'
+     'for i in "${!envs[@]}"; do\n  wait "${rpids[$i]}" || failed+=("${envs[$i]}")\ndone\n',
+     "test_qualify_environments"),
+    ("the qualification replays an environment whose counted kernels read no export",
+     "scripts/qualify-environments.sh",
+     "  if ! jq -e 'any(.kernels[]; .counts and .input == \"export\")' \"$dir/env-$env.json\" >/dev/null; then",
+     "  if false; then", "test_qualify_environments"),
+    ("the qualification ignores a changed kernel pin", "scripts/qualify-environments.sh",
+     '      [[ " ${envs[*]-} " == *" $env "* ]] || envs+=("$env")\n', "", "test_qualify_environments"),
+    ("the qualification takes a pin it names no environment for", "scripts/qualify-environments.sh",
+     '  grep -q "^$name " <<<"$pins" || fail "$dockerfile pins $name, and no core environment is named for it here"\n',
+     "", "test_qualify_environments"),
+    ("the qualification leaves out v4.33.1, which runs v4.36.0's kernels as advisory",
+     "scripts/qualify-environments.sh", "LEAN_4_36_0_SHA256 v4.36.0-core v4.33.1-core\n",
+     "LEAN_4_36_0_SHA256 v4.36.0-core\n", "test_qualify_environments"),
+    ("the qualification names no environment for the lean4lean of v4.35.0", "scripts/qualify-environments.sh",
+     "LEAN4LEAN_V4_35_0_COMMIT v4.35.0-core\n", "", "test_qualify_environments"),
+    ("the qualification ignores a failed attack", "scripts/qualify-environments.sh",
+     '"${unsandboxed[@]/#/--skip=}" 2>&1 | live "$env" || return 1', '"${unsandboxed[@]/#/--skip=}" 2>&1 | live "$env" || true',
+     "test_qualify_environments"),
+    ("the qualification ignores an environment that failed", "scripts/qualify-environments.sh",
+     'wait "${pids[$i]}" || failed+=("${all[$i]}")', 'wait "${pids[$i]}" || true', "test_qualify_environments"),
+    ("the qualification skips an added environment", "scripts/qualify-environments.sh",
+     "--diff-filter=AMRC", "--diff-filter=M", "test_qualify_environments"),
+    ("the qualification skips a renamed environment", "scripts/qualify-environments.sh",
+     "--diff-filter=AMRC", "--diff-filter=AM", "test_qualify_environments"),
+    ("a change to the verifier runs no corpus in the environments that serve", "scripts/qualify-environments.sh",
+     '      [[ " ${envs[*]-} " == *" $name "* ]] || corpus_only+=("$name")\n', "", "test_qualify_environments"),
+    ("an added environment file runs the corpora of every other one", "scripts/qualify-environments.sh",
+     'others="$VERIFY_PATHS"$\'\\n\'"!$dir/**"\n', 'others="$VERIFY_PATHS"\n', "test_qualify_environments"),
+    ("the qualification ignores a change to the verifier in the newest environment", "scripts/qualify-environments.sh",
+     '    [[ " ${envs[*]-} " == *" $env "* ]] || envs+=("$env")\n    while', "    while",
+     "test_qualify_environments"),
+    ("the qualification qualifies the oldest environment for a change to the verifier",
+     "scripts/qualify-environments.sh", '    env="$(core | tail -n 1)"\n', '    env="$(core | head -n 1)"\n',
+     "test_qualify_environments"),
+    ("the qualification runs every corpus for a change to the Dockerfile's pins", "scripts/qualify-environments.sh",
+     '  [[ "$(unpinned "$base")" != "$(unpinned "$head")" ]] || others+=',
+     '  true || others+=', "test_qualify_environments"),
+    ("the qualification ignores a Dockerfile change beyond its pins", "scripts/qualify-environments.sh",
+     '  [[ "$(unpinned "$base")" != "$(unpinned "$head")" ]] || others+=',
+     '  others+=', "test_qualify_environments"),
+    ("the qualification replays the environments it runs the corpora alone in", "scripts/qualify-environments.sh",
+     'for env in "${envs[@]}"; do\n  replay "$env"', 'for env in "${all[@]}"; do\n  replay "$env"',
+     "test_qualify_environments"),
+    ("the qualification runs the corpora without bubblewrap", "scripts/qualify-environments.sh",
+     '  in_sandbox "${corpus[@]}" --entrypoint "/target/$attacks"',
+     '  as_step "${corpus[@]}" --entrypoint "/target/$attacks"',
+     "test_qualify_environments"),
+    ("the qualification runs the corpora as root", "scripts/qualify-environments.sh",
+     "  as_step --security-opt seccomp=unconfined",
+     "  confined --user 0:0 --cap-add SYS_ADMIN --security-opt seccomp=unconfined",
+     "test_qualify_environments"),
+    ("the qualification does not show who runs a step", "scripts/qualify-environments.sh",
+     '  "$work/identity.log" || fail "a corpus step does not run as user 65534 without capabilities"',
+     '  "$work/identity.log" || true', "test_qualify_environments"),
+    ("CI qualifies before AppArmor allows bubblewrap a user namespace", CI,
+     "      - name: Allow bubblewrap a user namespace\n", "      - name: Let bubblewrap in\n",
+     "test_qualify_environments"),
+    ("the qualification runs the corpora when bubblewrap does not start", "scripts/qualify-environments.sh",
+     '||\n  fail "bubblewrap does not start a sandbox in $ref"', '|| true', "test_qualify_environments"),
+    ("the qualification passes when the unsandboxed attacks ran nothing", "scripts/qualify-environments.sh",
+     '"$work/logs/$env.unsandboxed.log" || return 1', '"$work/logs/$env.unsandboxed.log" || true',
+     "test_qualify_environments"),
+    ("CI does not qualify new environments", CI,
+     'run: scripts/qualify-environments.sh "ghcr.io/stubbi/qed-verify:$TAG" "$BASE_SHA" "$SHA"',
+     'run: "true"', "test_qualify_environments"),
     ("the smoke test ignores a failed verification", "scripts/smoke-image.sh",
      '  [[ "$(cat "$spec/$1.status")" == 0 ]]\n', "  true\n", "test_smoke_image"),
     ("the smoke test starts every verification at once", "scripts/smoke-image.sh",

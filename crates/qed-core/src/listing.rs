@@ -1,8 +1,9 @@
 //! Whether a declaration is listed, and as what. Each declaration is judged on its own.
 //!
 //! - **verified**: every counting kernel of its toolchain accepted it, at least two independent
-//!   kernels did (the toolchain's own checker and one of another family), and it rests only on
-//!   `propext`, `Classical.choice` and `Quot.sound`;
+//!   kernels did (the toolchain's own checker and one of another family, and two of different
+//!   families that read the run with different code), and it rests only on `propext`,
+//!   `Classical.choice` and `Quot.sound`;
 //! - **conditional**: the same, except that it rests on other axioms, which are named. A kernel that
 //!   declined it because of those axioms counts as declined, never as accepted;
 //! - **open**: its own proof is `sorry`. Its value refers to `sorryAx` directly, its statement rests
@@ -52,16 +53,39 @@ pub struct CountedKernel {
     /// The toolchain's own checker.
     pub own: bool,
     pub standard_axioms_only: bool,
+    /// The code that reads the kernel's input, such as the export parser it uses. Kernels that
+    /// share a reader can be misled by one bug in it, so the rule needs two families that read
+    /// with different code. A step that records none reads as its family's own: so are every run
+    /// recorded before readers were, and the profiles whose environment files name none
+    /// (v4.33.1, whose counted kernels load compiled modules through Lean's own import, and
+    /// v4.36.0).
+    pub reader: String,
     /// The parser the kernel read a submitted export with, when it read one (ADR 0056,
     /// decision 5, rule 2). Two kernels that read with one parser count as one family.
     pub parser: Option<String>,
 }
 
 impl CountedKernel {
+    /// The counted kernel of the step `name`, from the identity its outputs record.
+    pub fn from_outputs(name: &str, outputs: &BTreeMap<String, serde_json::Value>) -> Self {
+        let text = |key: &str| outputs.get(key).and_then(|v| v.as_str());
+        let flag = |key: &str| outputs.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+        let family = text("family").unwrap_or(name).to_string();
+        CountedKernel {
+            name: name.to_string(),
+            reader: text("reader").map_or_else(|| family.clone(), str::to_string),
+            parser: text("parser").map(str::to_string),
+            family,
+            own: flag("own"),
+            standard_axioms_only: flag("standard_axioms_only"),
+        }
+    }
+
     /// Whether this kernel counts as independent of `own`: of another family, and, when both
     /// read a submitted export, with another parser.
     fn independent_of(&self, own: &CountedKernel) -> bool {
         self.family != own.family
+            && self.reader != own.reader
             && !matches!((&self.parser, &own.parser), (Some(a), Some(b)) if a == b)
     }
 }
@@ -105,30 +129,7 @@ fn counted(a: &Attestation, without_basis: bool) -> Vec<CountedKernel> {
     a.steps
         .iter()
         .filter(|s| s.kind == StepKind::Kernel && s.counts && s.verdict == StepVerdict::Ok)
-        .map(|s| CountedKernel {
-            name: s.name.clone(),
-            family: s
-                .outputs
-                .get("family")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&s.name)
-                .to_string(),
-            own: s
-                .outputs
-                .get("own")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            standard_axioms_only: s
-                .outputs
-                .get("standard_axioms_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            parser: s
-                .outputs
-                .get("parser")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-        })
+        .map(|s| CountedKernel::from_outputs(&s.name, &s.outputs))
         .collect()
 }
 
@@ -350,8 +351,14 @@ mod tests {
             family: family.into(),
             own,
             standard_axioms_only: std_only,
+            reader: family.into(),
             parser: None,
         }
+    }
+
+    fn read(mut k: CountedKernel, reader: &str) -> CountedKernel {
+        k.reader = reader.into();
+        k
     }
 
     fn six() -> Vec<CountedKernel> {
@@ -612,6 +619,80 @@ mod tests {
             k("kernel:con-leche", "con", false, true),
         ];
         assert_eq!(judge(&ax(&["Demo.big"]), &declined).status, "unchecked");
+    }
+
+    /// The counted kernels of v4.35.0: Lean's checker and QED's lean4lean read the export with
+    /// lean4export's parser, and the con kernels decline other axioms.
+    fn v435() -> Vec<CountedKernel> {
+        vec![
+            read(k("kernel:lean-default", "lean", true, false), "lean4export"),
+            read(
+                k("kernel:lean-paranoid", "lean", true, false),
+                "lean4export",
+            ),
+            read(
+                k("kernel:lean4lean", "lean4lean", false, false),
+                "lean4export",
+            ),
+            read(k("kernel:con-leche", "con", false, true), "con-leche"),
+            read(k("kernel:con-ron", "con", false, true), "con-ron"),
+        ]
+    }
+
+    #[test]
+    fn two_families_that_share_a_reader_do_not_list_alone() {
+        assert_eq!(judge(&ax(&["propext"]), &v435()).status, "verified");
+        // Other axioms leave the two families that read with one parser.
+        assert_eq!(judge(&ax(&["Demo.big"]), &v435()).status, "unchecked");
+        assert!(!enough(
+            &judge(&ax(&["Demo.big"]), &v435()).kernels,
+            &v435()
+        ));
+        // A family with a reader of its own lists it.
+        let mut second = v435();
+        second.push(read(k("kernel:nanoda", "nanoda", false, false), "nanoda"));
+        assert_eq!(judge(&ax(&["Demo.big"]), &second).status, "conditional");
+        let shared = vec![
+            read(k("kernel:lean-default", "lean", true, false), "lean4export"),
+            read(
+                k("kernel:lean4lean", "lean4lean", false, false),
+                "lean4export",
+            ),
+        ];
+        assert_eq!(judge(&[], &shared).status, "unchecked");
+    }
+
+    /// Runs that record no reader, every run before readers were recorded and every run of
+    /// v4.33.1 and v4.36.0, are judged as before: each family reads as its own.
+    #[test]
+    fn a_step_without_a_reader_reads_as_its_family() {
+        let outputs = |family: &str, own: bool| {
+            BTreeMap::from([
+                ("family".to_string(), serde_json::json!(family)),
+                ("own".to_string(), serde_json::json!(own)),
+                ("standard_axioms_only".to_string(), serde_json::json!(false)),
+            ])
+        };
+        let v433 = vec![
+            CountedKernel::from_outputs("kernel:lean-4.33.1", &outputs("lean", true)),
+            CountedKernel::from_outputs("kernel:lean4lean-4.33.1", &outputs("lean4lean", false)),
+        ];
+        assert_eq!(v433[0].reader, "lean");
+        assert_eq!(v433[1].reader, "lean4lean");
+        assert_eq!(judge(&ax(&["propext"]), &v433).status, "verified");
+        assert_eq!(judge(&ax(&["Demo.big"]), &v433).status, "conditional");
+        let mut named = outputs("lean4lean", false);
+        named.insert("reader".into(), serde_json::json!("lean4export"));
+        assert_eq!(
+            CountedKernel::from_outputs("kernel:lean4lean", &named).reader,
+            "lean4export"
+        );
+        // No family recorded: the step's name is both.
+        let bare = CountedKernel::from_outputs("kernel:x", &BTreeMap::new());
+        assert_eq!(
+            (bare.family.as_str(), bare.reader.as_str()),
+            ("kernel:x", "kernel:x")
+        );
     }
 
     fn reading(mut kernel: CountedKernel, parser: &str) -> CountedKernel {

@@ -1213,6 +1213,7 @@ mod tests {
                 family: "lean".into(),
                 own: true,
                 standard_axioms_only: false,
+                reader: "lean".into(),
                 parser: None,
             },
             CountedKernel {
@@ -1220,6 +1221,7 @@ mod tests {
                 family: "nanoda".into(),
                 own: false,
                 standard_axioms_only: false,
+                reader: "nanoda".into(),
                 parser: None,
             },
         ]
