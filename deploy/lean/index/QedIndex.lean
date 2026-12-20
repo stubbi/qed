@@ -297,11 +297,12 @@ def tokensOf (env : Environment) (decl : Name) : Array String := Id.run do
     match e with
     | .app .. =>
       let fn := e.getAppFn
-      let args := e.getAppArgs
+      let args : Array Expr := e.getAppArgs
+      let first : Option Expr := args[0]?
       let symbol := match fn.constName? with
         | some (.str _ s) => s == "symbol" || s == "nonReservedSymbol" || s == "unicodeSymbol"
         | _ => false
-      match symbol, args[0]? with
+      match symbol, first with
       | true, some (.lit (.strVal s)) =>
         let t := s.trim
         if !t.isEmpty && !out.contains t then
