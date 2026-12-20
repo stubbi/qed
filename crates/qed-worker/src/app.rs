@@ -933,16 +933,17 @@ const CLEAN_WAIT: Duration = Duration::from_secs(5);
 /// Why a job went back when its worker stopped.
 const STOPPED: &str = "the worker stopped before the run ended; the run starts again";
 
-/// Wait up to `grace` for the job loops, which were told to stop, to finish their jobs. Then abort
-/// the jobs still running (`cancel`), put back the jobs this worker holds without using their
-/// attempts, remove what their runs left in the cluster, and for `serve` the run directories in
-/// the work root whose runs are not running. Every wait is bounded. Returns whether jobs were
-/// still running at the end of `grace`.
+/// Wait up to `grace` for the job loops, which were told to stop, to finish their jobs, or until
+/// `cut_short` ends, such as at a second signal. Then abort the jobs still running (`cancel`), put
+/// back the jobs this worker holds without using their attempts, remove what their runs left in
+/// the cluster, and for `serve` the run directories in the work root whose runs are not running.
+/// Every wait is bounded. Returns whether jobs were still running at the end of the wait.
 pub async fn shut_down(
     app: &App,
     job_loops: &mut JoinSet<()>,
     cancel: &tokio::sync::watch::Sender<bool>,
     grace: Duration,
+    cut_short: impl std::future::Future<Output = ()>,
     serve: bool,
 ) -> bool {
     let drained = async {
@@ -952,7 +953,10 @@ pub async fn shut_down(
             }
         }
     };
-    let late = tokio::time::timeout(grace, drained).await.is_err();
+    let late = tokio::select! {
+        waited = tokio::time::timeout(grace, drained) => waited.is_err(),
+        () = cut_short => true,
+    };
     if late {
         tracing::warn!("jobs still running after the grace period go back to the queue");
         let _ = cancel.send(true);
@@ -2628,7 +2632,15 @@ mod tests {
         std::fs::create_dir_all(left.join("build")).unwrap();
         let _ = stop.send(true);
         let began = std::time::Instant::now();
-        let late = shut_down(&app, &mut loops, &cancel, Duration::from_millis(200), true).await;
+        let late = shut_down(
+            &app,
+            &mut loops,
+            &cancel,
+            Duration::from_millis(200),
+            std::future::pending(),
+            true,
+        )
+        .await;
         assert!(late, "the stuck job was still running at the deadline");
         assert!(began.elapsed() < Duration::from_secs(25));
         assert!(loops.is_empty());
