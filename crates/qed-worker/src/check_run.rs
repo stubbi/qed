@@ -171,7 +171,11 @@ impl Checker {
             reader: Arc::new(seams::NoReader),
             slots: Arc::new(seams::NoSlots),
             steps: Arc::new(steps::OneShotPods {
-                cluster: Arc::new(steps::NoPods),
+                cluster: app
+                    .kube
+                    .as_ref()
+                    .map(|k| k.kernel_pods.clone())
+                    .unwrap_or_else(|| Arc::new(steps::NoPods)),
                 settings: app
                     .kube
                     .as_ref()

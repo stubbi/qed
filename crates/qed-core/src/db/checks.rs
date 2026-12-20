@@ -7,12 +7,18 @@
 //! deadline, and queues the check's job. Intake calls it once it has checked decision 1's limits on
 //! the export, the source and the registry closure.
 
+pub mod evidence;
+
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use qed_source::check::{CheckRequest, CheckSpec, ExportSummary, Style, Target};
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::export_checks::{self as runs, CreateError, Created};
+use crate::blob::BlobStore;
 use crate::export_check::{self as kind, Import, Stored, Subject, Via};
 
 /// Record an export the account uploaded. Returns whether it is new for the account.
@@ -149,7 +155,7 @@ pub struct Check {
     /// Until when a queued check waits for a place; it then ends with `in_flight_cap`.
     pub deadline: Option<DateTime<Utc>>,
     pub run_id: Option<Uuid>,
-    /// The sealed verification, once the check ended with one: GET /api/v1/verifications/{id}.
+    /// For a check with its own seal, GET /api/v1/checks/{id}/verification with the check id.
     pub verification_id: Option<Uuid>,
     pub export_sha256: String,
     pub source_sha256: Option<String>,
@@ -311,17 +317,19 @@ pub async fn list(
     state: Option<&str>,
     after: Option<Uuid>,
     limit: i64,
+    environments: &[String],
 ) -> Result<Vec<Check>, sqlx::Error> {
     let mut checks: Vec<Check> = sqlx::query_as(&format!(
         "select {COLUMNS} from export_checks
-         where owner_id = $1 and ($2::text is null or state = $2)
-           and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1))
+         where owner_id = $1 and environment_id = any($5) and ($2::text is null or state = $2)
+           and ($3::uuid is null or (created_at, id) < (select created_at, id from export_checks where id = $3 and owner_id = $1 and environment_id = any($5)))
          order by created_at desc, id desc limit $4"
     ))
     .bind(owner)
     .bind(state)
     .bind(after)
     .bind(limit)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;
@@ -373,6 +381,8 @@ pub async fn record_batch(
 
 /// A batch check item that has no check yet.
 pub struct Pending {
+    batch: Uuid,
+    claimed_at: DateTime<Utc>,
     pub ordinal: i32,
     pub key: String,
     pub request: CheckRequest,
@@ -391,7 +401,7 @@ pub async fn claim(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pendin
          from verification_batches b
          where b.id = c.batch_id and c.batch_id = $1 and b.owner_id = $2 and c.settled_at is null
            and (c.claimed_at is null or c.claimed_at < now() - make_interval(secs => $3))
-         returning c.ordinal, c.client_key, c.environment_id, c.request",
+         returning c.claimed_at, c.ordinal, c.client_key, c.environment_id, c.request",
     )
     .bind(batch)
     .bind(owner)
@@ -403,6 +413,8 @@ pub async fn claim(pool: &PgPool, owner: Uuid, batch: Uuid) -> Result<Vec<Pendin
         let spec: sqlx::types::Json<CheckSpec> = r.try_get("request")?;
         let environment: String = r.try_get("environment_id")?;
         out.push(Pending {
+            batch,
+            claimed_at: r.try_get("claimed_at")?,
             ordinal: r.try_get("ordinal")?,
             key: r.try_get("client_key")?,
             request: spec.0.request(&environment),
@@ -452,7 +464,10 @@ pub async fn namespace(
 
 /// The bytes `owner` used of its daily upload budget: exports uploaded, sources new to the account
 /// and uploads charged because QED stopped reading them, all in the last day.
-pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
+pub async fn uploaded_today<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
+    owner: Uuid,
+) -> Result<u64, sqlx::Error> {
     // PostgreSQL returns numeric for sum(bigint). Decode the combined total as an i64.
     let bytes: i64 = sqlx::query_scalar(
         "select ((select coalesce(sum(bytes), 0) from check_exports
@@ -479,32 +494,62 @@ pub async fn source_known(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<bo
     .await
 }
 
-/// Record that a check of `owner` stores the source `source`. True when it is new to the account,
-/// so the caller stores its bytes; false when the account sent it before.
-pub async fn record_source(
-    pool: &PgPool,
-    owner: Uuid,
-    source: &Stored,
-) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query(
+/// A new source counts exactly once for this account, under the same lock as its check.
+/// The uncommitted receipt is invisible to retries. Only an acknowledged write to its
+/// content address lets the check and receipt commit. A retry of a rolled-back transaction
+/// can safely write the same bytes again, even if the first write reached storage.
+async fn store_source(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &kind::Request,
+    text: &str,
+    store: &dyn BlobStore,
+) -> Result<(), CreateError> {
+    let source = request
+        .source
+        .as_ref()
+        .filter(|s| {
+            (1..=qed_source::check::MAX_SOURCE_BYTES).contains(&text.len())
+                && text.len() as u64 == s.bytes
+                && crate::sha256_hex(text.as_bytes()) == s.sha256
+        })
+        .ok_or_else(|| {
+            CreateError::Invalid("the submitted source differs from the check".into())
+        })?;
+    let inserted = sqlx::query(
         "insert into check_sources (owner_id, sha256, bytes) values ($1, $2, $3)
          on conflict (owner_id, sha256) do nothing",
     )
-    .bind(owner)
+    .bind(request.owner)
     .bind(&source.sha256)
     .bind(source.bytes as i64)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
-    Ok(done.rows_affected() == 1)
-}
-
-/// Forget a source whose bytes could not be stored, so the next check that sends it stores them.
-pub async fn forget_source(pool: &PgPool, owner: Uuid, sha256: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("delete from check_sources where owner_id = $1 and sha256 = $2")
-        .bind(owner)
-        .bind(sha256)
-        .execute(pool)
-        .await?;
+    if inserted.rows_affected() != 0 {
+        // The account lock taken by create_in covers this count and the new receipt in it.
+        // Read on this transaction's connection so concurrent requests cannot each spend
+        // the same remaining bytes or wait for a second connection.
+        use super::account_limits::{Limit, load};
+        let limit = load(&mut **tx, request.owner)
+            .await?
+            .get(Limit::UploadBytesPerDay)
+            .max(0) as u64;
+        let total = uploaded_today(&mut **tx, request.owner).await?;
+        if total > limit {
+            return Err(CreateError::UploadBudget {
+                limit,
+                used: total.saturating_sub(source.bytes),
+            });
+        }
+        // Never probe another account's objects. Bound the wait holding the account lock.
+        let put = store.put_always(text.as_bytes().to_vec());
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(2), put).await,
+            Ok(Ok(sha)) if sha == source.sha256
+        ) {
+            tracing::warn!("the check source store did not confirm the submitted bytes");
+            return Err(CreateError::SourceUnavailable);
+        }
+    }
     Ok(())
 }
 
@@ -550,6 +595,7 @@ pub const RETENTION_DAYS: i32 = 7;
 pub struct Swept {
     pub exports: u64,
     pub requests: u64,
+    pub expired_items: u64,
     pub sources: u64,
     pub charges: u64,
 }
@@ -557,7 +603,28 @@ pub struct Swept {
 /// Remove uploads older than [`RETENTION_DAYS`] that no check and no pending batch item names, and
 /// idempotency keys older than that. The bytes stay in the blob store, which is addressed by
 /// content and shared with the rest of QED; the account must upload an export again to check it.
-pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
+/// With checks disabled, only expire abandoned items. Their quota also limits source batches.
+pub async fn sweep(pool: &PgPool, enabled: bool) -> Result<Swept, sqlx::Error> {
+    // A client that never retries a dropped batch cannot hold its quota or uploads forever.
+    // The pending index keeps this independent of the number of completed checks.
+    let expired_items = sqlx::query(
+        "update verification_batch_checks
+         set code = 'batch_item_expired', message = 'No check was made within seven days.',
+             next_step = 'Upload the export again and submit a new batch.', settled_at = now()
+         where settled_at is null and created_at < now() - make_interval(days => $1)
+           and (claimed_at is null or claimed_at < now() - make_interval(secs => $2))",
+    )
+    .bind(RETENTION_DAYS)
+    .bind(CLAIM_SECS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if !enabled {
+        return Ok(Swept {
+            expired_items,
+            ..Swept::default()
+        });
+    }
     let exports = sqlx::query(
         "delete from check_exports e
          where e.uploaded_at < now() - make_interval(days => $1)
@@ -597,6 +664,7 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
     .await?
     .rows_affected();
     Ok(Swept {
+        expired_items,
         exports,
         requests,
         sources,
@@ -604,12 +672,20 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, sqlx::Error> {
     })
 }
 
+/// A single attempt to make a check with this key. Postgres assigns the timestamp at
+/// insertion or takeover. The caller must present it even when releasing a failed request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyClaim {
+    key: String,
+    created_at: DateTime<Utc>,
+    digest: String,
+}
+
 /// What an `Idempotency-Key` on `POST /api/v1/checks` found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Keyed {
-    /// The key is new, or a lost request's: make the check, then [`keyed_made`] or
-    /// [`keyed_failed`].
-    Make,
+    /// Make the check with [`create`], or release this claim with [`keyed_failed`].
+    Make(KeyClaim),
     /// The key made this check already.
     Made(Uuid),
     /// Another request with the key is making its check now.
@@ -628,22 +704,26 @@ pub async fn keyed(
     key: &str,
     request_sha256: &str,
 ) -> Result<Keyed, sqlx::Error> {
-    let taken = sqlx::query(
+    let taken = sqlx::query_scalar(
         "insert into check_requests(owner_id, key, request_sha256) values ($1, $2, $3)
          on conflict (owner_id, key) do update set created_at = now()
            where check_requests.check_id is null
              and check_requests.request_sha256 = excluded.request_sha256
-             and check_requests.created_at < now() - make_interval(secs => $4)",
+             and check_requests.created_at < now() - make_interval(secs => $4)
+         returning created_at",
     )
     .bind(owner)
     .bind(key)
     .bind(request_sha256)
     .bind(KEY_HELD_SECS as f64)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if taken == 1 {
-        return Ok(Keyed::Make);
+    .fetch_optional(pool)
+    .await?;
+    if let Some(created_at) = taken {
+        return Ok(Keyed::Make(KeyClaim {
+            key: key.to_string(),
+            created_at,
+            digest: request_sha256.to_string(),
+        }));
     }
     let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "select request_sha256, check_id from check_requests where owner_id = $1 and key = $2",
@@ -659,54 +739,131 @@ pub async fn keyed(
     })
 }
 
-/// The check `key` made.
-pub async fn keyed_made(
-    pool: &PgPool,
-    owner: Uuid,
-    key: &str,
-    check: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("update check_requests set check_id = $3 where owner_id = $1 and key = $2")
-        .bind(owner)
-        .bind(key)
-        .bind(check)
-        .execute(pool)
-        .await?;
+/// A failed request frees only its own claim, never a later request's or a completed one.
+pub async fn keyed_failed(pool: &PgPool, owner: Uuid, claim: &KeyClaim) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "delete from check_requests where owner_id = $1 and key = $2 and check_id is null
+           and created_at = $3 and request_sha256 = $4
+           and created_at >= statement_timestamp() - make_interval(secs => $5)",
+    )
+    .bind(owner)
+    .bind(&claim.key)
+    .bind(claim.created_at)
+    .bind(&claim.digest)
+    .bind(KEY_HELD_SECS as f64)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// The request with `key` made no check: the key is free again.
-pub async fn keyed_failed(pool: &PgPool, owner: Uuid, key: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("delete from check_requests where owner_id = $1 and key = $2 and check_id is null")
-        .bind(owner)
-        .bind(key)
-        .execute(pool)
-        .await?;
-    Ok(())
+/// The claim that must still hold when a check is queued.
+pub enum Binding<'a> {
+    Key(&'a KeyClaim),
+    Item(&'a Pending),
 }
 
-/// Record the check made for a pending batch item, or why none was made.
-pub async fn settle(
+/// Commit the check, its job, source receipt and request identity together. No source is
+/// written until every refusal and claim check has passed. A lost claim rolls back all
+/// writes, including job notifications.
+pub async fn create(
     pool: &PgPool,
-    batch: Uuid,
-    ordinal: i32,
-    made: Result<Uuid, (&str, &str, &str)>,
-) -> Result<(), sqlx::Error> {
-    let (check, code, message, next) = match made {
-        Ok(id) => (Some(id), None, None, None),
-        Err((code, message, next)) => (None, Some(code), Some(message), Some(next)),
+    serving: &kind::Serving,
+    request: &kind::Request,
+    binding: Option<Binding<'_>>,
+    text: &str,
+    store: &dyn BlobStore,
+) -> Result<Option<Created>, CreateError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select set_config('lock_timeout', '2s', true), set_config('statement_timeout', '5s', true)")
+        .execute(&mut *tx)
+        .await?;
+    let created = runs::create_in(&mut tx, serving, request).await?;
+    if let Some(binding) = binding
+        && !bind(&mut tx, request, &created, binding).await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    store_source(&mut tx, request, text, store).await?;
+    tx.commit().await?;
+    Ok(Some(created))
+}
+
+/// The conditional update locks the row and rechecks the exact claim after any competing update.
+async fn bind(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &kind::Request,
+    created: &Created,
+    binding: Binding<'_>,
+) -> Result<bool, sqlx::Error> {
+    let bound = match binding {
+        Binding::Key(claim) => sqlx::query(
+            "update check_requests set check_id = $1
+             where owner_id = $2 and key = $3 and created_at = $4 and request_sha256 = $5
+               and check_id is null and created_at >= statement_timestamp() - make_interval(secs => $6)",
+        )
+        .bind(created.id())
+        .bind(request.owner)
+        .bind(&claim.key)
+        .bind(claim.created_at)
+        .bind(&claim.digest)
+        .bind(KEY_HELD_SECS as f64)
+        .execute(&mut **tx)
+        .await?,
+        Binding::Item(item) => sqlx::query(
+            "update verification_batch_checks c set check_id = $1, settled_at = now()
+             from verification_batches b
+             where b.id = c.batch_id and b.owner_id = $2 and c.batch_id = $3 and c.ordinal = $4
+               and c.claimed_at = $5 and c.settled_at is null
+               and c.claimed_at >= statement_timestamp() - make_interval(secs => $6)",
+        )
+        .bind(created.id())
+        .bind(request.owner)
+        .bind(item.batch)
+        .bind(item.ordinal)
+        .bind(item.claimed_at)
+        .bind(CLAIM_SECS as f64)
+        .execute(&mut **tx)
+        .await?,
     };
+    Ok(bound.rows_affected() == 1)
+}
+
+/// Release the unfinished items claimed by the same statement as `item` for an immediate
+/// retry. Completed items and items reclaimed by another process keep their state.
+pub async fn release_batch(pool: &PgPool, item: &Pending) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update verification_batch_checks set claimed_at = null
+         where batch_id = $1 and claimed_at = $2 and settled_at is null",
+    )
+    .bind(item.batch)
+    .bind(item.claimed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A refusal has no check. Record it only while this process holds the item.
+pub async fn refuse(
+    pool: &PgPool,
+    item: &Pending,
+    code: &str,
+    message: &str,
+    next: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update verification_batch_checks
-         set check_id = $3, code = $4, message = $5, next_step = $6, settled_at = now()
-         where batch_id = $1 and ordinal = $2 and settled_at is null",
+         set code = $4, message = $5, next_step = $6, settled_at = now()
+         where batch_id = $1 and ordinal = $2 and claimed_at = $3 and settled_at is null
+           and claimed_at >= statement_timestamp() - make_interval(secs => $7)",
     )
-    .bind(batch)
-    .bind(ordinal)
-    .bind(check)
+    .bind(item.batch)
+    .bind(item.ordinal)
+    .bind(item.claimed_at)
     .bind(code)
     .bind(message)
     .bind(next)
+    .bind(CLAIM_SECS as f64)
     .execute(pool)
     .await?;
     Ok(())

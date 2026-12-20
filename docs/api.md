@@ -65,20 +65,32 @@ response remains JSON. One report download at a time is permitted per web proces
 
 ### Check a private batch
 
-With a verification-client token for `v4.33.1-fc-9097e2f9` in a private file, run this from a QED checkout.
+Use a verification-client token for `v4.33.1-fc-9097e2f9` in a private file. Pin the Ed25519
+public key independently of the server you are testing. Put the base64 encoding of the 32 key
+bytes in a file and set `PUBLIC_KEY_FILE` to its path. Run from a trusted QED checkout.
 
 ```sh
 umask 077
+cargo build --locked --no-default-features -p qed-core --example check_log_inclusion --target-dir target
+export QED_GATE_LOG_PUBLIC_KEY_FILE="$PUBLIC_KEY_FILE"
 python3 scripts/benchmark-verification-batch.py --smoke --token-file "$TOKEN_FILE" --out smoke.json
 ```
 
 This submits two private fixtures and publishes neither. The good proof must pass both counted kernels.
 The other must fail the statement comparison. The script checks the exact attempt's seal, source hashes,
-Lean and package revisions and library image. A smoke run measures neither capacity nor signed log inclusion.
+Lean and package revisions and library image. It waits for a signed head covering both attempts, which
+can take an hour. The default `--timeout` of 7,200 seconds includes queueing and the wait for the head.
+The client reads the public log without credentials and checks both entries, every intervening link
+and the head signature with the pinned key. It fails if more than 4,096 entries are needed.
+The private report keeps the signed head and entries in `log_inclusion.proof`, the verified key
+fingerprint and each attempt's `evidence.log_entry`. These establish inclusion under the supplied
+key. They give no throughput measurement or independent assurance about who controls that key.
 
-For a benchmark, replace `--smoke` with `--baseline attempts.json --batch pairs.json` and use a new
+For a timing benchmark without the signed log check, replace `--smoke` with
+`--baseline attempts.json --batch pairs.json` and use a new
 output file. The baseline must describe 100 independently observed attempts, including every exclusion.
-Both modes read `GET /api/v1/account/limits` before submitting, check the remaining hourly item and byte
+Both modes limit each private response to 16 MiB. They read `GET /api/v1/account/limits`
+before submitting, check the remaining hourly item and byte
 budgets and split requests to fit the free in-flight allowance. Another client may consume it in the meantime.
 The output file holds the complete attestations with owner-only permissions. Console output contains only
 aggregate counts, timings and smoke verdicts. A timeout or failure after submission leaves a private
@@ -246,7 +258,7 @@ here is off unless QED takes checks in the environment: until then every request
 
 These endpoints take a QED access token (`qed_…`) or a verification client credential
 (`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
-not list `check_export` and `get_check`.
+not list `check_export`, `get_check` or `get_check_verification`.
 
 Limits per account, in the database (`account_limits`), the same for every account until QED's
 owner raises one account's; `GET /api/v1/account/limits` shows yours:
@@ -271,6 +283,9 @@ was left when they started, so an account can pass its day's bytes by what those
 MiB for each of its uploads at once on each site process; its next upload then answers
 `upload_budget`. An upload that no check used is forgotten after 7 days.
 
+If QED cannot store a check's source, it returns `503` with `Retry-After`. Retry the same
+request with the same key or batch request ID. Earlier items in the batch keep their checks.
+
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
@@ -279,12 +294,26 @@ MiB for each of its uploads at once on each site process; its next upload then a
 | `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
 | `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. Once it ended, `registry_module` is the registry module its run made (`module_sha256`, what a later check names in `imports`, with `lean_module`, `namespace`, `visibility` and `entry_count`), or null when it registered nothing, and `entries` lists that module's entries in order, each with its `entry_sha256` (`qed.entry/v1`, what a pair's `target` names), its `names` (the main one first), `kind` and `statement`. The list of checks and a batch's status list at most 256 entries a check; read the check for the rest. |
 | `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
+| `GET /api/v1/checks/{id}/verification` | Your private check’s own sealed attestation and log entry. Use its check id, including for a batch item. |
+
+The response carries `check_id`, `verification_id`, `attestation`, `attestation_sha256`,
+`log_seq`, `entry_sha256` and `prev`. Check the seal, compare the exact inputs and claim to
+your request and follow the log from that entry to a signed head before relying on the result.
+A successful read can return a failure or a fault. Only a passing claim gives a positive result.
+The credential must cover the check’s account and environment. If the grant narrows, check
+lists and batch status omit items outside it. A stream ends when its grant no longer covers the
+check. Missing, inaccessible and
+unsealed checks all answer 404. A reused answer has no seal of its own. Use `fresh` when you need
+a new run. If QED cannot validate a record it returns 503. Private records stay off the public
+verification route.
 
 Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
 refused whole if any item is over a limit, binds names in another account's namespace, or names
 an export the client did not upload; the batch status lists each check under `checks`. Sending the
-same batch request again, even twice at once, makes each item's check once.
+same batch request again, even twice at once, makes each item's check once. Retry a pending
+item with the original batch request. After seven days the hourly sweep closes an abandoned
+item with `batch_item_expired`. Upload its export again and submit it in a new batch.
 
 ## Search and read
 

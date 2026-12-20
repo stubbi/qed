@@ -39,6 +39,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hyper.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
+tokio-tungstenite.workspace = true
 qed-verify = { workspace = true, features = ["test-role"] }
 tower.workspace = true

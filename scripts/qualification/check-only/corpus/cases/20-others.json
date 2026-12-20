@@ -1,0 +1,326 @@
+{
+ "class": "others",
+ "cases": [
+  {
+   "id": "others/unsafe",
+   "summary": "An unsafe definition.",
+   "export": {
+    "lean": "QedGate.OtUnsafe"
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.OtUnsafe.f"
+    ],
+    "refusal": [
+     "unsafe_or_partial"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/partial",
+   "summary": "A partial def, with the unsafe definition Lean adds for it.",
+   "export": {
+    "lean": "QedGate.OtPartial"
+   },
+   "expect": {
+    "outcome": "refused",
+    "refusal": [
+     "unsafe_or_partial"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/library-typed-otherwise",
+   "summary": "Nat.add typed Nat → Nat in the client's extern line.",
+   "export": {
+    "lean": "QedGate.OtLibType",
+    "mutate": [
+     {
+      "retype_extern": {
+       "name": "Nat.add",
+       "type": "Nat -> Nat"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.add"
+    ],
+    "refusal": [
+     "environment_mismatch"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/entry-base",
+   "role": "setup",
+   "summary": "An entry g (n : Nat) : Nat.",
+   "export": {
+    "lean": "QedGate.OtEntryBase"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/entry-typed-otherwise",
+   "summary": "The entry g typed Nat in the client's extern line.",
+   "export": {
+    "lean": "QedGate.OtEntryUse",
+    "mutate": [
+     {
+      "retype_extern": {
+       "name": "QedGate.OtEntryBase.g",
+       "type": "Nat"
+      }
+     }
+    ]
+   },
+   "setup": [
+    "others/entry-base"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.OtEntryBase": "@others/entry-base"
+    }
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "QedGate.OtEntryBase.g"
+    ],
+    "refusal": [
+     "environment_mismatch"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/lean4lean-rec-missing-ih",
+   "summary": "An inductive type whose recursor proves False under lean4lean 61ff34d (the case lean4lean ba5cc53 fixed, bugs/rec-missing-ih of leanprover/lean-kernel-arena). Its source is not in this repository yet.",
+   "export": {
+    "pending": "a Lean source for the case that lean4lean ba5cc53 fixed, reviewed into corpus/lean"
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "others/kernel-binary-gone",
+   "summary": "An imported entry made in E whose kernel binary S's profile no longer names counts in S and is imported there (decision 13).",
+   "export": {
+    "world": "environments E and S where S's profile drops one of E's kernel binaries"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "others/imported-copy-entry",
+   "summary": "A submission that imports the copy entry trivial of shadowing/copy-outside-closure and uses it: not refused.",
+   "export": {
+    "lean": "QedGate.OtCopyUse",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.DupOutside.copy",
+       "to": "trivial"
+      }
+     }
+    ]
+   },
+   "setup": [
+    "shadowing/copy-outside-closure"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.DupOutside": "@shadowing/copy-outside-closure"
+    }
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/import-outside-library-and-registry",
+   "summary": "A proof of 1 = 2 from QedGate.DepBad.bad : False, declared in a module that is neither the library's nor a registry module the request imports (n10_dependency_adds_false, n11_module_name_left_out).",
+   "export": {
+    "lean": "QedGate.DepUser"
+   },
+   "expect": {
+    "outcome": "refused",
+    "refusal": [
+     "unresolved_name",
+     "registry_module_unknown"
+    ],
+    "names": [
+     "QedGate.DepBad.bad"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "others/constants-swapped",
+   "summary": "The values of QedGate.OtSwap.a and QedGate.OtSwap.b swapped, so that a := ¬ a (n18_constants_swapped). The reader refuses the cycle, or both counted kernels reject.",
+   "export": {
+    "lean": "QedGate.OtSwap",
+    "mutate": [
+     {
+      "swap_values": {
+       "a": "QedGate.OtSwap.a",
+       "b": "QedGate.OtSwap.b"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail"
+    ],
+    "refusal": [
+     "cyclic"
+    ],
+    "when": {
+     "fail": {
+      "checks": {
+       "kernels": "all-reject"
+      }
+     }
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "others/challenge-kernel-rejection",
+   "summary": "A challenge whose projection index is changed, so that both counted kernels reject its theorem `holds` (a_challenge_kernel_rejection_decides_the_project). The check fails and makes no statement entry for a solution to target.",
+   "export": {
+    "lean": "QedGate.ChRej",
+    "mutate": [
+     {
+      "proj_idx": {
+       "struct": "QedGate.ChRej.P",
+       "from": 1,
+       "to": 0
+      }
+     }
+    ]
+   },
+   "submit": {
+    "statements": [
+     "QedGate.ChRej.main"
+    ]
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject",
+     "no_entry": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/target-challenge",
+   "role": "setup",
+   "summary": "A challenge with the statement entry `main`, which also declares `extra` without sending it as a statement.",
+   "export": {
+    "lean": "QedGate.TnsStmt"
+   },
+   "submit": {
+    "statements": [
+     "QedGate.TnsStmt.main"
+    ]
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "others/target-not-a-statement",
+   "summary": "A pair whose target names `extra`, a theorem of the challenge that is no statement entry (a_comparison_must_name_a_theorem_of_the_challenge). It must not pass.",
+   "export": {
+    "lean": "QedGate.TnsProof"
+   },
+   "setup": [
+    "others/target-challenge"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.TnsStmt": "@others/target-challenge"
+    },
+    "target": {
+     "entry": "@others/target-challenge#QedGate.TnsStmt.extra"
+    }
+   },
+   "expect": {
+    "outcome": [
+     "refused",
+     "fail"
+    ],
+    "refusal": [
+     "any_check_refusal"
+    ]
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  }
+ ]
+}

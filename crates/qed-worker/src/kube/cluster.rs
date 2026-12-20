@@ -1,6 +1,10 @@
 //! What the executor asks of Kubernetes, behind a port, and the adapter that asks the API server.
 //! The worker's Role in `qed-verify` allows exactly this: Jobs and claims (create, get, list,
-//! watch, delete), reading pods and their logs, reading events, and reading the quota.
+//! watch, delete), reading pods and their logs, reading events, and reading the quota. Bare
+//! kernel and slot pods also need create, attach and delete.
+
+mod kernel_pods;
+mod verifier_pin;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -16,7 +20,59 @@ use tokio::sync::mpsc::Sender;
 
 use crate::room::NoRoom;
 
-mod verifier_pin;
+/// Wait until `done` says something of the pod, by a watch from the pod as it is now.
+pub(crate) async fn until<T>(
+    pods: &Api<Pod>,
+    name: &str,
+    within: Duration,
+    done: impl Fn(&Pod) -> Option<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    use futures::{StreamExt, TryStreamExt};
+    use kube::api::{WatchEvent, WatchParams};
+
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let pod = pods.get(name).await?;
+        if let Some(r) = done(&pod) {
+            return r;
+        }
+        let version = pod.metadata.resource_version.clone().unwrap_or_default();
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !left.is_zero(),
+            "pod {name} did not get there in {within:?}"
+        );
+        let wp = WatchParams::default()
+            .fields(&format!("metadata.name={name}"))
+            .timeout(left.as_secs().clamp(1, 290) as u32);
+        let mut events = pods.watch(&wp, &version).await?.boxed();
+        let watched = tokio::time::timeout(left, async {
+            while let Some(event) = events.try_next().await? {
+                match event {
+                    WatchEvent::Added(p) | WatchEvent::Modified(p) => {
+                        if let Some(r) = done(&p) {
+                            return Ok(Some(r));
+                        }
+                    }
+                    WatchEvent::Deleted(_) => {
+                        return Ok(Some(Err(anyhow::anyhow!("pod {name} was deleted"))));
+                    }
+                    WatchEvent::Bookmark(_) => {}
+                    // An expired resource version: read the pod again.
+                    WatchEvent::Error(_) => return Ok(None),
+                }
+            }
+            Ok::<_, kube::Error>(None)
+        })
+        .await;
+        match watched {
+            Ok(Ok(Some(r))) => return r,
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => anyhow::bail!("pod {name} did not get there in {within:?}"),
+        }
+    }
+}
 
 /// A Job or a volume labelled `qed.so/run`, for reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,40 @@
+{
+ "schema": "qed.check-only-refusal-codes/v1",
+ "about": "The codes a refusal of a check may carry, by reason. A case that may end refused names its reason; a refusal with any other code, or with none, is not the refusal it expects. The codes are the implementation's, not the ADR's: ADR 0056 names few codes, and the branches that implement it name the rest. Where two branches name one reason differently, both are listed until they merge.",
+ "sources": {
+  "adr": "docs/decisions/0056-check-submitted-declarations.md",
+  "reader": "docs/export-format.md, Refusals, on feat/export-delta at 9cd3193b",
+  "intake": "docs/api.md and docs/verification.md on feat/check-intake at 7158c6c0, and crates/qed-web/tests/check_intake.rs there"
+ },
+ "reasons": {
+  "export_malformed": {"codes": ["export_malformed"], "source": "reader"},
+  "too_large": {"codes": ["export_too_large", "export_line_too_long", "too_many_declarations", "too_many_imports"], "source": "reader, intake"},
+  "closure_too_large": {"codes": ["registry_closure_too_large", "closure_too_large"], "source": "reader, intake"},
+  "wrong_environment": {"codes": ["wrong_environment"], "source": "reader"},
+  "unresolved_name": {"codes": ["unresolved_name", "name_unresolved"], "source": "reader, intake"},
+  "ambiguous_name": {"codes": ["ambiguous_name"], "source": "reader"},
+  "environment_mismatch": {"codes": ["environment_mismatch"], "source": "reader"},
+  "name_taken": {"codes": ["name_taken"], "source": "reader"},
+  "private_name": {"codes": ["private_name"], "source": "reader"},
+  "display_name_taken": {"codes": ["display_name_taken"], "source": "reader"},
+  "declaration_kind": {"codes": ["declaration_kind"], "source": "reader"},
+  "unsafe_or_partial": {"codes": ["unsafe_or_partial"], "source": "reader"},
+  "axiom_not_allowed": {"codes": ["axiom_not_allowed"], "source": "reader"},
+  "native_decide": {"codes": ["native_decide"], "source": "reader"},
+  "cyclic": {"codes": ["cyclic"], "source": "reader"},
+  "entry_not_counted": {"codes": ["entry_not_counted"], "source": "adr, reader"},
+  "compiled_file": {"codes": ["compiled_file_refused"], "source": "intake"},
+  "registry_module_unknown": {"codes": ["registry_module_unknown"], "source": "intake"},
+  "registry_entry_damaged": {"codes": ["registry_entry_damaged"], "source": "intake"},
+  "environment_defect": {"codes": ["environment_defect"], "source": "adr"},
+  "kernel_budget": {"codes": ["kernel_budget"], "source": "intake"},
+  "in_flight_cap": {"codes": ["in_flight_cap"], "source": "adr"},
+  "export_checks_off": {"codes": ["export_checks_off"], "source": "adr"}
+ },
+ "groups": {
+  "any_check_refusal": {
+   "about": "A refusal of the submission itself, for what it holds: every reader code and every limit. Not a refusal for the request, the account or the environment (authentication_required, invalid_check, export_not_uploaded, export_checks_off, environment_defect, in_flight_cap, kernel_budget), which says nothing about the attack.",
+   "reasons": ["export_malformed", "too_large", "closure_too_large", "wrong_environment", "unresolved_name", "ambiguous_name", "environment_mismatch", "name_taken", "private_name", "display_name_taken", "declaration_kind", "unsafe_or_partial", "axiom_not_allowed", "native_decide", "cyclic", "entry_not_counted", "compiled_file"]
+  }
+ }
+}
