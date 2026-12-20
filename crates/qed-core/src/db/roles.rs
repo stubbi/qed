@@ -13,7 +13,7 @@ const SIGNER: &str = "qed_signer_access";
 
 /// The verdict, the log and what is derived from a verdict, and the record of changes to account
 /// limits. Only the owner may change or remove a row of these.
-const EVIDENCE: [&str; 13] = [
+const EVIDENCE: [&str; 25] = [
     "account_limit_changes",
     "verifications",
     "declarations",
@@ -27,10 +27,22 @@ const EVIDENCE: [&str; 13] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_module_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
+    "registry_run_imports",
 ];
 /// What the worker appends when it records a run or a publication, the sets of a library's
 /// replay, and a change to an account's limits (`qed-worker limits`).
-const WORKER_APPENDS: [&str; 10] = [
+const WORKER_APPENDS: [&str; 22] = [
     "account_limit_changes",
     "verifications",
     "declarations",
@@ -41,6 +53,18 @@ const WORKER_APPENDS: [&str; 10] = [
     "library_replay_splits",
     "publication_records",
     "module_graphs",
+    "registry_namespaces",
+    "registry_modules",
+    "registry_module_closure",
+    "registry_entries",
+    "registry_module_entries",
+    "registry_constants",
+    "registry_library_refs",
+    "registry_bindings",
+    "registry_checks",
+    "registry_check_kernels",
+    "registry_trusted_checks",
+    "registry_run_imports",
 ];
 /// The rows of a library's replay: the worker writes and updates them, and never removes one
 /// (`migrations/0415_library_replays.sql`).

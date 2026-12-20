@@ -585,6 +585,69 @@ pub(crate) fn release_path(address: &str, id: Uuid) -> String {
     format!("{}?release={id}", qed_core::address::project_path(address))
 }
 
+/// The address of a page's Markdown copy: `.md` after the path, before the query.
+pub(crate) fn markdown_path(path: &str) -> String {
+    match path.split_once('?') {
+        Some((p, q)) => format!("{p}.md?{q}"),
+        None => format!("{path}.md"),
+    }
+}
+
+/// The Markdown copy of a release page, for agents.
+fn release_markdown(state: &AppState, p: &ReleasePage) -> String {
+    let mut md = format!(
+        "# {} / {}
+
+",
+        p.account, p.project
+    );
+    md.push_str(&format!(
+        "A Lean revision published on QED on {}, with {}.",
+        p.published_date,
+        crate::util::plural(p.theorems.len() as i64, "theorem", "theorems")
+    ));
+    if p.withdrawn {
+        md.push_str(
+            " A later verification rejected this revision. Its source and evidence stay available.",
+        );
+    }
+    md.push_str("\n\nQED checked these Lean statements. It did not check whether they mean what their authors or any informal text say.\n\n");
+    md.push_str(&format!(
+        "- Lean: {}\n- Revision: {}\n",
+        p.toolchain, p.digest
+    ));
+    if let Some(c) = &p.citation {
+        md.push_str(&format!(
+            "- Formalizes, as the author says: {}\n",
+            c.locator
+        ));
+    }
+    md.push_str(&format!(
+        "- Source: {}\n- Evidence: {}\n\n## Theorems\n\n",
+        state.cfg.url(&p.download),
+        state.cfg.url(&p.api)
+    ));
+    for t in &p.theorems {
+        let status = match (p.withdrawn, t.status.as_str()) {
+            (true, s) => format!("withdrawn, was {s}"),
+            (false, "verified") => "verified".into(),
+            (false, _) => "conditional".into(),
+        };
+        md.push_str(&format!(
+            "### [{}]({})\n\nStatus: {status}.{}\n\n{}\n\n",
+            crate::render::md_link_text(&t.name),
+            state.cfg.url(&markdown_path(&p.theorem_path(&t.name))),
+            if t.axioms.is_empty() {
+                String::new()
+            } else {
+                format!(" Axioms: {}.", t.axioms.join(", "))
+            },
+            crate::render::md_fence("lean", &t.statement)
+        ));
+    }
+    md
+}
+
 #[derive(Template)]
 #[template(path = "native_release.html")]
 struct ReleasePage {
@@ -631,7 +694,7 @@ pub(crate) async fn moved(State(state): State<Shared>, Path(id): Path<Uuid>) -> 
 }
 
 /// The page of release `id` of the QED project at `address`.
-pub(crate) async fn page(state: &AppState, address: &str, id: Uuid) -> Response {
+pub(crate) async fn page(state: &AppState, address: &str, id: Uuid, as_markdown: bool) -> Response {
     use crate::pages::{Chrome, Meta, PageError, html};
     let path = release_path(address, id);
     let release = match native::release(&state.db, id).await {
@@ -664,6 +727,7 @@ pub(crate) async fn page(state: &AppState, address: &str, id: Uuid) -> Response 
     if release.withdrawn {
         meta = meta.noindex();
     }
+    meta.markdown = Some(markdown_path(&path));
     let page = ReleasePage {
         meta,
         chrome: Chrome::new(state, ""),
@@ -681,7 +745,15 @@ pub(crate) async fn page(state: &AppState, address: &str, id: Uuid) -> Response 
         theorems: release.results,
         withdrawn: release.withdrawn,
     };
-    html(&page, release.withdrawn.then_some("noindex, follow"))
+    let robots = page.withdrawn.then_some("noindex, follow");
+    if as_markdown {
+        return crate::pages::markdown(
+            release_markdown(state, &page),
+            &page.meta.canonical,
+            robots,
+        );
+    }
+    html(&page, robots)
 }
 
 pub(crate) async fn download(
@@ -710,26 +782,58 @@ pub(crate) async fn download(
 /// which must be the project's; without it, the latest. QED projects are private until a release
 /// is published, so `qed_core::read::resolve` does not find them. `None` when the path names no
 /// such page.
-pub(crate) async fn at_path(state: &Shared, uri: &Uri, parts: &[&str]) -> Option<Response> {
+///
+/// A last segment ending in `.md`, or `Accept: text/markdown`, asks for the page's Markdown copy,
+/// when the name without `.md` is the one that exists.
+pub(crate) async fn at_path(
+    state: &Shared,
+    uri: &Uri,
+    parts: &[&str],
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
     let [first, project, rest @ ..] = parts else {
         return None;
     };
+    let mut as_markdown = crate::pages::wants_markdown(headers);
     let owner = qed_core::address::address_of_path(first)?;
-    let address = format!("{owner}/{project}");
+    let mut address = format!("{owner}/{project}");
     let mut release = None;
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
         if key == "release" {
             release = Some(Uuid::parse_str(&value).ok()?);
         }
     }
-    let id = match native::release_at(&state.db, &address, release).await {
+    let mut found = native::release_at(&state.db, &address, release).await;
+    if rest.is_empty()
+        && matches!(found, Ok(None))
+        && let Some(stem) = project.strip_suffix(".md")
+    {
+        address = format!("{owner}/{stem}");
+        found = native::release_at(&state.db, &address, release).await;
+        as_markdown = true;
+    }
+    let id = match found {
         Ok(id) => id?,
         Err(error) => return Some(crate::pages::PageError::Db(error).render(state, uri.path())),
     };
-    Some(match rest {
-        [] => page(state, &address, id).await,
-        name => crate::proof_graph::page(state, &address, id, &name.join("/")).await,
-    })
+    if rest.is_empty() {
+        return Some(page(state, &address, id, as_markdown).await);
+    }
+    let mut name = rest.join("/");
+    if let Some(stem) = name.strip_suffix(".md").map(str::to_string) {
+        let listed = |n: String| async move { native::release_lists(&state.db, id, &n).await };
+        match (listed(name.clone()).await, listed(stem.clone()).await) {
+            (Ok(false), Ok(true)) => {
+                name = stem;
+                as_markdown = true;
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                return Some(crate::pages::PageError::Db(error).render(state, uri.path()));
+            }
+            _ => {}
+        }
+    }
+    Some(crate::proof_graph::page(state, &address, id, &name, as_markdown).await)
 }
 
 #[cfg(test)]

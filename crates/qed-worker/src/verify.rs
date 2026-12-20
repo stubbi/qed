@@ -240,8 +240,8 @@ pub(crate) async fn prepare<'a>(
 }
 
 /// Read a verify job's candidate and choose its environment, without making a run. `None` when
-/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted) or
-/// waits for its environment's library replay; the job is then complete, skipped or held.
+/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted); the
+/// job is then complete or skipped. No job waits for a library replay (ADR 0058).
 pub(crate) async fn inspect<'a>(
     app: &'a App,
     job: &jobs::Job,
@@ -320,17 +320,6 @@ pub(crate) async fn inspect<'a>(
         jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
     };
-    // A run in a library image whose replay is pending would name no replay and list nothing
-    // (ADR 0048). The job waits for the replay without using an attempt.
-    if app.library_replay.as_ref().is_some_and(|rt| rt.holds(env)) {
-        if qed_core::db::library_replay::hold_job(&app.pool, job.id, &app.config.worker_id, &env.id)
-            .await?
-        {
-            tracing::debug!(job = %job.id, environment = %env.id,
-                "verify job held until the library replay of its environment ends");
-        }
-        return Ok(None);
-    }
     if let Some(retry) = job.payload.get("registry_capture_retry") {
         let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
         if !allowed {
@@ -545,6 +534,18 @@ pub(crate) async fn run_created(
         (None, Some(k)) => Some(k.fence(&dir, lease.fence(0))?),
         _ => None,
     };
+    // The claim its slot leases are made under, while the run's task lives (ADR 0055).
+    let _slot_claim = app.kube.as_ref().map(|k| {
+        k.slot_claim(
+            &dir,
+            qed_core::db::slot_leases::Claim {
+                job: job.id,
+                worker: app.config.worker_id.clone(),
+                locked_at: job.locked_at,
+                run: run_id,
+            },
+        )
+    });
     let work_dir = WorkDir::create(dir)?;
     let work = work_dir.path().to_path_buf();
     let observer = DbObserver::new(app.pool.clone(), run_id, lease.fence(0));
@@ -639,12 +640,6 @@ pub(crate) async fn run_created(
         .as_ref()
         .map(|trial| &trial.environment)
         .unwrap_or(env);
-    // The replay of the library image the run takes its compiled modules from (ADR 0048). A
-    // private trial runs in another environment and names none.
-    let library_replay = match private_policy {
-        false => crate::library_replay::named_set(app, env).await,
-        true => None,
-    };
     let ctx = Context {
         env: effective_env,
         reference,
@@ -675,7 +670,6 @@ pub(crate) async fn run_created(
         pair_readers_prestage_canary: !private_policy
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
-        library_replay,
         analyzer: &app.analyzer,
         modules: module_registry
             .as_ref()
@@ -837,6 +831,20 @@ pub(crate) async fn record_run(
         jobs::lock_running(&mut tx, job.id, &app.config.worker_id, job.locked_at).await?,
         "the job's lease was lost before the result was recorded"
     );
+    // Every slot lease the record names is this claim's and ended, or nothing is recorded (ADR
+    // 0055; `slot_leases::record`).
+    let leases = crate::slots::leases_of(&att.steps)?;
+    qed_core::db::slot_leases::record(
+        &mut tx,
+        &qed_core::db::slot_leases::Claim {
+            job: job.id,
+            worker: app.config.worker_id.clone(),
+            locked_at: job.locked_at,
+            run: run_id,
+        },
+        &leases,
+    )
+    .await?;
     let rows = declaration_rows(out);
     let recorded = record::record_with_intent(
         &mut tx,

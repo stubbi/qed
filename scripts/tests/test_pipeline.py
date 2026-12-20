@@ -243,7 +243,8 @@ class Actions(unittest.TestCase):
                 use = step.get("uses", "")
                 self.assertFalse(use.startswith("actions/cache@"), f"{file} {name}: use restore and save")
                 if use.startswith("actions/cache/"):
-                    self.assertEqual(file, "ci.yaml", "the release workflows restore no cache")
+                    # export-delta.yaml gates nothing and releases nothing.
+                    self.assertIn(file, {"ci.yaml", "export-delta.yaml"}, "the release workflows restore no cache")
                 if use.startswith("actions/cache/save@"):
                     self.assertTrue(only_on_main(step.get("if", "").replace("github.event_name == 'push' && ", "", 1)), f"{file} {name}")
                     self.assertIn("github.event_name == 'push'", step["if"])
