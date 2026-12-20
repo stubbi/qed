@@ -166,11 +166,20 @@ fn validate_steps(a: &Attestation) -> Result<()> {
             analyses += 1;
         }
         if step.kind == StepKind::Kernel {
+            // The worker records an unavailable advisory path as a non-counting kernel fault.
+            // It must still occur exactly once in the claim if present.
+            let no_advisory = step.name == "advisory:none"
+                && !step.counts
+                && step.verdict == StepVerdict::Fault
+                && a.export_check
+                    .as_ref()
+                    .is_some_and(|c| c.advisory == "none");
+            let named = step
+                .name
+                .strip_prefix("kernel:")
+                .is_some_and(|s| !s.is_empty());
             ensure!(
-                step.name
-                    .strip_prefix("kernel:")
-                    .is_some_and(|s| !s.is_empty())
-                    && kernels.insert(step.name.clone(), step.verdict).is_none(),
+                (named || no_advisory) && kernels.insert(step.name.clone(), step.verdict).is_none(),
                 "invalid or repeated kernel step"
             );
             if step.counts {
@@ -266,6 +275,44 @@ mod tests {
         assert!(validate_steps(&a).is_err());
         a.steps[2].counts = false;
         assert!(validate_steps(&a).is_ok());
+    }
+
+    #[test]
+    fn the_missing_advisory_step_is_only_an_uncounted_fault_in_mode_none() {
+        let mut a = attestation::tests::sample();
+        // This is a fault so a counted fault would otherwise pass step validation.
+        a.claim.result = RunResult::Fault;
+        let s = &mut a.steps[0];
+        s.name = "advisory:none".into();
+        s.kind = StepKind::Kernel;
+        s.verdict = StepVerdict::Fault;
+        s.counts = false;
+        a.claim.kernels.insert(s.name.clone(), s.verdict);
+        assert!(validate_steps(&a).is_err());
+        a.export_check = Some(attestation::ExportCheckRecord {
+            check: Uuid::nil().to_string(),
+            via: "rest".into(),
+            kernel_time: "check".into(),
+            attempts: vec![],
+            advisory: "none".into(),
+            counted_result: "at_seal".into(),
+            reused: vec![],
+        });
+        assert!(validate_steps(&a).is_ok());
+        a.steps[0].counts = true;
+        assert!(validate_steps(&a).is_err());
+        a.steps[0].counts = false;
+        a.steps[0].verdict = StepVerdict::Ok;
+        a.claim
+            .kernels
+            .insert("advisory:none".into(), StepVerdict::Ok);
+        assert!(validate_steps(&a).is_err());
+        a.steps[0].verdict = StepVerdict::Fault;
+        a.claim
+            .kernels
+            .insert("advisory:none".into(), StepVerdict::Fault);
+        a.export_check.as_mut().unwrap().advisory = "full".into();
+        assert!(validate_steps(&a).is_err());
     }
 
     #[test]
