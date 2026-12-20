@@ -42,7 +42,7 @@ pub struct Verification {
     pub declarations: i64,
 }
 
-/// Load a verification by id.
+/// Load a public verification other than an export check, including runs recorded before `kind`.
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::Error> {
     sqlx::query_as(
         "select v.id, v.candidate_id, v.build_id, v.verifier_version, v.started_at, v.finished_at, v.result,
@@ -63,19 +63,85 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         where v.id = $1 and v.visibility = 'public'",
+         where v.id = $1 and v.visibility = 'public' and v.kind is distinct from 'export'",
     )
     .bind(id)
     .fetch_optional(pool)
     .await
 }
 
-/// Whether the run took a library's compiled modules as given (ADR 0021,
-/// [`crate::listing::took_library_as_given`]), from its sealed attestation: it names no replay of
-/// its library image, or one QED does not hold (ADR 0048). Its declarations are then `unchecked`
-/// for that reason, which the page and the API say. False for a verification QED has no
-/// attestation of.
-pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+/// What the library a run took as given rests on, read from its sealed attestation (ADR 0021,
+/// ADR 0048, ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunLibrary {
+    /// The run took no library's compiled modules as given: a core environment, or kernels that
+    /// read exports or replay the whole closure. Also a verification QED has no attestation of.
+    None,
+    /// The run's sealed record says QED took the library image as given and did not check its
+    /// modules again (ADR 0058). `given_now` is whether the table of given images
+    /// ([`crate::library_basis::GIVEN`]) still names the image: a run listed on an image that a
+    /// later change took out of the table is still described by what its record says, with a
+    /// note that QED no longer takes the image as given. `replay_set_sha256` names the replay of
+    /// the image the run also names, when QED holds it.
+    Given {
+        record: crate::library_basis::LibraryRecord,
+        given_now: bool,
+        replay_set_sha256: Option<String>,
+    },
+    /// The run names a replay of its library image by its own kernels that QED holds (ADR 0048).
+    Replayed { replay_set_sha256: String },
+    /// Neither: the run counts no kernel, and its declarations are `unchecked`
+    /// ([`crate::listing::library_without_basis`]).
+    WithoutBasis,
+}
+
+impl RunLibrary {
+    /// `given`, `replayed`, or `none` for a library without a basis; `None` when the run took no
+    /// library as given.
+    pub fn basis(&self) -> Option<&'static str> {
+        match self {
+            RunLibrary::None => None,
+            RunLibrary::Given { .. } => Some("given"),
+            RunLibrary::Replayed { .. } => Some("replayed"),
+            RunLibrary::WithoutBasis => Some("none"),
+        }
+    }
+}
+
+/// What the library of the run sealed in `a` rests on ([`RunLibrary`]), with `set_holds` whether
+/// the database holds the replay set the run names. A record of the library taken as given is
+/// read from the attestation, as it was sealed: well formed and naming the image the run mounted.
+/// Whether QED still takes that image as given is the table's answer now (`given_now`).
+pub fn of_attestation(a: &crate::attestation::Attestation, set_holds: bool) -> RunLibrary {
+    if !crate::listing::takes_library_modules(a) {
+        return RunLibrary::None;
+    }
+    let replay_set_sha256 = match &a.library_replay {
+        Some(r) if set_holds && crate::listing::names_library_replay(a) => {
+            Some(r.set_sha256.clone())
+        }
+        _ => None,
+    };
+    let sealed = a
+        .environment
+        .library
+        .clone()
+        .filter(|_| crate::listing::library_sealed_as_given(a));
+    match (sealed, replay_set_sha256) {
+        (Some(record), replay_set_sha256) => RunLibrary::Given {
+            given_now: crate::listing::library_given(a),
+            record,
+            replay_set_sha256,
+        },
+        (None, Some(replay_set_sha256)) => RunLibrary::Replayed { replay_set_sha256 },
+        (None, None) => RunLibrary::WithoutBasis,
+    }
+}
+
+/// What the library run `id` took as given rests on ([`RunLibrary`], [`of_attestation`]). A
+/// replay set counts only when the database holds it and no root of its replay failed, as when
+/// the run was recorded (`db::library_replay::set_holds`).
+pub async fn run_library(pool: &PgPool, id: Uuid) -> Result<RunLibrary, sqlx::Error> {
     let attestation: Option<serde_json::Value> =
         sqlx::query_scalar("select attestation from verifications where id = $1")
             .bind(id)
@@ -84,19 +150,20 @@ pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx
     let Some(a) =
         attestation.and_then(|a| serde_json::from_value::<crate::attestation::Attestation>(a).ok())
     else {
-        return Ok(false);
+        return Ok(RunLibrary::None);
     };
     if !crate::listing::takes_library_modules(&a) {
-        return Ok(false);
+        return Ok(RunLibrary::None);
     }
-    match &a.library_replay {
+    let set_holds = match &a.library_replay {
         Some(r) if crate::listing::names_library_replay(&a) => {
-            Ok(!crate::db::library_replay::set_holds(pool, r)
+            crate::db::library_replay::set_holds(pool, r)
                 .await
-                .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?)
+                .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?
         }
-        _ => Ok(true),
-    }
+        _ => false,
+    };
+    Ok(of_attestation(&a, set_holds))
 }
 
 /// A module a run used instead of compiling it (ADR 0023): the module, and the attestation and
@@ -161,7 +228,8 @@ pub async fn unsealed_run(
          left join projects p on p.id = c.project_id and p.visibility = 'public'
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = r.environment_id
-         where r.id = $1 and r.visibility = 'public' and r.verification_id is null",
+         where r.id = $1 and r.visibility = 'public' and r.verification_id is null
+           and r.kind is distinct from 'export'",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -171,7 +239,9 @@ pub async fn unsealed_run(
 /// The verification a sealed run produced.
 pub async fn of_run(pool: &PgPool, run_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "select verification_id from runs where id = $1 and visibility = 'public' and verification_id is not null",
+        "select verification_id from runs
+         where id = $1 and visibility = 'public' and verification_id is not null
+           and kind is distinct from 'export'",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -208,7 +278,7 @@ const WITH_PREFIX_SQL: &str =
      left join builds b on b.id = v.build_id
      left join candidates c on c.id = v.candidate_id
      left join projects p on p.id = coalesce(b.project_id, c.project_id) and p.visibility = 'public'
-     where v.id between $1 and $2 and v.visibility = 'public'
+     where v.id between $1 and $2 and v.visibility = 'public' and v.kind is distinct from 'export'
      union all
      select r.id, true, r.verification_id,
             coalesce(rv.result, case when r.state = 'running' then 'running' else 'fault' end),
@@ -217,7 +287,7 @@ const WITH_PREFIX_SQL: &str =
      left join verifications rv on rv.id = r.verification_id and rv.visibility = 'public'
      left join candidates c on c.id = r.candidate_id
      left join projects p on p.id = c.project_id and p.visibility = 'public'
-     where r.id between $1 and $2 and r.visibility = 'public'
+     where r.id between $1 and $2 and r.visibility = 'public' and r.kind is distinct from 'export'
      order by started_at desc limit 50";
 
 /// The public runs whose ids start with `hex`, newest first, each once: a run of the engine

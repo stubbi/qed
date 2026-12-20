@@ -56,6 +56,77 @@ It takes one fact from git without a hash: whether the commit is on a branch or 
 repository. Neither that nor anything else of the step decides a verdict. A published item's
 verdict is its private run's, whose sealed attestation the public verification carries.
 
+### Exports a client compiled
+
+A check of a submitted export (ADR 0056) moves the build to the client: the client compiles its
+module and runs `qed-export --delta`, and QED compiles nothing. The trust boundary moves with it.
+The export is untrusted bytes in every case, as an export from a sandboxed build step is; the
+exporter on the client is untrusted, as the client is. Nothing the client says decides a verdict:
+not its export's header, not the types its `extern` lines give, not its source.
+
+What the site does with an upload (`PUT /api/v1/exports/{sha256}`, `crates/qed-web/src/checks.rs`):
+
+- it reads the body as it arrives, through `qed_source::check::Scanner`, and holds at most one line
+  (1 MiB, at most 65,536 JSON values, counted before the line is parsed) and four bytes per
+  expression; it stops at the first limit of decision 1 the bytes pass (16 MiB, 1 MiB a line,
+  20,000 new declarations, 256 imports, expressions nested deeper than 16,384 levels, JSON nested
+  deeper than 32 levels), before it reads further;
+- an account streams as many uploads at once as its `export_uploads_at_once` (1 by default), two
+  at most stream in one site process (`QED_EXPORT_UPLOADS`), the MCP tool's inline export
+  included, an account never all of them, and an upload waits up to 5 s for both; an upload takes
+  at most 120 s and sends at least 256 KiB in every 5 s, and every upload that records no export
+  is charged against the account's bytes a day, so holding a slot is never free: one QED stops
+  reading for its time or pace, or that breaks off, its declared length (16 MiB without one), one
+  it reads and refuses the bytes it read; an account uploads at most its bytes a day, each check's
+  source counted the first time the account sends it, and passes them by at most what its uploads
+  in flight hold, since nothing is reserved;
+- it refuses a body that starts like a compiled module (`olean`), and a request with any field it
+  does not know, so no compiled file reaches QED by this path;
+- it hashes the bytes it read and keeps them only when they hash to the SHA-256 the address names,
+  in the blob store under that hash;
+- it parses each line as JSON only to count and bound it. It resolves no name and trusts no type.
+
+A check (`POST /api/v1/checks`, a batch item of `kind: "export"`, the MCP tool `check_export`)
+names an export its own account uploaded, and every limit of decision 1 is applied before any work:
+the export with the registry closure of its imports, summed from the sizes each registry module
+recorded (`db::registry_entries::closure`). Its namespace must be its account's: the first part is
+the account's name, and no other account holds the namespace in the registry
+(`namespace_not_owned`), so a check cannot bind names where another account's do. Its `module` is
+the one the export's header names (`module_mismatch`), as the record and the reuse key name it. A
+pair's target entry is read in the scope the check is made in, as its imports are: a statement
+entry the account may see (`target_unknown`, `target_not_statement`). The source is for display.
+No verification step reads or compiles it. One database transaction records the check, its job
+if started, its source receipt (`check_sources`, once per account by SHA-256), and the check id
+on its `Idempotency-Key` or batch item. A new receipt commits only after the blob store confirms
+the source's SHA-256. The site writes without probing other accounts' objects. It allows up to
+four creation transactions per process. Each counts new bytes under the account lock before
+writing. The source write and each database lock wait have a 2 s limit. A database statement
+has 5 s. A storage error rolls back that item and releases the claim for a retry. A process
+that lost the claim on that key or item rolls the transaction back. A retry after a crash can
+therefore recover the committed check or make it once. A stopping site process waits 10 s for
+its tasks and starts no further batch item. The hourly retention sweep marks an unsettled batch
+item older than seven days `batch_item_expired` unless a process still holds the claim. This
+releases its place in the client's quota even if checks have since been disabled. It never
+changes an existing check or verdict.
+
+The blob store deletes nothing. A sealed check names its source and its page shows it.
+An unused export stays after its row is swept. A write that reaches storage before a failed
+commit can also leave unreferenced bytes. A retry writes them to the same content address.
+Removing objects nothing names is a follow-up. The worker then reads the stored export again with QED's reader, resolves every
+name against the library's name table and the registry, and has the counted kernels check the
+declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
+submitted and say that QED checked the export, never that it compiled the source.
+
+An ended check answers what it registered (`db::checks::get`): the registry module its run made,
+found through the run's `made` row of `registry_checks`, or null, and that module's entries in
+order, each with its `entry_sha256` and names, read from `registry_module_entries`,
+`registry_entries` and `registry_constants`. Only the account's own modules and public ones are
+read. A list of checks and a batch's status show at most 256 entries a check, so an answer stays
+small; the check's own answer shows them all.
+
+Everything here is off unless `QED_EXPORT_CHECKS` names the environment; while it names none, every
+request of this kind answers `export_checks_off` and nothing is recorded.
+
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
 
@@ -282,10 +353,15 @@ read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages and the toolchain's
 compiled modules (`Init`, `Std`, `Lean`, `Lake`) are taken as given. The packages were built from
-source into the environment image and rest on the library replay ([Library replay](#library-replay)):
-a module-replay run in a library environment is listed only when its attestation names a sealed
-replay of its library image by its own counted kernels (ADR 0021, ADR 0048). The toolchain's
-modules come from the checksum-pinned Lean release in the verifier image.
+source into the environment image, and what they rest on is the image's basis
+([Library basis](#library-basis)). For an image QED takes as given (`given`, today
+`v4.33.1-fc-9097e2f9`): Library constants rest on QED's own build of the pinned sources, which
+Lean's kernel checked at build time; QED's counted kernels do not check them again (ADR 0058).
+For every other image (`replayed`), a module-replay run is listed only when its attestation names
+a sealed replay of its library image by its own counted kernels ([Library
+replay](#library-replay), ADR 0021, ADR 0048). QED no longer replays library images (ADR 0058), so
+no new run on a `replayed` image lists. The toolchain's modules come from the
+checksum-pinned Lean release in the verifier image.
 
 A module kernel replays a module into the environment of the module's imports, so a constant whose
 name the imports have is a constant the replay cannot check on its own. Lean v4.33.1's replay does
@@ -316,14 +392,68 @@ and path and named `owner.repo` on GitHub (ADR 0004). A library the operator dec
 (`name=Mathlib` in `QED_PROJECTS`) is listed under that registered project (`mathlib`), and so are
 later commits and submissions of the library's repository.
 
-### Library replay
+### Library basis
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
-compiled modules. The library replay checks those modules once per library image and kernel
-profile, root by root (ADR 0048, stubbi/qed#158). The worker runs it when `QED_LIBRARY_REPLAY`
-names the image; each root is a run of its own in the cluster, with the step pods and the step
-limit of a run, and up to `QED_LIBRARY_REPLAY_RUNS` roots run at once (1 by default), each with a
-run's room held back from verify jobs.
+compiled modules. Each library image has a basis, which decides whether the run's counted kernels
+count (`qed_core::library_basis`, `listing::library_without_basis`):
+
+- `given`: `library_basis::GIVEN` names the environment and the image's digest. It names one,
+  `v4.33.1-fc-9097e2f9` at
+  `ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef`,
+  on the owner's decision of 19 Dec 2026 (ADR 0058). Library constants rest on QED's own build of
+  the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not
+  check them again (ADR 0058). The run's attestation records it in `environment.library` (basis,
+  image, decision, note), and `listing::library_given` counts the run's kernels only when that
+  record names the image the run mounted and the table names both. What that build takes as given,
+  and what the guarantee loses against a replay (one kernel for library constants instead of two,
+  the compiled files themselves, a source that turns the kernel check off with
+  `debug.skipKernelTC` or adds a declaration with `addDeclWithoutChecking`), is in ADR 0058. A
+  recorded one-time scan of each image's pinned sources and package options for anything that
+  turns the kernel check off is decided and comes in a later change; it is a signal, not a proof.
+- `replayed`: every other image. The run's kernels count only when its attestation names a
+  sealed replay of the image by the same kernels that QED holds ([Library
+  replay](#library-replay)). QED no longer replays images, so no run recorded since ADR 0058
+  names one.
+
+Every library image QED builds from pinned sources is in the table: the only one is that of
+`v4.33.1-fc-9097e2f9` (`deploy/environments/v4.33.1-fc-9097e2f9`, the one environment
+`.github/workflows/library-images.yaml` builds). The core environments have no library image.
+
+The table is code, so a change of what QED trusts is a reviewed change. A rebuilt image has
+another digest and is `replayed` until a change names it. Pages and the API describe a run by
+the `environment.library` its attestation sealed (`read::verifications::of_attestation`), naming
+the image's digest: a run listed on an image a later change takes out of the table keeps
+`basis` `given`, and its note says that QED took that image as given when it recorded the run,
+no longer does, and that a new run on it counts no kernel. Read back, the run is judged from
+that record too (`listing::counted_kernels_as_recorded`), so its declarations keep the status they
+were recorded with and are never called unchecked. Its listing stays until ADR 0052's
+`relist` exists (ADR 0058, "Consequences"). Runs recorded before ADR 0058 have no
+`environment.library` and count no kernel without a set, at record time and at every read; they
+list only through a new run (ADR 0058, "Runs recorded before this change"). Once for each image in
+the table, a sweep (`library-given`, `qed_worker::sweep::library_given`) queues one new run of each
+public candidate whose latest run in that environment passed but names no basis; when a change
+swaps the digest the table names, that is every public run that passed there on the old image.
+A private batch item is its client's: the client submits it again in a new batch and publishes the
+new item.
+
+### Library replay
+
+The library replay checked a library image's modules once per image and kernel profile, root by
+root (ADR 0048, stubbi/qed#158). QED no longer runs it (ADR 0058): the worker's replay loop, its
+hold on verify jobs, the room it kept from the job loops and the settings `QED_LIBRARY_REPLAY`,
+`QED_LIBRARY_REPLAY_MEMORY` and `QED_LIBRARY_REPLAY_RUNS` are gone. Its replay of
+`v4.33.1-fc-9097e2f9` sealed a set on 19 Dec 2026 (`d421b2ae…`, 205 roots passed). Runs recorded
+while the worker ran the replay keep naming that set, and the rules under "The set" still read
+them. A run recorded since names no set: on a `given` image it counts its kernels on the library
+taken as given ([Library basis](#library-basis)), and on a `replayed` image it counts none. A
+worker that starts lets go every verify job that a worker of an earlier release held for a replay
+(`db::library_replay::release_holds`). The tables (`library_replays`, `library_replay_sets`,
+`library_replay_plans`, `library_replay_splits`, `library_replay_holds`) and the root records are
+kept for history, and `GET /api/v1/status` shows them under `library_replays`. The verifier's
+runner of one root (`pipeline::run_library_root`) and its attack tests stay, so the corpus keeps
+its cases. What follows is how the replay ran, which is what its records say. Each root was a run
+of its own in the cluster, with the step pods and the step limit of a run.
 
 - **Roots.** The worker lists every `.olean` of the image's library directories from the mounted
   volume and names each module as Lean's `String.toName` reads it back, with `«»` around a part
@@ -350,7 +480,7 @@ run's room held back from verify jobs.
   step mounts the root's empty `scratch` directory read-only: a root's lean path is all the
   image's, and the Kubernetes executor runs a step in the run directory one of its paths names.
   The module check and each kernel step ask for the memory of the root's attempt
-  (`QED_LIBRARY_REPLAY_MEMORY`: 10, 16 and 20 GiB by default), bounded by the run's memory and at
+  (`QED_LIBRARY_REPLAY_MEMORY` set it: 10, 16 and 20 GiB by default), bounded by the run's memory and at
   least `QED_STEP_MEMORY_MIN`. A step that runs out of it is a fault, and so is one that ends with exit
   code 128, no signal, and no reason but `Error`: runsc 20261012.0, which the cluster runs under the
   systemd cgroup driver, reports a memory kill so. Its record says it ended with 128, never that it
@@ -374,7 +504,8 @@ run's room held back from verify jobs.
   40 of a root use no attempt; after that a takeover or a refused retry uses one, so a root that
   itself stops the worker ends as a fault after 43 runs. A stop the worker was told of, or saw under
   other kernels, never uses one. The cap is a backstop for restarts whose cause is not fixed yet
-  (ADR 0048, decision 4). A failed root stops the replay, and no run in the image lists. So a root
+  (ADR 0048, decision 4). A failed root stopped the replay, and no run in a `replayed` image
+  listed; a run on a `given` image never rested on the replay (ADR 0058). So a root
   fails only on a verdict its log shows: `qed-modcheck`'s refusal, or, from a kernel that exits 1, a
   `(kernel)` error that is not one of the kernel's stops, the import refusing a name declared twice,
   or the replay's check of an inductive type. qed-leanchecker prints the kernel's error at the start
@@ -384,22 +515,24 @@ run's room held back from verify jobs.
   `lean4lean does not support '<reduction>' reduction`; in lean4lean's line a stop must be the whole
   message. Exit 1 without a verdict, as on a file Lean could not read, is a fault, and a verdict on
   any line wins over a stop. A root that faulted on each of its attempts and is not split is stuck:
-  no set can cover the image under its key, and the held verify jobs run without one. The other
+  no set can cover the image under its key, and the held verify jobs ran without one. The other
   roots still run, so that one pass finds every root that does not pass. A root that failed wrongly
   keeps its row; the way back is a fix that changes `kernels_sha256`, such as a raised `RULES`, and
   a new replay under it (ADR 0048).
-- **The set.** When passing roots cover every module of the image and no root failed, the worker
-  seals a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
+- **The set.** When passing roots covered every module of the image and no root failed, the worker
+  sealed a replay set (`qed.library-replay-set/v1`, `library_replay_sets`): image, kernel profile,
   kernels and binaries, the module list's SHA-256, and each passing root's record. Every later run
-  in the image names it in its attestation (`library_replay`). Its kernels count only when the set
+  in the image named it in its attestation (`library_replay`) until ADR 0058; no run names one
+  since. Its kernels count only when the set
   names the run's image and profile and each counted module kernel that accepted the run has the
   binary the set names (`listing::names_library_replay`), and the record path checks that the
   database holds the set and no root of the replay failed (`db::library_replay::set_holds`).
   A run recorded before the set existed names none and is not listed. A run that names no set QED
   holds for its kernels lists nothing new and takes no listing away: it replaces no verified,
-  conditional or open theorem. While the replay is pending, the worker holds the verify jobs of
-  the image's environment without using their attempts: until a set is sealed, a root fails or is
-  stuck, or no root has ended for six hours. A stalled replay holds no job until a root ends again.
+  conditional or open theorem. While the replay of a `replayed` image was pending, the worker held
+  the verify jobs of the image's environment without using their attempts: until a set was sealed,
+  a root failed or was stuck, or no root had ended for six hours. The replay of
+  `v4.33.1-fc-9097e2f9` let its held jobs go when it sealed its set on 19 Dec 2026.
 
 A `=M` root replays nothing, since `M` has no constant for a kernel to replay. What a kernel's
 replay of `M` adds besides is the import of `M`'s whole closure, which refuses one name declared
@@ -896,12 +1029,12 @@ limit less what is left behind, divided by what one run needs (`room::room`). Th
 verify job only while fewer verify jobs run, across all workers, than that room
 (`jobs::claim_within`). Each claim of a verify job takes a Postgres advisory lock first, so two
 workers cannot both take the last place. The job loops start at once and take every other kind of
-job, but no verify job until the first measurement has ended, so a worker that starts while an
-earlier one's runs still hold the quota leases only what is left. A read that takes more than 10 s
-counts as failed, so leasing never waits on the API server for longer. When a read fails, the last
-measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
-not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
-more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
+job, but on Kubernetes they take no verify job until the first successful measurement. A worker
+that starts while an earlier one's runs still hold the quota leases only what is left. A read
+that takes more than 10 s counts as failed. After the first success, the last measurement stands
+for a minute. When it expires or no quota limits what a run needs, only `QED_MAX_RUNS` limits the
+room. The wait for room still keeps refused runs from using attempts. When one run needs more than
+a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 `QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
 leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
@@ -929,7 +1062,13 @@ hold only against the jobs it kept back, at a cost that does not grow with the h
 is open in stubbi/qed#177.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
-`QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
+`QED_SHUTDOWN_GRACE_SECS` to end. Housekeeping and the metrics go on meanwhile, so `/healthz`, the
+queue snapshot, the lease expiry and the reaper stay current however long that takes. Production
+gives the jobs minutes, enough for a run that had just started (stubbi/cloud
+`deploy/apps/qed/worker.yaml`): what a run did is kept whole only on the worker that ran it. A run
+taken up by the next worker repeats the steps that run in the worker's own process, and, after a
+release that moved the verifier pin, every step, since each step's identity names the image.
+When the grace period ends, the worker aborts the rest and puts their jobs back without using
 an attempt: queued at once, their candidates queued with the reason `the worker stopped before the
 run ended; the run starts again` (`jobs::release_held`). Their runs are suspended, and keep their
 step Jobs and volumes for the next worker ("Taking up a run"). With `QED_ADOPT_SECS` at 0, or for a
@@ -1000,10 +1139,6 @@ trust boundary is unchanged: an adopted attempt gives the trusted side the exit 
 it hashes and the log that a fresh attempt on the same inputs would give, and the pipeline judges
 them as it would.
 
-A library replay root put back by a stop keeps its run id until `QED_ADOPT_SECS` after the stop
-(`library_replays.adopt_until`), or for as long after its lease ran out, and its next claim takes
-it up the same way.
-
 The worker renews a job's lease from the start of its run until the transaction that records the
 run commits, or until the job is back in the queue, so a slow end of a run (the executor's
 cleanup, the attestation's upload) never costs the job its verdict. The renewal ends with the run
@@ -1056,9 +1191,12 @@ is ended, again under the job's claim. `record_run` records a run only if every 
 is this claim's, made for the step and pod the record names it with, and ended, in the transaction
 that writes the record, and marks them recorded. A lease of an earlier claim, of another
 generation, of another step or pod, or one that a fault voided records nothing. Housekeeping
-deletes leases older than 7 days. A stopped worker's slots are not taken up: it deletes its own
-once its steps ended, and the next worker process deletes every slot pod an earlier one left at
-its first refill (the worker runs one pod at a time, Recreate).
+deletes leases older than 7 days. Each worker deletes its own slots once its steps end. A new
+worker can start while another drains. A refill gives the other worker's pending slots the longest
+allowed wait for a start (600 s). For other slots it uses each pod's own `activeDeadlineSeconds`
+from the reported start, allowing 600 s to start if the start time is missing. Even a finished pod
+can still be needed for its exit code. The refill deletes an expired pod only if its Kubernetes
+resource version still matches the listing. It never reuses another worker's slots.
 
 **The worker's side.** It takes a ready slot before it reads any input, then hashes each file
 input and sends it one frame (1 MiB) at a time, so it never holds more of an export than one frame.
@@ -1127,9 +1265,7 @@ directory, `qed-run-<group>`, one volume, each in `m<k>`. Each member's lease is
 own record is written. Each member's run is recorded in a transaction of its own by the same code
 as a run alone (`verify::record_run`), every verdict before any member's compiled modules, and a
 member whose lease was lost records nothing. A member that faults is queued again; its next
-attempt is not its first, so it runs alone. While the library replay of an environment is pending
-(ADR 0048), a job there leads no group and is held as a run alone is. Each member names the replay
-set of its library image, as a run alone does. A member that a batch sharing a sandbox gave no
+attempt is not its first, so it runs alone. A member that a batch sharing a sandbox gave no
 outcome of its own goes back to the queue the same way to run alone, and its group run is
 abandoned. It goes back as soon as the group sends it alone, while the other members go on, and
 keeps its place in the queue, so its run alone waits neither for the group run to end nor
@@ -1363,6 +1499,12 @@ constant outside it, and `qed-export --library` the delta export of every module
 which `qed-verify name-table` builds the library name table. Those formats, the canonical form the
 kernels read and the reader's answer are in [export-format.md](export-format.md) (ADR 0056). QED
 takes such exports only in environments that `QED_EXPORT_CHECKS` names, and it names none by default.
+The reader keeps the export kernels' rule for unsafe declarations above: the `_unsafe_rec` Lean adds
+for a safe recursive definition is left out of the canonical export when no kept declaration
+mentions it, and the `_unsafe_rec` of a `partial def` is refused. A new private constant that
+prints as a library constant is accepted only when it is the same declaration as each one it prints
+as and every name it mentions resolves to one declaration across the whole image (ADR 0056,
+amended 19 Dec 2026 with the owner's acceptance).
 
 **Determinism, measured.** For the same input and import order the export is byte-identical across
 runs: a small file, a pair, and the full v4.36 `Init` export (SHA-256 equal on repeated runs). One
@@ -1371,6 +1513,93 @@ quirk: the exporter shares expressions up to `Expr.eqv`, which ignores binder in
 different import orders. QED's hashes therefore leave binder info out. The sha256 of every export
 is in the attestation, and exports are stored (content-addressed) up to `QED_KEEP_EXPORTS_UP_TO`
 bytes.
+
+## Registry entries
+
+ADR 0056, decision 6 (`qed_core::registry_entries`, `qed_core::db::registry_entries`,
+`migrations/0450_registry_entries.sql`). Off by default: the worker records nothing unless
+`QED_EXPORT_CHECKS` names the environment (a comma-separated list of environment ids), and every
+lookup finds nothing while the tables are empty.
+
+**Formats.** An entry (`qed.entry/v1`) is one Lean declaration that every counted kernel of its run
+accepted: a definition, theorem or opaque, or an inductive block with its constructors and
+recursors. Its key is the SHA-256 of the canonical JSON (RFC 8785) of everything stored of it: the
+schema, environment, kind, universe levels, each constant's name, kind and type, value and
+statement hashes, the canonical form, the SHA-256 of its canonical lines, the library constants it
+names (module, name, `closure_sha256`, sorted by name), the keys of the entries it refers to (a
+sorted set), its `closure_sha256`, its axioms (a sorted set) and its statement and copy flags. An
+entry rests only on `propext`, `Classical.choice` and `Quot.sound`; a statement entry (a
+challenge's statement, value `sorry`) also on `sorryAx`, and is a target, never a dependency. A
+registry module (`qed.registry-module/v1`) is a run's entries as one module: environment, library
+image, Lean module name, the header's imports in order (`{"library": ...}` or
+`{"registry": <module_sha256>}`), and each entry's key and lines hash in order. Later submissions
+import it by that hash. Loading a closure computes every entry's key and every module's hash again
+from the stored rows, and a difference refuses the submission (`registry_entry_damaged`).
+
+**Sealed runs.** What the registry records of a run is read from its sealed attestation, which must
+hash to the digest it was sealed with, be the one the transparency log holds for the run, and
+agree with the verification row: the environment, the
+library image (`environment.images["environment"]`), the verifier, and each counted kernel step
+(`kind: kernel`, `counts: true`), whose outputs name the registry module it checked
+(`registry_module_sha256`), its binary (`binary_sha256`), its build (`kernel_build_sha256`) and its
+export parser (`parser`). Every counted step names the same module. A module is recorded only from
+a run that passed, whose counted kernels all accepted it and named its hash; a re-check only from a
+run whose kernels named the module's hash, in the module's scope. A re-check is an acceptance only
+when its run passed, and a rejection only when a counted kernel rejected; a run that failed
+otherwise records nothing. A run is the check of one module. A run of a module the scope holds
+already (the same file in another namespace) is recorded against it, with its check, its imports
+and its namespace's names, and a retry of a recorded run gets what it recorded. A run recorded as
+a re-check makes no module, also when its re-check is recorded while the module is.
+
+**Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
+the submission's own Lean module. A namespace binds each name, and each display name (the name
+without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
+namespace print alike and a public binding never changes what a private one resolves to. A name
+lookup reads the name's one binding on its key and checks its scope. A record binds its names in
+display-name order, so two records into one namespace never wait on each other in a cycle. A
+declaration name or library constant name the registry indexes is at most 1,024 bytes; a longer
+one refuses the module by name.
+
+**Scopes.** A public run makes public entries; a private run makes entries private to its
+requester. The scope comes from the sealed verification, never from the caller. A public run
+imports public modules only. A module is recorded once per scope, and so is an entry: a later run
+of the same scope that repeats an entry lists the stored one again, so an entry may be in many
+modules. Another account's identical private declaration is its own entry. Every read takes a
+scope, and a module or entry lookup probes each scope it may see on its own index key, so another
+owner's private module answers as a missing one does: same query, same response. A namespace
+(`<account>/<rest>`) belongs to the account its first part names and binds each Lean module name
+and each declaration name once, for good.
+
+**Closure limit.** Decision 1's limits (16 MiB of canonical lines, 20,000 declarations, 256
+registry modules, 256 imports) hold for the export and its whole transitive registry closure
+together. Each module stores its closure as rows and its closure's sums when it is recorded, so
+the limit is read from stored sizes and nothing recurses through imports. When the sum of the
+imports' closure sums is within the limits, so is their union; otherwise one aggregate over at most
+256 x 256 member rows decides. A refusal (`closure_too_large`) names the sizes and the limits.
+
+**Counting.** A module counts in the environment `L` a submission is checked in when (1) it was
+made in `L` or an earlier link of `L`'s chain, (2) no re-check anywhere rejected it (a `may_reject`
+record excuses no rejection until a record's scope predicate is read, ADR 0052 Work 4), (3) some
+acceptance of it in the chain rests on
+no binary, kernel build, verifier, image or environment that an active `may_accept` record names,
+where an acceptance is a check in which every counted kernel of its environment took part and
+accepted, (4) one such acceptance was made with `L`'s library image, or else the acceptance of the
+run that made it still holds and every library constant its entries name has the same
+`closure_sha256` in `L`'s image, which declares none of its names (an acceptance made with a third
+image never stands in for either), and (5) the trusted checks of decisions 2 to 4 under the current
+verifier passed in `L` with `L`'s image, once per verifier and image, from stored data. An entry
+counts where its module and
+every module of its closure count. Counting is computed when asked, never stored: a `may_accept`
+record takes back the modules it touches and everything whose closure holds one at once, and a
+withdrawal gives back what no other active record holds. `touched_by` names, in keyset pages, every
+run a record touches: the runs that recorded such a module and the runs whose registry imports hold
+one, which `registry_run_imports` records; relist and the listing of a run of the export kind ask
+`run_counting` of each. Only a defect record starts it: the runs a rejecting re-check or a change
+of counted kernels touches are found by ADR 0052 Work 8's triggers, which are not built yet; until
+then counting at intake still reads them live. A refusal is `entry_not_counted`, naming each
+module and why. Until ADR
+0052 Work 4 and 6 land, the caller passes the active defect records and the chain, and a record's
+scope predicate is not read, so a record takes back everything its identities touch.
 
 ## Hashes
 
@@ -1555,10 +1784,11 @@ run wrote, the project's and its fetched packages'. Each has one part, under a r
 does not have ([What a run may bring](#what-a-run-may-bring)), and binds each name to the constant
 the kernels check ([The names and constants of a module](#the-names-and-constants-of-a-module)).
 The declarations of the environment's own packages come from the environment's compiled modules,
-which QED builds from source into the environment image. The library replay (see
-[Library replay](#library-replay)) checks them once per image and kernel profile; a run's
-declarations are listed only when its attestation names a sealed replay of its image (ADR 0021,
-ADR 0048). Lean's reader of compiled files does not validate them; the kernels use it for the run's
+which QED builds from source into the environment image. For a `given` image, library constants
+rest on QED's own build of the pinned sources, which Lean's kernel checked at build time; QED's
+counted kernels do not check them again (ADR 0058). For a `replayed` image a run's declarations
+are listed only when its attestation names a sealed replay of its image (see
+[Library replay](#library-replay), ADR 0021, ADR 0048), which no run recorded since ADR 0058 does. Lean's reader of compiled files does not validate them; the kernels use it for the run's
 modules too. The advisory export kernels re-check
 the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
 
@@ -1579,6 +1809,22 @@ The cost grows with the whole import closure, in every run. The core v4.33.1 env
 kernels in module replay, `v4.33-module-replay+v4.36-advisory`, with the module check (ADR 0021):
 `fresh` replays the library in every run, and on the Formal Conjectures library `leanchecker --fresh`
 did not finish within a step's 30 minutes.
+
+### Checks of submitted exports
+
+A check of a submitted export (ADR 0056) gives each counted kernel the reader's canonical export and
+the entries of the registry modules it imports, through the kernel's export input: a binary of its
+own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`)
+with a parser that shares no code with any other.
+It imports the exact library closure the export names, adds the entries, has the kernel check every
+new declaration, and fails unless its own writer writes the lines it read back byte for byte.
+[Kernel input](kernel-input.md) gives the formats and the rules. `qed-verify export-check` is
+the one-shot step command. Only exit 0 (accepted) and 1 (rejected) decide a proof. A refused
+request (2), disabled checks (3), malformed input (4), a crashed kernel (5), a command error
+(64) or a CPU timeout (124) gives no verdict. Each kernel process has 30 s of CPU from the moment it gets its input
+(`kernel_time_limit`, decision 4). The image build stops unless both export inputs give every case
+of `export-verdicts.sh` the module path's verdict and agree on every mutant of `differential.sh`.
+Nothing runs them until `QED_EXPORT_CHECKS` names an environment.
 
 ## Mathlib cache safety
 
@@ -1606,14 +1852,18 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
 | conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A source can give its own axiom that name. QED explains `T._native.native_decide.ax_1_1` as `native_decide`'s only when it states `Decidable.decide p = Bool.true`, `T` uses it, and its source line is inside `T`, at the tactic. A source's own axiom that `T` uses must come before `T`, and an earlier `T` cannot use a later axiom. For any other axiom the page says that the run's source declares it. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
-| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
+| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless QED takes its library image as given (`environment.library`, ADR 0058) or it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
-con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
+con-leche and con-ron another. Two kernels that read a submitted export with one parser are one
+family too (ADR 0056, decision 5, rule 2): a check of that kind names each kernel's `parser` in its
+step outputs. Each environment file names every kernel's `family` and marks the
 toolchain's own checker (`own`). Every declaration row stores which counting kernels accepted or
 declined it (`declarations.kernels`), and the page and API show exactly that. A run that took a
-library's compiled modules as given counts none; its page and the API's `note` say why, and
-`kernel_verdicts` still shows what each kernel of the run did.
+library's compiled modules as given with no basis counts none; its page and the API's `note` say
+why, and `kernel_verdicts` still shows what each kernel of the run did. A listed theorem whose
+run's library QED takes as given says so under its kernels and in the API's `note`, and
+`environment.library` names the image and the decision.
 
 For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 
@@ -1657,6 +1907,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Submitted export (ADR 0056) | at intake, while it streams: 16 MiB, 1 MiB a line, 20,000 new declarations, 256 imports; with its registry closure, 16 MiB, 20,000 declarations and 256 registry modules; the source 256 KiB; 2 uploads at once per site process | same |
 
 ## Re-verification
 
@@ -1790,8 +2041,9 @@ For each item, the worker takes the challenge files and the solution file from t
 candidate, checks that they are exactly the inputs its sealed attestation names, each with the
 SHA-256 and length the attestation gives the same path and role, computes its git blob id, and
 compares it with the blob id of that path. Every file must match. Then the listing rule decides,
-on the sealed private pass: a pass that took a library's compiled modules as given and names no
-replay of them waits (ADR 0021), and any other judgement than `verified` is not listable. A run
+on the sealed private pass: a pass that took a library's compiled modules as given with no basis
+waits (ADR 0021, ADR 0058), and any other judgement than `verified` is not listable. A pass
+recorded before ADR 0058 names no basis and keeps waiting; the item is submitted again. A run
 that reused a module another private run compiled names that run (ADR 0023) and is not published:
 a public record never names a private run. An item whose files another item already published at
 that source shares that publication and records nothing of its own run.
@@ -1829,7 +2081,11 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
   For a native revision the subject records the revision digest, toolchain, source file hash and
   the hashes of the generated Lake configuration and manifest.
 - `environment`: id, toolchain, packages with revisions, kernel profile, image digests, the
-  reference's SHA-256;
+  reference's SHA-256, and `library` where QED takes the library image as given: `basis` (`given`),
+  `image` (by digest, the image the run mounted), `decision` (the path of ADR 0058) and `note`
+  ("Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
+  build time; QED's counted kernels do not check them again (ADR 0058)."). It is left out
+  otherwise, so earlier attestations keep their digests;
 - `tools`: every binary with its SHA-256;
 - `steps`: every step as described above, with the SHA-256 of its log. A pair's build steps
   record each challenge module's `module_key`, and a reused one `reused_from`;
@@ -1839,13 +2095,24 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
   kernel, and for a project each comparator configuration it compared with every named theorem's
   result;
 - `run`: runner, operator, run id, start and end, host, limits;
-- `library_replay`, only in a library environment whose replay is sealed: the replay set's
-  SHA-256, the image, the kernel profile, `kernels_sha256`, each counted module kernel with the
-  SHA-256 of its binary, and the number and SHA-256 of the image's modules (ADR 0048). It is left
-  out otherwise, so earlier attestations keep their digests.
+- `library_replay`, only in a run recorded before ADR 0058 in a library environment whose replay
+  was sealed: the replay set's SHA-256, the image, the kernel profile, `kernels_sha256`, each
+  counted module kernel with the SHA-256 of its binary, and the number and SHA-256 of the image's
+  modules (ADR 0048). It is left out otherwise, so earlier attestations keep their digests. A run
+  recorded since names no set.
 
-`seal()` refuses an attestation whose result does not follow from its steps, or whose
-`library_replay` is not well formed.
+- `export_check`, only in a check of a submitted export (subject kind `export`): the check's id,
+  where the request came from, the kernel time it asked for, every attempt of its counted kernels
+  (path, why, the CPU limit, how each kernel ended and its CPU), the advisory mode, when the
+  requester had the counted result, and for a known-declarations run the entries it reused. Such
+  a subject records the module, the export as submitted and QED's canonical form of it, the
+  imports, what the request asks, its namespace and visibility, and `library`: the image by
+  digest, its name table's SHA-256 and the basis `given` (ADR 0058). It is left out of every other
+  kind, so earlier attestations keep their digests.
+
+`seal()` refuses an attestation whose result does not follow from its steps, whose
+`library_replay` is not well formed, or whose `environment.library` is not `given`, has no digest,
+decision or note, or names another image than the run mounted.
 
 ## The log
 
@@ -1995,10 +2262,12 @@ its learner's checks, not the owner's. Past the share a job waits behind everyon
 and still before all batch work. It is not queued as batch work: the elastic claim orders batch
 work across classes by ready time, so it would wait behind the older registry backlog. One sender
 can still hold back others' jobs past their share, which are first in, first out; that is the
-trade-off of two bands over fair queueing per sender. The site's rate limits, kept in each site
-process, bound how fast a sender fills the bands: 20 drafts an hour per account
-(`ratelimit::SUBMIT`), 300 MCP requests a minute per address (`ratelimit::MCP`), and per address
-60 course checks and 20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`).
+trade-off of two bands over fair queueing per sender. The site's rate limits bound how fast a
+sender fills the bands: an account's new drafts an hour, 20 by default and counted from their rows
+(`drafts_per_hour`, `crate::account_limits::draft`), its MCP requests a minute, 300 by default, or
+300 a minute per address without a token (`ratelimit::MCP`), and per address 60 course checks and
+20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`). An account's limits are in
+`account_limits` (docs/operations.md, "Limits per account").
 
 When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
 raised to the sender's band, its own or one a sweep queued; a course check also marks every
@@ -2081,7 +2350,7 @@ its verdict 2.6 ms after; a course check's stream its claim 21 ms after
 ### Room held for checks
 
 `QED_INTERACTIVE_RESERVED_RUNS`, 0 by default and the owner's decision. Above 0, that many of the
-runs the room leaves after the library replay are held for checks: a batch verify job is claimed
+runs the room leaves are held for checks: a batch verify job is claimed
 only while fewer than the room less the held runs batch verify runs run
 (`jobs::claim_within_reserving`, `jobs::claim_elastic_reserving`). Checks still take any free run,
 held or not, by the rules of "Interactive checks"; 0 is those rules unchanged. A job that takes up a
@@ -2096,7 +2365,8 @@ A held run stays empty while no check waits, so it costs batch work a whole run,
 check needs: the room counts runs of `QED_RUN_MEMORY` (20 GiB), `QED_RUN_STEPS` pods and as many
 CPUs, since a run may be a draft that imports a library. In production on 19 Dec 2026 the quotas
 leave three runs, bound by pods (18 after the image holders, six a run), and the library replay
-keeps one. One held run therefore halves batch work, from two runs to one. A course check needs far
+kept one until ADR 0058 removed it. One held run therefore takes batch work from three runs to
+two, and took it from two to one while the replay kept a run. A course check needs far
 less than a run ("Step memory by environment"): 6.5 GiB, a third of a batch run's 20 GiB, which
 today's quota has spare memory for twice over (19 GiB beyond three runs). Its pods and CPUs are
 what the quota lacks. The worker does not count a held run by its check's need yet.
@@ -2152,6 +2422,188 @@ a rolled-back transaction: candidate blocks increased from 27 to 5,182 for verif
 26 to 5,182 for sweep. These are scheduling qualification and query measurements only;
 they are not a production throughput result.
 
+## Checks of submitted exports
+
+QED verifies; it does not need to compile. A client compiles its module, writes Lean's export of
+the new declarations (`qed-export --delta`) and sends it with its source, which is shown and never
+read (ADR 0056). QED's reader resolves the export against the pinned library image's name table
+and the registry modules it imports, writes its canonical form, and QED's counted kernels check
+that, each in a sandbox of its own, used once. This is the run kind `export`
+(`crates/qed-worker/src/check_run.rs`, `crates/qed-core/src/db/export_checks.rs`). It is off until
+`QED_EXPORT_CHECKS` names an environment, and it names none by default.
+
+**Intake.** The REST, batch, MCP and CLI surfaces store the export and the source, check decision
+1's limits, and call `export_checks::create`, the one function that makes a check. It refuses,
+without a row, an environment the setting does not name (`export_checks_off`), one under an active
+`may_accept` defect record (`environment_defect`, naming the record and the fix or the compile
+path), and a batch item that asks for `kernel_time: "batch"` while its account's budget cannot hold
+one reservation (`kernel_budget`, with the date the budget renews).
+
+**Private until Work 9.** Every check is private, whatever its request asks: `create` stores the
+request as private, and the run's verification is the owner's alone. No listing shows an `export`
+verification, and no count includes one, until ADR 0056's Work 9 settles what a public one shows.
+
+**In flight.** An account has at most `export_checks_in_flight` checks started at once that try
+the lane: 4 on the `default` plan, or what the owner sets for the account with
+`qed-worker limits set` (docs/operations.md, "Limits per account"). The checker reads the account's
+limits from `account_limits` and `limit_plans` under the account's lock, uncached, so a raise holds
+at once. A request over the cap is `queued`, first come first served, and starts when one of the
+account's checks ends, in the same transaction. Every decision on an account's checks holds its
+advisory lock, so requests at once never pass the cap. A batch item is never held by the cap: it
+starts at once, and never expires.
+
+**Two waits.** A check that is not running waits for one of two things, and its status says which
+(`wait`, with a next step of its own):
+
+- `cap`: the account has its cap of checks in flight, and all of them run. The check is `queued`
+  for 60 s. If none of the account's checks ends in that time it ends with `in_flight_cap`, which
+  names the cap and asks the requester to send it again when one ends, or to ask QED for a higher
+  cap.
+- `room`: QED's cluster has no place for it. That is a started check whose job waits for a place,
+  or a queued check whose account has a check in flight that does. A busy cluster never ends a
+  check with `in_flight_cap`: while one of the account's checks waits for room, the queued ones
+  keep their place, and their deadline moves on by 60 s at each look.
+
+A check whose kernels the cluster refuses for want of room (a quota, or no node) puts its job back
+as every job waits for room (`jobs::wait_for_room_claimed`, "Waiting for room" above): the job is
+queued again after a backoff without using an attempt, its run is abandoned, its reservation is
+settled with what its kernels used, and the check stays `started`. The next claim runs it again
+from the start. A job that waits longer than `QED_ROOM_WAIT_SECS` in all ends the check as a fault
+with `no_room`, which judged nothing. No decision of ADR 0056 covers waiting for room; the batch
+path (decision 12) inherits the executor's, and the lane does the same.
+
+**Places in turn.** A check's job is ranked by how many of its account's checks on the same path
+were in flight before it. An account's first lane check has priority -100, its second -99, up to
+-1; its first batch item has 100, its second 101, up to 1099. Claims take the lowest priority
+first, so each account's first check goes before any account's second, and every lane check before
+any batch item. One account's thousand batch items do not hold back another account's first. A
+check's job counts as a verify run in the room the worker leases (`jobs::claim_counted`): a lane
+check may take the runs held for checks (`QED_INTERACTIVE_RESERVED_RUNS`), and a batch item may not. A
+check with `kernel_time: "batch"` is of cost class `L` and takes at most a quarter of a worker's
+places (`QED_EXPORT_CHECK_RUNS`), at least one, so checks without it always have places left.
+
+**Paths and limits.** A request from REST, MCP or the CLI tries the lane: a warm slot that has the
+library loaded. A batch item, a check no slot can take at once, a check while slots are off, and
+a check whose lane attempt faulted run on the batch path, each counted kernel in a one-shot kernel
+pod of its own. Each counted kernel has 30 s of CPU on every path, and so does each advisory step.
+A kernel is judged, and charged, on the larger of its CPU time and its container's wall time:
+Kubernetes reports no CPU time, and a kernel pod has one CPU, so its wall time bounds its CPU time.
+A kernel pod's deadline is its limit to the second, with no floor. A kernel that reaches its limit,
+or is ended at its deadline, ends the check as a fault with `kernel_time_limit` and is charged its
+whole limit, unless the request asked for `kernel_time: "batch"`: it then runs once more on the
+batch path with the step limit of 1,800 s. A pod whose deadline came before its container started
+is a fault, not a time limit. Each attempt with the step limit reserves 2 x 1,770 s of the
+account's `kernel_seconds_past_30s_per_month` (0 on the `default` plan) when it starts, only while
+what is left holds it, and settles with what each counted kernel used past 30 s. A reservation
+that a stopped worker left is charged in full by the next claim.
+
+**Kernel pods.** A kernel pod is a bare pod with no volume claim, so a check spends no Hetzner
+volume and none of the API calls one costs. It has one container that runs the kernel's export
+input (`qed-verify export-check --request /dev/stdin`) with:
+
+- the request (`qed.kernel-request/v1`) on standard input, which the worker writes through the
+  pod's attach stream and closes; at most 64 MiB, twice decision 1's 32 MiB of canonical lines for
+  an export and its registry closure, since JSON escaping at most doubles a canonical line;
+- the library image as an image volume at the environment's root, read only;
+- `/tmp`, an `emptyDir` of 128 MiB: the request and the kernel input written from it;
+- one CPU, its request and its limit, a read-only root, no token, no restart, and the label
+  `qed.so/step: kernel`.
+
+For a library check, the worker and the verifier share the command definition and the image
+loader. The pod reads the core profile from the verifier image (`--env`) and the mounted library
+descriptor from `/opt/env/<id>/library.json` (`--library-id`). The descriptor supplies paths and
+package pins. Only the core profile supplies executable paths. Both sides check the Lean build
+and library identity. Each counted step names its parser, family and own-checker flag. The
+attestation hashes the export-input binaries run for this check. The signed verifier image
+includes the checksum of its own `/usr/local/bin/qed-verify` in
+`/opt/qed/environments/qed-verify.sha256`. The image smoke test checks it against the installed
+binary. The worker reads it from the image mount for both the attestation and the reuse key.
+Missing or malformed checksums and other profile registration failures fault the check before
+the reader runs. Reuse, known declarations and warm slots require the same registered profile.
+
+This path accepts direct library imports only. It passes the reader's ordered library imports,
+canonical lines and name-table digest to each kernel, after checking the canonical length, hash
+and form. The reader must authenticate the table independently. Registry imports and statement
+entry targets are unavailable until a qualified resolver checks visibility and the closure.
+
+The Kubernetes executor waits for the named container to run and sends the request once. Attach
+must report success after standard input closes. The worker watches the API server for the pod's
+terminal status. At creation and every read, including after attach and before any private
+bytes are sent, the worker checks the UID and compares the verifier image, command, environment,
+library volume, mounts and sandbox settings to its original request. Only exits 0 and 1 of
+`qed-verify export-check` can accept and reject, respectively. Exit 124 and a pod deadline after
+the container started count as time limits. Other exits, a failed attach, a restarted container,
+a missing clock or a different UID give no verdict. The worker keeps at most 64 KiB of diagnostic
+log and never reads a verdict from it. It deletes the pod with a UID precondition after success
+or failure. Each housekeeping pass also spends at most five seconds removing up to 32 kernel
+pods of ended runs. It keeps each pod for the whole startup and execution window plus two minutes
+before treating it as abandoned. The cluster must allow attach and admit this exact pod in
+stubbi/cloud. Keep `QED_EXPORT_CHECKS` unset until the command, admission policy and environment pass qualification.
+
+**The run.** A refusal by the reader (`name_unresolved` and the other codes of decisions 2 and 3)
+ends the check without a run. So does a claim that is conditional or rests on an axiom besides
+`propext`, `Classical.choice` and `Quot.sound` (`axiom_not_allowed`), and a library image that ADR
+0058's table does not take as given (`library_not_given`). The library image is the mounted
+environment's (`environment` in its images, by digest); a reader that resolved names against
+another fails the check as a fault, and `seal()` refuses an `export` attestation whose image is not
+the mounted library image or whose basis is not `given`. The analysis is a counted step,
+whatever the reader says of it. Otherwise the check opens a run of kind `export`.
+
+A pass needs exactly the environment's counted kernels, each accepting once. The checker matches
+what a path reports to them by name: a kernel it did not report is a step of that name that
+faults, and one it reported twice, or that is not a counted kernel of the environment, faults. A
+run whose counted kernels did not all run is never a pass, and a step `kernel:none` stands for an
+environment that has none.
+
+A private request that repeats an earlier one is answered from #325's table without a run. Its key
+(`export_check::reuse`, `qed.export-check-spec/v2`) is the canonical export, the imports, the
+target, the expected names, the namespace and visibility, the library modules, the library image,
+the verifier and its binary, and the counted kernels with their binaries. Only a pass or a fail is
+recorded there, never a fault. A request whose new declarations are all registry entries already
+runs no kernel, only when the entries cover every declaration by its `entry_sha256`, each with
+exactly the environment's counted kernels by name and binary; the kernels of two entries are never
+put together. The run names the entries and kernel results it reused. The run is sealed and
+recorded with its verification and log entry in the transaction that ends the check. Until the
+journal of decision 5 exists, the requester's answer is that end. No advisory kernel runs yet: the
+run has a step `advisory:none` that faults and does not count, and the attestation's
+`export_check.advisory` is `none`.
+
+**Fences.** Every write of a started check is made under its job's claim, which must still hold
+an unexpired lease; the worker renews it every third of the lease while the check runs. A worker
+whose lease ran out writes nothing, and the next claim starts the check again with a run of its
+own and abandons the earlier one. No kernel pod is made once the lease may have run out.
+
+**Metrics.** On the worker:
+
+- `qed_export_check_seconds` (by path and outcome; its p95 is the latency of a check, from its
+  claim to its end), `qed_export_check_counted_seconds` (by path: from the request to the counted
+  result, every wait included, by the database's clock);
+- `qed_export_checks_running` (by path) and `qed_export_checks_waiting` (by `wait`, `room` or
+  `cap`, and path), read every 5 s;
+- `qed_export_check_refusals_total{at="check", code}`, and on the site
+  `qed_export_check_refusals_total{at="intake", code}`;
+- `qed_export_check_room_waits_total`, `qed_export_check_queue_expired_total` (ended
+  `in_flight_cap`), `qed_export_check_queue_moved_total` (deadlines moved on while the wait was for
+  room), `qed_export_check_finalize_seconds` (a generic slot's `finalizeImport` after its lease),
+  `qed_export_checks_total`, `qed_export_check_fallbacks_total` (by why),
+  `qed_export_check_budget_short_total`, `qed_export_check_counted_backlog_seconds`,
+  `qed_export_check_advisory_trimmed` and `qed_export_check_listening`.
+
+**Production wiring.** Direct library checks are available for qualification. The worker checks
+the mounted image against ADR 0058 and the operator's separate `QED_EXPORT_NAME_TABLES` pin
+(operations.md). The name table must be immutable and mounted read-only for the worker's lifetime.
+The worker verifies its SHA-256, then an analysis child checks its image, environment and Lean
+build. A missing or mismatched table faults the check. The child has 512 MiB of address space,
+5 s of CPU and 15 s of wall time, at most two at a time. In-process analysis cannot read a delta.
+
+This path accepts modules and `statement` pairs against a library constant. The child's comparison
+determines proof or disproof from the theorem's type. An unknown target is refused. A statement
+mismatch fails the run without starting kernels or creating reusable entries. Recording entries
+after a mismatch (ADR 0056, decision 3) still requires the registry adapter. Checks with registry
+imports, statement entries, challenges or `same_name` are refused. The lane, registry,
+identical-input cache and advisory adapters remain pending. The answer waits for the seal.
+Keep `QED_EXPORT_CHECKS` unset.
+
 ## Attacks
 
 `crates/qed-verify/tests/attacks.rs` runs every attack in a real sandbox with a real toolchain
@@ -2188,8 +2640,16 @@ Results are in [engine-status.md](engine-status.md).
 
 - Local runs do not limit memory (see above). Production relies on pod limits.
 - In the module-replay profile, library declarations rest on the environment's compiled modules. The
-  toolchain's (`Init`, `Std`, `Lean`, `Lake`) rest on the Lean release. No module-replay run in a
-  library environment is listed until its attestation names a passing environment replay (ADR 0021).
+  toolchain's (`Init`, `Std`, `Lean`, `Lake`) rest on the Lean release. For an image QED takes as
+  given, library constants rest on QED's own build of the pinned sources, which Lean's kernel
+  checked at build time; QED's counted kernels do not check them again (ADR 0058). One kernel
+  checked them, unless a pinned source or package option turned its check off
+  (`debug.skipKernelTC`, or a metaprogram that adds a declaration with `addDeclWithoutChecking`);
+  a recorded one-time scan of the pinned sources for those supports the build-time check, as a
+  signal and not a proof (ADR 0058, built in a later change). The compiled files and the build
+  that wrote them are trusted. In every other library environment a module-replay run is listed
+  only when its attestation names a passing environment replay (ADR 0021, ADR 0048), which no run
+  recorded since ADR 0058 does.
   The counted kernels read the run's compiled modules with Lean's reader, which does not validate
   them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file

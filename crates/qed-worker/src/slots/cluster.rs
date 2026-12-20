@@ -9,24 +9,30 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{Pod, ResourceQuota};
-use kube::api::{AttachParams, DeleteParams, ListParams, PostParams, WatchEvent, WatchParams};
+use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::kube::Quota;
+use crate::kube::cluster::until;
 
 /// A slot pod as the cluster lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotPod {
     pub name: String,
+    /// The listed revision. A pod still pending in the list can start before a delete reaches it.
+    pub version: String,
     /// `qed.so/slot-owner`: the worker process that made it.
     pub owner: Option<String>,
     /// The pod's phase; empty when the cluster did not say.
     pub phase: String,
     /// Seconds since the pod was made.
     pub age_secs: u64,
+    /// Seconds since the kubelet started its clock, if it reported a start.
+    pub active_secs: Option<u64>,
+    /// This pod's activeDeadlineSeconds, including its owner's margin to read the exit.
+    pub deadline_secs: u64,
 }
 
 /// How a slot's container ended, as the API server reports it.
@@ -57,7 +63,8 @@ pub trait SlotCluster: Send + Sync {
     async fn attach(&self, name: &str) -> anyhow::Result<Attached>;
     /// Wait, by a watch, until the pod's container ended, and say how.
     async fn ended(&self, name: &str, within: Duration) -> anyhow::Result<Exit>;
-    async fn delete(&self, name: &str) -> anyhow::Result<()>;
+    /// When a refill found an abandoned pod, delete only the revision it inspected.
+    async fn delete(&self, name: &str, version: Option<&str>) -> anyhow::Result<()>;
     /// The pods labelled `qed.so/step: slot`.
     async fn list(&self) -> anyhow::Result<Vec<SlotPod>>;
     async fn quotas(&self) -> anyhow::Result<Vec<Quota>>;
@@ -74,57 +81,6 @@ impl KubeSlotCluster {
         KubeSlotCluster {
             pods: Api::namespaced(client.clone(), namespace),
             quotas: Api::namespaced(client, namespace),
-        }
-    }
-
-    /// Wait until `done` says something of the pod, by a watch from the pod as it is now.
-    async fn until<T>(
-        &self,
-        name: &str,
-        within: Duration,
-        done: impl Fn(&Pod) -> Option<anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let deadline = tokio::time::Instant::now() + within;
-        loop {
-            let pod = self.pods.get(name).await?;
-            if let Some(r) = done(&pod) {
-                return r;
-            }
-            let version = pod.metadata.resource_version.clone().unwrap_or_default();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            anyhow::ensure!(
-                !left.is_zero(),
-                "pod {name} did not get there in {within:?}"
-            );
-            let wp = WatchParams::default()
-                .fields(&format!("metadata.name={name}"))
-                .timeout(left.as_secs().clamp(1, 290) as u32);
-            let mut events = self.pods.watch(&wp, &version).await?.boxed();
-            let watched = tokio::time::timeout(left, async {
-                while let Some(event) = events.try_next().await? {
-                    match event {
-                        WatchEvent::Added(p) | WatchEvent::Modified(p) => {
-                            if let Some(r) = done(&p) {
-                                return Ok(Some(r));
-                            }
-                        }
-                        WatchEvent::Deleted(_) => {
-                            return Ok(Some(Err(anyhow::anyhow!("pod {name} was deleted"))));
-                        }
-                        WatchEvent::Bookmark(_) => {}
-                        // An expired resource version: read the pod again.
-                        WatchEvent::Error(_) => return Ok(None),
-                    }
-                }
-                Ok::<_, kube::Error>(None)
-            })
-            .await;
-            match watched {
-                Ok(Ok(Some(r))) => return r,
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => anyhow::bail!("pod {name} did not get there in {within:?}"),
-            }
         }
     }
 }
@@ -164,7 +120,7 @@ impl SlotCluster for KubeSlotCluster {
     }
 
     async fn running(&self, name: &str, within: Duration) -> anyhow::Result<()> {
-        self.until(name, within, |pod| {
+        until(&self.pods, name, within, |pod| {
             let (running, ended) = container_state(pod);
             if running {
                 return Some(Ok(()));
@@ -205,13 +161,19 @@ impl SlotCluster for KubeSlotCluster {
     }
 
     async fn ended(&self, name: &str, within: Duration) -> anyhow::Result<Exit> {
-        self.until(name, within, |pod| container_state(pod).1.map(Ok))
-            .await
+        until(&self.pods, name, within, |pod| {
+            container_state(pod).1.map(Ok)
+        })
+        .await
     }
 
-    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+    async fn delete(&self, name: &str, version: Option<&str>) -> anyhow::Result<()> {
         let dp = DeleteParams {
             grace_period_seconds: Some(0),
+            preconditions: version.map(|v| kube::api::Preconditions {
+                resource_version: Some(v.to_owned()),
+                ..Default::default()
+            }),
             ..DeleteParams::default()
         };
         match self.pods.delete(name, &dp).await {
@@ -239,6 +201,11 @@ impl SlotCluster for KubeSlotCluster {
                     .map(|t| t.0.as_second());
                 Some(SlotPod {
                     name,
+                    version: p
+                        .metadata
+                        .resource_version
+                        .clone()
+                        .filter(|v| !v.is_empty())?,
                     owner: p
                         .metadata
                         .labels
@@ -246,6 +213,18 @@ impl SlotCluster for KubeSlotCluster {
                         .and_then(|l| l.get(super::OWNER_LABEL).cloned()),
                     phase: phase(p),
                     age_secs: made.map(|m| (now - m).max(0) as u64).unwrap_or(0),
+                    active_secs: p
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.start_time.as_ref())
+                        .map(|t| (now - t.0.as_second()).max(0) as u64),
+                    deadline_secs: p
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.active_deadline_seconds)
+                        .and_then(|seconds| u64::try_from(seconds).ok())
+                        .filter(|seconds| *seconds > 0)
+                        .unwrap_or(super::MAX_DEADLINE_SECS),
                 })
             })
             .collect())

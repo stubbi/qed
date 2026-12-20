@@ -301,7 +301,8 @@ jobs:
   pipeline:
     name: pipeline
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow for runner cleanup after the full suite, which can take 30 minutes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:

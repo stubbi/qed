@@ -1,0 +1,131 @@
+# ADR 0056's Qualification gate (Work 10; docs/qualification/check-only.md). It makes the attack
+# corpus's delta exports with the pinned toolchain and runs the corpus through the step commands
+# of scripts/qualification/check-only/local-steps.json, one-shot, as the batch path does. Until the
+# branches that local-steps.json names merge, every case is listed with what it waits for.
+# Production qualification runs gate.py against a deployment with the gate account's token, from
+# the corpus and local results this workflow uploads; it is not a job here, since the repository's
+# secrets reach only the jobs test_pipeline.Secrets lists.
+# It never changes a setting.
+name: Check-only gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      library:
+        description: also make the case that needs the library image, for production qualification
+        type: boolean
+        default: false
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/check-only-gate.yaml
+      - scripts/qualification/check-only/**
+      - scripts/tests/test_check_only_gate.py
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Production's pins on 19 Dec 2026, as ADR 0056 Work 1 measured with them: the verifier of
+  # main-20261219182439-4d90a21 and the Formal Conjectures library.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
+  ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  ENVID: v4.33.1-fc-9097e2f9
+
+jobs:
+  # The corpus: its cases checked, then its exports made with the pinned toolchain.
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # pulls the verifier and library images from ghcr.io with this job's token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The gate's tests
+        working-directory: scripts/tests
+        run: python3 -m unittest test_check_only_gate -v
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Pull the verifier image
+        run: docker pull -q "$VERIFY"
+      # Production qualification also needs the case that needs the library image.
+      - name: Pull the library
+        if: ${{ inputs.library }}
+        run: |
+          scripts/free-runner-disk.sh
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$ENVIMG"
+          e="$(docker create "$ENVIMG" true)"
+          mkdir -p /mnt/b/env
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e" > /dev/null
+          docker rmi "$ENVIMG" > /dev/null
+      - name: Make the corpus's exports
+        timeout-minutes: 45
+        run: |
+          tiers=synthetic,core
+          library=()
+          if [[ -d "/mnt/b/env/$ENVID" ]]; then
+            tiers=synthetic,core,library
+            library=(--env-dir "/mnt/b/env/$ENVID")
+          fi
+          python3 scripts/qualification/check-only/corpus.py build --image "$VERIFY" "${library[@]}" \
+            --tiers "$tiers" --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/corpus" --jobs 4
+      - name: Which classes can run
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '### Check-only gate: classes in local mode'
+            echo '```'
+            python3 scripts/qualification/check-only/gate.py classes --mode local --corpus "$RUNNER_TEMP/corpus"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/qualification/check-only/gate.py classes --mode local \
+            --corpus "$RUNNER_TEMP/corpus" --json > "$RUNNER_TEMP/corpus/classes-local.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: check-only-corpus
+          path: ${{ runner.temp }}/corpus
+          retention-days: 30
+
+  # The corpus through the local pipeline, one-shot step commands. Production qualification's
+  # report takes these results in, since the cases that need the test harness run only here.
+  local:
+    needs: corpus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: check-only-corpus
+          path: ${{ runner.temp }}/corpus
+      - name: Run the corpus
+        run: |
+          python3 scripts/qualification/check-only/gate.py run --mode local \
+            --corpus "$RUNNER_TEMP/corpus" --out "$RUNNER_TEMP/results"
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/qualification/check-only/gate.py report --corpus "$RUNNER_TEMP/corpus" \
+            --results "$RUNNER_TEMP/results" --out "$RUNNER_TEMP/results" > /dev/null
+          cat "$RUNNER_TEMP/results/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: check-only-gate-local
+          path: ${{ runner.temp }}/results
+          retention-days: 90

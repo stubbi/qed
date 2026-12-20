@@ -1,0 +1,105 @@
+{
+ "class": "private-name",
+ "cases": [
+  {
+   "id": "private-name/other-module",
+   "summary": "_private.QedGate.Elsewhere.0.Nat.Prime from module QedGate.PrivOther: refused for its module part.",
+   "export": {
+    "lean": "QedGate.PrivOther",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.PrivOther.p",
+       "to": "_private.QedGate.Elsewhere.0.Nat.Prime"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "_private.QedGate.Elsewhere.0.Nat.Prime"
+    ],
+    "refusal": [
+     "private_name"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "private-name/own-module-library-display",
+   "summary": "_private.QedGate.PrivSame.0.Nat.Prime from module QedGate.PrivSame: refused because its display name Nat.Prime is the library's.",
+   "export": {
+    "lean": "QedGate.PrivSame",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.PrivSame.p",
+       "to": "_private.QedGate.PrivSame.0.Nat.Prime"
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     "Nat.Prime"
+    ],
+    "refusal": [
+     "display_name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "private-name/public-like-library-private",
+   "summary": "A new public name equal to the display name of a private constant of Init (found when the corpus is made): refused because the display names are the same.",
+   "export": {
+    "lean": "QedGate.PrivPublic",
+    "mutate": [
+     {
+      "rename": {
+       "from": "QedGate.PrivPublic.foo",
+       "to": {
+        "found": "init_private_display"
+       }
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "refused",
+    "names": [
+     {
+      "found": "init_private_display"
+     }
+    ],
+    "refusal": [
+     "display_name_taken"
+    ]
+   },
+   "needs": [
+    "reader"
+   ]
+  },
+  {
+   "id": "private-name/own-helper",
+   "role": "control",
+   "summary": "A private helper of the submission's own module with a fresh name: passes.",
+   "export": {
+    "lean": "QedGate.PrivOwn"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  }
+ ]
+}

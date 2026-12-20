@@ -206,6 +206,8 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |
 | `QED_MCP_REGISTRY_AUTH` | | The line served at `/.well-known/mcp-registry-auth` |
 | `QED_IP_SALT` | derived from `QED_SECRET` | Salt for the hashed address stored with a submission |
+| `QED_EXPORT_CHECKS` | none (off) | Environments in which the site takes checks of submitted exports (docs/operations.md, ADR 0056) |
+| `QED_EXPORT_UPLOADS` | `2` | Uploads of exports one site process streams at once (1 to 16). Each may hold about 20 MiB (a line, its parsed values, and the export as the blob store sends it), so raise it only with the pod's memory: 2 fit the 256 MiB of today. An account streams at most one less than this, whatever its `export_uploads_at_once`, so one account never fills a pod; raise both for the throughput benchmark's account on larger web pods |
 
 With `QED_METRICS` set, `/internal/*` and `/metrics` are served only on that listener, which the
 ingress does not route.

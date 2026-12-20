@@ -9,6 +9,9 @@ if [[ "${*: -1}" == */healthz ]]; then
 elif [[ "${*: -1}" == */api/v1/status ]]; then
   [[ -z "${FAKE_CURL_STATUS_FAIL:-}" ]] || exit 22
   cat "$FAKE_CURL_STATUS_BODY"
+elif [[ "${*: -1}" == */api/v1/log/entries/* ]]; then
+  [[ -z "${FAKE_CURL_ENTRY_FAIL:-}" && "${*: -1}" == https://qedsquare.com/api/v1/log/entries/4420 ]] || exit 22
+  cat "$FAKE_CURL_ENTRY_BODY"
 else
   cat "$FAKE_CURL_BODY"
 fi

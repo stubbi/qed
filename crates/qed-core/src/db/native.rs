@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::db::account_limits::{self, Limit};
 use crate::db::jobs::{interactive_active, share_priority};
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
@@ -20,6 +21,8 @@ pub enum Error {
     UnsupportedToolchain(String),
     #[error("QED could not find that draft for this account")]
     DraftMissing,
+    #[error("this account has used its {limit} new drafts an hour")]
+    DraftLimit { limit: u32, reset: u64 },
     #[error("only the latest passing verification of this revision can be published")]
     VerificationChanged,
     #[error("this revision was already published with a different verification")]
@@ -142,8 +145,8 @@ pub const OWNER_ACTIVE: &str = concat!(
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
-/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. `via` (`native` or `learn`)
-/// only labels the toolchain demand of a refusal.
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. `via` distinguishes a user's
+/// draft (`native`) from a course check (`learn`) and labels the toolchain demand of a refusal.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
@@ -250,6 +253,23 @@ pub async fn enqueue_at(
         return Err(Error::UnsupportedToolchain(
             revision.toolchain().trim().to_string(),
         ));
+    }
+
+    // Two replicas can each have room in their own upload window. Serialize new drafts of the
+    // same account across projects, then count in a separate statement so it sees the preceding
+    // commit. A resend above creates no draft. Course checks share a course account and have
+    // their own limits per learner.
+    if via != "learn" {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("qed:native-drafts:{}", owner.id))
+            .execute(&mut *tx)
+            .await?;
+        let limits = account_limits::effective_with(&mut *tx, owner.id).await?;
+        let limit = limits.per_window(Limit::DraftsPerHour);
+        let (made, reset) = account_limits::drafts_window(&mut *tx, owner.id).await?;
+        if made >= i64::from(limit) {
+            return Err(Error::DraftLimit { limit, reset });
+        }
     }
 
     let id: Uuid = sqlx::query_scalar(

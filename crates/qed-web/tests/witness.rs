@@ -39,6 +39,7 @@ fn attestation() -> Attestation {
             verifier: "qed-verify 0.1.0".into(),
             verifier_sha256: "00".into(),
             kernel_profile: "v4.36-six".into(),
+            library: None,
         },
         steps: vec![],
         evidence: Evidence {
@@ -70,6 +71,7 @@ fn attestation() -> Attestation {
             host: "local".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     }
 }

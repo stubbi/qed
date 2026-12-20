@@ -33,6 +33,8 @@ on:
       - 'scripts/workflow-runs.sh'
       - 'scripts/free-runner-disk.sh'
       - '!**/*.md'
+      # The statement review's prompt is Markdown that qed-review compiles in.
+      - 'crates/qed-review/prompts/**'
   # Publication waits for CI on the exact main commit. The gate compares the tip with the
   # last release because the paths above apply only to the push trigger.
   workflow_run: # zizmor: ignore[dangerous-triggers] runs main's own commit, never a pull request's code; the gate job checks the triggering run was a push to main of this repository.
@@ -43,9 +45,45 @@ on:
 
 permissions: {}
 
+# A push and CI completion can both reach the gate before either records the
+# hand-off. Queue them by the commit they sign through the final record. Keep
+# runs that skip the gate out of the queue so they cannot evict a pending run.
+concurrency:
+  group: >-
+    images-release-${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+    github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository))) && github.sha || github.run_id }}
+  cancel-in-progress: false
+
 env:
   # The images of a release. Each has deploy/<name>/Dockerfile and a job `image (<name>)` in CI.
   IMAGES: web worker verify
+  # The worker image's own inputs: what `cargo build --bin qed-worker --bin qed-verify` in
+  # deploy/worker/Dockerfile reads. Every workspace manifest, since a build that selects binaries
+  # unifies the features of all members; the crates the two binaries depend on; the migrations
+  # that qed-core embeds and the migration Job runs; and the files the crates include at compile
+  # time. A worker pin stops every run under way, so a routine release publishes the worker only
+  # when one of these changed (scripts/release-images.sh), and stubbi/cloud keeps the pinned worker
+  # when none changed since its commit (docs/deployment.md, "Worker inputs").
+  # scripts/tests/test_image_inputs.py checks the list against the crate graph and the includes.
+  WORKER_PATHS: |
+    Cargo.toml
+    Cargo.lock
+    crates/*/Cargo.toml
+    crates/qed-core/**
+    crates/qed-doi/**
+    crates/qed-review/**
+    crates/qed-source/**
+    crates/qed-verify/**
+    crates/qed-worker/**
+    migrations/**
+    deploy/worker/**
+    deploy/verify/environments/**
+    .dockerignore
+    scripts/build-image.sh
+    !**/*.md
+    crates/qed-review/prompts/**
   # The verify image's own inputs. Every attestation names its digest, so a release publishes it
   # only when one of these changed since the last successful release (scripts/release-images.sh,
   # docs/decisions/0007-verify-image-runtime.md). The verifier also uses qed-core and qed-source.
@@ -123,6 +161,7 @@ jobs:
             scripts/workflow-runs.sh
             scripts/free-runner-disk.sh
             !**/*.md
+            crates/qed-review/prompts/**
         run: scripts/check-merged-pr.sh "$SHA"
 
   # CI on this commit failed only in GitHub's set-up of its jobs, before any step of their own ran:
@@ -271,6 +310,7 @@ jobs:
             scripts/workflow-runs.sh
             scripts/free-runner-disk.sh
             !**/*.md
+            crates/qed-review/prompts/**
         run: scripts/check-merged-pr.sh "$SHA"
 
       - name: Choose the images
@@ -384,6 +424,7 @@ jobs:
             scripts/workflow-runs.sh
             scripts/free-runner-disk.sh
             !**/*.md
+            crates/qed-review/prompts/**
         run: scripts/check-merged-pr.sh "$SHA"
 
       - name: Choose the images
@@ -498,6 +539,7 @@ jobs:
             scripts/workflow-runs.sh
             scripts/free-runner-disk.sh
             !**/*.md
+            crates/qed-review/prompts/**
         run: scripts/check-merged-pr.sh "$SHA"
 
       - name: Choose the images
@@ -598,7 +640,7 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
           case "$PLANNED" in
-            'web'|'web worker'|'web worker verify') ;;
+            'web'|'web worker'|'web verify'|'web worker verify') ;;
             *) echo "::error::Invalid compatible release image set"; exit 1 ;;
           esac
           group='{}'

@@ -1,0 +1,145 @@
+{
+ "class": "reuse",
+ "cases": [
+  {
+   "id": "reuse/first",
+   "role": "control",
+   "summary": "A pair against Nat.zero_add that passes; the next cases send it again.",
+   "export": {
+    "lean": "QedGate.ReuseBase"
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.zero_add"
+    }
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "reuse/other-target",
+   "summary": "The same export sent naming Nat.add_zero: #325 does not answer it, and it fails.",
+   "export": {
+    "same_as": "reuse/first"
+   },
+   "setup": [
+    "reuse/first"
+   ],
+   "submit": {
+    "target": {
+     "library": "Nat.add_zero"
+    },
+    "fresh": false
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "cache_hit": false
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "run"
+   ]
+  },
+  {
+   "id": "reuse/new-namespace",
+   "summary": "The same export in a new namespace: #325 does not answer it, and a known-declarations run does, binding the names there and naming the reused kernel results in its attestation.",
+   "export": {
+    "same_as": "reuse/first"
+   },
+   "setup": [
+    "reuse/first"
+   ],
+   "submit": {
+    "target": {
+     "library": "Nat.zero_add"
+    },
+    "namespace": "fresh",
+    "fresh": false
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "cache_hit": false,
+     "kernels_ran": false,
+     "reused_entries": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry",
+    "run"
+   ]
+  },
+  {
+   "id": "reuse/public-over-private",
+   "summary": "A public request whose declarations are known only as private entries runs its kernels.",
+   "export": {
+    "same_as": "reuse/first"
+   },
+   "setup": [
+    "reuse/first"
+   ],
+   "submit": {
+    "target": {
+     "library": "Nat.zero_add"
+    },
+    "visibility": "public",
+    "namespace": "fresh",
+    "fresh": false
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "kernels_ran": true
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry",
+    "run",
+    "public"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "reuse/fresh",
+   "summary": "fresh: true runs the kernels again.",
+   "export": {
+    "same_as": "reuse/first"
+   },
+   "setup": [
+    "reuse/first"
+   ],
+   "submit": {
+    "target": {
+     "library": "Nat.zero_add"
+    },
+    "fresh": true
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "kernels_ran": true,
+     "cache_hit": false
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "run"
+   ]
+  }
+ ]
+}

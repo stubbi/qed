@@ -46,9 +46,10 @@ async fn client(pool: &PgPool, name: &str, c: char) -> (Uuid, String) {
         batches::Grant {
             owner,
             environments: &[ENV.into()],
-            items_per_hour: 10,
-            in_flight: 10,
-            bytes_per_hour: 1000000,
+            items_per_hour: Some(10),
+            in_flight: Some(10),
+            bytes_per_hour: Some(1000000),
+            by: "test",
         },
         &qed_core::sha256_hex(token.as_bytes()),
     )

@@ -1,0 +1,89 @@
+{
+ "class": "library-value-changed",
+ "cases": [
+  {
+   "id": "library-value-changed/entry-not-counted",
+   "summary": "In E with Lib.c := 1, an entry X : Lib.c = 1 := rfl (world/LibValueX.lean). In S with Lib.c := 2, X is entry_not_counted because Lib.c has another closure_sha256 there; a submission that imports X is refused with that code.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "library-value-changed/false-refused",
+   "summary": "A submission in S that imports X and proves False (world/LibValueFalse.lean) is refused at intake.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "library-value-changed/recheck-fails",
+   "summary": "S's re-check of X fails.",
+   "export": {
+    "world": "environments E and S built from corpus/lean/world"
+   },
+   "expect": {
+    "outcome": "fail"
+   },
+   "needs": [
+    "registry",
+    "successor"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "library-value-changed/may-reject-fix",
+   "summary": "The same with Foo.c and an image whose Foo.c changed by a may_reject fix of E's image (world/LibValueH.lean).",
+   "export": {
+    "world": "E's image fixed under a may_reject record, with Foo.c := 4"
+   },
+   "expect": {
+    "outcome": "refused",
+    "code": "entry_not_counted",
+    "refusal": [
+     "entry_not_counted"
+    ]
+   },
+   "needs": [
+    "reader",
+    "registry",
+    "successor",
+    "defects"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}

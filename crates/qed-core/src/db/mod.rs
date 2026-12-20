@@ -4,15 +4,18 @@
 //! Queries are checked by the integration tests against a real Postgres (`DATABASE_URL`); see
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
+pub mod account_limits;
 pub mod accounts;
 #[cfg(test)]
 mod address_tests;
 pub mod avatars;
 pub mod backup;
 pub mod batch_publications;
+pub mod checks;
 pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
+pub mod export_checks;
 pub mod follows;
 pub mod indexnow;
 pub mod jobs;
@@ -32,6 +35,7 @@ pub mod profiles;
 pub mod record;
 pub mod refusals;
 pub mod registry;
+pub mod registry_entries;
 #[cfg(test)]
 mod roles;
 pub mod runs;

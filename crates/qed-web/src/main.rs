@@ -79,8 +79,23 @@ async fn main() -> anyhow::Result<()> {
     let registry_packages = qed_web::packages::RegistryServing::from_values(db.clone(), &|name| {
         std::env::var(name).ok()
     })?;
+    let export_checks = cfg.export_checks.clone();
+    let export_uploads = cfg.export_uploads;
     let mut state = AppState::new(db, cfg);
     state.registry_packages = registry_packages;
+    if !export_checks.is_off() {
+        // Checks of submitted exports (ADR 0056) store exports and sources in the blob store.
+        match &blobs {
+            Some(store) => {
+                tracing::info!(environments = ?export_checks.environments().collect::<Vec<_>>(), "taking checks of submitted exports");
+                state.checks = qed_web::checks::Checks::on(export_checks, store.clone());
+                state.checks.set_upload_slots(export_uploads);
+            }
+            None => tracing::warn!(
+                "QED_EXPORT_CHECKS names environments, but no blob store is configured (QED_ARTIFACTS_BUCKET or QED_BLOB_DIR); checks of submitted exports stay off"
+            ),
+        }
+    }
     if let Some(b) = blobs {
         state = state.with_blobs(b);
     }
@@ -93,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(refresh_summaries(st.clone()));
     tokio::spawn(index_shapes(st.clone()));
     tokio::spawn(qed_web::seo::send_changed_pages(st.clone()));
+    tokio::spawn(sweep_check_uploads(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -104,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let changes = Arc::clone(&st.changes);
+    let check_tasks = Arc::clone(&st.checks.tasks);
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
@@ -121,7 +138,30 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await?;
+    // A check made and not yet recorded (its Idempotency-Key, its batch item) is finished, so a
+    // resend does not make it again; a batch makes no further item.
+    if !check_tasks.wait(qed_web::checks::TASKS_GRACE).await {
+        tracing::warn!("stopping while checks were still being made and recorded");
+    }
     Ok(())
+}
+
+/// Hourly, release the quota of abandoned items even if checks have since been disabled.
+/// While checks are on, every replica can also clean up unused uploads and old keys.
+async fn sweep_check_uploads(st: Arc<AppState>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        match qed_core::db::checks::sweep(&st.db, st.checks.any()).await {
+            Ok(swept) => tracing::info!(
+                exports = swept.exports,
+                keys = swept.requests,
+                expired_items = swept.expired_items,
+                "swept check requests"
+            ),
+            Err(e) => tracing::warn!(error = %e, "sweeping check requests failed"),
+        }
+    }
 }
 
 /// Recompute the summary views behind every count on the site, now and then every

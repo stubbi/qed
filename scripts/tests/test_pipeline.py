@@ -26,8 +26,29 @@ CLOUD_IDENTITY = r"^https://github\.com/stubbi/qed/\.github/workflows/images\.ya
 # the decision that says why.
 RUNTIMES = {"verify": ("65534:65534", "docs/decisions/0007-verify-image-runtime.md")}
 # Images published only when one of their own inputs changed, with the variable of images.yaml
-# that lists those inputs and what each must cover.
+# that lists those inputs, what each must cover, and the paths it takes back after leaving out
+# Markdown (files a crate compiles in). scripts/tests/test_image_inputs.py checks each list against
+# the crate graph and the files the crates include.
 OWN_INPUTS = {
+    "worker": (
+        "WORKER_PATHS",
+        {
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/*/Cargo.toml",
+            "crates/qed-core/**",
+            "crates/qed-doi/**",
+            "crates/qed-review/**",
+            "crates/qed-source/**",
+            "crates/qed-verify/**",
+            "crates/qed-worker/**",
+            "migrations/**",
+            "deploy/worker/**",
+            ".dockerignore",
+            "scripts/build-image.sh",
+        },
+        ["crates/qed-review/prompts/**"],
+    ),
     "verify": (
         "VERIFY_PATHS",
         {
@@ -41,7 +62,8 @@ OWN_INPUTS = {
             ".dockerignore",
             "scripts/build-image.sh",
         },
-    )
+        [],
+    ),
 }
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -164,6 +186,9 @@ def gate_steps():
 
 
 class Actions(unittest.TestCase):
+    def test_the_pipeline_has_time_to_run_every_mutation(self):
+        self.assertEqual(WORKFLOWS["ci.yaml"]["jobs"]["pipeline"]["timeout-minutes"], 40)
+
     def test_every_action_is_pinned_to_a_commit(self):
         for file, name, job in jobs():
             uses = [job["uses"]] if "uses" in job else [s["uses"] for s in steps(job) if "uses" in s]
@@ -253,7 +278,8 @@ class Actions(unittest.TestCase):
                 use = step.get("uses", "")
                 self.assertFalse(use.startswith("actions/cache@"), f"{file} {name}: use restore and save")
                 if use.startswith("actions/cache/"):
-                    self.assertEqual(file, "ci.yaml", "the release workflows restore no cache")
+                    # export-delta.yaml gates nothing and releases nothing.
+                    self.assertIn(file, {"ci.yaml", "export-delta.yaml"}, "the release workflows restore no cache")
                 if use.startswith("actions/cache/save@"):
                     self.assertTrue(only_on_main(step.get("if", "").replace("github.event_name == 'push' && ", "", 1)), f"{file} {name}")
                     self.assertIn("github.event_name == 'push'", step["if"])
@@ -415,7 +441,7 @@ sleep() { exit 73; }
             return result, lines, confirmation
 
     def test_dispatches_one_complete_exact_set_and_confirms_only_success(self):
-        for names in (["web"], ["web", "worker"], IMAGES):
+        for names in (["web"], ["web", "worker"], ["web", "verify"], IMAGES):
             digests = {n: "sha256:" + str(i) * 64 for i, n in enumerate(names, 1)}
             payloads = {n: {n: d} for n, d in digests.items()}
             for conclusion in ("success", "failure", "cancelled"):
@@ -441,7 +467,8 @@ sleep() { exit 73; }
             ("web", {"web":{"web":"sha256:"+"A"*64}}, None),
             ("web", {"web":{"web":"sha256:"+"a"*64,"worker":"sha256:"+"b"*64}}, None),
             ("worker", {"worker":worker}, None),
-            ("web verify", {"web":valid,"verify":verify}, None),
+            ("web verify", {"web":valid}, None),
+            ("verify web", {"web":valid,"verify":verify}, None),
             ("web web", {"web":valid}, None),
             ("web", {"web":"[]"}, None),
             ("web", {"web":'{"web":"sha256:' + "a"*64 + '","web":"sha256:' + "b"*64 + '"}'}, None),
@@ -454,7 +481,7 @@ sleep() { exit 73; }
                 self.assertEqual(confirmation, "")
 
     def test_obsolete_all_empty_outputs_neither_dispatch_nor_confirm(self):
-        for plan in ("web","web worker","web worker verify"):
+        for plan in ("web","web worker","web verify","web worker verify"):
             result, args, confirmation = self.execute(plan, {})
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
             self.assertEqual(args, [])
@@ -463,6 +490,15 @@ sleep() { exit 73; }
 
 class Publishing(unittest.TestCase):
     workflow = WORKFLOWS["images.yaml"]
+
+    def test_only_eligible_runs_share_a_queue_until_the_release_is_recorded(self):
+        # A skipped run must not displace a pending release. Both automatic
+        # triggers sign github.sha, even when the CI event names another SHA.
+        eligible = self.workflow["jobs"]["gate"]["if"]
+        self.assertEqual(self.workflow.get("concurrency"), {
+            "group": "images-release-${{ (" + eligible + ") && github.sha || github.run_id }}",
+            "cancel-in-progress": False,
+        })
 
     def test_publishes_only_from_main_after_the_gate(self):
         gate = self.workflow["jobs"]["gate"]
@@ -621,18 +657,25 @@ class Publishing(unittest.TestCase):
     def test_an_image_with_inputs_of_its_own_is_published_only_when_they_change(self):
         push = on(self.workflow)["push"]["paths"]
         images = self.workflow["env"]["IMAGES"].split()
-        for name, (variable, required) in OWN_INPUTS.items():
+        for name, (variable, required, compiled_markdown) in OWN_INPUTS.items():
             self.assertIn(name, images)
             self.assertEqual(variable, f"{name.upper()}_PATHS")
             paths = self.workflow["env"][variable].split()
             self.assertLessEqual(required, set(paths), name)
-            self.assertEqual(paths[-1], "!**/*.md", name)
+            self.assertEqual(paths[-1 - len(compiled_markdown)], "!**/*.md", name)
+            self.assertEqual(paths[len(paths) - len(compiled_markdown):], compiled_markdown, name)
             # A change to one of its inputs must start the workflow at all.
             for path in paths:
                 if not path.startswith("!"):
-                    example = path.replace("**", "a/b").replace("*", "a")
-                    self.assertTrue(filtered_in(push, example), f"{name}: {path} does not start the workflow")
-            for other in ("crates/**", "crates/qed-web/**", "crates/qed-worker/**", "web/**", "deploy/**"):
+                    examples = [path.replace("**", "a/b").replace("*", "a")]
+                    if path in compiled_markdown:
+                        examples.append(path.replace("**", "a/b.md"))
+                    for example in examples:
+                        self.assertTrue(filtered_in(push, example), f"{name}: {example} does not start the workflow")
+            others = ["crates/**", "crates/qed-web/**", "web/**", "deploy/**"]
+            if name != "worker":
+                others.append("crates/qed-worker/**")
+            for other in others:
                 self.assertNotIn(other, paths, f"{name}: {other} is not an input of the image alone")
 
     def test_the_verifier_inputs_leave_out_only_code_it_builds_without(self):
@@ -984,6 +1027,8 @@ class ProductionCheck(unittest.TestCase):
             {
                 ".github/workflows/production-check.yaml",
                 "scripts/check-production.sh",
+                "scripts/check-log-head.py",
+                "scripts/production-log-key.pub",
                 "scripts/last-deploy.sh",
                 "scripts/workflow-runs.sh",
             },

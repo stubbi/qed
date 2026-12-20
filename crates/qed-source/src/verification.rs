@@ -58,6 +58,17 @@ pub enum Input {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         comparators: Vec<String>,
     },
+    /// A delta export to check (ADR 0056). QED compiles nothing: it reads the export the client
+    /// uploaded with `PUT /api/v1/exports/{sha256}` and runs its counted kernels on it. Off
+    /// unless QED takes checks in the item's environment.
+    Export(crate::check::CheckSpec),
+}
+
+impl Input {
+    /// Whether this input is a check of a submitted export.
+    pub fn is_export(&self) -> bool {
+        matches!(self, Input::Export(_))
+    }
 }
 
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -394,7 +405,7 @@ impl Batch {
                     Input::Pair { solution, .. } => {
                         ensure!(&solution.path == path, "origin must name the solution path")
                     }
-                    Input::Source { .. } => {}
+                    Input::Source { .. } | Input::Export(_) => {}
                     Input::Project { .. } => {
                         anyhow::bail!("PR file attribution requires a proof or standalone source")
                     }
@@ -487,6 +498,11 @@ impl Input {
                 }
                 Ok(bytes)
             }
+            Self::Export(spec) => {
+                spec.validate()
+                    .map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
+                Ok(spec.fields.source.len())
+            }
             Self::Project {
                 repository: repo,
                 commit: sha,
@@ -536,6 +552,27 @@ impl Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_item_is_a_check_and_its_limits_hold_in_a_batch() {
+        let item = |source: String| {
+            serde_json::json!({"schema": SCHEMA, "request_id": "2e5b7247-030f-435a-8b56-3641e59461b0",
+                "items": [{"key":"k", "environment":"v4.33.1-fc-9097e2f9", "input": {"kind":"export",
+                    "export_sha256":"a".repeat(64), "module":"Submission", "source": source,
+                    "namespace":"alice/pr-1"}}]})
+        };
+        let batch: Batch =
+            serde_json::from_value(item("theorem t : True := trivial".into())).unwrap();
+        assert!(batch.items[0].input.is_export());
+        batch.validate().unwrap();
+        let big: Batch =
+            serde_json::from_value(item("x".repeat(crate::check::MAX_SOURCE_BYTES + 1))).unwrap();
+        assert!(format!("{:#}", big.validate().unwrap_err()).contains("source_too_large"));
+        let mut olean = item("s".into());
+        olean["items"][0]["input"]["olean"] = serde_json::json!("AAAA");
+        let olean: Batch = serde_json::from_value(olean).unwrap();
+        assert!(format!("{:#}", olean.validate().unwrap_err()).contains("invalid_check"));
+    }
 
     fn valid() -> Batch {
         serde_json::from_value(serde_json::json!({
