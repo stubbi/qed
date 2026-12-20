@@ -6,6 +6,8 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import time
+import uuid
 import tempfile
 
 IMAGE = "ghcr.io/stubbi/qed-verify@sha256:50c2afc31b81549751261019fdadb0c141e902e2d928662ce3d2648953fefe13"
@@ -71,9 +73,11 @@ def mutations(bases, seed, count):
             raise ValueError("could not produce a distinct mutation")
 
 
-def frame(result, data):
+def frame(result, data, mutation):
     canon = result["canonical"]
-    if (result["name_table_sha256"] != TABLE or set(result["library_imports"]) != {"Init"}
+    if (result["export_sha256"] != hashlib.sha256(mutation).hexdigest()
+            or result["export_bytes"] != len(mutation)
+            or result["name_table_sha256"] != TABLE or set(result["library_imports"]) != {"Init"}
             or canon["form"] != "qed.canonical-export/v1" or not data.endswith(b"\n")
             or canon["lines"] != data.count(b"\n")
             or canon["sha256"] != hashlib.sha256(data).hexdigest()):
@@ -84,13 +88,21 @@ def frame(result, data):
                     for h in headers) + data
 
 
-def run(script, inputs, outputs, table):
-    cmd = ["docker", "run", "--pull=never", "--rm", "--network=none", "--read-only",
+def run(script, inputs, outputs, table, deadline):
+    name = "qed-roundtrip-" + uuid.uuid4().hex
+    cmd = ["docker", "run", "--name", name, "--pull=never", "--rm", "--network=none", "--read-only",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--tmpfs=/tmp",
            "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
            "-v", f"{inputs}:/in:ro", "-v", f"{outputs}:/out:rw", "-v", f"{table}:/table:ro",
            "--entrypoint=/bin/bash", IMAGE, "-c", script, "gate", ENV, TABLE]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("parser test exceeded its deadline")
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, timeout=remaining)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
+        raise
 
 
 def read_file(p):
@@ -99,13 +111,80 @@ def read_file(p):
     return p.read_bytes()
 
 
+RESPELL = """
+set -eu
+export LEAN_SYSROOT=/opt/lean/v4.33.1
+export LEAN_PATH=$LEAN_SYSROOT/lib/lean
+cd /out
+for k in 0 1; do
+    cmd=(/opt/qed-export/v4.33.1/bin/qed-leanchecker-export)
+    if [[ $k == 1 ]]; then
+        cmd=(/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export --config:whnf=1000000000 --config:lazyDelta=1000000000)
+    fi
+    for sample in control changed; do
+        rc=0
+        "${cmd[@]}" --pool Init < "/in/$sample" > "$sample.$k.log" || rc=$?
+        echo "$rc" > "$sample.$k.exit"
+    done
+done
+"""
+
+
+def respell(data):
+    lines = data.splitlines(keepends=True)
+    for i, line in enumerate(lines[3:], start=3):
+        value = json.loads(line)
+        if isinstance(value, dict) and len(value) > 1:
+            lines[i] = json.dumps(dict(reversed(list(value.items()))), ensure_ascii=False,
+                                  separators=(",", ":")).encode() + b"\n"
+            if lines[i] != line:
+                return b"".join(lines)
+    raise ValueError("no line with two keys")
+
+
+def rule_one(req, inputs, results, frames, outputs, table, deadline):
+    spec = req["kernel_request"]
+    if spec["forge"] != "respell-line" or spec["registry_modules"]:
+        raise ValueError("unsupported request")
+    data = read_file(Path(req["export"]))
+    if hashlib.sha256(data).hexdigest() != spec["export_sha256"]:
+        raise ValueError("changed projection fixture")
+    (inputs / "base.delta").write_bytes(data)
+    run(READ, inputs, results, table, deadline)
+    obj, _ = json.JSONDecoder().raw_decode(read_file(results / "base.delta.json").decode())
+    if int(read_file(results / "base.delta.exit")) or obj["outcome"] != "read":
+        raise ValueError("reader did not accept the control")
+    base = frame(obj, read_file(results / "base.delta.canon"), data)
+    changed = respell(base)
+    (frames / "control").write_bytes(base)
+    (frames / "changed").write_bytes(changed)
+    run(RESPELL, frames, outputs, table, deadline)
+    kernels = []
+    for j, name in enumerate(KERNELS):
+        for sample in ("control", "changed"):
+            rc = int(read_file(outputs / f"{sample}.{j}.exit"))
+            log = read_file(outputs / f"{sample}.{j}.log")
+            if not log.startswith(b"ready\n") or rc not in (0, 2, 10):
+                raise ValueError("unexpected kernel termination")
+            if sample == "control" and (rc != 0 or b"checked " not in log):
+                raise ValueError("kernel did not accept the unmodified projection")
+        kernels.append({"name": name, "exit": rc, "input_sha256": hashlib.sha256(changed).hexdigest()})
+    return {"kernels": kernels}
+
+
 def exercise(req, table, root):
+    deadline = time.monotonic() + min(int(req["timeout_s"]), 4200) - 35
     f = req["fuzz"]
     if req["schema"] != "qed.gate-check-request/v1" or req["submit"]["environment"] != ENV:
         raise ValueError("wrong request or environment")
     with table.open("rb") as file:
         if hashlib.file_digest(file, "sha256").hexdigest() != TABLE:
             raise ValueError("wrong name table")
+    inputs, results, frames, outputs = [root / n for n in ("inputs","results","frames","outputs")]
+    for d in (inputs, results, frames, outputs):
+        d.mkdir()
+    if req["case"] == "parser/rule-1-respelled-line":
+        return rule_one(req, inputs, results, frames, outputs, table, deadline)
     bases = []
     for case in f["from"]:
         ref = f["exports"][case]
@@ -115,28 +194,25 @@ def exercise(req, table, root):
         bases.append(data)
     if len(bases) != 6 or f["mutations"] != 2000 or f["seed"] != 56:
         raise ValueError("wrong fuzz parameters")
-    inputs, results, frames, outputs = [root / n for n in ("inputs","results","frames","outputs")]
-    for d in (inputs, results, frames, outputs):
-        d.mkdir()
     for i, data in enumerate(mutations(bases, f["seed"], f["mutations"])):
         (inputs / f"{i}.delta").write_bytes(data)
-    run(READ, inputs, results, table)
+    run(READ, inputs, results, table, deadline)
     accepted = []
     for i in range(f["mutations"]):
         def read(suffix):
             return read_file(results / f"{i}.delta.{suffix}")
         rc = int(read("exit"))
         obj, _ = json.JSONDecoder().raw_decode(read("json").decode())
-        if rc == 1 and obj["outcome"] == "refused":
+        if rc == 1 and obj["outcome"] == "refused" and obj.get("code"):
             continue
         if rc != 0 or obj["outcome"] != "read":
             raise ValueError(f"reader fault on mutation {i}")
         path = frames / f"{i}.frame"
-        path.write_bytes(frame(obj, read("canon")))
+        path.write_bytes(frame(obj, read("canon"), read_file(inputs / f"{i}.delta")))
         accepted.append(path)
     if not accepted:
         raise ValueError("reader accepted no mutations")
-    run(WRITE, frames, outputs, table)
+    run(WRITE, frames, outputs, table, deadline)
     return {"roundtrip": {kernel: dict(tried=f["mutations"], read=len(accepted),
                 reproduced=sum(read_file(outputs / f"{path.name}.{j}") == path.read_bytes()
                                for path in accepted)) for j, kernel in enumerate(KERNELS)}}
