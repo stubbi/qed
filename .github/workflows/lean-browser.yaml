@@ -67,32 +67,18 @@ jobs:
       - name: Make room for Lean's build
         run: scripts/free-runner-disk.sh
       - name: Install the 32-bit libraries of stage0
-        run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib ccache libuv1-dev:i386 libssl-dev:i386 pkgconf:i386 brotli
+        run: scripts/install-ci-tools.sh browser-stage0
       - name: Install Emscripten
         run: |
           . deploy/lean-browser/versions.sh
           git clone --quiet --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          test "$(git -C "$RUNNER_TEMP/emsdk" rev-parse HEAD)" = 35659964bc2762fffec0d257997fb61475f765b7
           "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
           "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
-      - name: Restore ccache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: lean-browser-ccache-${{ matrix.variant }}-${{ hashFiles('deploy/lean-browser/**') }}
-          restore-keys: lean-browser-ccache-${{ matrix.variant }}-
       - name: Build
         run: |
           . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           deploy/lean-browser/build.sh "$VARIANT" "$RUNNER_TEMP/bundle"
-      - name: Save ccache
-        if: always() && !cancelled()
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: lean-browser-ccache-${{ matrix.variant }}-${{ hashFiles('deploy/lean-browser/**') }}-${{ github.run_id }}
       - name: Show the link log
         if: failure()
         run: tail -n 200 "$LEAN_BROWSER_WORK/$VARIANT/qedlean-link.log" || true

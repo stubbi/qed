@@ -68,6 +68,16 @@ for tool in "$@"; do
       "$ACTIONLINT_SHA256"
     tar -xzf "$work/actionlint.tar.gz" -C "$bin" actionlint
     ;;
+  browser-stage0)
+    # Native stage0 links 32-bit libraries before Emscripten builds the browser bundle.
+    [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]] || exit 1
+    sudo dpkg --add-architecture i386
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends \
+      gcc-multilib=4:13.2.0-7ubuntu1 g++-multilib=4:13.2.0-7ubuntu1 \
+      ccache=4.9.1-1 libuv1-dev:i386=1.48.0-1.1build1 \
+      libssl-dev:i386=3.0.13-0ubuntu3.18 pkgconf:i386=1.8.1-2build1 brotli=1.1.0-2ubuntu0.1
+    ;;
   buildx)
     fetch docker-buildx "https://github.com/docker/buildx/releases/download/v$BUILDX/buildx-v$BUILDX.linux-amd64" \
       "$BUILDX_SHA256"
