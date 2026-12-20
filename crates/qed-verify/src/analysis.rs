@@ -394,7 +394,7 @@ fn same_name_one(
     })
 }
 
-fn is_prop_sort(e: &Export, c: &crate::export::Const) -> bool {
+pub(crate) fn is_prop_sort(e: &Export, c: &crate::export::Const) -> bool {
     // `Sort 0`, hashed as the parser hashes it.
     use sha2::{Digest, Sha256};
     let zero: [u8; 32] = Sha256::digest([0x10u8]).into();
