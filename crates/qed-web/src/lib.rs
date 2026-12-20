@@ -19,7 +19,8 @@ pub mod course;
 pub mod downloads;
 mod filters;
 pub mod identity;
-mod lean_messages;
+// Lean's first error explained; the check in the browser explains its own with it.
+use qed_learn::lean_messages;
 pub mod library;
 pub mod live;
 pub mod mcp;

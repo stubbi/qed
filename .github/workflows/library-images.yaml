@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
-          REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
+          REQUIRED_JOBS: '["rust", "pipeline", "wasm", "image (web)", "image (worker)", "image (verify)"]'
           DEPLOY_WORKFLOW: library-images.yaml
           DEPLOY_ENVIRONMENT: library-image
           DEPLOY_PATHS: |

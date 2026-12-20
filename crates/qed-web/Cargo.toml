@@ -33,6 +33,8 @@ mime_guess.workspace = true
 percent-encoding.workspace = true
 png.workspace = true
 qed-core.workspace = true
+# The course's file builders and Lean's messages explained (`course`, `lean_messages`).
+qed-learn = { path = "../qed-learn", version = "0.1.0" }
 qed-doi.workspace = true
 reqwest.workspace = true
 resvg.workspace = true

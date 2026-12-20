@@ -1491,8 +1491,9 @@ text against the expected core notation, with the departures above, and then hav
 printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`). Set
 `QED_TEST_ENV` to run the corpus for a toolchain; without it the test does not execute the corpus.
 
-The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
-indices, requires every reference to point to an earlier entry, and refuses duplicate names.
+The parser (`crates/qed-learn/src/export.rs`, which `qed-verify` uses as its module `export`) bounds
+line length and file size, requires sequential indices, requires every reference to point to an
+earlier entry, and refuses duplicate names.
 
 `qed-export --delta MODULE` writes one module's declarations with an `extern` line for each
 constant outside it, and `qed-export --library` the delta export of every module of a library, from
@@ -1845,7 +1846,9 @@ source before it serves runs.
 
 ## Listing
 
-Each declaration is judged on its own, from a passing run (`crates/qed-core/src/listing.rs`).
+Each declaration is judged on its own, from a passing run: the rule is in
+`crates/qed-learn/src/listing.rs`, and which kernels count is read from the run's attestation in
+`crates/qed-core/src/listing.rs`.
 
 | Status | Rule | Listed |
 | --- | --- | --- |
@@ -1876,7 +1879,8 @@ non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches
 writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
 
 **What a course draft records besides.** The job of a course draft on `/learn` (owner
-`agent:qed-learn`) asks for two more things, and `analyze` records them from the export:
+`agent:qed-learn`) asks for two more things, and `analyze` records them from the export
+(`qed_learn::declarations`, which the check in the browser runs too: docs/learn.md):
 
 - each listed declaration's `closure_sha256`, the closure hash above;
 - the module graph (`module_graphs`): every constant the run's own modules add, auxiliary and

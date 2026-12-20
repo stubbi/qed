@@ -1,0 +1,23 @@
+[package]
+name = "qed-learn-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "QED's course judge as a WebAssembly module with a C ABI, for the check in the browser"
+publish = false
+
+# Built for the browser with `cargo build -p qed-learn-wasm --target wasm32-unknown-unknown
+# --profile wasm` (docs/learn.md, "Checking in the browser"). It imports nothing and is called
+# through its own exports, so it needs no wasm-bindgen. Its dependencies stay these few: CI fails
+# when the module grows past its budget (`scripts/check-learn-wasm.sh`).
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+qed-learn = { path = "../qed-learn" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qed-learn = { path = "../qed-learn", features = ["testing"] }

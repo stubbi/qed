@@ -24,6 +24,7 @@ use crate::ratelimit;
 use crate::state::{AppState, Shared};
 use crate::util;
 use crate::workspace::verify_origin;
+use qed_learn::course::Refused;
 
 const GUEST: (&str, &str) = ("__Host-qed-learner", "qed-dev-learner");
 /// How long a browser keeps a guest's cookie: the longest browsers allow.
@@ -1357,35 +1358,33 @@ pub async fn submit(
         .map(String::as_str)
         .or_else(|| task.require.equivalent.as_ref().map(|q| q.theorem.trim()))
         .unwrap_or("");
-    let proof = task
-        .proof_theorem()
-        .filter(|name| f.proof.contains(&format!("theorem {name} ")))
-        .and_then(|_| course::proof_in_file(task, &f.proof))
-        .unwrap_or_else(|| f.proof.clone());
-    let max = task.max_region();
-    if proof.trim().is_empty() || proof.len() > max || proof.contains('\0') {
-        return fail(
-            &st,
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "bad_proof",
-            &format!("The proof is empty or longer than {} kB.", max / 1024),
-            "Paste the lines that come after := by.",
-        );
-    }
-    // A task that asks for an error takes only deletions from its starter: the error must come
-    // from the starter's code, never from text the learner wrote that prints it.
-    if task.require.error.is_some()
-        && let Err(line) = course::only_deletes(&task.starter, &proof)
-    {
-        return fail(
-            &st,
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "not_a_deletion",
-            &format!("Only delete lines from the file; this line is new: {line}"),
-            "Start again from the task's code and delete lines until only the error is left.",
-        );
+    // A whole file pasted gives its proof of the task's theorem. The check in the browser reads
+    // the region and refuses it with the same code.
+    let lean_task = c.lean_task(e, n, task);
+    let proof = qed_learn::course::sent_region(&lean_task, &f.proof);
+    match qed_learn::course::refused(&lean_task, &proof) {
+        Some(Refused::BadProof { max }) => {
+            return fail(
+                &st,
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "bad_proof",
+                &format!("The proof is empty or longer than {} kB.", max / 1024),
+                "Paste the lines that come after := by.",
+            );
+        }
+        // A task that asks for an error takes only deletions from its starter.
+        Some(Refused::NotADeletion { line }) => {
+            return fail(
+                &st,
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "not_a_deletion",
+                &format!("Only delete lines from the file; this line is new: {line}"),
+                "Start again from the task's code and delete lines until only the error is left.",
+            );
+        }
+        None => {}
     }
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     if !st.limiter.hit(CHECKS, &format!("learn:{ip}")).allowed {

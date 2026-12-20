@@ -6,7 +6,7 @@ image="$1"; head="$2"; base="$3"
 case "$image" in web | worker | verify) ;; *) echo "Unknown image: $image" >&2; exit 2 ;; esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo="${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY}"
-required='["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
+required='["rust", "pipeline", "wasm", "image (web)", "image (worker)", "image (verify)"]'
 build=true
 scope=full
 if [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]] &&

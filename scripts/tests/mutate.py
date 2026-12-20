@@ -30,8 +30,8 @@ LEAN4LEAN_FORM = "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean"
 DIFFERENTIAL = "deploy/lean/export-input/differential.sh"
 FC_TABLE = "scripts/qualification/name-table/build.py"
 FC_PROBE = "scripts/qualification/name-table/build.sh"
-REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
-FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
+REQUIRED = '\'["rust", "pipeline", "wasm", "image (web)", "image (worker)", "image (verify)"]\''
+FEWER = '\'["rust", "pipeline", "wasm", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 # The order in which scripts/smoke-image.sh starts its verifications, slowest first.

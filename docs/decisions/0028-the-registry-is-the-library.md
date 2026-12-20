@@ -10,7 +10,7 @@ steps and users. The order of work for all three is #175; it replaces item 6 of 
 - **Today.** The manual `Library images` workflow builds each library environment from a reviewed
   recipe on a hosted runner (ADR 0019). Draft #152 (ADR 0020) takes Mathlib's published build cache
   for a benchmark. Runs take the library's modules as given, so nothing they declare is listed
-  (ADR 0021, decision 3; `crates/qed-core/src/listing.rs:86`).
+  (ADR 0021, decision 3; `counted_kernels` in `crates/qed-core/src/listing.rs`).
 - **Module records.** #168 records challenge modules under `qed.module-key/v1`: one file,
   `out.olean`, and at most 64 imports (`crates/qed-core/src/module.rs:17-24` on its branch).
 - **The first large workload.** At the pins of `v4.33.1-fc-9097e2f9` the headers name 8,312

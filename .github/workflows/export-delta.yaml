@@ -16,7 +16,7 @@ on:
     paths:
       - .github/workflows/export-delta.yaml
       - deploy/lean/**
-      - crates/qed-verify/src/export.rs
+      - crates/qed-learn/src/export.rs
       - crates/qed-verify/src/name_table.rs
       - crates/qed-verify/src/delta.rs
       - crates/qed-verify/src/canonical.rs

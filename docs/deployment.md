@@ -249,7 +249,8 @@ again, publishes it regardless. The list holds:
   cargo resolves features across all workspace members, and a change to the site's manifest can
   change the worker's dependencies;
 - the crates `qed-worker` and the bundled `qed-verify` build with: `qed-core` (with `db` and
-  `read`, which this build compiles), `qed-doi`, `qed-review`, `qed-source` and `qed-verify`;
+  `read`, which this build compiles), `qed-doi`, `qed-learn`, `qed-review`, `qed-source` and
+  `qed-verify`;
 - `migrations/`: `qed-core` embeds them, the migration Job runs `qed-worker migrate` from this
   image, and the site waits until every migration it embeds is applied;
 - the files the crates include from elsewhere at compile time, their tests included:

@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::blob::BlobStore;
 use crate::db::jobs::{interactive_active, room_reading, share_priority};
 use crate::db::native::{self, Account};
-use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements};
+use crate::learn_rules::{self, Built, Decl, ModuleGraph, Recorded, Requirements, region_lines};
 
 /// The handle of the identity that owns the course's drafts.
 const COURSE_IDENTITY: &str = "agent:qed-learn";
@@ -802,14 +802,7 @@ async fn learner_lines(pool: &PgPool, row: &CheckRow) -> Result<(Range<u32>, Str
     .fetch_one(pool)
     .await?;
     let lines = region_lines(row.proof_line, row.region_end);
-    let region = source
-        .as_deref()
-        .unwrap_or("")
-        .lines()
-        .enumerate()
-        .filter(|(i, _)| lines.contains(&(*i as u32 + 1)))
-        .map(|(_, l)| format!("{l}\n"))
-        .collect();
+    let region = learn_rules::learner_text(source.as_deref().unwrap_or(""), &lines);
     Ok((lines, region))
 }
 
@@ -1110,14 +1103,6 @@ async fn judge(
         None
     };
     Ok(Some((o.code, o.detail, project)))
-}
-
-/// The learner's lines from a check's columns. Checks from before `region_end` ran to the end
-/// of the file.
-fn region_lines(start: i32, end: Option<i32>) -> Range<u32> {
-    let start = u32::try_from(start).unwrap_or(1);
-    let end = end.and_then(|e| u32::try_from(e).ok()).unwrap_or(u32::MAX);
-    start..end.max(start)
 }
 
 #[derive(sqlx::FromRow)]

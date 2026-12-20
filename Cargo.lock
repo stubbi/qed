@@ -2665,6 +2665,7 @@ dependencies = [
  "libc",
  "object_store",
  "percent-encoding",
+ "qed-learn",
  "qed-source",
  "rand_core 0.6.4",
  "regex",
@@ -2699,6 +2700,25 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "qed-learn"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "qed-learn-wasm"
+version = "0.1.0"
+dependencies = [
+ "qed-learn",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2765,6 +2785,7 @@ dependencies = [
  "hex",
  "libc",
  "qed-core",
+ "qed-learn",
  "qed-source",
  "reqwest 0.12.28",
  "ring",
@@ -2801,6 +2822,7 @@ dependencies = [
  "png",
  "qed-core",
  "qed-doi",
+ "qed-learn",
  "qed-source",
  "reqwest 0.12.28",
  "resvg",

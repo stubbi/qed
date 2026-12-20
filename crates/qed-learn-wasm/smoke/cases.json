@@ -1,0 +1,330 @@
+[
+ {
+  "name": "the file for a region",
+  "call": "file",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  rfl"
+  },
+  "expect": {
+   "file": "-- Lean 4 from Scratch, episode 1.1, task 1\n\ntheorem ex1 : 2 * 3 + 1 = 7 := by\n  rfl\n",
+   "lines": {
+    "end": 5,
+    "start": 4
+   },
+   "refused": null,
+   "region": "  rfl",
+   "region_sha256": "8fd55f0f44bbc477f43ecdbab9916420f312d687b202a5a69fcfd2d701c19bde"
+  }
+ },
+ {
+  "name": "the region out of a pasted file",
+  "call": "file",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "theorem ex1 : 2 * 3 + 1 = 7 := by\n  rfl\n"
+  },
+  "expect": {
+   "file": "-- Lean 4 from Scratch, episode 1.1, task 1\n\ntheorem ex1 : 2 * 3 + 1 = 7 := by\n  rfl\n",
+   "lines": {
+    "end": 5,
+    "start": 4
+   },
+   "refused": null,
+   "region": "  rfl",
+   "region_sha256": "8fd55f0f44bbc477f43ecdbab9916420f312d687b202a5a69fcfd2d701c19bde"
+  }
+ },
+ {
+  "name": "an empty region is refused",
+  "call": "file",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  "
+  },
+  "expect": {
+   "file": "-- Lean 4 from Scratch, episode 1.1, task 1\n\ntheorem ex1 : 2 * 3 + 1 = 7 := by\n\n",
+   "lines": {
+    "end": 5,
+    "start": 4
+   },
+   "refused": {
+    "code": "bad_proof",
+    "max": 16384
+   },
+   "region": "  ",
+   "region_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+ },
+ {
+  "name": "a file that builds and states the task's theorem is solved",
+  "call": "judge",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  rfl",
+   "reference": [
+    {
+     "name": "ex1",
+     "kind": "theorem",
+     "type_sha256": "bf1d6ff165a8b3db9786c4f55d3aa0dec995a4a2284817008f939d8e264dcf39",
+     "value_sha256": "18dd7e19b4c692ca59a744f4d8ae4f3f0fd487cebce40e3862e272271ea46cf3",
+     "statement_sha256": "2415ed2add5a7ba0a6120d8eae4037fab53c2332934dcf90542aba20355bf6ef",
+     "axioms": [],
+     "uses": [
+      "True",
+      "True.intro"
+     ],
+     "closure_sha256": "18cff0ff6cfc426d47b821158fc138fdfa428ea63e5b55b2eb7289075e3fcc57",
+     "line": 3
+    }
+   ],
+   "messages": []
+  },
+  "export": "export.ndjson",
+  "describe": "describe.ndjson",
+  "expect": {
+   "code": "solved",
+   "detail": null,
+   "explained": null,
+   "lines": {
+    "end": 5,
+    "start": 4
+   }
+  }
+ },
+ {
+  "name": "an error in the learner's line fails, with the page's sentence",
+  "call": "judge",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  exact foo",
+   "reference": [
+    {
+     "name": "ex1",
+     "kind": "theorem",
+     "type_sha256": "bf1d6ff165a8b3db9786c4f55d3aa0dec995a4a2284817008f939d8e264dcf39",
+     "value_sha256": "18dd7e19b4c692ca59a744f4d8ae4f3f0fd487cebce40e3862e272271ea46cf3",
+     "statement_sha256": "2415ed2add5a7ba0a6120d8eae4037fab53c2332934dcf90542aba20355bf6ef",
+     "axioms": [],
+     "uses": [
+      "True",
+      "True.intro"
+     ],
+     "closure_sha256": "18cff0ff6cfc426d47b821158fc138fdfa428ea63e5b55b2eb7289075e3fcc57",
+     "line": 3
+    }
+   ],
+   "messages": [
+    {
+     "severity": "error",
+     "line": 4,
+     "column": 8,
+     "text": "unknown identifier 'foo'"
+    }
+   ]
+  },
+  "expect": {
+   "code": "failed",
+   "detail": "Line 1 of your code: unknown identifier 'foo'",
+   "explained": {
+    "at_end": false,
+    "goal": null,
+    "line": 1,
+    "message": "unknown identifier 'foo'",
+    "plain": "Line 1 of your code: Lean does not know the name `foo`."
+   },
+   "lines": {
+    "end": 5,
+    "start": 4
+   }
+  }
+ },
+ {
+  "name": "messages can come as Lean's log",
+  "call": "judge",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  exact foo",
+   "reference": [
+    {
+     "name": "ex1",
+     "kind": "theorem",
+     "type_sha256": "bf1d6ff165a8b3db9786c4f55d3aa0dec995a4a2284817008f939d8e264dcf39",
+     "value_sha256": "18dd7e19b4c692ca59a744f4d8ae4f3f0fd487cebce40e3862e272271ea46cf3",
+     "statement_sha256": "2415ed2add5a7ba0a6120d8eae4037fab53c2332934dcf90542aba20355bf6ef",
+     "axioms": [],
+     "uses": [
+      "True",
+      "True.intro"
+     ],
+     "closure_sha256": "18cff0ff6cfc426d47b821158fc138fdfa428ea63e5b55b2eb7289075e3fcc57",
+     "line": 3
+    }
+   ],
+   "messages": "Proof.lean:4:8: error: unknown identifier 'foo'\n"
+  },
+  "expect": {
+   "code": "failed",
+   "detail": "Line 1 of your code: unknown identifier 'foo'",
+   "explained": {
+    "at_end": false,
+    "goal": null,
+    "line": 1,
+    "message": "unknown identifier 'foo'",
+    "plain": "Line 1 of your code: Lean does not know the name `foo`."
+   },
+   "lines": {
+    "end": 5,
+    "start": 4
+   }
+  }
+ },
+ {
+  "name": "a theorem whose statement is not the task's is not solved",
+  "call": "judge",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  rfl",
+   "reference": [
+    {
+     "name": "ex1",
+     "kind": "theorem",
+     "type_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "value_sha256": "18dd7e19b4c692ca59a744f4d8ae4f3f0fd487cebce40e3862e272271ea46cf3",
+     "statement_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "axioms": [],
+     "uses": [
+      "True",
+      "True.intro"
+     ],
+     "closure_sha256": "18cff0ff6cfc426d47b821158fc138fdfa428ea63e5b55b2eb7289075e3fcc57",
+     "line": 3
+    }
+   ],
+   "messages": []
+  },
+  "export": "export.ndjson",
+  "describe": "describe.ndjson",
+  "expect": {
+   "code": "changed",
+   "detail": "ex1 in the file does not have the task's statement. Your code must leave the task's own lines meaning what they say.",
+   "explained": null,
+   "lines": {
+    "end": 5,
+    "start": 4
+   }
+  }
+ },
+ {
+  "name": "an export that does not read is an error",
+  "call": "judge",
+  "input": {
+   "task": {
+    "course": "Lean 4 from Scratch",
+    "episode": "1.1",
+    "n": 1,
+    "given": "theorem ex1 : 2 * 3 + 1 = 7 := by",
+    "starter": "  sorry",
+    "expect": [
+     "ex1"
+    ]
+   },
+   "region": "  rfl",
+   "reference": [
+    {
+     "name": "ex1",
+     "kind": "theorem",
+     "type_sha256": "bf1d6ff165a8b3db9786c4f55d3aa0dec995a4a2284817008f939d8e264dcf39",
+     "value_sha256": "18dd7e19b4c692ca59a744f4d8ae4f3f0fd487cebce40e3862e272271ea46cf3",
+     "statement_sha256": "2415ed2add5a7ba0a6120d8eae4037fab53c2332934dcf90542aba20355bf6ef",
+     "axioms": [],
+     "uses": [
+      "True",
+      "True.intro"
+     ],
+     "closure_sha256": "18cff0ff6cfc426d47b821158fc138fdfa428ea63e5b55b2eb7289075e3fcc57",
+     "line": 3
+    }
+   ],
+   "messages": []
+  },
+  "export": "describe.ndjson",
+  "describe": "describe.ndjson",
+  "expect": {
+   "error": "the export does not read: line 1: the first line is not the meta object"
+  }
+ },
+ {
+  "name": "an input that does not read is an error",
+  "call": "judge",
+  "input": {
+   "task": 1
+  },
+  "expect": {
+   "error": "the input does not read: invalid type: integer `1`, expected struct LeanTask at line 1 column 9"
+  }
+ }
+]

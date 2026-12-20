@@ -62,6 +62,7 @@ env:
     crates/*/Cargo.toml
     crates/qed-core/**
     crates/qed-doi/**
+    crates/qed-learn/**
     crates/qed-review/**
     crates/qed-source/**
     crates/qed-verify/**
@@ -75,15 +76,16 @@ env:
     crates/qed-review/prompts/**
   # The verify image's own inputs. Every attestation names its digest, so a release publishes it
   # only when one of these changed since the last successful release (scripts/release-images.sh,
-  # docs/decisions/0007-verify-image-runtime.md). The verifier also uses qed-core and qed-source.
-  # qed-verify builds qed-core without its feature `db`, so the database code and the migrations
-  # it embeds are not inputs (docs/deployment.md, "Verifier inputs").
+  # docs/decisions/0007-verify-image-runtime.md). The verifier also uses qed-core, qed-learn and
+  # qed-source. qed-verify builds qed-core without its feature `db`, so the database code and the
+  # migrations it embeds are not inputs (docs/deployment.md, "Verifier inputs").
   VERIFY_PATHS: |
     Cargo.toml
     Cargo.lock
     crates/qed-core/**
     !crates/qed-core/src/db/**
     !crates/qed-core/src/read/**
+    crates/qed-learn/**
     crates/qed-source/**
     crates/qed-verify/**
     deploy/verify/**
@@ -92,7 +94,7 @@ env:
     scripts/build-image.sh
     !**/*.md
   # Every job of CI. A commit is published only when each of them succeeded on its tree.
-  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
+  REQUIRED_JOBS: '["rust", "pipeline", "wasm", "image (web)", "image (worker)", "image (verify)"]'
 
 jobs:
   gate:

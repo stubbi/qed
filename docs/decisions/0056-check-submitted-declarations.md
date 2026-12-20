@@ -203,7 +203,7 @@ such a check to the existing path instead; this record amends that for this kind
 
 ### 2. Name resolution
 
-QED's reader (`crates/qed-verify/src/export.rs`) gains a delta mode, in which an expression may name
+QED's reader (`crates/qed-learn/src/export.rs`) gains a delta mode, in which an expression may name
 a constant the export does not declare. Everything else stays: bounded lines and size, sequential
 indices, references only to earlier lines, no name declared twice. The reader then writes the
 submission's own declarations back in a canonical form, `qed.canonical-export/v1`: one spelling for

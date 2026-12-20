@@ -51,13 +51,9 @@ const SUBSINGLETON_CLASSES: [&str; 6] = [
     "DecidableLE",
 ];
 
-/// A binder of a declaration's type as the exporter read it from the environment: its name and its
-/// kind (0 default, 1 implicit, 2 strict implicit, 3 instance), in pre-order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Binder {
-    pub name: String,
-    pub kind: u8,
-}
+/// A binder of a declaration's type as the exporter read it, and the kind of an exporter's
+/// `binderInfo` string: read with the describe lines (`qed_learn::describe`).
+pub use qed_learn::describe::{Binder, binder_kind};
 
 /// What a delta export's reader trusts about the constants outside it (ADR 0056, decision 3): the
 /// binder kinds of each constant's leading `∀`s, from the name table for a library constant and
@@ -139,17 +135,6 @@ fn print_root(
         return cut;
     }
     s
-}
-
-/// The binder kind of an exporter's `binderInfo` string.
-pub fn binder_kind(s: &str) -> Option<u8> {
-    Some(match s {
-        "default" => 0,
-        "implicit" => 1,
-        "strictImplicit" => 2,
-        "instImplicit" => 3,
-        _ => return None,
-    })
 }
 
 /// An expression and its position in the pre-order of binders of the type being printed.

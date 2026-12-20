@@ -7,7 +7,7 @@
 
 | Area | Where | State |
 | --- | --- | --- |
-| Export reader and hashes (type, closure, statement, local; Tarjan SCCs; bounded parser) | `crates/qed-verify/src/export.rs` | built, unit tested |
+| Export reader and hashes (type, closure, statement, local; Tarjan SCCs; bounded parser) | `crates/qed-learn/src/export.rs` | built, unit tested |
 | Core check against the toolchain's `Init`, pair check, same-name check, listing with status | `crates/qed-verify/src/analysis.rs` | built, tested by the attack corpus |
 | Pipelines for pairs and projects as ordered steps, live logs, measuring shim, sealed outputs | `crates/qed-verify/src/pipeline.rs`, `local.rs` | built, run end to end |
 | Per-toolchain kernel profiles; restricted exports for kernels that decline non-standard axioms | `crates/qed-verify/src/env.rs` | built, measured |
@@ -86,7 +86,7 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 
 ## Since the first report
 
-- **Listing.** Each declaration is judged on its own (`crates/qed-core/src/listing.rs`, migration
+- **Listing.** Each declaration is judged on its own (`crates/qed-learn/src/listing.rs`, migration
   0003): verified, conditional (declining kernels recorded as declined), incomplete (sorryAx, never
   listed), unchecked. `declarations.kernels` says which counting kernels accepted or declined it.
   Environment files name each kernel's family and the toolchain's own checker.

@@ -6,7 +6,7 @@
 //! the table does not know gets "Lean reported an error on line 3." and nothing more: the page
 //! never guesses a cause. Lean's own text is always shown under it.
 
-use qed_core::learn_rules::{AFTER_REGION, BEFORE_REGION};
+use crate::learn_rules::{AFTER_REGION, BEFORE_REGION};
 use serde::Serialize;
 
 /// The first error of a failed check, ready for the page.
