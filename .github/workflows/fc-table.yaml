@@ -1,0 +1,40 @@
+name: FC library name table candidate
+on:
+  push:
+    branches: [bench/qed-fc-table-build]
+    paths:
+      - .github/workflows/fc-table.yaml
+      - scripts/qualification/name-table/**
+permissions: {}
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERIFY: ghcr.io/stubbi/qed-verify@sha256:a0523e6fea8fd8445a951ded1b256bfcc2458d52d476a645dcef67a8315e5973
+      COMMIT: 44bc3a00c89a6c516f36aabfda4120af860cba27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the operator recipe
+        run: python3 -m unittest discover -s scripts/tests -p test_name_table_recipe.py
+      - run: scripts/free-runner-disk.sh
+      - run: scripts/install-ci-tools.sh cosign
+      - name: Verify the two signed releases and pull by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          trap 'docker logout ghcr.io' EXIT
+          python3 scripts/qualification/name-table/build.py prepare "$VERIFY" "$COMMIT"
+      - name: Build and probe the candidate in a networkless container
+        run: |
+          set -euo pipefail
+          df -h /
+          python3 scripts/qualification/name-table/build.py build "$VERIFY" "$RUNNER_TEMP/candidate"
+          sha256sum "$RUNNER_TEMP/candidate/"*.candidate
