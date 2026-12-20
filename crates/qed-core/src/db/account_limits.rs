@@ -253,6 +253,29 @@ impl Cache {
         }
         Ok(limits)
     }
+
+    /// [`Cache::get`], or when the database does not answer, the limits this cache read last for
+    /// `account`, however old: a lowered limit stays lowered. An account this process never read
+    /// gets the `default` plan as migration 0457 made it. A limit check never fails a request on
+    /// its own.
+    pub async fn get_or_last<'e, E>(&self, db: E, account: Uuid) -> Limits
+    where
+        E: sqlx::Executor<'e, Database = Postgres>,
+    {
+        match self.get(db, account).await {
+            Ok(limits) => limits,
+            Err(e) => {
+                let last = self
+                    .read
+                    .lock()
+                    .ok()
+                    .and_then(|read| read.get(&account).map(|(_, limits)| limits.clone()));
+                tracing::warn!(error = %e, %account, last_known = last.is_some(),
+                    "reading an account's limits failed; using the last known");
+                last.unwrap_or_else(Limits::defaults)
+            }
+        }
+    }
 }
 
 static CACHE: LazyLock<Cache> = LazyLock::new(|| Cache::new(CACHE_TTL));
@@ -272,16 +295,10 @@ where
     CACHE.get(db, account).await
 }
 
-/// [`effective`], or the `default` plan as migration 0457 made it when the database does not
-/// answer: a limit check never fails a request on its own.
+/// [`effective`], or the last known limits when the database does not answer
+/// ([`Cache::get_or_last`]).
 pub async fn effective_or_default(pool: &PgPool, account: Uuid) -> Limits {
-    match effective(pool, account).await {
-        Ok(limits) => limits,
-        Err(e) => {
-            tracing::warn!(error = %e, %account, "reading an account's limits failed; using the default plan");
-            Limits::defaults()
-        }
-    }
+    CACHE.get_or_last(pool, account).await
 }
 
 /// How much of its limits an account used, where QED counts it from rows: the same queries the

@@ -328,6 +328,46 @@ async fn a_raised_limit_takes_effect_within_the_cache_time() {
     assert_eq!(shared.get(Limit::ApiRequestsPerMinute), 6000);
 }
 
+/// When the database does not answer, an account keeps the limits last read for it, however old,
+/// so that a limit lowered to 0 stays 0; an account never read gets the `default` plan.
+#[tokio::test]
+async fn a_failed_read_keeps_the_last_known_limits() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = identity(&pool, "qed:alice").await;
+    let bob = identity(&pool, "qed:bob").await;
+    set(
+        &pool,
+        &account(alice),
+        &change(&[(Limit::ApiRequestsPerMinute, 0)]),
+        "operator",
+    )
+    .await
+    .unwrap();
+    let cache = Cache::new(Duration::from_millis(1));
+    assert_eq!(
+        cache
+            .get_or_last(&pool, alice)
+            .await
+            .get(Limit::ApiRequestsPerMinute),
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let closed = PgPool::connect_lazy_with((*pool.connect_options()).clone());
+    closed.close().await;
+    assert!(cache.get(&closed, alice).await.is_err());
+    assert_eq!(
+        cache
+            .get_or_last(&closed, alice)
+            .await
+            .get(Limit::ApiRequestsPerMinute),
+        0
+    );
+    assert_eq!(cache.get_or_last(&closed, bob).await, Limits::defaults());
+}
+
 /// An account is named by its id, its full handle, or a QED account's handle; a plan by
 /// `plan:NAME`.
 #[tokio::test]
