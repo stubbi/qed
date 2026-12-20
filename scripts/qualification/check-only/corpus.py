@@ -1181,6 +1181,7 @@ def compile_unit(tc, unit, sources, root, use_delta, seconds=COMPILE_SECONDS, le
             imports = ["Init", *imports]
         if use_delta:
             raw = tc.work / root / f"{rel}.delta.ndjson"
+            writable(raw.parent)
             code, err = tc.run([QED_EXPORT, "--delta", mod], lean_path=lp, stdout=raw, root=root)
             if code != 0:
                 why = exit_why(code, "export")
