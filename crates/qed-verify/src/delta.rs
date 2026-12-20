@@ -1213,6 +1213,12 @@ fn read_inner(req: &DeltaRequest, registry: &dyn Registry) -> Result<Reading, St
 
     // The order the kernels add the declarations in.
     let units = order(&x, &own, &copies)?;
+    // Both independent writers require a declaration in every input unit.
+    // A header and externs alone, or only copies already in scope, cannot
+    // constitute a check. Refuse before producing canonical or registry data.
+    if units.is_empty() {
+        return Err(refuse("export_malformed", "no declarations remain to check").into());
+    }
     let canonical = canonical::write(&x, &units, &req.lean_version, &req.lean_githash);
     // What the kernels read must be what the reading lists: every declaration kept, by name,
     // kind and type, and nothing else.
@@ -1891,6 +1897,24 @@ mod tests {
         match o {
             Outcome::Read(r) => *r,
             other => panic!("not read: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_units_never_reach_the_counted_writers() {
+        let s = setup(&[]);
+        let mut copy = sub(&["propext"]);
+        let p = copy.c("P", &[]);
+        let pe = copy.c("propext", &[]);
+        copy.thm("lib_thm", &[], p, pe);
+        for text in [sub(&[]).finish(), copy.finish()] {
+            let req = s.request(&text);
+            assert_eq!(
+                refused(&read(&req, &InMemoryRegistry::default())),
+                ("export_malformed", None)
+            );
+            assert!(!req.canonical_out.unwrap().exists());
+            assert!(!req.entries_out.unwrap().exists());
         }
     }
 
