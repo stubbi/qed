@@ -496,6 +496,7 @@ mod tests {
                 verifier: "qed-verify test".into(),
                 verifier_sha256: String::new(),
                 kernel_profile: "test".into(),
+                library: None,
             },
             evidence: Evidence {
                 exports: vec![],

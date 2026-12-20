@@ -113,7 +113,13 @@ pub(crate) async fn moved(
 }
 
 /// The page of theorem `name` in release `release` of the QED project at `address`.
-pub(crate) async fn page(state: &Shared, address: &str, release: Uuid, name: &str) -> Response {
+pub(crate) async fn page(
+    state: &Shared,
+    address: &str,
+    release: Uuid,
+    name: &str,
+    as_markdown: bool,
+) -> Response {
     let canonical = path(address, release, name);
     let graph = match load(state, release, name).await {
         Ok(graph) => graph,
@@ -147,25 +153,81 @@ pub(crate) async fn page(state: &Shared, address: &str, release: Uuid, name: &st
     if graph.withdrawn {
         meta = meta.noindex();
     }
-    html(
-        &ProofPage {
-            meta,
-            chrome: Chrome::new(state, ""),
-            source_path: format!("/r/{release}/source.json"),
-            evidence_path: format!("/api/v1/native/releases/{release}"),
-            release_path,
-            account: graph.account,
-            release: graph.project,
-            name: graph.theorem.name,
-            statement: graph.theorem.statement,
-            axioms: graph.theorem.axioms,
-            status: status(graph.withdrawn, &graph.theorem.status),
-            withdrawn: graph.withdrawn,
-            verified_date: graph.verified_at.date_naive().to_string(),
-            verified_at: graph.verified_at.to_rfc3339(),
-            uses: neighbors(address, release, graph.uses, graph.withdrawn),
-            used_by: neighbors(address, release, graph.used_by, graph.withdrawn),
-        },
-        graph.withdrawn.then_some("noindex, follow"),
-    )
+    meta.markdown = Some(crate::native::markdown_path(&canonical));
+    let robots = graph.withdrawn.then_some("noindex, follow");
+    let page = ProofPage {
+        meta,
+        chrome: Chrome::new(state, ""),
+        source_path: format!("/r/{release}/source.json"),
+        evidence_path: format!("/api/v1/native/releases/{release}"),
+        release_path,
+        account: graph.account,
+        release: graph.project,
+        name: graph.theorem.name,
+        statement: graph.theorem.statement,
+        axioms: graph.theorem.axioms,
+        status: status(graph.withdrawn, &graph.theorem.status),
+        withdrawn: graph.withdrawn,
+        verified_date: graph.verified_at.date_naive().to_string(),
+        verified_at: graph.verified_at.to_rfc3339(),
+        uses: neighbors(address, release, graph.uses, graph.withdrawn),
+        used_by: neighbors(address, release, graph.used_by, graph.withdrawn),
+    };
+    if as_markdown {
+        return crate::pages::markdown(proof_markdown(state, &page), &page.meta.canonical, robots);
+    }
+    html(&page, robots)
+}
+
+/// The Markdown copy of a theorem page in a release, for agents.
+fn proof_markdown(state: &Shared, p: &ProofPage) -> String {
+    let mut md = format!("# {}\n\n", p.name);
+    md.push_str(&format!(
+        "In {} / {}. Status: {}, verified by QED on {}.",
+        p.account,
+        p.release,
+        p.status.to_lowercase(),
+        p.verified_date
+    ));
+    if p.withdrawn {
+        md.push_str(
+            " A later verification rejected this revision. Its source and evidence stay available.",
+        );
+    }
+    md.push_str("\n\nQED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.\n\n");
+    md.push_str(&format!(
+        "## Statement\n\n{}\n\n",
+        crate::render::md_fence("lean", &p.statement)
+    ));
+    md.push_str(&format!(
+        "## Axioms\n\n{}\n\n",
+        if p.axioms.is_empty() {
+            "None.".to_string()
+        } else {
+            p.axioms.join(", ")
+        }
+    ));
+    for (heading, links) in [("Uses", &p.uses), ("Used by", &p.used_by)] {
+        md.push_str(&format!("## {heading}\n\n"));
+        if links.is_empty() {
+            md.push_str("No other published theorem of this revision.\n\n");
+            continue;
+        }
+        for l in links {
+            md.push_str(&format!(
+                "- [{}]({}): {}\n",
+                crate::render::md_link_text(&l.name),
+                state.cfg.url(&crate::native::markdown_path(&l.href)),
+                l.status.to_lowercase()
+            ));
+        }
+        md.push('\n');
+    }
+    md.push_str(&format!(
+        "## Evidence\n\n- Release: {}\n- Source: {}\n- Evidence: {}\n",
+        state.cfg.url(&p.release_path),
+        state.cfg.url(&p.source_path),
+        state.cfg.url(&p.evidence_path)
+    ));
+    md
 }
