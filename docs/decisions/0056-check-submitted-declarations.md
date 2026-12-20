@@ -168,14 +168,23 @@ cohort's delta exports sets them again:
 | Counted kernel, every run of this kind | 30 s of CPU per kernel, in the lane and on the batch path, ADR 0055's tier limit (decision 4) |
 | Counted kernel, with `kernel_time: "batch"` | the step limit, 1,800 s, on the batch path, charged past 30 s to the account's kernel-CPU budget (decisions 4 and 12) |
 | Checks in flight | a setting per account, 4 by default as ADR 0055 allows (decision 10); a check over it waits as `queued` for at most 60 s (chosen here) |
-| Requests | ADR 0055's interactive allowance per account; a token is required |
+| Requests | per account, in `account_limits`, the same for every account until QED's owner raises one: 600 check requests a minute, 1 GiB of uploads a day (sources and stopped uploads included), one upload at a time (`export_uploads_at_once`), each at least 256 KiB every 5 s; a token is required |
 
 Three surfaces take it, with the same rules and errors that give a code, a message and a next step:
 
-- REST: `POST /api/v1/native/projects/{project}/drafts` with `kind: "export"`, and the same item in
-  `POST /api/v1/verification-batches`. Status, events and results are read as today.
-- MCP: `push_native_draft` takes the same input, with a description that says when an agent sends an
-  export and when a source.
+- REST: `PUT /api/v1/exports/{sha256}` streams the export, then `POST /api/v1/checks` asks for its
+  check; `GET /api/v1/checks`, `/checks/{id}` and `/checks/{id}/events` read checks. The same item,
+  `kind: "export"`, goes in `POST /api/v1/verification-batches`.
+- MCP: `check_export` takes the same input, the export inline (at most 1 MiB) or by its upload's
+  SHA-256, and `get_check` reads the check. Their descriptions say when an agent sends an export
+  and when a source (`push_native_draft`).
+
+Amended 19 Dec 2026 (stubbi/qed#357): this record first named the drafts endpoint with
+`kind: "export"` and `push_native_draft`. A 16 MiB export must stream on its own rather than sit
+inside a JSON body, and a check belongs to no project, so intake has its own routes and tools. The
+rules and errors are the ones above. Intake also checks that the namespace is the account's
+(`namespace_not_owned`), and holds each account to its uploads at once, its bytes a day and its
+check requests a minute, which QED's owner can raise for one account.
 - CLI: `qed push --check FILE.lean` builds the file in the user's Lake project, runs
   `qed-export --delta` there, looks up the registry modules of its imports by name (decision 6), and
   sends export, source, module name, environment and target. It prints the verdict.

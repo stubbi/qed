@@ -3,6 +3,38 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
+
+New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or
+running with `payload->>'via' = 'verification-batch'`: the batch jobs in flight, at most the
+in-flight limits of the granted accounts together. Before it accepts a batch, `submit` counts the
+account's batch items in flight from it (`verification_batches::ACTIVE`), looking up each job's
+item and batch by key. The statement it replaces joined every item the account had ever sent, so
+its read grew with the account's history. No column, row or verdict changes. A plain build in the
+migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
+once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
+
+## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
+
+Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
+column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
+  source counts against the account's upload bytes of the last day; a resend counts nothing. The
+  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
+  store, since a sealed check's record names its source.
+- `check_upload_charges`: an upload that recorded no export, charged against the day's bytes: one
+  the site stopped reading (too slow, past its deadline, broken off) at its declared length or 16
+  MiB, one it read and refused at the bytes read (`upload_refused`). The site inserts; the sweep
+  deletes rows older than 7 days.
+- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
+  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
+  process. Adding a column with a constant default rewrites nothing. The migration sets a
+  `lock_timeout` of 5 s, so it fails rather than queue reads of limits; run it again then.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these.
+
 ## 0457_account_limits.sql (engine, 19 Dec 2026)
 
 Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
@@ -33,6 +65,60 @@ the limit holds across site replicas. A plain build in the migration's transacti
 0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
 workers recording states) waits for the build and reads do not. No other lock is taken before
 it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+
+## 0456_check_intake.sql (engine, 19 Dec 2026)
+
+The migration sets `lock_timeout` to 2 s for its foreign keys and indexes.
+
+Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
+compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing is written while
+`QED_EXPORT_CHECKS` names no environment.
+
+- `check_exports`: one row per export an account uploaded, as the intake scan found it (the bytes
+  are in the blob store). The site inserts, and its hourly sweep deletes rows no check used for 7
+  days; the bytes stay in the store. Index `check_exports_owner_uploaded` sums an account's bytes
+  of the last day.
+- `verification_batch_checks`: the check items of a verification batch with the check made for
+  each, or the refusal that made none. The site inserts, and updates `claimed_at` (a process's
+  claim, two minutes) and the settlement.
+- `check_requests`: the check an `Idempotency-Key` made. The site inserts, updates and deletes; the
+  sweep removes rows older than 7 days.
+- Index `export_checks_owner_created` on `export_checks (owner_id, created_at desc, id desc)`, for
+  an account's list and its batch checks in flight. `export_checks` is new and empty in 0453, so it
+  builds at once.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
+
+## 0453_export_checks.sql (engine, 19 Dec 2026)
+
+Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
+exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
+The migration sets `lock_timeout` to 2 s. It rolls back if it cannot get a lock on the queue,
+runs or verifications in time. Retry after the competing transaction finishes.
+
+- New table `export_checks`: one row per request of the kind `export` that the intake accepted,
+  with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
+  its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
+  reservation it holds and what it was charged, when its counted kernels were done, and how it
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Every request is
+  stored private until ADR 0056's Work 9. Partial indexes serve the cap
+  (`export_checks_in_flight`: started lane checks), the rank of batch items
+  (`export_checks_batch_started`), the queue (`export_checks_queued`, `export_checks_deadline`),
+  the started checks by job for the waits and the metrics (`export_checks_started`) and the
+  advisory backlog (`export_checks_counted`); each count reads its index, which a test checks with
+  the plan. Writers: the site inserts (`export_checks::create`); the worker updates. An account's
+  cap and budget are `export_checks_in_flight` and `kernel_seconds_past_30s_per_month` of
+  `account_limits` and `limit_plans` (0457).
+- New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
+  run and the seconds charged. Writer: worker.
+- New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a
+  change of state, path or counted time) and `jobs_notify_export_check` (channel
+  `qed_export_check_job`, payload the job's id, when a check job is queued).
+- `runs.kind` and `verifications.kind` also allow `export`; the checks are added `not valid`, so
+  no table is scanned.
+
+No existing verdict, run, candidate or attestation changes. The previous binary reads none of
+the new tables and never claims a check job.
 
 ## 0450_registry_entries.sql (engine, 19 Dec 2026)
 

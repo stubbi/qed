@@ -542,6 +542,49 @@ async fn runs_live_at_short_addresses() {
     let full = "d88c56c2-2f6f-4bf8-a475-a901e8673f15";
     run(&db.pool, full).await;
 
+    // Even an export check mistakenly marked public must not make an older run's short
+    // address ambiguous, or appear itself under a run id or a verification id.
+    let verified = Uuid::parse_str("d88c56c2-aaaa-4000-8000-000000000001").unwrap();
+    let sealed = Uuid::parse_str("d88c56c2-bbbb-4000-8000-000000000001").unwrap();
+    let running = Uuid::parse_str("d88c56c2-cccc-4000-8000-000000000001").unwrap();
+    sqlx::query(
+        "insert into verifications (id, kind, verifier_version, started_at, finished_at, result,
+                                    attestation, attestation_sha256)
+         values ($1, 'export', 'test', now(), now(), 'pass', '{}', 'export')",
+    )
+    .bind(verified)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into runs (id, kind, state, verification_id)
+         values ($1, 'export', 'finished', $2), ($3, 'export', 'running', null)",
+    )
+    .bind(sealed)
+    .bind(verified)
+    .bind(running)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    use qed_core::read::verifications;
+    assert!(
+        verifications::of_run(&db.pool, sealed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        verifications::unsealed_run(&db.pool, running)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for id in [verified, sealed, running] {
+        for path in [format!("/runs/{id}"), format!("/api/v1/verifications/{id}")] {
+            assert_eq!(a.get(&path).await.status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
     let r = a.get("/runs/d88c56c2").await;
     check_head("/runs/d88c56c2", &r, false);
     assert_eq!(

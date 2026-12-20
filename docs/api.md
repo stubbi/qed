@@ -53,7 +53,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
 | `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists only when QED takes the library image as given (the evidence's `environment.library`, ADR 0058; today `v4.33.1-fc-9097e2f9`, and `library_replays` in `GET /api/v1/status` gives each image's `basis`) or the run was recorded naming a passing replay of the library, which QED no longer runs, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
-| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation, digest and public log link (`log_seq`, `prev`, `entry_sha256`) for a completed item. Verify the digest and follow the chain to a signed head under your pinned key before relying on inclusion. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 
 A dependency report download returns the as-stored canonical JSON bytes (up to 32 MiB) as
@@ -62,6 +62,27 @@ QED checks the report against the owner's sealed attempt before returning bytes.
 missing, unreadable or inconsistent with the sealed evidence returns `404`. A completed or
 incomplete trial report is evidence of that attempt, not a new verdict. The default evidence
 response remains JSON. One report download at a time is permitted per web process.
+
+### Check a private batch
+
+With a verification-client token for `v4.33.1-fc-9097e2f9` in a private file, run this from a QED checkout.
+
+```sh
+umask 077
+python3 scripts/benchmark-verification-batch.py --smoke --token-file "$TOKEN_FILE" --out smoke.json
+```
+
+This submits two private fixtures and publishes neither. The good proof must pass both counted kernels.
+The other must fail the statement comparison. The script checks the exact attempt's seal, source hashes,
+Lean and package revisions and library image. A smoke run measures neither capacity nor signed log inclusion.
+
+For a benchmark, replace `--smoke` with `--baseline attempts.json --batch pairs.json` and use a new
+output file. The baseline must describe 100 independently observed attempts, including every exclusion.
+Both modes read `GET /api/v1/account/limits` before submitting, check the remaining hourly item and byte
+budgets and split requests to fit the free in-flight allowance. Another client may consume it in the meantime.
+The output file holds the complete attestations with owner-only permissions. Console output contains only
+aggregate counts, timings and smoke verdicts. A timeout or failure after submission leaves a private
+`.incomplete.json` report beside the intended output.
 
 ### Publishing batch items
 
@@ -79,7 +100,8 @@ repository and commit that hold their files (ADR 0045):
  "items": ["proof-1", "proof-2"]}
 ```
 
-Without `items`, every item that passed as requested is published. QED then checks the
+A client can read, publish or withdraw only items covered by its current environment grant.
+Without `items`, QED publishes each item that passed as requested and is still covered by the current grant. QED then checks the
 repository at that commit once, for every item that names it: the commit must be on a branch or
 tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
 show, and each challenge file and the solution file must sit at its path with the same bytes (QED
@@ -211,6 +233,58 @@ Published revisions have a public source download and evidence link.
 | `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement or the account. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
 | `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
 | `GET /api/v1/native/releases/{id}/theorems/{name}` | Explore the exact Lean statement and the other published theorems in that revision that it uses or is used by. |
+
+## Checks of what you compiled
+
+QED verifies; it does not have to compile. A client that compiled its module itself sends the
+module's delta export (`lake env qed-export --delta Module`, `qed.delta-export/v1`,
+`docs/export-format.md`), and QED's counted kernels check the exact declarations in it
+(ADR 0056). Pages show the source as you sent it and never say that QED compiled it. Everything
+here is off unless QED takes checks in the environment: until then every request answers `403`
+`export_checks_off`, with the compile path above as its next step, and nothing is recorded.
+`qed push --check FILE.lean` does all of it from your Lake project.
+
+These endpoints take a QED access token (`qed_…`) or a verification client credential
+(`qedv_…`). While checks are off, the reads answer `export_checks_off` too, and the MCP server does
+not list `check_export` and `get_check`.
+
+Limits per account, in the database (`account_limits`), the same for every account until QED's
+owner raises one account's; `GET /api/v1/account/limits` shows yours:
+
+| Limit | Default |
+| --- | --- |
+| Check requests (`POST /api/v1/checks`, `check_export`): `check_requests_per_minute` | 600 a minute |
+| Every request with a token, reads and uploads included: `api_requests_per_minute` | 600 a minute, counted apart from check requests; an account not raised past it also counts against its address's 600 reads a minute |
+| Upload bytes: `upload_bytes_per_day` | 1 GiB a day (`upload_budget`): exports uploaded, each check's source the first time the account sends it, and uploads QED stopped reading |
+| Uploads at once to one site process: `export_uploads_at_once` | 1 |
+
+An upload waits up to 5 s for one of the account's slots and one of the process's; a slot still
+busy then answers `429` `uploads_busy`, with `Retry-After` the seconds until the upload in its way
+likely ends. Send it again then (`qed push --check` waits the longer of that and its own backoff).
+An upload takes at most 120 s and sends at least 256 KiB in every 5 s. Every upload that records
+no export counts against the day's bytes: one QED stops reading because it does not keep that pace
+(`408` `upload_too_slow`, `upload_timeout`) or breaks off counts its `Content-Length`, or 16 MiB
+without one, and one QED reads and refuses (a limit, the budget, a SHA-256 other than its address)
+counts the bytes it read. An upload QED fails to stage, store or record (`503`) counts nothing. An account never streams all of a site process's uploads at once: at most
+one less, whatever its `export_uploads_at_once`. Uploads that start at once each read against what
+was left when they started, so an account can pass its day's bytes by what those hold, at most 16
+MiB for each of its uploads at once on each site process; its next upload then answers
+`upload_budget`. An upload that no check used is forgotten after 7 days.
+
+| Endpoint | Result |
+| --- | --- |
+| `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
+| `GET /api/v1/exports/{sha256}` | Whether this account uploaded the export, and what QED found in it. |
+| `POST /api/v1/checks` | Check an uploaded export: `environment`, `export_sha256`, `module`, `source` (shown only, at most 256 KiB), `namespace`, registry `imports` by hash, and for a pair `target` with `expected_names`, or for a challenge `statements`. The namespace's first part is your account's name, and no other account may hold it (`namespace_not_owned`). `module` is the module the export's header names (`module_mismatch`). A pair's `target` entry is a statement entry your account may see (`target_unknown`, `target_not_statement`). Send an `Idempotency-Key` header (1 to 128 visible characters, kept 7 days) to send a request again safely: the same key and request answer the check it made with `200`; another request with the key answers `idempotency_key_reused`, and one still being made `409` `check_in_progress`. The export with its registry closure stays within 16 MiB, 20,000 declarations and 256 registry modules (`closure_too_large`). Each counted kernel gets 30 s of CPU unless `kernel_time` is `batch`. An account has 4 checks in flight unless QED's owner set another cap (`export_checks_in_flight`); one more is `queued` for 60 s, then ends with `in_flight_cap`, unless QED's cluster has no room for the account's checks, when it keeps its place. A batch item of kind `export` is not held by the cap. Every check is private until ADR 0056's Work 9, whatever `visibility` it names. |
+| `GET /api/v1/checks` | Your checks, newest first; `state`, `cursor` and `limit` filter and page them. |
+| `GET /api/v1/checks/{id}` | One check: `queued`, `started`, or `ended` with its `outcome` (`pass`, `fail`, `fault`, `refused`, `in_flight_cap`, `reused`) and `verification_id`. Once it ended, `registry_module` is the registry module its run made (`module_sha256`, what a later check names in `imports`, with `lean_module`, `namespace`, `visibility` and `entry_count`), or null when it registered nothing, and `entries` lists that module's entries in order, each with its `entry_sha256` (`qed.entry/v1`, what a pair's `target` names), its `names` (the main one first), `kind` and `statement`. The list of checks and a batch's status list at most 256 entries a check; read the check for the rest. |
+| `GET /api/v1/checks/{id}/events` | Follow a check as server-sent `check` events until it ends. |
+
+Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batches`, each naming an
+export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
+refused whole if any item is over a limit, binds names in another account's namespace, or names
+an export the client did not upload; the batch status lists each check under `checks`. Sending the
+same batch request again, even twice at once, makes each item's check once.
 
 ## Search and read
 
@@ -461,7 +535,7 @@ It gives counts and times only and names no private run.
   time of each in `first_seen`. No table records a start: a worker counts from its first claim in
   the last day whose job still names it. Only the last day's claims are read, so a worker running
   since before the day counts in `last_day` too, and a worker whose claims were all put back or
-  taken over is missed. Every release starts a new worker.
+  taken over is missed. A release that moves the worker or the verifier starts a new worker.
 - `indexnow` says whether the site sends changed theorem pages to IndexNow, how many wait
   (counted up to 100,000) and how long the oldest has waited. A page IndexNow refuses stays
   queued, so a small `oldest_queued_seconds` while `enabled` means pages are being taken. It is

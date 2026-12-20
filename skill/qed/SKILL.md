@@ -153,6 +153,34 @@ when it changes, so there is no need to poll; it ends when the draft has its ver
 follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
 `GET /api/v1/native/drafts/{id}`.
 
+## Check what you compiled
+
+Not on yet: QED takes no checks of exports until its operators turn them on. Until then
+`check_export` and `get_check` are not in the tool list and the check routes answer
+`export_checks_off`; send the source with `push_native_draft`. Use this section once the tools are
+listed.
+
+QED verifies; it does not have to compile. Search QED first (`search_theorems`, `find_statement`):
+a theorem it lists needs no new check. When you compiled the proof yourself, send its export
+instead of its source: in your Lake project, `lake build Module`, then
+`lake env qed-export --delta Module > module.ndjson`, and call `check_export` with the export
+text (at most 1 MiB), your source, the `module`, the `environment`, a `namespace` such as
+`yourname/pr-12` (its first part is your account's name), and for a pair its `target` and
+`expected_names`. QED's counted kernels check the
+exact declarations in the export, and the record says the source is as you sent it, not compiled
+by QED. Call `get_check` until its `state` is `ended`, then `get_verification` with its
+`verification_id`. An ended check names what it registered: `registry_module` (its
+`module_sha256` is what a later check names in `imports`; null when nothing was registered) and
+`entries`, each with its `entry_sha256` and `names`. `qed push --check Module.lean --environment ENV --namespace NS` does all of it
+from the command line. Larger exports go through `PUT /api/v1/exports/{sha256}` and
+`POST /api/v1/checks`; many checks go as batch items of `kind: "export"`.
+
+The answer `export_checks_off` means QED does not take checks in that environment yet: send the
+source with `push_native_draft` instead. An account has 4 checks in flight; one more waits as
+`queued` for 60 s and then ends with `in_flight_cap`, unless QED's cluster has no room, when it
+keeps its place. `uploads_busy` means send it again after `Retry-After`. `module` is the module
+the export's header names (`module_mismatch` otherwise).
+
 Each client address can send 300 MCP requests a minute; a request with a QED access token also
 counts against its account, 300 a minute by default. `get_account_limits` (or
 `GET /api/v1/account/limits`) shows the account's limits and what it used. A refused call returns `isError` with code `rate_limited`.
@@ -247,6 +275,8 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_log_entries` | Log entries, to walk the hash chain |
 | `push_native_draft` | Upload a native revision in private |
 | `get_native_draft`, `get_native_run` | Read a draft and its verification |
+| `check_export` | Check a delta export you compiled; QED compiles nothing |
+| `get_check` | Read a check: queued, started, or ended with its outcome |
 | `publish_native_draft` | Release an exact passing run |
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |

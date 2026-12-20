@@ -47,6 +47,7 @@ thiserror.workspace = true
 tiny-skia.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tempfile.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

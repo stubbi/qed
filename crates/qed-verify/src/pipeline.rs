@@ -3546,6 +3546,7 @@ async fn run_pair_inner(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;
@@ -4782,6 +4783,7 @@ async fn run_project_input(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;

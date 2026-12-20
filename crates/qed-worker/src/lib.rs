@@ -2,6 +2,7 @@
 //! Kubernetes pods), re-verification sweeps, and the signed, anchored log.
 
 pub mod app;
+pub mod check_run;
 pub mod config;
 pub mod declared;
 pub mod dependency_base_capture;

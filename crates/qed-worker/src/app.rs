@@ -474,6 +474,19 @@ pub fn take_jobs(
     take_jobs_reading(app, stop, cancel, ROOM_READ_EVERY, ROOM_READ_TIMEOUT)
 }
 
+/// [`take_jobs`], and the room the loops lease from as it is read: checks of submitted exports
+/// claim within the same room (`check_run::check_loop`).
+pub fn take_jobs_with_room(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> (
+    JoinSet<()>,
+    tokio::sync::watch::Receiver<crate::room::Lease>,
+) {
+    take_jobs_reading_room(app, stop, cancel, ROOM_READ_EVERY, ROOM_READ_TIMEOUT)
+}
+
 /// How often the worker reads the quotas.
 const ROOM_READ_EVERY: Duration = Duration::from_secs(10);
 
@@ -484,6 +497,19 @@ fn take_jobs_reading(
     every: Duration,
     read_timeout: Duration,
 ) -> JoinSet<()> {
+    take_jobs_reading_room(app, stop, cancel, every, read_timeout).0
+}
+
+fn take_jobs_reading_room(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    every: Duration,
+    read_timeout: Duration,
+) -> (
+    JoinSet<()>,
+    tokio::sync::watch::Receiver<crate::room::Lease>,
+) {
     use crate::room::Lease;
     let mut loops = JoinSet::new();
     let first = if app.kube.is_some() {
@@ -551,7 +577,7 @@ fn take_jobs_reading(
     loops.spawn(release_replay_holds(app.clone()));
     tracing::info!(classes = ?app.config.classes, elastic = app.config.elastic_classes.is_some(),
         reserved_for_checks = app.config.interactive.reserved, "taking jobs");
-    loops
+    (loops, rooms)
 }
 
 /// Let go every verify job still held for a library replay, once, when the worker starts. QED no
