@@ -1,11 +1,11 @@
+import QedIx.Base
+
 /-!
 The second module of the library index fixture (scripts/library-index-check.sh): it imports the
 first, cites its theorems, states an open problem with `sorry` and a theorem that rests on it,
 declares an axiom and a theorem that uses it, and a definition by pattern matching, whose matcher
 Lean names `match_1`.
 -/
-import QedIx.Base
-
 namespace QedIx
 
 theorem double_two : double 2 = 4 := by

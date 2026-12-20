@@ -100,5 +100,6 @@ print("library index fixture: ok")
 PY
 
 if command -v qed-verify >/dev/null; then
-  qed-verify library-index read --out "$dir/index.ndjson" QedIx.Base QedIx.Uses
+  qed-verify library-index read --index "$dir/index.ndjson" \
+    --githash 819816b2e0a3bf405af45ae5c7af2491d8f5bee6 QedIx.Base QedIx.Uses
 fi
