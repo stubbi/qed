@@ -3,7 +3,11 @@
 # and qed-verify on PATH and Lean v4.33.1 the toolchain `lean` runs. It builds the library name
 # table of the toolchain's Init, then for a module of Init and for a small module of its own:
 # writes the delta export and the whole export, and has `qed-verify delta-check` compare every
-# declaration's closure and statement hashes between the two. Run by .github/workflows/export-delta.yaml.
+# declaration's closure and statement hashes between the two. Then it reads both delta exports
+# as intake does, in an analysis child with the reader's limits (`qed-verify read-delta`), and
+# reports the reader's time and peak memory; and, when DIR/limits holds one, a made-up export at
+# every limit of the reader at once (the ignored test `a_reading_at_the_limits_stays_within_its_cpu`
+# writes it). Run by .github/workflows/export-delta.yaml.
 #
 #   scripts/export-delta-check.sh DIR
 set -euo pipefail
@@ -40,3 +44,42 @@ for module in Init.Data.List.Lemmas Submission; do
     exit 1
   fi
 done
+
+# The reader, on the same real exports. A module of Init reads against a table of its imports
+# alone, since the Init table already declares it; the module of its own is refused for its
+# `partial def`. The step summary gets the reader's time and peak memory.
+summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+echo "| export | delta bytes | outcome | wall | CPU | peak memory | nodes walked | statement bytes | entry bytes | reading bytes |" >>"$summary"
+echo "|---|---|---|---|---|---|---|---|---|---|" >>"$summary"
+read_delta() { # MODULE TABLE ENVIRONMENT [--expect CODE]
+  local module=$1 table=$2 environment=$3
+  shift 3
+  if ! qed-verify read-delta --table "$table" --export "$dir/$module.delta.ndjson" \
+    --environment "$environment" --canonical-out "$dir/$module.canonical.ndjson" \
+    --entries-out "$dir/$module.entries.ndjson" "$@" >"$dir/$module.reading.txt"; then
+    head -c 4000 "$dir/$module.reading.txt"
+    tail -3 "$dir/$module.reading.txt"
+    return 1
+  fi
+  local last outcome
+  last=$(tail -1 "$dir/$module.reading.txt")
+  outcome=$(grep -m1 '"outcome"' "$dir/$module.reading.txt" | tr -d ' ",' | cut -d: -f2)
+  grep -m1 '"code"' "$dir/$module.reading.txt" || true
+  echo "$module: $outcome; $last"
+  field() { grep -m1 "^  \"$1\"" "$dir/$module.reading.txt" | tr -dc '0-9' || true; }
+  # "read in W ms wall, C ms CPU, peak memory M KiB (in a child)"
+  read -r -a f <<<"$last"
+  echo "| $module | $(wc -c <"$dir/$module.delta.ndjson") | $outcome | ${f[2]} ms | ${f[5]} ms | $((f[10] / 1024)) MiB | $(field walked) | $(field statement_bytes) | $(field entry_bytes) | $(($(wc -c <"$dir/$module.reading.txt"))) |" >>"$summary"
+}
+imports=$(head -1 "$dir/Init.Data.List.Lemmas.delta.ndjson" | jq -r '.meta.qed.imports[] | join(".")')
+# shellcheck disable=SC2086 # one argument per import
+qed-export --library $imports >"$dir/lemmas-imports.ndjson"
+qed-verify name-table --image "leanprover/lean4:v4.33.1" --environment "toolchain-v4.33.1" \
+  --out "$dir/lemmas-imports.table" <"$dir/lemmas-imports.ndjson"
+read_delta Init.Data.List.Lemmas "$dir/lemmas-imports.table" toolchain-v4.33.1
+head -c 400 "$dir/Init.Data.List.Lemmas.canonical.ndjson"; echo
+read_delta Submission "$dir/init.table" toolchain-v4.33.1 --expect unsafe_or_partial
+if [[ -f "$dir/limits/export.ndjson" ]]; then
+  cp "$dir/limits/export.ndjson" "$dir/AtTheLimits.delta.ndjson"
+  read_delta AtTheLimits "$dir/limits/table" "$(cat "$dir/limits/environment")"
+fi

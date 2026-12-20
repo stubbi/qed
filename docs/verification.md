@@ -1419,6 +1419,12 @@ constant outside it, and `qed-export --library` the delta export of every module
 which `qed-verify name-table` builds the library name table. Those formats, the canonical form the
 kernels read and the reader's answer are in [export-format.md](export-format.md) (ADR 0056). QED
 takes such exports only in environments that `QED_EXPORT_CHECKS` names, and it names none by default.
+The reader keeps the export kernels' rule for unsafe declarations above: the `_unsafe_rec` Lean adds
+for a safe recursive definition is left out of the canonical export when no kept declaration
+mentions it, and the `_unsafe_rec` of a `partial def` is refused. A new private constant that
+prints as a library constant is accepted only when it is the same declaration as each one it prints
+as and every name it mentions resolves to one declaration across the whole image (ADR 0056,
+amended 19 Dec 2026 with the owner's acceptance).
 
 **Determinism, measured.** For the same input and import order the export is byte-identical across
 runs: a small file, a pair, and the full v4.36 `Init` export (SHA-256 equal on repeated runs). One
