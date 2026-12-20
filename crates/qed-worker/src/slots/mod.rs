@@ -1217,7 +1217,7 @@ impl Slots {
         Ok(())
     }
 
-    /// Make one slot of pool `id` and put it in the ready queue once its container runs.
+    /// Make one slot of pool `id` and put it in the ready queue once its role has prepared.
     fn start(self: &Arc<Self>, id: &str) {
         let spec = {
             let mut pools = self.pools();
