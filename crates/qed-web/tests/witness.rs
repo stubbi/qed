@@ -71,6 +71,7 @@ fn attestation() -> Attestation {
             host: "local".into(),
             limits: BTreeMap::new(),
         },
+        export_check: None,
         attestation_sha256: String::new(),
     }
 }

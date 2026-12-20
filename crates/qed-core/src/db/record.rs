@@ -464,6 +464,9 @@ pub async fn record_with_intent(
     let kind = match a.subject {
         Subject::Pair(_) => "pair",
         Subject::Project(_) | Subject::Source(_) => "project",
+        Subject::Export(_) => {
+            anyhow::bail!("record a submitted export through export_checks::record")
+        }
     };
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
     // A run that took its library's compiled modules as given counts its kernels only when QED
@@ -595,8 +598,9 @@ pub async fn record_with_intent(
                     }
                 }
             }
-            // Native revisions are drafts until an owner publishes the passing run.
-            Subject::Source(_) => {}
+            // Native revisions are drafts until an owner publishes the passing run. A check of a
+            // submitted export lists through its registry entries (ADR 0056, decision 6).
+            Subject::Source(_) | Subject::Export(_) => {}
         }
     }
     // A run that a counted kernel or check rejected, of the same subject in the same environment as

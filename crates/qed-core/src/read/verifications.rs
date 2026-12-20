@@ -42,7 +42,7 @@ pub struct Verification {
     pub declarations: i64,
 }
 
-/// Load a verification by id.
+/// Load a public verification other than an export check, including runs recorded before `kind`.
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::Error> {
     sqlx::query_as(
         "select v.id, v.candidate_id, v.build_id, v.verifier_version, v.started_at, v.finished_at, v.result,
@@ -63,7 +63,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         where v.id = $1 and v.visibility = 'public'",
+         where v.id = $1 and v.visibility = 'public' and v.kind is distinct from 'export'",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -228,7 +228,8 @@ pub async fn unsealed_run(
          left join projects p on p.id = c.project_id and p.visibility = 'public'
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = r.environment_id
-         where r.id = $1 and r.visibility = 'public' and r.verification_id is null",
+         where r.id = $1 and r.visibility = 'public' and r.verification_id is null
+           and r.kind is distinct from 'export'",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -238,7 +239,9 @@ pub async fn unsealed_run(
 /// The verification a sealed run produced.
 pub async fn of_run(pool: &PgPool, run_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "select verification_id from runs where id = $1 and visibility = 'public' and verification_id is not null",
+        "select verification_id from runs
+         where id = $1 and visibility = 'public' and verification_id is not null
+           and kind is distinct from 'export'",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -275,7 +278,7 @@ const WITH_PREFIX_SQL: &str =
      left join builds b on b.id = v.build_id
      left join candidates c on c.id = v.candidate_id
      left join projects p on p.id = coalesce(b.project_id, c.project_id) and p.visibility = 'public'
-     where v.id between $1 and $2 and v.visibility = 'public'
+     where v.id between $1 and $2 and v.visibility = 'public' and v.kind is distinct from 'export'
      union all
      select r.id, true, r.verification_id,
             coalesce(rv.result, case when r.state = 'running' then 'running' else 'fault' end),
@@ -284,7 +287,7 @@ const WITH_PREFIX_SQL: &str =
      left join verifications rv on rv.id = r.verification_id and rv.visibility = 'public'
      left join candidates c on c.id = r.candidate_id
      left join projects p on p.id = c.project_id and p.visibility = 'public'
-     where r.id between $1 and $2 and r.visibility = 'public'
+     where r.id between $1 and $2 and r.visibility = 'public' and r.kind is distinct from 'export'
      order by started_at desc limit 50";
 
 /// The public runs whose ids start with `hex`, newest first, each once: a run of the engine
