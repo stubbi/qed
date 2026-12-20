@@ -2017,11 +2017,13 @@ by a new kernel or verifier binary, which is a new key.
 (`input_cache_workers`): once before it takes its first job, trying again until that succeeds,
 then every 15 seconds in a loop of its own, and it removes its row when it stops. A draft is
 answered only while every worker seen in the last 60 seconds names the same prefix for its route.
-During a rollout, or with a worker whose settings differ, nothing is answered. A worker killed
-without removing its row counts for up to 60 seconds; its row only adds a prefix, so it can make
-the workers disagree, and nothing is answered, but it never makes them agree on a verifier no live
-worker runs. A live worker whose publication fails for a minute drops out of the count; the
-others answer only from verdicts of the verifier they run.
+A web replica accepts only the verifier image it advertises through `QED_IMAGE_VERIFY`.
+A different or missing pin vetoes reuse, even if that worker is the only publisher. After a
+pin denial the worker withdraws its routes at its next heartbeat for the rest of that process.
+Ordinary claims can resume after the cooldown. A worker stops taking verification work after
+45 seconds without a successful publication. A crashed worker's last publication can remain
+visible for 60 seconds. Keep reuse out of service during changes to admission policy or rollback
+to workers without cache support.
 
 **Which verdicts answer.** A sealed pass or fail of an ordinary QED run (`runner: qed`) of a source
 or a pair, recorded by the worker in the transaction that records the run, after checking that the

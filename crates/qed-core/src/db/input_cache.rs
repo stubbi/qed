@@ -163,12 +163,25 @@ pub async fn live_prefixes(
     conn: &mut PgConnection,
     route: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
+    let expected = std::env::var("QED_IMAGE_VERIFY").ok();
+    prefixes_for_pin(conn, route, expected.as_deref()).await
+}
+
+async fn prefixes_for_pin(
+    conn: &mut PgConnection,
+    route: &str,
+    expected: Option<&str>,
+) -> Result<Vec<String>, sqlx::Error> {
+    // Keep a mismatching publisher in the set as a veto, even if it is the only one.
+    // Unpinned local callers can only use unpinned local publications.
     sqlx::query_scalar(
-        "select distinct coalesce(routes->>$1, '') from input_cache_workers
+        "select distinct case when (routes->>'@verify') is not distinct from $3::text
+             then coalesce(routes->>$1, '') else '' end as prefix from input_cache_workers
          where seen_at > now() - make_interval(secs => $2) order by 1",
     )
     .bind(route)
     .bind(LIVE_SECS as f64)
+    .bind(expected)
     .fetch_all(conn)
     .await
 }

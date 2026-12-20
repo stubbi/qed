@@ -154,6 +154,11 @@ pub trait Cluster: Send + Sync {
         false
     }
 
+    /// A cooldown allows a new Job attempt but cannot validate cached evidence.
+    fn verifier_denied(&self) -> bool {
+        self.verifier_paused()
+    }
+
     /// Create the volume; one that exists already is fine.
     async fn create_volume(&self, pvc: &PersistentVolumeClaim) -> anyhow::Result<()>;
     /// Delete the volume; one that is gone already is fine.
@@ -1115,6 +1120,10 @@ fn gone(e: &kube::Error) -> bool {
 
 #[async_trait]
 impl Cluster for KubeCluster {
+    fn verifier_denied(&self) -> bool {
+        self.verifier_pin.ever_denied()
+    }
+
     fn verifier_paused(&self) -> bool {
         self.verifier_pin.paused(Instant::now())
     }

@@ -335,6 +335,10 @@ impl KubeExecutor {
         self
     }
 
+    pub(crate) fn verifier_denied(&self) -> bool {
+        self.cluster.verifier_denied()
+    }
+
     pub(crate) fn verifier_paused(&self) -> bool {
         self.cluster.verifier_paused()
     }

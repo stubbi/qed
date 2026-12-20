@@ -1233,3 +1233,35 @@ fn report(line: &str) {
         let _ = writeln!(f, "{line}\n");
     }
 }
+
+#[tokio::test]
+async fn stale_or_unpinned_workers_cannot_answer_a_pinned_web_release() {
+    let Some(pool) = pool().await else { return };
+    let mut conn = pool.acquire().await.unwrap();
+    let mut routes = BTreeMap::from([("source:lean".to_string(), "answer".to_string())]);
+    for (worker, pin, want) in [
+        ("a", None, vec![""]),
+        ("a", Some("new"), vec!["answer"]),
+        ("b", Some("old"), vec!["", "answer"]),
+    ] {
+        if let Some(pin) = pin {
+            routes.insert("@verify".into(), pin.to_string());
+        }
+        publish_routes(&pool, worker, &"a".repeat(64), &routes)
+            .await
+            .unwrap();
+        assert_eq!(
+            prefixes_for_pin(&mut conn, "source:lean", Some("new"))
+                .await
+                .unwrap(),
+            want
+        );
+    }
+    forget_worker(&pool, "a").await.unwrap();
+    assert_eq!(
+        prefixes_for_pin(&mut conn, "source:lean", Some("new"))
+            .await
+            .unwrap(),
+        vec![""]
+    );
+}

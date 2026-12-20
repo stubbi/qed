@@ -306,8 +306,10 @@ pub async fn publish(app: &App) -> anyhow::Result<()> {
         std::time::Instant::now() + Duration::from_secs(cache::LIVE_SECS as u64) - PUBLISH_EVERY;
     let mut routes = routes(app).await?;
     let denied = app.kube.as_ref().is_some_and(|k| k.verifier_paused());
-    if denied {
+    if app.kube.as_ref().is_some_and(|k| k.verifier_denied()) {
         routes.clear();
+    } else if app.kube.is_some() {
+        routes.insert("@verify".to_owned(), app.config.verify_image.clone());
     }
     cache::publish_routes(&app.pool, &app.config.worker_id, &binary_sha256(), &routes).await?;
     if let Some(lease) = &app.route_lease {
