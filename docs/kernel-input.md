@@ -8,8 +8,8 @@ names an environment.
 
 | Kernel | Export input | Parser |
 | --- | --- | --- |
-| `lean-4.33.1` | `/opt/qed-export/v4.33.1/bin/qed-leanchecker-export` | `leanchecker/QedLeancheckerForm.lean` |
-| `lean4lean-4.33.1` | `/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export` | `lean4lean/QedLean4leanForm.lean` |
+| `lean-4.33.1` | `/opt/qed-export/v4.33.1/bin/qed-leanchecker-export` | `deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean` |
+| `lean4lean-4.33.1` | `/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export` | `deploy/lean/export-input/lean4lean/QedLean4leanForm.lean` |
 
 The two parsers share no code, with each other or with the analysis child's reader. The first reads
 JSON with `Lean.Json` and writes with its own walk; the second has a byte-level JSON reader of its
@@ -121,7 +121,7 @@ module records; and the registry modules are exactly the closure, with no cycle.
 
 ## Tests
 
-`export-verdicts.sh` runs every case of `deploy/lean/replay/same-verdicts.sh` that can be written as
+`deploy/lean/export-input/export-verdicts.sh` runs every case of `deploy/lean/replay/same-verdicts.sh` that can be written as
 a kernel input, with the verdict the module path gives it, and the attack corpus of decision 5:
 forged constructors and recursors, new and as entries; names outside the closure; a `rfl` across an
 image change; unsafe declarations; malformed and non-canonical lines; and the slot modes. The image
@@ -130,7 +130,7 @@ export input that judges a case otherwise, or otherwise than the other, stops th
 `qed-canonical-dump` writes its kernel inputs from compiled fixtures with `qed-leanchecker-export`'s
 writer; it is test tooling and no verdict reads it.
 
-`differential.sh` tests the two parsers against each other and against the canonical form. Every
+`deploy/lean/export-input/differential.sh` tests the two parsers against each other and against the canonical form. Every
 base input (four, from the fixtures) must come back byte for byte from each export input's
 `--rewrite`. Then `qed-canonical-dump --mutants` makes 150 mutants of each base's submission, one
 change each (a digit, a literal, a key, a binder kind, a spelling the canonical form does not have,

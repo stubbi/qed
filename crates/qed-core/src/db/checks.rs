@@ -453,13 +453,14 @@ pub async fn namespace(
 /// The bytes `owner` used of its daily upload budget: exports uploaded, sources new to the account
 /// and uploads charged because QED stopped reading them, all in the last day.
 pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
+    // PostgreSQL returns numeric for sum(bigint). Decode the combined total as an i64.
     let bytes: i64 = sqlx::query_scalar(
-        "select (select coalesce(sum(bytes), 0) from check_exports
+        "select ((select coalesce(sum(bytes), 0) from check_exports
                   where owner_id = $1 and uploaded_at > now() - interval '1 day')
               + (select coalesce(sum(bytes), 0) from check_sources
                   where owner_id = $1 and created_at > now() - interval '1 day')
               + (select coalesce(sum(bytes), 0) from check_upload_charges
-                  where owner_id = $1 and created_at > now() - interval '1 day')",
+                  where owner_id = $1 and created_at > now() - interval '1 day'))::bigint",
     )
     .bind(owner)
     .fetch_one(pool)
@@ -731,14 +732,16 @@ pub async fn of_batch(
     pool: &PgPool,
     owner: Uuid,
     batch: Uuid,
+    environments: &[String],
 ) -> Result<Vec<BatchCheck>, sqlx::Error> {
     let rows = sqlx::query(
         "select c.ordinal, c.client_key, c.environment_id, c.check_id, c.code, c.message, c.next_step, c.settled_at
          from verification_batch_checks c join verification_batches b on b.id = c.batch_id
-         where c.batch_id = $1 and b.owner_id = $2 order by c.ordinal",
+         where c.batch_id = $1 and b.owner_id = $2 and c.environment_id = any($3) order by c.ordinal",
     )
     .bind(batch)
     .bind(owner)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = rows
@@ -746,10 +749,11 @@ pub async fn of_batch(
         .filter_map(|r| r.try_get::<Option<Uuid>, _>("check_id").ok().flatten())
         .collect();
     let mut checks: Vec<Check> = sqlx::query_as(&format!(
-        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2)"
+        "select {COLUMNS} from export_checks where owner_id = $1 and id = any($2) and environment_id = any($3)"
     ))
     .bind(owner)
     .bind(&ids)
+    .bind(environments)
     .fetch_all(pool)
     .await?;
     registered(pool, owner, &mut checks, Some(ENTRIES_LISTED)).await?;

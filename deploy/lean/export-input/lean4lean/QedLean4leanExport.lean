@@ -9,7 +9,7 @@ open Lean QedLean4leanForm
 # `qed-lean4lean-export`: the export input of the counted kernel `lean4lean-4.33.1`
 
 ADR 0056, decision 5. The program reads one kernel input (`qed.kernel-input/v1`,
-deploy/lean/export-input/README.md) from standard input with `QedLean4leanForm`, which shares no
+docs/kernel-input.md) from standard input with `QedLean4leanForm`, which shares no
 code with the export input of `lean-4.33.1`, and adds what it reads to the environment of the
 input's library imports with lean4lean's kernel:
 

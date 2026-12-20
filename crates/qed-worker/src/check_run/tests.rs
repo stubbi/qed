@@ -596,6 +596,19 @@ async fn with_slots_off_a_check_runs_as_step_pods_and_seals_every_field() {
     assert_eq!(s.reuse.0.lock().unwrap().len(), 1);
 }
 
+fn assert_only_advisory_fault(a: &Attestation) {
+    let advisory: Vec<_> = a
+        .steps
+        .iter()
+        .filter(|s| !s.counts && s.kind == StepKind::Kernel)
+        .map(|s| (s.name.as_str(), s.verdict))
+        .collect();
+    assert_eq!(
+        advisory,
+        vec![(seams::NO_ADVISORY_STEP, StepVerdict::Fault)]
+    );
+}
+
 #[tokio::test]
 async fn a_lane_fault_runs_again_as_step_pods() {
     let s = setup_or_skip!(
@@ -619,11 +632,12 @@ async fn a_lane_fault_runs_again_as_step_pods() {
         ]
     );
     assert_eq!(attempts[0].kernels[0].slot.as_deref(), Some("generic"));
-    // Only the deciding attempt's kernels are steps; the lane's fault is in the record.
+    // Only the deciding attempt contributes counted kernels. The advisory fault is separate.
+    assert_only_advisory_fault(&a);
     assert_eq!(
         a.steps
             .iter()
-            .filter(|s| s.kind == StepKind::Kernel)
+            .filter(|s| s.counts && s.kind == StepKind::Kernel)
             .count(),
         2
     );
@@ -1128,10 +1142,11 @@ async fn known_declarations_run_no_kernel_and_name_what_they_reuse() {
     assert_eq!(record.reused.len(), 1);
     assert_eq!(record.reused[0].verification, earlier);
     assert!(record.attempts.is_empty());
+    assert_only_advisory_fault(&a);
     let kernels: Vec<_> = a
         .steps
         .iter()
-        .filter(|s| s.kind == StepKind::Kernel)
+        .filter(|s| s.counts && s.kind == StepKind::Kernel)
         .map(|s| (s.name.as_str(), s.outputs["reused"].clone()))
         .collect();
     assert_eq!(

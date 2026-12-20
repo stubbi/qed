@@ -1021,12 +1021,12 @@ limit less what is left behind, divided by what one run needs (`room::room`). Th
 verify job only while fewer verify jobs run, across all workers, than that room
 (`jobs::claim_within`). Each claim of a verify job takes a Postgres advisory lock first, so two
 workers cannot both take the last place. The job loops start at once and take every other kind of
-job, but no verify job until the first measurement has ended, so a worker that starts while an
-earlier one's runs still hold the quota leases only what is left. A read that takes more than 10 s
-counts as failed, so leasing never waits on the API server for longer. When a read fails, the last
-measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
-not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
-more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
+job, but on Kubernetes they take no verify job until the first successful measurement. A worker
+that starts while an earlier one's runs still hold the quota leases only what is left. A read
+that takes more than 10 s counts as failed. After the first success, the last measurement stands
+for a minute. When it expires or no quota limits what a run needs, only `QED_MAX_RUNS` limits the
+room. The wait for room still keeps refused runs from using attempts. When one run needs more than
+a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 `QED_MAX_RUNS` caps the verify runs at once, batch and interactive together, whatever the quotas
 leave (`room::lease_of`). It holds also when no quota limits a run and when no reading is fresh. It
@@ -1806,7 +1806,7 @@ own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lea
 with a parser that shares no code with any other.
 It imports the exact library closure the export names, adds the entries, has the kernel check every
 new declaration, and fails unless its own writer writes the lines it read back byte for byte.
-`deploy/lean/export-input/README.md` gives the formats and the rules; `qed-verify export-check` is
+[Kernel input](kernel-input.md) gives the formats and the rules. `qed-verify export-check` is
 the one-shot step command. Only exit 0 (accepted) and 1 (rejected) decide a proof. A refused
 request (2), disabled checks (3), malformed input (4), a crashed kernel (5), a command error
 (64) or a CPU timeout (124) gives no verdict. Each kernel process has 30 s of CPU from the moment it gets its input

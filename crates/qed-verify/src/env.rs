@@ -80,7 +80,7 @@ pub struct KernelSpec {
 }
 
 /// How a counted kernel reads a kernel input (`qed.kernel-input/v1`,
-/// deploy/lean/export-input/README.md): the command of a cold slot and of the one-shot step, to
+/// docs/kernel-input.md): the command of a cold slot and of the one-shot step, to
 /// which a slot that imports before its lease adds `--pool` or `--generic` and its modules, and
 /// the parser it reads the canonical form with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

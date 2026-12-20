@@ -62,10 +62,11 @@ async fn private_module(
     compiled: &[u8],
 ) -> (KeyInputs, String, Uuid, Uuid) {
     let candidate: Uuid = sqlx::query_scalar(
-        "insert into candidates (source_id, external_id, kind, visibility, owner_id)
-         values ('submissions', 'private-pair', 'pair', 'private', $1) returning id",
+        "insert into candidates (source_id, external_id, kind, visibility, owner_id, payload)
+         values ('submissions', 'private-pair', 'pair', 'private', $1, $2) returning id",
     )
     .bind(owner)
+    .bind(json!({"environment": ENV}))
     .fetch_one(pool)
     .await
     .unwrap();
@@ -216,6 +217,16 @@ async fn record_batch_attempt(
     }
     tx.commit().await.unwrap();
     recorded.verification_id
+}
+
+async fn narrow_grant(pool: &PgPool, owner: Uuid) {
+    sqlx::query(
+        "update verification_clients set environments = array['v4.36.0-other'] where owner_id = $1",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 fn bearer(token: &str) -> String {
@@ -394,11 +405,21 @@ async fn private_modules_are_seen_only_by_their_client() {
 
     // find, over REST and MCP, as each requester.
     let body = json!({"environment": ENV, "module": "Private.Statement", "source_sha256": "2".repeat(64), "imports": []}).to_string();
-    for (auth, found) in [
-        (Some(&as_alice), true),
-        (Some(&as_bob), false),
-        (None, false),
+    for (auth, found, narrowed) in [
+        (Some(&as_alice), true, false),
+        (Some(&as_bob), false, false),
+        (None, false, false),
+        (Some(&as_alice), false, true),
     ] {
+        if narrowed {
+            // The token still belongs to Alice, but no longer covers this batch's environment.
+            narrow_grant(&db.pool, alice).await;
+            for path in [url.clone(), format!("{url}/compiled"), evidence.to_string()] {
+                let r = get(Some(as_alice.clone()), path).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+                assert!(!r.body.contains(&sha));
+            }
+        }
         let mut h = vec![("content-type", "application/json")];
         if let Some(v) = auth {
             h.push(("authorization", v.as_str()));
@@ -411,6 +432,14 @@ async fn private_modules_are_seen_only_by_their_client() {
 
         h.push(("accept", "application/json, text/event-stream"));
         h.push(("mcp-protocol-version", "2025-06-18"));
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "find_module", "arguments": serde_json::from_str::<Value>(&body).unwrap()}});
+        let r = a.req("POST", "/mcp", &h, Some(&call.to_string())).await;
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        let out = &v["result"]["structuredContent"];
+        assert!(out.get("error").is_none(), "{v}");
+        assert_eq!(out["module"].is_object(), found, "{v}");
+
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "get_module", "arguments": {"key": key}}});
         let r = a.req("POST", "/mcp", &h, Some(&call.to_string())).await;
@@ -619,6 +648,18 @@ async fn a_compiled_url_names_the_records_bytes_after_a_later_public_build() {
             a.req("GET", private_url, h, None).await.status,
             StatusCode::NOT_FOUND
         );
+    }
+    // A public build in the removed environment remains readable. Neither the old exact
+    // selector nor a HEAD request can recover Alice's private record or its compiled bytes.
+    narrow_grant(&db.pool, owner).await;
+    for (method, path) in [
+        ("GET", private_lookup.as_str()),
+        ("GET", private_url),
+        ("HEAD", private_url),
+    ] {
+        let r = a.req(method, path, &headers, None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+        assert!(r.headers.get("x-qed-sha256").is_none());
     }
     let default_url = format!("{lookup}/compiled");
     let r = a.req("GET", &default_url, &headers, None).await;
