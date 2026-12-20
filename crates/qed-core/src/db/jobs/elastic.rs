@@ -108,11 +108,11 @@ const ELASTIC_CLAIM: &str = "
     )
     returning id, kind, payload, attempts, max_attempts, resume_run, locked_at";
 
-/// Running runs per class, of them verify runs, and of those batch work: the members of a pair
-/// group are one run.
+/// Jobs per class, then the runs that occupy the room and the batch share of those runs.
+/// Count both kinds as in [`super::RUNS_WITHIN`]. A pair group is one run.
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
-        count(distinct coalesce(run_group, id)) filter (where kind = 'verify'),
-        count(distinct coalesce(run_group, id)) filter (where kind = 'verify' and priority >= 0)
+        count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check')),
+        count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check') and priority >= 0)
      from jobs where state = 'running' group by cost_class";
 
 /// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
@@ -159,8 +159,8 @@ async fn take(
 
 /// Claim ready work within its reservation before lending any idle slots to a
 /// small verification. Reserved work takes the next freed slot before a
-/// borrowed small claim. Every running verify job counts against the smaller
-/// of the configured total and the current global room budget, including an
+/// borrowed small claim. Every running verification or export check counts against
+/// the smaller of the configured total and the global room budget, including an
 /// expired lease until the existing reaper releases it. Unbounded room still
 /// keeps the configured global cap. Other work only uses its reservation.
 /// Interactive verify jobs ([`super::INTERACTIVE_PRIORITY`]) go before batch
