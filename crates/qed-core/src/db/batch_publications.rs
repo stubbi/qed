@@ -12,11 +12,11 @@ use chrono::{DateTime, Utc};
 use qed_source::verification::{PublicationRequest, WithdrawalRequest};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::registry::CandidateInput;
-use super::verification_batches::{Error, locked_owner};
+use super::verification_batches::{Error, SealedAttempt, locked_owner};
 use crate::attestation::Attestation;
 use crate::project::{ProjectClaim, RepoId};
 use crate::publication::{self as rules, Decision};
@@ -809,9 +809,54 @@ struct Pending {
     owner_id: Uuid,
     contributors: Value,
     payload: Value,
-    private_verification_id: Option<Uuid>,
     private_run_id: Option<Uuid>,
-    attestation: Option<Value>,
+}
+
+/// Pick the latest finished attempt before checking its evidence. A damaged attempt must
+/// settle as unlistable, never disappear from the page or fall back to an older pass.
+async fn pending_items(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Uuid,
+    page: i64,
+) -> Result<Vec<(Pending, Option<SealedAttempt>)>, sqlx::Error> {
+    sqlx::query(
+        "select bp.batch_id, bp.ordinal, b.owner_id, i.contributors, c.payload,
+                r.id as private_run_id, v.id as verification_id, v.attestation_sha256, v.attestation,
+                v.run_id, v.environment_id, l.seq as log_seq, l.prev, l.entry_sha256,
+                l.attestation_sha256 as logged_sha256, p.entry_sha256 as previous_entry
+         from batch_publications bp
+         join verification_batch_items i on i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
+         join verification_batches b on b.id = bp.batch_id
+         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
+         join jobs j on j.id = i.job_id
+         left join lateral (select id, verification_id, result from runs
+                            where job_id = i.job_id and candidate_id = c.id and visibility = 'private'
+                              and state = 'finished' and verification_id is not null
+                            order by finished_at desc, id desc limit 1) r on true
+         left join verifications v on v.id = r.verification_id and v.candidate_id = c.id
+             and v.run_id = r.id and v.environment_id = c.payload->>'environment'
+             and v.visibility = 'private' and v.runner = 'qed'
+             and j.state = 'done' and r.result = 'pass' and v.result = 'pass'
+         left join log_entries l on l.verification_id = v.id
+         left join log_entries p on p.seq = l.seq - 1
+         where bp.source_id = $1 and bp.state = 'checking_source'
+           and not exists (select 1 from publication_withdrawals w
+                           where w.batch_id = bp.batch_id and w.ordinal = bp.ordinal)
+         order by bp.requested_at, bp.batch_id, bp.ordinal limit $2
+         for update of bp skip locked",
+    )
+    .bind(source)
+    .bind(page)
+    .try_map(|row: sqlx::postgres::PgRow| {
+        let item = Pending::from_row(&row)?;
+        let attempt = row
+            .try_get::<Option<i64>, _>("log_seq")?
+            .map(|_| SealedAttempt::from_row(&row))
+            .transpose()?;
+        Ok((item, attempt))
+    })
+    .fetch_all(&mut **tx)
+    .await
 }
 
 /// How many items a settle pass moved to each state.
@@ -850,34 +895,13 @@ pub async fn settle(pool: &PgPool, source: &Source, page: i64) -> anyhow::Result
     }
     loop {
         let mut tx = pool.begin().await?;
-        let pending: Vec<Pending> = sqlx::query_as(
-            "select bp.batch_id, bp.ordinal, b.owner_id, i.contributors, c.payload,
-                    pv.id as private_verification_id, pv.run_id as private_run_id, pv.attestation
-             from batch_publications bp
-             join verification_batch_items i on i.batch_id = bp.batch_id and i.ordinal = bp.ordinal
-             join verification_batches b on b.id = bp.batch_id
-             join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
-             left join lateral (select v.id, r.id as run_id, v.attestation
-                                from runs r join verifications v on v.id = r.verification_id
-                                where r.job_id = i.job_id and r.candidate_id = c.id and r.visibility = 'private'
-                                  and r.state = 'finished' and v.visibility = 'private' and v.runner = 'qed'
-                                order by r.finished_at desc, r.id desc limit 1) pv on true
-             where bp.source_id = $1 and bp.state = 'checking_source'
-               and not exists (select 1 from publication_withdrawals w
-                               where w.batch_id = bp.batch_id and w.ordinal = bp.ordinal)
-             order by bp.requested_at, bp.batch_id, bp.ordinal limit $2
-             for update of bp skip locked",
-        )
-        .bind(source.id)
-        .bind(page)
-        .fetch_all(&mut *tx)
-        .await?;
+        let pending = pending_items(&mut tx, source.id, page).await?;
         if pending.is_empty() {
             tx.commit().await?;
             return Ok(settled);
         }
-        for item in &pending {
-            let state = settle_one(&mut tx, source, item).await?;
+        for (item, attempt) in pending {
+            let state = settle_one(&mut tx, source, &item, attempt).await?;
             *settled.entry(state).or_default() += 1;
         }
         tx.commit().await?;
@@ -909,15 +933,17 @@ async fn settle_one(
     tx: &mut Transaction<'_, Postgres>,
     source: &Source,
     item: &Pending,
+    attempt: Option<SealedAttempt>,
 ) -> anyhow::Result<&'static str> {
     let spec = &item.payload["spec"];
-    // The private pass, read again and checked by its seal: the site's check at request time is
-    // not taken on trust.
-    let attestation: Option<Attestation> = item
-        .attestation
-        .clone()
-        .and_then(|a| serde_json::from_value(a).ok())
-        .filter(|a: &Attestation| a.check_seal());
+    // Apply the same seal, identity and log checks as the client's evidence endpoint.
+    let evidence = attempt.and_then(|a| a.validate().ok());
+    if evidence.is_none() {
+        tracing::error!("private batch publication evidence missing or invalid");
+    }
+    let private_verification = evidence.as_ref().map(|e| e.verification_id);
+    let attestation: Option<Attestation> =
+        evidence.and_then(|e| serde_json::from_value(e.attestation).ok());
     let expected = item.payload["expected_polarity"].as_str();
     let passed = attestation.filter(|a| {
         a.claim.result == crate::run::RunResult::Pass
@@ -925,7 +951,7 @@ async fn settle_one(
             && a.claim.polarity.as_deref() == expected
     });
     let (Some(attestation), Some(private_verification), Some(private_run)) =
-        (passed, item.private_verification_id, item.private_run_id)
+        (passed, private_verification, item.private_run_id)
     else {
         set_state(
             tx,

@@ -94,16 +94,24 @@ the account's name, and no other account holds the namespace in the registry
 (`namespace_not_owned`), so a check cannot bind names where another account's do. Its `module` is
 the one the export's header names (`module_mismatch`), as the record and the reuse key name it. A
 pair's target entry is read in the scope the check is made in, as its imports are: a statement
-entry the account may see (`target_unknown`, `target_not_statement`). The source is stored for
-display once the check is made, once per account by its SHA-256 (`check_sources`), and never
-compiled or read by any step; it stays in the blob store, which deletes nothing, because a sealed
-check's record names it and its page shows it. The check is made and recorded, with its
-`Idempotency-Key` or its batch item, in a task of its own, so a client that goes away mid-request
-leaves nothing half done; that record is tried four times, and a stopping site process waits 10 s
-for those tasks and makes no further batch item.
+entry the account may see (`target_unknown`, `target_not_statement`). The source is for display.
+No verification step reads or compiles it. One database transaction records the check, its job
+if started, its source receipt (`check_sources`, once per account by SHA-256), and the check id
+on its `Idempotency-Key` or batch item. A new receipt commits only after the blob store confirms
+the source's SHA-256. The site writes without probing other accounts' objects. It allows up to
+four creation transactions per process. Each counts new bytes under the account lock before
+writing. The source write and each database lock wait have a 2 s limit. A database statement
+has 5 s. A storage error rolls back that item and releases the claim for a retry. A process
+that lost the claim on that key or item rolls the transaction back. A retry after a crash can
+therefore recover the committed check or make it once. A stopping site process waits 10 s for
+its tasks and starts no further batch item. The hourly retention sweep marks an unsettled batch
+item older than seven days `batch_item_expired` unless a process still holds the claim. This
+releases its place in the client's quota even if checks have since been disabled. It never
+changes an existing check or verdict.
 
-The blob store deletes nothing. An export or a source that no check used stays in it after its
-row is swept, so the store grows by at most each account's upload bytes a day (1 GiB by default).
+The blob store deletes nothing. A sealed check names its source and its page shows it.
+An unused export stays after its row is swept. A write that reaches storage before a failed
+commit can also leave unreferenced bytes. A retry writes them to the same content address.
 Removing objects nothing names is a follow-up. The worker then reads the stored export again with QED's reader, resolves every
 name against the library's name table and the registry, and has the counted kernels check the
 declarations (`docs/export-format.md`; ADR 0056, decisions 2, 4 and 5). Pages show the source as
@@ -1540,13 +1548,17 @@ run whose kernels named the module's hash, in the module's scope. A re-check is 
 when its run passed, and a rejection only when a counted kernel rejected; a run that failed
 otherwise records nothing. A run is the check of one module. A run of a module the scope holds
 already (the same file in another namespace) is recorded against it, with its check, its imports
-and its namespace's names, and a retry of a recorded run gets what it recorded.
+and its namespace's names, and a retry of a recorded run gets what it recorded. A run recorded as
+a re-check makes no module, also when its re-check is recorded while the module is.
 
 **Names.** A declaration whose name is private (`_private.<Module>.<n>.<rest>`) must be private to
 the submission's own Lean module. A namespace binds each name, and each display name (the name
 without its private prefix, as Lean prints it), once whatever the scope, so no two entries of a
 namespace print alike and a public binding never changes what a private one resolves to. A name
-lookup reads the name's one binding on its key and checks its scope.
+lookup reads the name's one binding on its key and checks its scope. A record binds its names in
+display-name order, so two records into one namespace never wait on each other in a cycle. A
+declaration name or library constant name the registry indexes is at most 1,024 bytes; a longer
+one refuses the module by name.
 
 **Scopes.** A public run makes public entries; a private run makes entries private to its
 requester. The scope comes from the sealed verification, never from the caller. A public run

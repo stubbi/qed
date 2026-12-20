@@ -52,7 +52,7 @@ def fetch(opener, base, first, last):
     return {"head": head, "entries": entries}
 
 
-def verify(proof, targets, key_file):
+def verify(proof, targets, key_file, *, timeout=30):
     # Rebuild targets from the run, including on an offline replay. Never read a verifier
     # path, trust root or set of expected digests from the proof.
     if set(proof) != {"head", "entries"}:
@@ -61,7 +61,7 @@ def verify(proof, targets, key_file):
     if len(data) > 3 << 20:
         raise ValueError("the log proof exceeds its size bound")
     proc = subprocess.run([str(VERIFIER), str(key_file)], input=data, capture_output=True,
-                          timeout=30, check=False, env={})
+                          timeout=timeout, check=False, env={})
     key_sha = proc.stdout.decode().strip()
     if proc.returncode or not re.fullmatch("[0-9a-f]{64}", key_sha):
         raise ValueError("qed-core rejected the log proof against the pinned key")

@@ -624,6 +624,47 @@ MUTATIONS = [
      """runs="$(jq '[.[] | select(.name != "Ship label")]' <<<"$runs")" ||""", "true ||", "test_check_merged_pr"),
     ("ship.sh labels a pull request that conflicts with main", "scripts/ship.sh",
      '[[ "$mergeable" != false ]] ||', "true ||", "test_ship"),
+    # Private source pairs
+    ("the batch client reads an unbounded private reply", "scripts/benchmark-verification-batch.py",
+     'log_proof.bounded_json(response, 16 << 20)', 'json.load(response)', "test_benchmark_verification"),
+    ("the smoke lets the verifier overrun its deadline", "scripts/benchmark-verification-batch.py",
+     'timeout=min(30, log.remaining())', 'timeout=30', "test_benchmark_verification"),
+    ("the smoke follows an identifier as a path", "scripts/benchmark-verification-batch.py",
+     'not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)', 'False', "test_benchmark_verification"),
+    ("the smoke accepts a missing predecessor", "scripts/benchmark-verification-batch.py",
+     'or not digest(value.get("prev"))', '', "test_benchmark_verification"),
+    ("the smoke accepts a head behind the second check", "scripts/benchmark-verification-batch.py",
+     'if seq >= last:', 'if seq >= first:', "test_benchmark_verification"),
+    ("the smoke waits beyond its deadline", "scripts/benchmark-verification-batch.py",
+     'time.sleep(min(30, log.remaining()))', 'time.sleep(max(30, log.remaining()))', "test_benchmark_verification"),
+    ("the smoke accepts the server instead of the pinned key", "scripts/benchmark-verification-batch.py",
+     'if log_proof.verify(proof, targets, key, timeout=min(30, log.remaining())) != expected:', 'if False:', "test_benchmark_verification"),
+    ("the smoke authenticates only the first result", "scripts/benchmark-verification-batch.py",
+     'log_proof.verify(proof, targets, key,', 'log_proof.verify(proof, targets[:1], key,',
+     "test_benchmark_verification"),
+    ("the smoke accepts a verifier error", "scripts/qualification/check-only/log_proof.py",
+     'if proc.returncode or not re.fullmatch', 'if not re.fullmatch', "test_benchmark_verification"),
+    ("the smoke accepts a redirect on the public log", "scripts/benchmark-verification-batch.py",
+     'self.opener = urllib.request.build_opener(NoRedirect())', 'self.opener = urllib.request.build_opener()',
+     "test_benchmark_verification"),
+    ("the batch client prints private identifiers", "scripts/benchmark-verification-batch.py",
+     "print(json.dumps(console_summary(output), indent=2))", "print(json.dumps(output, indent=2))",
+     "test_benchmark_verification"),
+    ("the benchmark accepts another private candidate", "scripts/benchmark-verification-batch.py",
+     'or subject["external_id"] != item["id"]', 'or False', "test_benchmark_verification"),
+    ("the batch client ignores work already in flight", "scripts/benchmark-verification-batch.py",
+     "return limit - used", "return limit", "test_benchmark_verification"),
+    ("the batch client sends more than its in-flight allowance", "scripts/benchmark-verification-batch.py",
+     "if len(submitted) - len(observed) + len(part[\"items\"]) <= capacity:", "if True:", "test_benchmark_verification"),
+    ("the batch client fetches the latest evidence instead of its attempt", "scripts/benchmark-verification-batch.py",
+     "/verification?{query}", "/verification", "test_benchmark_verification"),
+    ("the benchmark trusts a wrong polarity match", "scripts/benchmark-verification-batch.py",
+     'or item.get("matches_requested_claim") is not (claim["polarity"] == comparison["polarity"])',
+     'or False', "test_benchmark_verification"),
+    ("the smoke accepts a pass missing one kernel", "scripts/benchmark-verification-batch.py",
+     "kernels != SMOKE_KERNELS", "False", "test_benchmark_verification"),
+    ("the smoke accepts an unrelated failure", "scripts/benchmark-verification-batch.py",
+     'not analysis[0]["reason"].startswith("statement mismatch:")', 'False', "test_benchmark_verification"),
     # Production check
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),
@@ -656,7 +697,7 @@ def copy():
     shutil.copytree(ROOT / "crates" / "qed-core" / "src", scratch / "crates" / "qed-core" / "src")
     # The verify image's smoke test reads these.
     fixtures = Path("crates/qed-verify/tests/fixtures")
-    for name in ("good", "projects"):
+    for name in ("good", "wrong_statement", "projects"):
         shutil.copytree(ROOT / fixtures / name, scratch / fixtures / name)
     return scratch
 

@@ -53,7 +53,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
 | `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists only when QED takes the library image as given (the evidence's `environment.library`, ADR 0058; today `v4.33.1-fc-9097e2f9`, and `library_replays` in `GET /api/v1/status` gives each image's `basis`) or the run was recorded naming a passing replay of the library, which QED no longer runs, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
-| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation, digest and public log link (`log_seq`, `prev`, `entry_sha256`) for a completed item. Verify the digest and follow the chain to a signed head under your pinned key before relying on inclusion. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 
 A dependency report download returns the as-stored canonical JSON bytes (up to 32 MiB) as
@@ -62,6 +62,39 @@ QED checks the report against the owner's sealed attempt before returning bytes.
 missing, unreadable or inconsistent with the sealed evidence returns `404`. A completed or
 incomplete trial report is evidence of that attempt, not a new verdict. The default evidence
 response remains JSON. One report download at a time is permitted per web process.
+
+### Check a private batch
+
+Use a verification-client token for `v4.33.1-fc-9097e2f9` in a private file. Pin the Ed25519
+public key independently of the server you are testing. Put the base64 encoding of the 32 key
+bytes in a file and set `PUBLIC_KEY_FILE` to its path. Run from a trusted QED checkout.
+
+```sh
+umask 077
+cargo build --locked --no-default-features -p qed-core --example check_log_inclusion --target-dir target
+export QED_GATE_LOG_PUBLIC_KEY_FILE="$PUBLIC_KEY_FILE"
+python3 scripts/benchmark-verification-batch.py --smoke --token-file "$TOKEN_FILE" --out smoke.json
+```
+
+This submits two private fixtures and publishes neither. The good proof must pass both counted kernels.
+The other must fail the statement comparison. The script checks the exact attempt's seal, source hashes,
+Lean and package revisions and library image. It waits for a signed head covering both attempts, which
+can take an hour. The default `--timeout` of 7,200 seconds includes queueing and the wait for the head.
+The client reads the public log without credentials and checks both entries, every intervening link
+and the head signature with the pinned key. It fails if more than 4,096 entries are needed.
+The private report keeps the signed head and entries in `log_inclusion.proof`, the verified key
+fingerprint and each attempt's `evidence.log_entry`. These establish inclusion under the supplied
+key. They give no throughput measurement or independent assurance about who controls that key.
+
+For a timing benchmark without the signed log check, replace `--smoke` with
+`--baseline attempts.json --batch pairs.json` and use a new
+output file. The baseline must describe 100 independently observed attempts, including every exclusion.
+Both modes limit each private response to 16 MiB. They read `GET /api/v1/account/limits`
+before submitting, check the remaining hourly item and byte
+budgets and split requests to fit the free in-flight allowance. Another client may consume it in the meantime.
+The output file holds the complete attestations with owner-only permissions. Console output contains only
+aggregate counts, timings and smoke verdicts. A timeout or failure after submission leaves a private
+`.incomplete.json` report beside the intended output.
 
 ### Publishing batch items
 
@@ -79,6 +112,7 @@ repository and commit that hold their files (ADR 0045):
  "items": ["proof-1", "proof-2"]}
 ```
 
+A client can read, publish or withdraw only items covered by its current environment grant.
 Without `items`, QED publishes each item that passed as requested and is still covered by the current grant. QED then checks the
 repository at that commit once, for every item that names it: the commit must be on a branch or
 tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
@@ -249,6 +283,9 @@ was left when they started, so an account can pass its day's bytes by what those
 MiB for each of its uploads at once on each site process; its next upload then answers
 `upload_budget`. An upload that no check used is forgotten after 7 days.
 
+If QED cannot store a check's source, it returns `503` with `Retry-After`. Retry the same
+request with the same key or batch request ID. Earlier items in the batch keep their checks.
+
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
@@ -274,7 +311,9 @@ Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batche
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
 refused whole if any item is over a limit, binds names in another account's namespace, or names
 an export the client did not upload; the batch status lists each check under `checks`. Sending the
-same batch request again, even twice at once, makes each item's check once.
+same batch request again, even twice at once, makes each item's check once. Retry a pending
+item with the original batch request. After seven days the hourly sweep closes an abandoned
+item with `batch_item_expired`. Upload its export again and submit it in a new batch.
 
 ## Search and read
 
