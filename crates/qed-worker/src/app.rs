@@ -1756,7 +1756,10 @@ mod tests {
     #[tokio::test]
     async fn a_quota_timeout_cannot_open_verification_before_the_first_reading() {
         use crate::room::{Lease, Reading};
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
         let settings = crate::kube::spec::test_settings(&root.path().join("work"));
         let kube = KubeExecutor::with(Arc::new(Hanging), Arc::new(NoStaging), settings).unwrap();
         let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
