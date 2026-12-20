@@ -817,12 +817,12 @@ impl Export {
         Ok(e)
     }
 
-    /// Recover binder kinds and the target hash of a sealed theorem or named proposition. Never return an unanalyzed export.
+    /// Recover binder kinds from a sealed unit. Only theorems and named propositions have a target hash. Never return an unanalyzed export.
     pub(crate) fn registry_target(
         entry: &qed_core::registry_entries::Entry,
         version: &str,
         githash: &str,
-    ) -> Result<(String, String, Kind), String> {
+    ) -> Result<(String, Option<String>, Kind), String> {
         use crate::{canonical, delta};
         let [constant] = entry.constants.as_slice() else {
             return Err("expected one registry constant".into());
@@ -843,12 +843,15 @@ impl Export {
             return Err("expected one canonical declaration".into());
         };
         let statement = match (c.kind, constant.kind) {
-            (Kind::Thm, qed_core::registry_entries::ConstantKind::Theorem) => constant
-                .statement_sha256
-                .clone()
-                .ok_or("missing statement hash")?,
+            (Kind::Thm, qed_core::registry_entries::ConstantKind::Theorem) => Some(
+                constant
+                    .statement_sha256
+                    .clone()
+                    .ok_or("missing statement hash")?,
+            ),
             (Kind::Def, qed_core::registry_entries::ConstantKind::Definition)
                 if c.hints.is_some()
+                    && !c.is_unsafe
                     && c.safety == "safe"
                     && crate::analysis::is_prop_sort(&x, c) =>
             {
@@ -858,11 +861,16 @@ impl Export {
                     .try_into()
                     .map_err(|_| "invalid closure length")?;
                 let ty = x.const_expr_hash(&c.name, &c.level_params);
-                hx(&Self::resolved_statement(
+                Some(hx(&Self::resolved_statement(
                     &c.level_params,
                     ty,
                     [(&c.name, closure)],
-                ))
+                )))
+            }
+            (Kind::Def, qed_core::registry_entries::ConstantKind::Definition)
+                if c.hints.is_some() && c.safety == "safe" && !c.is_unsafe =>
+            {
+                None
             }
             _ => return Err("unsupported registry target".into()),
         };

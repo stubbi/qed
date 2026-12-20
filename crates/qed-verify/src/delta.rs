@@ -104,6 +104,16 @@ impl RegistryEntry {
         request: &DeltaRequest,
         not_counted: Option<String>,
     ) -> Result<Self, String> {
+        Self::from_stored(entry, sealed_key, request, not_counted, false)
+    }
+
+    fn from_stored(
+        entry: &qed_core::registry_entries::Entry,
+        sealed_key: &str,
+        request: &DeltaRequest,
+        not_counted: Option<String>,
+        dependency: bool,
+    ) -> Result<Self, String> {
         if entry.environment != request.environment
             || entry.form != canonical::FORM
             || !matches!(
@@ -123,6 +133,15 @@ impl RegistryEntry {
         };
         let (binders, statement_sha256, kind) =
             Export::registry_target(entry, &request.lean_version, &request.lean_githash)?;
+        // The wire field is a string in v1. A non-proposition helper has
+        // no statement hash. Reject it as a target here and again at pinning.
+        let statement_sha256 = match statement_sha256 {
+            Some(h) => h,
+            None if dependency && request.target.as_ref().is_none_or(|t| t.name != c.name) => {
+                String::new()
+            }
+            None => return Err("only a theorem or named proposition can be a target".into()),
+        };
         Ok(Self {
             name: c.name.clone(),
             kind: kind.as_str().into(),
@@ -1760,6 +1779,12 @@ fn pin(
     // The target's statement and universe parameters, from the entry or the library, never from
     // the submission.
     let (lps, statement, target_sha256) = match entries.get(&t.name) {
+        Some(e) if e.statement_sha256.is_empty() => {
+            return Ok((
+                fail(None, "a helper definition is not a target".into()),
+                None,
+            ));
+        }
         Some(e) => (
             e.level_params.clone(),
             e.statement_sha256.clone(),
@@ -3141,6 +3166,34 @@ mod tests {
         eprintln!("refused in process in {took:?}: {o:?}");
         assert_eq!(refused(&o).0, "export_too_large");
         assert!(took.as_secs() < CPU_SECONDS, "{took:?}");
+    }
+
+    #[test]
+    fn a_safe_non_prop_definition_is_an_import_only() {
+        let s = setup(&[]);
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let ty = w.pi("p", "default", prop, prop);
+        let b = w.bvar(0);
+        let value = w.lam("p", "default", prop, b);
+        w.def("helper", &[], ty, value);
+        let mut req = s.request(&w.finish());
+        let r = reading(read(&req, &InMemoryRegistry::default()));
+        let rows = std::fs::read_to_string(req.entries_out.as_ref().unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        let entry = serde_json::from_value(row["entry"].clone()).unwrap();
+        let key = &r.entries[0].entry_sha256;
+        assert!(RegistryEntry::from_target(&entry, key, &req, None).is_err());
+        let helper = RegistryEntry::from_stored(&entry, key, &req, None, true).unwrap();
+        assert_eq!(helper.name, "helper");
+        assert!(helper.statement_sha256.is_empty());
+        req.target = Some(Target {
+            name: "helper".into(),
+            expected: vec!["sol".into()],
+            disproof: false,
+            allow_disproof: true,
+        });
+        assert!(RegistryEntry::from_stored(&entry, key, &req, None, true).is_err());
     }
 
     #[test]

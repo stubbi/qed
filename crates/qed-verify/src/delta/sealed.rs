@@ -114,7 +114,9 @@ pub(super) fn resolve(req: &DeltaRequest, file: &File) -> anyhow::Result<InMemor
         let entries = m
             .entries
             .iter()
-            .map(|e| RegistryEntry::from_target(e, &e.key(), req, None).map_err(anyhow::Error::msg))
+            .map(|e| {
+                RegistryEntry::from_stored(e, &e.key(), req, None, true).map_err(anyhow::Error::msg)
+            })
             .collect::<anyhow::Result<_>>()?;
         resolved.push(RegistryModule {
             hash,
