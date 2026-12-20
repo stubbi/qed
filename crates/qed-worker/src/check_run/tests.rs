@@ -341,7 +341,7 @@ struct Setup {
     serving: Serving,
 }
 
-fn environment() -> EnvironmentRecord {
+pub(super) fn environment() -> EnvironmentRecord {
     EnvironmentRecord {
         id: ENV.into(),
         toolchain: "leanprover/lean4:v4.33.1".into(),

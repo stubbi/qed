@@ -33,7 +33,7 @@ pub struct App {
     pub sent_alone: crate::pair_group::SentAlone,
     /// Where a pair's exports are parsed: children of this binary, so that what a parse used goes
     /// back to the operating system (`QED_ANALYSIS`).
-    pub analyzer: qed_verify::pipeline::Analyzer,
+    pub analyzer: Arc<qed_verify::pipeline::Analyzer>,
 }
 
 impl App {
@@ -187,7 +187,7 @@ impl App {
             rekor,
             registry_packages,
             sent_alone: Default::default(),
-            analyzer,
+            analyzer: Arc::new(analyzer),
         })
     }
 }

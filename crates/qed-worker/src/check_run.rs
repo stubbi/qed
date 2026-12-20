@@ -28,6 +28,7 @@
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
 mod input;
+mod reader;
 pub mod seams;
 pub mod steps;
 #[cfg(test)]
@@ -141,7 +142,7 @@ pub struct Checker {
 impl Checker {
     /// The checker of `app`'s worker, serving what `serving` names, with what production has of
     /// each seam today ([`seams`]).
-    pub fn of_app(app: &crate::app::App, serving: Serving) -> Checker {
+    pub fn of_app(app: &crate::app::App, serving: Serving) -> anyhow::Result<Checker> {
         let mut environments = BTreeMap::new();
         let mut kernels = BTreeMap::new();
         let mut counted = BTreeMap::new();
@@ -150,16 +151,16 @@ impl Checker {
         let profiles = Path::new(input::PROFILES);
         for (id, (env, reference, _)) in &app.environments.by_id {
             let record = environment_record(env, &reference.lean_githash, profiles);
-            if serving.serves(id)
-                && let Some(kube) = &app.kube
-            {
-                match input.register(env, &record, &kube.settings.image, profiles) {
-                    Ok(binaries) => {
-                        counted.insert(id.clone(), binaries);
-                    }
-                    Err(error) => tracing::error!(environment = %id, error = %format!("{error:#}"),
-                        "the mounted export profile could not be registered"),
-                }
+            if serving.serves(id) {
+                let kube = app.kube.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("export checks for {id} require a Kubernetes executor")
+                })?;
+                let binaries = input
+                    .register(env, &record, &kube.settings.image, profiles)
+                    .map_err(|error| {
+                        error.context(format!("register the mounted export profile for {id}"))
+                    })?;
+                counted.insert(id.clone(), binaries);
             }
             let these = steps::counted(&env.kernels);
             if let Some(image) = record.images.get(LIBRARY_ROLE) {
@@ -168,7 +169,8 @@ impl Checker {
             environments.insert(id.clone(), record);
             kernels.insert(id.clone(), these);
         }
-        Checker {
+        let reader = reader::Mounted::new(app.analyzer.clone(), &environments, &serving)?;
+        Ok(Checker {
             pool: app.pool.clone(),
             worker: app.config.worker_id.clone(),
             lease_secs: app.config.lease_secs,
@@ -177,11 +179,11 @@ impl Checker {
             blobs: app.blobs.clone(),
             environments,
             counted,
-            given: Arc::new(seams::NoneGiven),
+            given: Arc::new(reader::Approved),
             room_wait_secs: app.config.room_wait_secs,
             reserved: app.config.interactive.reserved,
             defects: defects::RECORDS,
-            reader: Arc::new(seams::NoReader),
+            reader: Arc::new(reader),
             slots: Arc::new(seams::NoSlots),
             steps: Arc::new(steps::OneShotPods {
                 cluster: app
@@ -203,7 +205,7 @@ impl Checker {
             advisory: Arc::new(seams::NoAdvisory),
             journal: Arc::new(seams::WaitForSeal),
             trimmed_qualified: false,
-        }
+        })
     }
 
     fn claim<'a>(&'a self, job: &jobs::Job) -> Claim<'a> {
@@ -1342,24 +1344,24 @@ pub async fn housekeeping(pool: PgPool, mut stop: watch::Receiver<bool>) {
     }
 }
 
-/// Start checking submitted exports for `app` when `serving` names an environment: the check
+/// Start checking submitted exports for `app` when a checker was prepared: the check
 /// loop, its listener and the queue's housekeeping, into `loops`. Nothing starts otherwise.
 pub fn start(
     app: &Arc<crate::app::App>,
-    serving: Serving,
+    checker: Option<Checker>,
     at_once: usize,
     rooms: watch::Receiver<crate::room::Lease>,
     stop: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
     loops: &mut tokio::task::JoinSet<()>,
 ) {
-    if serving.is_off() {
+    let Some(checker) = checker else {
         return;
-    }
+    };
     describe_metrics();
-    tracing::info!(environments = ?serving.environments().collect::<Vec<_>>(), at_once,
+    tracing::info!(environments = ?checker.serving.environments().collect::<Vec<_>>(), at_once,
         "checking submitted exports");
-    let checker = Arc::new(Checker::of_app(app, serving));
+    let checker = Arc::new(checker);
     let wake = Arc::new(Notify::new());
     let pause_app = Arc::clone(app);
     loops.spawn(check_loop(

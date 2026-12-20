@@ -3,7 +3,7 @@
 //!
 //! | Seam | Comes from | Production today |
 //! | --- | --- | --- |
-//! | [`Reader`] | the reader's delta mode and the name table (Work 3, `feat/export-delta`) | [`NoReader`]: every check ends `fault` |
+//! | [`Reader`] | the reader's delta mode and the name table (Work 3, `feat/export-delta`) | an analysis child with a pinned name table for direct library imports |
 //! | [`Kernels`] on the lane | slots (Work 4, `feat/kernel-slots`) | [`NoSlots`]: every check takes the batch path |
 //! | [`super::steps::ExportInput`] | the kernels' export input (Work 4, `feat/kernel-export-input`) | one-shot checks with direct library imports on Kubernetes |
 //! | [`super::steps::PodCluster`] | one-shot kernel pods and an admission rule in stubbi/cloud | `KubeCluster` on Kubernetes, `NoPods` locally |
@@ -11,7 +11,7 @@
 //! | [`Reuse`] | #325's table (`feat/identical-input-cache`) | [`NoReuse`]: nothing is answered from it |
 //! | [`Advisory`] | closure exports (Work 12) | [`NoAdvisory`]: one advisory step that faults, and the record says `none` |
 //! | [`CountedJournal`] | ADR 0053 for tier runs (ADR 0055, Work 6) | [`WaitForSeal`]: the answer waits for the seal |
-//! | [`Given`] | ADR 0058's table of images taken as given (`feat/library-given`, #343) | [`NoneGiven`]: every check is refused with `library_not_given` |
+//! | [`Given`] | ADR 0058's table of images taken as given (`feat/library-given`, #343) | `library_basis::basis` on the mounted environment and image |
 //!
 //! None of it runs while `QED_EXPORT_CHECKS` names no environment, the default.
 
@@ -95,18 +95,6 @@ pub trait Reader: Send + Sync {
     /// Read `export`, the submitted bytes already checked against the request, for `request`, and
     /// write the canonical export under `work`.
     async fn read(&self, request: &Request, export: &Path, work: &Path) -> Result<Read, ReadError>;
-}
-
-/// Production's reader until the delta reader lands.
-pub struct NoReader;
-
-#[async_trait]
-impl Reader for NoReader {
-    async fn read(&self, _: &Request, _: &Path, _: &Path) -> Result<Read, ReadError> {
-        Err(ReadError::Fault(
-            "this worker has no reader for delta exports yet (ADR 0056, Work 3)".into(),
-        ))
-    }
 }
 
 /// One attempt's counted kernels.
@@ -338,17 +326,6 @@ impl Advisory for NoAdvisory {
 pub trait Given: Send + Sync {
     /// Whether QED takes `image` (a reference pinned by digest) as given in `environment`.
     fn given(&self, environment: &str, image: &str) -> bool;
-}
-
-/// Production's table until ADR 0058's lands on main (`library_basis::GIVEN`, #343): no image is
-/// taken as given for this kind, so every check is refused with `library_not_given` and no run of
-/// this kind is sealed on an image the table does not name.
-pub struct NoneGiven;
-
-impl Given for NoneGiven {
-    fn given(&self, _: &str, _: &str) -> bool {
-        false
-    }
 }
 
 /// When the requester may have the counted result.

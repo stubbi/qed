@@ -28,6 +28,8 @@ LEANCHECKER_FORM = "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean
 LEAN4LEAN_EXPORT = "deploy/lean/export-input/lean4lean/QedLean4leanExport.lean"
 LEAN4LEAN_FORM = "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean"
 DIFFERENTIAL = "deploy/lean/export-input/differential.sh"
+FC_TABLE = "scripts/qualification/name-table/build.py"
+FC_PROBE = "scripts/qualification/name-table/build.sh"
 REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
@@ -45,6 +47,26 @@ wait
 """
 
 MUTATIONS = [
+    ("the table builder trusts a signature from any revision", FC_TABLE,
+     '"--certificate-github-workflow-sha", sha, ref', 'ref', "test_name_table_recipe"),
+    ("the table builder skips the signed SBOM", FC_TABLE,
+     '(["verify"], ["verify-attestation", "--type", "spdxjson"])', '(["verify"],)', "test_name_table_recipe"),
+    ("the table builder runs a different library recipe", FC_TABLE,
+     'check_descriptor(directory / "library.json")', 'pass', "test_name_table_recipe"),
+    ("the table builder accepts a missing module part", FC_TABLE,
+     ', ".ir.sig"):', '):', "test_name_table_recipe"),
+    ("the table builder drops a library root", FC_TABLE,
+     'not seen.issuperset(modules)', 'False', "test_name_table_recipe"),
+    ("the table builder publishes a first build as a worker file", FC_TABLE,
+     '".bin" if expected else ".candidate"', '".bin"', "test_name_table_recipe"),
+    ("the table builder accepts different bytes from the operator pin", FC_TABLE,
+     'expected is not None and digest != expected', 'False', "test_name_table_recipe"),
+    ("the table builder trusts a probe of a different table", FC_TABLE,
+     'result["name_table_sha256"] != digest', 'False', "test_name_table_recipe"),
+    ("the table probe ignores an exporter failure", FC_PROBE,
+     "set -euo pipefail", "set -eu", "test_name_table_recipe"),
+    ("the table probe skips the whole export comparison", FC_PROBE,
+     "qed-verify delta-check", "true delta-check", "test_name_table_recipe"),
     ("the check-only gate accepts a different submitted cohort export", "scripts/qualification/check-only/gate.py",
      'or subject["submitted"] != {"sha256": item["sha256"], "bytes": item["bytes"]}', 'or False', "test_check_only_gate.SignedLog"),
     ("the check-only gate accepts an unexplained missing attempt", "scripts/qualification/check-only/gate.py",
@@ -567,6 +589,8 @@ MUTATIONS = [
      "      - name: Build, push, smoke test, sign and attest the image\n        id: publish\n        if: steps.gate.outputs.publish == 'true'",
      "      - name: Build, push, smoke test, sign and attest the image\n        id: publish\n        if: needs.gate.outputs.publish == 'true'",
      "test_pipeline"),
+    ("the gate breaks same-second ties by API order", "scripts/workflow-runs.sh",
+     "max_by(.run_number)", ".[-1]", "test_workflow_runs"),
     ("the gate publishes a commit no pull request merged", GATE,
      '[[ -n "$pr" ]] || fail', '[[ -n "$pr" ]] || publish true', "test_check_merged_pr"),
     ("the gate ignores the required jobs", GATE,

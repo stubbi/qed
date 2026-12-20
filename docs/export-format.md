@@ -183,6 +183,60 @@ on average and 54 µs at most over 20,000 names, one in ten absent (`cargo test 
 qed-verify --lib fc_size -- --ignored --nocapture`, on an Apple M6 laptop). The same table
 without the index took 13.1 ms to open and 57.5 µs per lookup, by binary search over the file.
 
+### Build the FC table offline
+
+Use a trusted Linux amd64 host with Python 3.11 or later, cosign, a local Docker daemon and a private
+scratch directory on a filesystem that supports hard links. Allow room for the unpacked
+library, the probe exports and the table. The compiled parts alone are about 6 GB (ADR 0048).
+Before going offline, check both images against their release workflows and cache them **by digest**.
+
+- Use `ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef`
+  for `v4.33.1-fc-9097e2f9` (ADR 0058). The script fixes this reference.
+- Supply `VERIFY` as the reviewed `ghcr.io/stubbi/qed-verify@sha256:…` reference with
+  Lean 4.33.1, the delta exporter and the `name-table`, `delta-check` and `read-delta` commands.
+  Set `COMMIT` to the full main commit of that release.
+
+Run from the root of the reviewed checkout. The online step checks the signatures and SPDX
+attestations under the main workflows and their exact signing commits, then pulls both images.
+For the library, ADR 0033's signing commit differs from the original repack's revision label.
+Keep the checkout revision, the verification output and the build output with the candidate.
+
+```sh
+python3 scripts/qualification/name-table/build.py prepare "$VERIFY" "$COMMIT"
+```
+
+Only after that succeeds, go offline and use the same verifier digest. This step relies on
+the trusted local Docker content store. It cannot verify signatures or fetch images.
+
+```sh
+python3 scripts/qualification/name-table/build.py build "$VERIFY" candidate
+```
+
+The recipe checks the exact `library.json` emitted by the repack, including every dependency
+revision and the Lean Git hash. It streams the four core roots and all 10,877 library modules
+in a fixed order through `qed-export --library` and `qed-verify name-table`. It checks coverage
+and the header, compares a small theorem using `Nat.Prime` with its whole export and requires
+the analysis child to read its delta against this table's SHA-256. A conflict importing the full
+library, a missing part, a failed probe or a timeout stops the build. Never drop a module to
+make the build pass.
+
+The first run produces only a `.candidate`. Review the inputs and the reported identity,
+`<environment>:<image-sha256>:<table-sha256>`, with both hashes in lowercase hex. On a clean
+builder, repeat `prepare` with the same trusted inputs and go offline. Supply the identity as
+`PIN` from the independent review.
+The second run rebuilds from the images and refuses any difference in the table hash.
+
+```sh
+python3 scripts/qualification/name-table/build.py build "$VERIFY" reproduced --pin "$PIN"
+```
+
+The result is `reproduced/v4.33.1-fc-9097e2f9.bin`, still the NDJSON format above. Store it
+by its SHA-256. The worker contract is a read-only mount at
+`/opt/qed/name-tables/v4.33.1-fc-9097e2f9.bin` with the reviewed triple supplied separately in
+`QED_EXPORT_NAME_TABLES`. Never derive the worker pin from the file at startup. This procedure
+neither deploys the file nor enables any checks. The probe tests the reader only. Counted
+kernel replay and production qualification require their own evidence.
+
 ## The canonical form, `qed.canonical-export/v1`
 
 What the reader writes from a submission, and what the kernels read (ADR 0056, decisions 2 and 5).

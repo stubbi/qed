@@ -1000,6 +1000,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         .map(String::from)
                         .collect(),
                     disproof,
+                    allow_disproof: false,
                 }),
                 namespace,
                 canonical_out: canonical_out.map(std::path::absolute).transpose()?,
