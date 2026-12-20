@@ -25,6 +25,10 @@ Lean v4.33.1; the qed-export of v4.36 and later exits 2 on `--delta`.
 It is Lean's NDJSON export format 3.1.0 (lean4export at v4.33.0), one JSON object a line, with
 these differences.
 
+Each submission must have at least one declaration left after removing compiler-only definitions
+and copies already in scope. An empty submission is refused with `export_malformed` before either
+counted kernel starts.
+
 **Line 1** names the module and its direct imports:
 
 ```json
