@@ -444,6 +444,15 @@ sleep() { exit 73; }
 class Publishing(unittest.TestCase):
     workflow = WORKFLOWS["images.yaml"]
 
+    def test_only_eligible_runs_share_a_queue_until_the_release_is_recorded(self):
+        # A skipped run must not displace a pending release. Both automatic
+        # triggers sign github.sha, even when the CI event names another SHA.
+        eligible = self.workflow["jobs"]["gate"]["if"]
+        self.assertEqual(self.workflow.get("concurrency"), {
+            "group": "images-release-${{ (" + eligible + ") && github.sha || github.run_id }}",
+            "cancel-in-progress": False,
+        })
+
     def test_publishes_only_from_main_after_the_gate(self):
         gate = self.workflow["jobs"]["gate"]
         self.assertTrue(only_on_main(gate["if"]))
