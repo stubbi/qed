@@ -93,10 +93,10 @@ pub struct RegistryEntry {
 }
 
 impl RegistryEntry {
-    /// Recover a theorem or challenge target in the bounded analysis child. The caller must
+    /// Recover a theorem or named proposition in the bounded analysis child. The caller must
     /// first resolve the owner-scoped, sealed module and use its authenticated entry key.
     /// Counting and kernel replay are separate. A statement is never a proof dependency.
-    pub fn from_theorem(
+    pub fn from_target(
         entry: &qed_core::registry_entries::Entry,
         sealed_key: &str,
         request: &DeltaRequest,
@@ -104,25 +104,30 @@ impl RegistryEntry {
     ) -> Result<Self, String> {
         if entry.environment != request.environment
             || entry.form != canonical::FORM
-            || entry.kind != qed_core::registry_entries::EntryKind::Theorem
+            || !matches!(
+                entry.kind,
+                qed_core::registry_entries::EntryKind::Theorem
+                    | qed_core::registry_entries::EntryKind::Definition
+            )
             || entry.copy
             || entry.lines.len() as u64 > MAX_EXPORT_BYTES
             || entry.problem(&Default::default()).is_some()
             || entry.key() != sealed_key
         {
-            return Err("invalid or substituted registry theorem".into());
+            return Err("invalid or substituted registry target".into());
         }
         let [c] = entry.constants.as_slice() else {
-            return Err("expected one theorem constant".into());
+            return Err("expected one target constant".into());
         };
-        let binders = Export::theorem_binders(entry, &request.lean_version, &request.lean_githash)?;
+        let (binders, statement_sha256, kind) =
+            Export::registry_target(entry, &request.lean_version, &request.lean_githash)?;
         Ok(Self {
             name: c.name.clone(),
-            kind: Kind::Thm.as_str().into(),
+            kind: kind.as_str().into(),
             level_params: entry.levels.clone(),
             type_sha256: c.type_sha256.clone(),
             closure_sha256: entry.closure_sha256.clone(),
-            statement_sha256: c.statement_sha256.clone().ok_or("missing statement hash")?,
+            statement_sha256,
             value_sha256: c.value_sha256.clone(),
             binders,
             axioms: entry.axioms.clone(),
@@ -2610,8 +2615,7 @@ mod tests {
         let entry: qed_core::registry_entries::Entry =
             serde_json::from_value(row["entry"].clone()).unwrap();
         let key = &r.entries[0].entry_sha256;
-        let target =
-            RegistryEntry::from_theorem(&entry, key, &req, Some("expired".into())).unwrap();
+        let target = RegistryEntry::from_target(&entry, key, &req, Some("expired".into())).unwrap();
         assert_eq!(target.binders, "13");
         assert_eq!(target.statement_sha256, r.declarations[0].statement_sha256);
         assert!(target.statement);
@@ -2620,15 +2624,15 @@ mod tests {
         let mut bad = entry.clone();
         bad.lines = bad.lines.replace("instImplicit", "default");
         assert_ne!(bad.lines, entry.lines);
-        assert!(RegistryEntry::from_theorem(&bad, key, &req, None).is_err());
+        assert!(RegistryEntry::from_target(&bad, key, &req, None).is_err());
         let mut bad = entry.clone();
         bad.constants[0].name = "other".into();
-        assert!(RegistryEntry::from_theorem(&bad, &bad.key(), &req, None).is_err());
+        assert!(RegistryEntry::from_target(&bad, &bad.key(), &req, None).is_err());
         let mut bad = entry.clone();
         bad.lines.push_str("{}\n");
-        assert!(RegistryEntry::from_theorem(&bad, &bad.key(), &req, None).is_err());
+        assert!(RegistryEntry::from_target(&bad, &bad.key(), &req, None).is_err());
         req.lean_githash = "different".into();
-        assert!(RegistryEntry::from_theorem(&entry, key, &req, None).is_err());
+        assert!(RegistryEntry::from_target(&entry, key, &req, None).is_err());
     }
 
     #[test]
@@ -3012,6 +3016,51 @@ mod tests {
     }
 
     #[test]
+    fn named_proposition_pins_its_constant_and_closure_never_prop() {
+        let s = setup(&[]);
+        let mut w = sub(&[]);
+        let prop = w.prop();
+        let p = w.c("P", &[]);
+        w.def("H", &[], prop, p);
+        let source = s.request(&w.finish());
+        let r = reading(read(&source, &InMemoryRegistry::default()));
+        let rows = std::fs::read_to_string(source.entries_out.as_ref().unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        let entry = serde_json::from_value(row["entry"].clone()).unwrap();
+        let h =
+            RegistryEntry::from_target(&entry, &r.entries[0].entry_sha256, &source, None).unwrap();
+        assert!(!h.statement);
+        let check = |target: RegistryEntry, prove_prop: bool| {
+            let mut module = registry_module(None);
+            module.entries = vec![target];
+            let mut proof = W::delta("Sub", &["Lib", "R"]);
+            let prop = proof.prop();
+            proof.ext("H", &[], prop);
+            proof.ext("propext", &[], prop);
+            let pe = proof.c("propext", &[]);
+            let ty = if prove_prop { prop } else { proof.c("H", &[]) };
+            proof.thm("sol", &[], ty, pe);
+            let mut req = s.request(&proof.finish());
+            req.registry_imports.insert("R".into(), "h-r".into());
+            req.target = Some(Target {
+                name: "H".into(),
+                expected: vec!["sol".into()],
+                disproof: false,
+                allow_disproof: false,
+            });
+            reading(read(&req, &InMemoryRegistry::new([module])))
+                .pin
+                .unwrap()
+                .holds
+        };
+        assert!(check(h.clone(), false));
+        assert!(!check(h.clone(), true));
+        let mut other = h;
+        other.closure_sha256 = "b".repeat(64);
+        assert!(!check(other, false));
+    }
+
+    #[test]
     fn stored_theorems_keep_the_statement_out_of_the_proof_closure() {
         let s = setup(&[]);
         let mut w = sub(&["sorryAx", "propext"]);
@@ -3032,7 +3081,7 @@ mod tests {
             .map(|(line, summary)| {
                 let row: serde_json::Value = serde_json::from_str(line).unwrap();
                 let entry = serde_json::from_value(row["entry"].clone()).unwrap();
-                RegistryEntry::from_theorem(&entry, &summary.entry_sha256, &source, None).unwrap()
+                RegistryEntry::from_target(&entry, &summary.entry_sha256, &source, None).unwrap()
             })
             .collect();
         let reg = InMemoryRegistry::new([module]);
