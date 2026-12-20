@@ -1810,6 +1810,22 @@ kernels in module replay, `v4.33-module-replay+v4.36-advisory`, with the module 
 `fresh` replays the library in every run, and on the Formal Conjectures library `leanchecker --fresh`
 did not finish within a step's 30 minutes.
 
+### Checks of submitted exports
+
+A check of a submitted export (ADR 0056) gives each counted kernel the reader's canonical export and
+the entries of the registry modules it imports, through the kernel's export input: a binary of its
+own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lean4lean-4.33.1`)
+with a parser that shares no code with any other.
+It imports the exact library closure the export names, adds the entries, has the kernel check every
+new declaration, and fails unless its own writer writes the lines it read back byte for byte.
+[Kernel input](kernel-input.md) gives the formats and the rules. `qed-verify export-check` is
+the one-shot step command. Only exit 0 (accepted) and 1 (rejected) decide a proof. A refused
+request (2), disabled checks (3), malformed input (4), a crashed kernel (5), a command error
+(64) or a CPU timeout (124) gives no verdict. Each kernel process has 30 s of CPU from the moment it gets its input
+(`kernel_time_limit`, decision 4). The image build stops unless both export inputs give every case
+of `export-verdicts.sh` the module path's verdict and agree on every mutant of `differential.sh`.
+Nothing runs them until `QED_EXPORT_CHECKS` names an environment.
+
 ## Mathlib cache safety
 
 Ordinary runs build fetched packages from source ([Dependencies](#a-project-at-a-commit)).
@@ -1839,7 +1855,9 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel, unless QED takes its library image as given (`environment.library`, ADR 0058) or it names a sealed replay of its library image by the same kernel binaries that QED holds (ADR 0021, ADR 0048) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
-con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
+con-leche and con-ron another. Two kernels that read a submitted export with one parser are one
+family too (ADR 0056, decision 5, rule 2): a check of that kind names each kernel's `parser` in its
+step outputs. Each environment file names every kernel's `family` and marks the
 toolchain's own checker (`own`). Every declaration row stores which counting kernels accepted or
 declined it (`declarations.kernels`), and the page and API show exactly that. A run that took a
 library's compiled modules as given with no basis counts none; its page and the API's `note` say
