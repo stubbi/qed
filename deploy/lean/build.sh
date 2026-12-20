@@ -30,7 +30,7 @@ if [ "$minor" -ge 35 ]; then
   cat > QedDelta.lean <<'EOF'
 namespace QedDelta
 def main (_ : List String) : IO UInt32 := do
-  IO.eprintln "qed-export --delta and --library are built for toolchains before v4.36 only"
+  IO.eprintln "qed-export --delta and --library are built for toolchains before v4.35 only"
   return 2
 end QedDelta
 EOF

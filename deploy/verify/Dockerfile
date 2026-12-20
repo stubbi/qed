@@ -78,6 +78,7 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
     for ver in 4.35.0 4.36.0 4.37.1; do \
       PATH="/opt/lean/v${ver}/bin:$PATH" sh /src/deploy/lean/build.sh "leanprover/lean4:v${ver}" "/opt/qed-export/v${ver}"; \
+      sha256sum "/opt/qed-export/v${ver}/bin/qed-export"; \
     done; \
     rm -rf /src/lean4export
 # The held private import observer is built only for the exact v4.33.1 pin.
