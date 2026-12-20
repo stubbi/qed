@@ -447,7 +447,8 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"202": json_body("Queued batch", batch_reply.clone()),
                                       "200": json_body("Existing batch", batch_reply.clone()),
                                       "400": err("Invalid or unsupported request"), "401": err("Verification client credential required"),
-                                      "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted")}))
+                                      "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted"),
+                                      "503": err("QED could not store a check source or reach the database. Retry the same batch with the same request ID.")}))
         }},
         "/api/v1/verification-batches/{id}/publish": {"post": {
             "tags": ["submissions"], "operationId": "publishVerificationBatchItems",
@@ -547,7 +548,7 @@ pub fn document(origin: &str) -> Value {
                                           "413": err("The source is over 256 KiB (source_too_large)"),
                                           "422": err("export_not_uploaded, module_mismatch, target_unknown, target_not_statement, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
                                           "429": err("The account used its check requests for this window, a new source passes its upload bytes a day (upload_budget), or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
-                                          "503": err("An active defect record affects the environment (environment_defect), or the database did not answer")}))
+                                          "503": err("An active defect record affects the environment (environment_defect), or QED could not store the source or reach the database. When Retry-After is present, retry with the same key.")}))
             },
             "get": {
                 "tags": ["checks"], "operationId": "listChecks",

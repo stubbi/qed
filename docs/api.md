@@ -53,7 +53,7 @@ files ([Publishing batch items](#publishing-batch-items)).
 | --- | --- |
 | `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
 | `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. The verdict is the run's: in a library environment whose kernels replay only the run's own modules (ADR 0021), a `pass` lists only when QED takes the library image as given (the evidence's `environment.library`, ADR 0058; today `v4.33.1-fc-9097e2f9`, and `library_replays` in `GET /api/v1/status` gives each image's `basis`) or the run was recorded naming a passing replay of the library, which QED no longer runs, and the evidence's `environment.kernel_profile` says which profile ran. An item whose run QED's cluster had no room for, or that waits because the cluster has room for no run, stays `queued` with `waiting_for_room_since` and a `reason` that says what is full; the wait uses none of its `attempts`. |
-| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation, digest and public log link (`log_seq`, `prev`, `entry_sha256`) for a completed item. Verify the digest and follow the chain to a signed head under your pinned key before relying on inclusion. Optional `verification_id` (UUID) reads that exact finished attempt, even while the item is retrying. |
 | `GET /api/v1/verification-batches/{id}/items/{item}/verification?verification_id=<uuid>&report=dependency` | Exact canonical dependency report from that finished private attempt, when it captured one. The exact verification ID is required. |
 
 A dependency report download returns the as-stored canonical JSON bytes (up to 32 MiB) as
@@ -79,6 +79,7 @@ repository and commit that hold their files (ADR 0045):
  "items": ["proof-1", "proof-2"]}
 ```
 
+A client can read, publish or withdraw only items covered by its current environment grant.
 Without `items`, QED publishes each item that passed as requested and is still covered by the current grant. QED then checks the
 repository at that commit once, for every item that names it: the commit must be on a branch or
 tag, the root must have a licence QED recognises and, if it has a notice file, a notice QED can
@@ -249,6 +250,9 @@ was left when they started, so an account can pass its day's bytes by what those
 MiB for each of its uploads at once on each site process; its next upload then answers
 `upload_budget`. An upload that no check used is forgotten after 7 days.
 
+If QED cannot store a check's source, it returns `503` with `Retry-After`. Retry the same
+request with the same key or batch request ID. Earlier items in the batch keep their checks.
+
 | Endpoint | Result |
 | --- | --- |
 | `PUT /api/v1/exports/{sha256}` | Upload an export, the body as `qed-export` wrote it, under the SHA-256 of its bytes. QED reads it as it arrives and stops at the first limit: 16 MiB (`export_too_large`), 1 MiB a line (`export_line_too_long`), 20,000 new declarations (`too_many_declarations`), 256 imports (`too_many_imports`). A compiled file is never taken (`compiled_file_refused`). An account uploads the same bytes once: again answers `200` and reads nothing. |
@@ -274,7 +278,9 @@ Many checks go as items of `kind: "export"` of `POST /api/v1/verification-batche
 export its client uploaded. Batch items run on the batch path and wait their turn. A batch is
 refused whole if any item is over a limit, binds names in another account's namespace, or names
 an export the client did not upload; the batch status lists each check under `checks`. Sending the
-same batch request again, even twice at once, makes each item's check once.
+same batch request again, even twice at once, makes each item's check once. Retry a pending
+item with the original batch request. After seven days the hourly sweep closes an abandoned
+item with `batch_item_expired`. Upload its export again and submit it in a new batch.
 
 ## Search and read
 

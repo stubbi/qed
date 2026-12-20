@@ -68,6 +68,8 @@ it, and the rest of the migration commits within milliseconds of it. The migrati
 
 ## 0456_check_intake.sql (engine, 19 Dec 2026)
 
+The migration sets `lock_timeout` to 2 s for its foreign keys and indexes.
+
 Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
 compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing is written while
 `QED_EXPORT_CHECKS` names no environment.
@@ -82,7 +84,7 @@ compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing
 - `check_requests`: the check an `Idempotency-Key` made. The site inserts, updates and deletes; the
   sweep removes rows older than 7 days.
 - Index `export_checks_owner_created` on `export_checks (owner_id, created_at desc, id desc)`, for
-  an account's list and its batch checks in flight. `export_checks` is new and empty in 0452, so it
+  an account's list and its batch checks in flight. `export_checks` is new and empty in 0453, so it
   builds at once.
 
 No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
@@ -91,6 +93,8 @@ No verdict, run, candidate or attestation changes. The previous binary reads non
 
 Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
 exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
+The migration sets `lock_timeout` to 2 s. It rolls back if it cannot get a lock on the queue,
+runs or verifications in time. Retry after the competing transaction finishes.
 
 - New table `export_checks`: one row per request of the kind `export` that the intake accepted,
   with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),

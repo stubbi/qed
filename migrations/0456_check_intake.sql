@@ -1,8 +1,10 @@
 -- Intake of checks of submitted exports (docs/decisions/0056-check-submitted-declarations.md,
 -- Work 7; docs/verification.md, "Checks of submitted exports"). Additive: three new tables and two
 -- indexes. The check itself, its account's cap, its queue and its deadline are `export_checks`
--- (0452, Work 6).
+-- (0453, Work 6).
 -- Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, which is the default.
+
+set local lock_timeout = '2s';
 
 -- The exports an account uploaded (`PUT /api/v1/exports/{sha256}`), as the intake scan found them.
 -- The bytes are in the blob store under `sha256/<hex>`; this row says the account sent them, so
