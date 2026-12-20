@@ -33,8 +33,9 @@ under the unit's names, writes the unit's lines byte for byte (rule 1).
     qed-leanchecker-export --rewrite           # read and write back, for the differential tests
 
 Every mode but `--rewrite` prints `ready` once it may be given its input, then reads standard input
-to its end. Exit 0: every declaration was accepted and every rule held. Exit 1: the kernel or a
-rule rejected the input. Exit 2: the input is malformed, or names another closure than a pool's.
+to its end. Exit 0 means every declaration was accepted and every rule held. Exit 10 means the
+kernel or a rule rejected the input. Exit 2 means the input is malformed or names another
+closure than a pool's. Lean exits 1 on an uncaught exception.
 -/
 
 /-- The names stage 2 of `env`'s constant map holds: every constant added after the import, which
@@ -244,7 +245,7 @@ unsafe def check (mode : String) (mods : List String) : IO UInt32 := do
     | .ok (e, n) => kenv := e; count := count + n
     | .error e =>
       IO.eprintln s!"qed-leanchecker-export found a problem in unit {k}:\n{e}"
-      return 1
+      return 10
   IO.println s!"checked {count} declarations"
   return 0
 

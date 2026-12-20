@@ -15,7 +15,7 @@
 //! command of the batch path (`qed-verify export-check`, decision 12).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -545,7 +545,7 @@ impl SlotMode {
 pub enum Verdict {
     /// Exit 0: every declaration accepted, every rule held.
     Accepted,
-    /// Exit 1: the kernel or a rule rejected the input.
+    /// Exit 10: the kernel or a rule explicitly rejected the input.
     Rejected,
     /// Exit 2: the kernel could not read the input, or it names another closure than the pool's.
     Malformed,
@@ -701,21 +701,27 @@ pub fn prepare(
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stderr"))?;
     let stderr = std::thread::spawn(move || tail_of(stderr, TAIL_BYTES));
-    let mut line = String::new();
-    stdout.read_line(&mut line)?;
-    if line != "ready\n" {
+    // Reading the handshake must not allocate an unbounded line or hang on a stalled import.
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    let stdout = std::thread::spawn(move || {
+        let mut line = [0; 6];
+        let ok = stdout.read_exact(&mut line).is_ok() && &line == b"ready\n";
+        let _ = wake.send(ok);
+        tail_of(stdout, TAIL_BYTES)
+    });
+    let wait = Duration::from_secs(prepare_cpu_seconds.saturating_mul(4).max(1));
+    if ready.recv_timeout(wait) != Ok(true) {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = stdout.join();
         let err = stderr.join().unwrap_or_default();
         anyhow::bail!(
-            "kernel {} did not get ready ({:?}): {}",
+            "kernel {} did not get ready: {}",
             kernel.name,
-            line,
             String::from_utf8_lossy(&err)
         );
     }
     let ready_after = started.elapsed();
-    let stdout = std::thread::spawn(move || tail_of(stdout, TAIL_BYTES));
     Ok(PreparedKernel {
         name: kernel.name.clone(),
         parser: spec.parser.id(),
@@ -741,18 +747,34 @@ impl PreparedKernel {
         let before = process_cpu_ms(pid).unwrap_or(0);
         let limit_set = set_cpu_limit_from_now(pid, before, limits.cpu_seconds);
         let mut message = String::new();
-        if let Err(e) = limit_set {
-            let _ = self.child.kill();
-            message = format!("could not set the kernel's CPU limit: {e}");
-        } else if let Some(mut stdin) = self.stdin.take() {
-            // The kernel reads its whole input before it prints anything, so writing all of it
-            // before reading cannot block on a full pipe.
-            if let Err(e) = stdin.write_all(&input.bytes) {
-                message = format!("could not write the input: {e}");
+        // Keep the wall timer running while writing. A stalled kernel might never drain stdin.
+        let (status, usage, timed_out) = std::thread::scope(|scope| {
+            let writer = match (limit_set, self.stdin.take()) {
+                (Ok(()), Some(mut stdin)) => {
+                    Some(scope.spawn(move || stdin.write_all(&input.bytes)))
+                }
+                (Err(e), _) => {
+                    message = format!("could not set the kernel's CPU limit: {e}");
+                    None
+                }
+                (_, None) => {
+                    message = "no kernel input pipe".into();
+                    None
+                }
+            };
+            if writer.is_none() {
+                let _ = self.child.kill();
             }
-            drop(stdin);
-        }
-        let (status, usage, timed_out) = wait_with_usage(&mut self.child, started, limits);
+            let result = wait_with_usage(&mut self.child, started, limits);
+            if let Some(writer) = writer {
+                match writer.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => message = format!("could not write the input: {e}"),
+                    Err(_) => message = "kernel input writer failed".into(),
+                }
+            }
+            result
+        });
         let wall_ms = started.elapsed().as_millis() as u64;
         let out = self.stdout.join().unwrap_or_default();
         let err = self.stderr.join().unwrap_or_default();
@@ -767,8 +789,10 @@ impl PreparedKernel {
         let cpu_ms = cpu_ms_total.saturating_sub(before);
         let (verdict, code) = match (status, timed_out) {
             (_, true) => (Verdict::Crashed, Some("kernel_wall_limit".to_string())),
-            (ExitStatus::Code(0), _) if message.is_empty() => (Verdict::Accepted, None),
-            (ExitStatus::Code(1), _) => (Verdict::Rejected, None),
+            _ if !message.is_empty() => (Verdict::Crashed, None),
+            (ExitStatus::Code(0), _) => (Verdict::Accepted, None),
+            // Both executables reserve 10. Lean itself exits 1 on an uncaught exception.
+            (ExitStatus::Code(10), _) => (Verdict::Rejected, None),
             (ExitStatus::Code(2), _) => (Verdict::Malformed, None),
             (ExitStatus::Signal(s), _)
                 if (s == libc::SIGXCPU || s == libc::SIGKILL)

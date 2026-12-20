@@ -65,8 +65,8 @@ for m in $case; do
     [ -e "$dir/$m.olean" ] && grep -q forged "$dir/$m.olean" && forged=yes
   done
 done
-fail() { echo "qed-export-input found a problem in unit 1: $1" >&2; exit 1; }
-refuse() { echo "while adding declaration '$1': (kernel) constant has already been declared '$1'" >&2; exit 1; }
+fail() { echo "qed-export-input found a problem in unit 1: $1" >&2; exit 10; }
+refuse() { echo "while adding declaration '$1': (kernel) constant has already been declared '$1'" >&2; exit 10; }
 malformed() { echo "the input is malformed" >&2; exit 2; }
 has() { printf '%s\n' "$input" | grep -qF -- "$1"; }
 @HOOK@
@@ -110,8 +110,8 @@ def kernel(hook: str = "", ready: str = "echo ready", rewrite: str = "cat") -> s
 
 
 AGREEING = kernel()
-# Reads every edited or unreadable input as a rejection, exit 1, where the kernels exit 2.
-MALFORMED_AS_REJECTED = kernel(hook="malformed() { echo malformed >&2; exit 1; }")
+# Reads every edited or unreadable input as a rejection, exit 10, where the kernels exit 2.
+MALFORMED_AS_REJECTED = kernel(hook="malformed() { echo malformed >&2; exit 10; }")
 # Passes everything.
 PASSES_EVERYTHING = kernel(hook='echo "checked 1 declarations"; exit 0')
 # Passes a recursor line that differs from the one the kernel generates (rule 3).
@@ -135,9 +135,9 @@ ADDS_A_NAME_THE_ENVIRONMENT_HOLDS = kernel(
 # Refuses the entry marked as a copy of a library theorem.
 REFUSES_A_COPY = kernel(hook='[ "$case" = "QedOnT2 QedDupI --copy QedTwice.same" ] && refuse QedTwice.same')
 # Refuses a name the environment holds without the kernel's error.
-REFUSES_WITHOUT_THE_KERNELS_ERROR = kernel(hook='refuse() { echo "refused $1" >&2; exit 1; }')
+REFUSES_WITHOUT_THE_KERNELS_ERROR = kernel(hook='refuse() { echo "refused $1" >&2; exit 10; }')
 # Fails without naming the constant.
-FAILS_WITHOUT_A_NAME = kernel(hook='fail() { echo "failed" >&2; exit 1; }')
+FAILS_WITHOUT_A_NAME = kernel(hook='fail() { echo "failed" >&2; exit 10; }')
 # Accepts an unsafe declaration.
 ACCEPTS_UNSAFE = kernel(hook='[ "$case" = QedTree ] && { echo "checked 1 declarations"; exit 0; }')
 # Passes a non-canonical spelling (rule 1).
@@ -157,20 +157,20 @@ EXITS_TWO_ON_A_FAILURE = kernel(hook='fail() { echo "found a problem: $1" >&2; e
 EXITS_TWO_ON_A_REJECTION = kernel(hook='has \'"natVal":"0\' && { echo "unreadable" >&2; exit 2; }')
 
 
-def run(*kernels: str) -> subprocess.CompletedProcess:
+def run(*kernels: str, script: Path = SCRIPT, dump: str = FAKE_DUMP) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as tmp:
         bin_dir = Path(tmp)
         names = []
-        for name, text in [("lean", FAKE_LEAN), ("dump", FAKE_DUMP)] + [
+        for name, text in [("lean", FAKE_LEAN), ("dump", dump)] + [
             (f"kernel{i}", k) for i, k in enumerate(kernels)
         ]:
             path = bin_dir / name
             path.write_text(text)
             path.chmod(0o755)
             names.append(str(path))
-        env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin")
+        env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", QED_DIFFERENTIAL_MUTANTS="1")
         return subprocess.run(
-            ["sh", str(SCRIPT), *names[1:]],
+            ["sh", str(script), *names[1:]],
             env=env,
             capture_output=True,
             text=True,
@@ -183,6 +183,39 @@ def ran(result: subprocess.CompletedProcess) -> list:
 
 
 class ExportVerdicts(unittest.TestCase):
+    def test_an_uncaught_error_is_never_a_rejection(self):
+        # A Lean exception can name the very declaration the fixture expects to fail.
+        for hook in [
+            'fail() { echo "uncaught exception: $1" >&2; exit 1; }',
+            'has \'"natVal":"0\' && { echo "uncaught exception" >&2; exit 1; }',
+        ]:
+            with self.subTest(hook):
+                result = run(kernel(hook=hook))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("(exit 1)", result.stderr)
+
+    def test_two_crashes_cannot_agree_on_a_mutant(self):
+        dump = """#!/bin/sh
+if [ "$1" = --mutants ]; then mkdir "$4"; echo mutant > "$4/mutant-0.input"; else echo base; fi
+"""
+        for rewrite, check, valid in [
+            (0, 0, True), (2, 2, True), (0, 10, True),
+            (1, 2, False), (10, 2, False), (137, 2, False),
+            (0, 1, False), (0, 137, False),
+        ]:
+            with self.subTest(rewrite=rewrite, check=check):
+                binary = f"""#!/bin/sh
+read -r line
+if [ "$1" = --rewrite ]; then
+  echo "$line"
+  [ "$line" = base ] && exit 0
+  exit {rewrite}
+fi
+exit {check}
+"""
+                result = run(binary, binary, script=HERE / "differential.sh", dump=dump)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     def test_export_inputs_that_agree_pass_every_case(self):
         result = run(AGREEING, AGREEING)
         self.assertEqual(result.returncode, 0, result.stderr)

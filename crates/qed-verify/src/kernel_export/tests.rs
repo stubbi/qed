@@ -319,6 +319,15 @@ fn a_kernel_that_does_not_get_ready_is_not_prepared() {
     assert!(prepare(&no_input, &SlotMode::Cold, &[], 60).is_err());
 }
 
+#[test]
+fn an_import_that_never_prints_ready_has_a_wall_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = fake_kernel(dir.path(), "exec sleep 30\n");
+    let start = std::time::Instant::now();
+    assert!(prepare(&kernel, &SlotMode::Cold, &[], 1).is_err());
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 #[cfg(target_os = "linux")]
 mod process {
     use super::*;
@@ -357,7 +366,8 @@ mod process {
             "--pool Mathlib\n"
         );
         for (code, verdict) in [
-            (1, Verdict::Rejected),
+            (1, Verdict::Crashed),
+            (10, Verdict::Rejected),
             (2, Verdict::Malformed),
             (3, Verdict::Crashed),
         ] {
@@ -367,6 +377,18 @@ mod process {
                 Limits::default(),
             );
             assert_eq!(o.verdict, verdict, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn an_unread_input_is_never_a_verdict() {
+        for code in [0, 10] {
+            let (o, _d) = run(
+                &format!("exec 0<&-; echo ready; exit {code}\n"),
+                SlotMode::Cold,
+                Limits::default(),
+            );
+            assert_eq!(o.verdict, Verdict::Crashed, "{o:?}");
         }
     }
 

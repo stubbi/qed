@@ -46,10 +46,14 @@ names, writes the unit's lines byte for byte (rule 1). So a line one parser read
 the canonical form says fails there, and a constructor or recursor line that differs from the one
 the kernel generated fails as well.
 
-Exit codes: 0 when every declaration was accepted and every rule held; 1 when the kernel or a rule
-rejected the input; 2 when the input is malformed, or names another closure than the one a pool's
-slot imported. Standard output has `ready` once the kernel may be given its input, and
-`checked <n> declarations` at the end of a pass.
+The Lean programs exit 0 when every declaration was accepted and every rule held. They reserve
+exit 10 for an explicit rejection by the kernel or a rule. Exit 2 means the input is malformed
+or names another closure than the one a pool's slot imported. Lean exits 1 on an uncaught
+exception, for example when it cannot load a library module. That gives no verdict.
+
+The one-shot command `qed-verify export-check` translates the child's exit 10 to exit 1 and
+its uncaught exception to exit 5. The worker reads the command's exit status. The Lean programs
+print `ready` once they can read their input and `checked <n> declarations` at the end of a pass.
 
     qed-leanchecker-export                     # a cold slot, and the one-shot step command
     qed-leanchecker-export --pool MODULE...    # a pool's slot: the closure is finalized first
@@ -123,5 +127,6 @@ base input (four, from the fixtures) must come back byte for byte from each expo
 `--rewrite`. Then `qed-canonical-dump --mutants` makes 150 mutants of each base's submission, one
 change each (a digit, a literal, a key, a binder kind, a spelling the canonical form does not have,
 a line removed, repeated or moved), and the two must agree on each: both write the mutant back as it
-is, or neither does. On every tenth mutant they must also agree on the kernel's verdict. The image
-build runs it after both export inputs are built.
+is, or neither does. On every tenth mutant they must also agree on whether the kernel accepts it.
+An unexpected exit in either mode stops the build, even if both programs fail the same way.
+The image build runs it after both export inputs are built.

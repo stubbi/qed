@@ -10,7 +10,7 @@
 # repeated or moved. For every mutant the export inputs must agree on whether their reader and
 # writer give the mutant's own bytes back (one may refuse a line the other reads and writes
 # otherwise: both are a refusal under rule 1). For every tenth mutant they must also agree on
-# whether the kernel accepts it.
+# whether the kernel accepts it. An unexpected exit fails the test even if both programs crash.
 set -eu
 dump=$1
 shift
@@ -57,9 +57,11 @@ for base in "QedForms" "QedOnIndB QedIndB" \
     label="$base, mutant $k"
     first=""
     for kernel in "$@"; do
-      if "$kernel" --rewrite < "$m" > "$tmp/rewritten" 2>/dev/null && cmp -s "$m" "$tmp/rewritten"; then
-        same=yes
+      if "$kernel" --rewrite < "$m" > "$tmp/rewritten" 2>/dev/null; then
+        if cmp -s "$m" "$tmp/rewritten"; then same=yes; else same=no; fi
       else
+        status=$?
+        [ "$status" -eq 2 ] || fail "$kernel --rewrite failed with exit $status"
         same=no
       fi
       [ -z "$first" ] || [ "$first" = "$same" ] ||
@@ -70,7 +72,13 @@ for base in "QedForms" "QedOnIndB QedIndB" \
     if [ $((k % 10)) -eq 0 ]; then
       verdict=""
       for kernel in "$@"; do
-        if LEAN_PATH=$tmp/lib:$tmp/run "$kernel" < "$m" > /dev/null 2>&1; then v=accepted; else v=refused; fi
+        status=0
+        LEAN_PATH=$tmp/lib:$tmp/run "$kernel" < "$m" > /dev/null 2>&1 || status=$?
+        case "$status" in
+          0) v=accepted ;;
+          2|10) v=refused ;;
+          *) fail "$kernel failed with exit $status" ;;
+        esac
         [ -z "$verdict" ] || [ "$verdict" = "$v" ] ||
           fail "the export inputs disagree on whether it holds: $(diff "$tmp/base.input" "$m" | head -n 4)"
         verdict=$v

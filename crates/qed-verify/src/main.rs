@@ -572,7 +572,22 @@ fn export_check(
         .iter()
         .find(|k| k.name == kernel && k.counts)
         .ok_or_else(|| anyhow::anyhow!("{} has no counted kernel {kernel}", env.id))?;
-    let request: ke::KernelRequest = serde_json::from_slice(&std::fs::read(request)?)?;
+    // A pod can read its inherited stdin even when its uid cannot reopen the runtime's pipe.
+    use std::io::Read;
+    let reader: Box<dyn Read> = if request == std::path::Path::new("/dev/stdin") {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(request)?)
+    };
+    const MAX_REQUEST_BYTES: u64 = 64 << 20;
+    let mut bytes = Vec::new();
+    reader.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_REQUEST_BYTES,
+        "kernel request exceeds 64 MiB"
+    );
+    let request: ke::KernelRequest = serde_json::from_slice(&bytes)?;
+    drop(bytes);
     let pool = ke::Pool {
         environment: env.id.clone(),
         image_digest: image_digest.into(),

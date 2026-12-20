@@ -13,11 +13,12 @@
 # every export input. Every export input must give each case the verdict it expects, and all of
 # them the same exit code:
 # - `ok`: exit 0, `ready` before anything else, and `checked <n> declarations`;
-# - `fails <name>`: exit 1, naming the constant;
-# - `refused <name>`: exit 1 with the kernel's error for a name the environment holds
+# - `fails <name>`: exit 10, naming the constant;
+# - `refused <name>`: exit 10 with the kernel's error for a name the environment holds
 #   (`already been declared '<name>'`, rule 4);
 # - `malformed`: exit 2 (an input no export input reads, or a closure other than a pool's);
-# - `rejected`: exit 1 or 2 (a line one reader reads and another refuses to, both non-zero).
+# - `rejected`: exit 10 or 2 (a line one reader reads and another refuses to).
+# Exit 1 is Lean's uncaught exception. It always stops the build.
 # Every input that passes is also read and written back with `--rewrite`, which must give its bytes.
 # The image build runs this, so an export input that judges a case otherwise stops the build.
 set -eu
@@ -94,18 +95,18 @@ check() { # <want> <what> <dump arguments>...
         cmp -s "$tmp/case.input" "$tmp/rewritten" || fail "it wrote the input back otherwise"
         ;;
       fails)
-        [ "$status" -eq 1 ] || fail "it did not fail with exit 1"
+        [ "$status" -eq 10 ] || fail "it did not fail with exit 10"
         printf '%s\n' "$out" | grep -qF "$what" || fail "it did not name $what"
         ;;
       refused)
-        [ "$status" -eq 1 ] || fail "it did not refuse with exit 1"
+        [ "$status" -eq 10 ] || fail "it did not refuse with exit 10"
         printf '%s\n' "$out" | grep -qF "already been declared '$what'" || fail "it did not name $what"
         ;;
       malformed)
         [ "$status" -eq 2 ] || fail "it did not refuse the input with exit 2"
         ;;
       rejected)
-        [ "$status" -ne 0 ] || fail "it passed"
+        [ "$status" -eq 10 ] || [ "$status" -eq 2 ] || fail "expected exit 10 or 2"
         ;;
     esac
     if [ "$want" != rejected ]; then

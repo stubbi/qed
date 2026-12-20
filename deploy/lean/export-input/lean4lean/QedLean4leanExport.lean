@@ -244,7 +244,7 @@ unsafe def check (fuel : Lean4Lean.FuelConfig) (mode : String) (mods : List Stri
     | .ok (e, n) => env := e; count := count + n
     | .error e =>
       IO.eprintln s!"qed-lean4lean-export found a problem in unit {k}:\n{e}"
-      return 1
+      return 10
   IO.println s!"checked {count} declarations"
   return 0
 
