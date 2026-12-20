@@ -1740,7 +1740,7 @@ own (`qed-leanchecker-export` for `lean-4.33.1`, `qed-lean4lean-export` for `lea
 with a parser that shares no code with any other.
 It imports the exact library closure the export names, adds the entries, has the kernel check every
 new declaration, and fails unless its own writer writes the lines it read back byte for byte.
-`deploy/lean/export-input/README.md` gives the formats and the rules; `qed-verify export-check` is
+[Kernel input](kernel-input.md) gives the formats and the rules. `qed-verify export-check` is
 the one-shot step command. Only exit 0 (accepted) and 1 (rejected) decide a proof. A refused
 request (2), disabled checks (3), malformed input (4), a crashed kernel (5), a command error
 (64) or a CPU timeout (124) gives no verdict. Each kernel process has 30 s of CPU from the moment it gets its input

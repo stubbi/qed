@@ -9,7 +9,7 @@
 //! names, the closure) and writes the kernel input (`qed.kernel-input/v1`), which
 //! [`PreparedKernel::check`] gives to the kernel under its CPU limit (decision 4). The kernel reads
 //! it with a parser of its own and exits 0 only when it accepted every new declaration and every
-//! rule held. The formats are specified in `deploy/lean/export-input/README.md`.
+//! rule held. The formats are specified in `docs/kernel-input.md`.
 //!
 //! The same code runs in a slot after its lease (`qed-verify slot`) and as the one-shot step
 //! command of the batch path (`qed-verify export-check`, decision 12).

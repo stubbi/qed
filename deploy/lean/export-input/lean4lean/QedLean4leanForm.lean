@@ -7,7 +7,7 @@ open Lean
 # The canonical form, as `qed-lean4lean-export` reads and writes it
 
 `qed.canonical-export/v1` is specified in docs/export-format.md, "The canonical form", and
-`qed.kernel-input/v1` in deploy/lean/export-input/README.md. This file is the reading and the
+`qed.kernel-input/v1` in docs/kernel-input.md. This file is the reading and the
 writing of `qed-lean4lean-export`, the export input of the counted kernel `lean4lean-4.33.1`
 (ADR 0056, decision 5). It shares no code with the export input of `lean-4.33.1`
 (`deploy/lean/export-input/leanchecker/`), and it does not use `Lean.Json`: it reads bytes with
