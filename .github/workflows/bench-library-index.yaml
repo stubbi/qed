@@ -1,0 +1,168 @@
+name: Bench library index
+
+# One-off measurement on this branch only (bench/library-index): the time, memory and output of
+# every step of the library index of v4.33.1-fc-9097e2f9 (ADR 0057, Work 2), and the size of its
+# rows in Postgres 18.6. The library is the production env image's; Lean is the pinned release
+# whose SHA-256 deploy/verify/Dockerfile checks. Not for main.
+on:
+  push:
+    branches: [bench/library-index]
+
+permissions:
+  contents: read
+
+env:
+  ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  IMAGE_SHA256: ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  ENVID: v4.33.1-fc-9097e2f9
+  GITHASH: 819816b2e0a3bf405af45ae5c7af2491d8f5bee6
+  RUST_VERSION: 1.100.1
+  LEAN_VERSION: 4.33.1
+  LEAN_SHA256: 890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          df -h / /mnt
+      - name: Copy the library
+        run: |
+          set -eux
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          mkdir -p /mnt/b/env
+          docker cp "$e:/opt/env/$ENVID" "/mnt/b/env/$ENVID"
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          ls "/mnt/b/env/$ENVID"
+          du -sh "/mnt/b/env/$ENVID/lib/lean"
+          find "/mnt/b/env/$ENVID/lib/lean" -name '*.olean' | wc -l
+      - name: Build qed-verify
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --locked --release -p qed-verify
+      - name: Plan the parts
+        run: |
+          cat > /mnt/b/env.json <<JSON
+          {"id": "$ENVID", "toolchain": "v4.33.1", "toolchain_dir": "/opt/lean",
+           "lean_path": ["/mnt/b/env/$ENVID/lib/lean"], "exporter": "/x/qed-export",
+           "reference": "/x/reference", "kernel_profile": "bench", "kernels": []}
+          JSON
+          target/release/qed-verify library-index plan --env /mnt/b/env.json > plan.jsonl
+          wc -l plan.jsonl
+          python3 -c "
+          import json
+          ps = [json.loads(l) for l in open('plan.jsonl')]
+          print(len(ps), 'parts', sum(len(p['modules']) for p in ps), 'modules',
+                sum(p['olean_bytes'] for p in ps) / 2**30, 'GiB of .olean')
+          print('largest', max(p['olean_bytes'] for p in ps) / 2**20, 'MiB')"
+          mkdir -p plan && cp plan.jsonl target/release/qed-verify plan/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plan
+          path: plan
+
+  index:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    services:
+      postgres:
+        image: ghcr.io/stubbi/qed-mirror/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+        env:
+          POSTGRES_USER: qed
+          POSTGRES_PASSWORD: qed
+          POSTGRES_DB: qed
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qed -d qed"
+          --health-interval 5s
+    env:
+      PGURL: postgres://qed:qed@localhost:5432/qed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo apt-get install -y -qq time >/dev/null
+          psql --version; nproc; free -g; df -h / /mnt
+          sudo mkdir -p /mnt/out && sudo chown "$(id -u)" /mnt/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: plan
+          path: /mnt/plan
+      - name: Copy the library and install Lean
+        run: |
+          set -eux
+          sudo mkdir -p /mnt/b && sudo chown "$(id -u)" /mnt/b
+          docker pull -q "$ENVIMG"
+          e=$(docker create "$ENVIMG" true)
+          mkdir -p /mnt/b/env
+          docker cp "$e:/opt/env/$ENVID/lib" "/mnt/b/env/lib"
+          docker rm "$e"
+          docker rmi "$ENVIMG"
+          curl -fsSL -o /mnt/b/lean.tar.zst \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "${LEAN_SHA256}  /mnt/b/lean.tar.zst" | sha256sum -c -
+          mkdir -p /mnt/b/lean
+          tar --zstd -xf /mnt/b/lean.tar.zst -C /mnt/b/lean --strip-components=1
+          rm /mnt/b/lean.tar.zst
+          chmod +x /mnt/plan/qed-verify
+      - name: Build qed-index
+        run: PATH="/mnt/b/lean/bin:$PATH" sh deploy/lean/build-index.sh /mnt/b/qed-index
+      - name: Index the shard
+        run: |
+          export PATH="/mnt/b/qed-index/bin:/mnt/plan:/mnt/b/lean/bin:$PATH"
+          export LEAN_SYSROOT=/mnt/b/lean
+          export LEAN_PATH=/mnt/b/env/lib/lean
+          python3 scripts/bench/library-index/run-shard.py /mnt/plan/plan.jsonl \
+            "${{ matrix.shard }}" 12 "/mnt/out/shard-${{ matrix.shard }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: /mnt/out
+
+  summary:
+    needs: [plan, index]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: results
+      - name: Sum the shards
+        run: |
+          python3 scripts/bench/library-index/summary.py results results/plan/plan.jsonl
+          cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: summary
+          path: |
+            results/summary.md
+            results/summary.json
