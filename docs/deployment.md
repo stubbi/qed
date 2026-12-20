@@ -221,6 +221,43 @@ A change confined to `db`, `read` or `migrations` publishes web and worker and l
 the verifier as it is. `test_pipeline.py` checks that the left-out paths are exactly
 the modules behind the feature, and that both workflows list the same inputs.
 
+### Worker inputs
+
+`WORKER_PATHS`, in `images.yaml`, lists what the worker image is built from. A new worker pin
+replaces the one worker and stops every run under way, so a routine release publishes the worker
+only when one of these changed since the last successful release. A run started by hand, or run
+again, publishes it regardless. The list holds:
+
+- `Cargo.toml`, `Cargo.lock` and every member's `Cargo.toml`: the image builds with `--bin`, so
+  cargo resolves features across all workspace members, and a change to the site's manifest can
+  change the worker's dependencies;
+- the crates `qed-worker` and the bundled `qed-verify` build with: `qed-core` (with `db` and
+  `read`, which this build compiles), `qed-doi`, `qed-review`, `qed-source` and `qed-verify`;
+- `migrations/`: `qed-core` embeds them, the migration Job runs `qed-worker migrate` from this
+  image, and the site waits until every migration it embeds is applied;
+- the files the crates compile in from elsewhere: `deploy/verify/environments/` and the review
+  prompt in `crates/qed-review/prompts/`, which is Markdown;
+- `deploy/worker/`, `.dockerignore` and `scripts/build-image.sh`.
+
+`scripts/tests/test_image_inputs.py` derives what each image build reads from its Dockerfile, the
+crate graph and the files the crates include, and fails when `WORKER_PATHS` or `VERIFY_PATHS`
+leaves one out or lists an entry that covers nothing.
+
+What couples the site and the worker: the database schema (the migrations), and the rows and
+stored objects one writes and the other reads (job rows, runs, records, exports in object
+storage), whose types and queries live in `qed-core`. All of these are worker inputs, so a change
+to any of them moves both pins. The site and the worker do not call each other: their network
+policies in stubbi/cloud allow neither to reach the other. A change confined to `crates/qed-web`
+or `web/` moves only the site. Its risk is a site that writes something new for an older worker,
+such as a job row in a shape only `qed-web` defines; keep such shapes in `qed-core`.
+
+stubbi/cloud's QED release hand-off makes the final decision against what it has pinned: it keeps
+the pinned worker when none of `WORKER_PATHS` changed between the pinned worker's commit and the
+release, even when the release built a new worker, and refuses a release without a worker when
+one changed. The same holds for the verifier and `VERIFY_PATHS`. Both lists are copied in
+stubbi/cloud's `scripts/qed-release-handoff.mjs`; a change to either list needs that copy updated
+first, or the hand-off pins every image the release built.
+
 ## Actions minutes
 
 Use the CI results on the current head when marking a draft ready. Rebuild the

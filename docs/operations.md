@@ -525,6 +525,21 @@ limit, and starts with reason `killed`, mean the limit is too low.
   housekeeping, and the reaper removes their Jobs and volumes. A release that moves
   `QED_VERIFY_IMAGE` changes every step Job's identity: its runs are taken up, but each step runs
   again.
+
+  Only a release that moves the worker's or the verifier's pin in stubbi/cloud restarts the worker
+  (with the signer and the migration Job, which run the worker image). The worker's pin moves only
+  when one of `WORKER_PATHS` in `.github/workflows/images.yaml` changed since the commit of the
+  pinned worker: a crate the worker or its bundled `qed-verify` builds with, any workspace
+  manifest or the lock file, `migrations/`, `deploy/worker/`, the environment files the crates
+  compile in, `.dockerignore` or `scripts/build-image.sh`. The verifier's pin moves only when one
+  of `VERIFY_PATHS` changed since the pinned verifier's commit. A release that changes only the
+  site, documentation, CI or other scripts moves neither, and pins only `qed-web`. A migration
+  always moves the worker, so the Job that applies it runs before the site waits for it. A new
+  verifier pin also restarts the worker, since the worker names that image (`QED_VERIFY_IMAGE`).
+  The Images workflow chooses what to build (`scripts/release-images.sh`); stubbi/cloud's QED
+  release hand-off decides against what it has pinned, keeps a pin whose inputs did not change
+  even when the release built a new image, and refuses a release that leaves out an image whose
+  inputs changed. `docs/deployment.md`, "Worker inputs", has the reasons.
 - **Jobs interrupted again and again.** `jobs.interruptions` counts the runs of a job cut off
   because its worker stopped: told to (a deploy) or killed, when the lease ran out. The first 20
   lease expiries of a job use no attempt; after that each uses one, and the job ends `failed` with
