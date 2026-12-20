@@ -2065,8 +2065,7 @@ parsers", then "Export kernels now, 4.33.1 later"):
 Lean's own import code, so they read with one reader, and the rule above is not applied there. The
 owner's reason the risk differs from a shared export parser's: those files are written by QED's own
 sandboxed compile, not supplied by the submitter. The follow-up is a second independent counted
-kernel on v4.33.1, after v4.33.1's library replay seals, because a change of its kernels restarts
-that replay (ADR 0052, decision 3).
+kernel on v4.33.1 (ADR 0052, decision 3). ADR 0058 removed the library replay prerequisite.
 
 For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 

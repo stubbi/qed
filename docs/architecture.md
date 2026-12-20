@@ -39,7 +39,7 @@ earlier ones, and the environment each ran in.
    v4.35.0 counts QED's builds of the last lean4lean and con-leche commits for v4.35.0 instead, and
    runs its nanoda as advisory, so five kernels count. v4.36.0 still counts the shipped lean4lean
    (a recorded defect) and con-leche. On v4.37.1, which no lean4lean or con-leche commit targets,
-   both are advisory and four kernels count. From v4.35.0 a listing also needs two counted families
+   both are advisory and four kernels count. On v4.35.0 and v4.37.1 a listing also needs two counted families
    that read the export with different code. On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
    module the run wrote (in the core environment, its whole import closure); the v4.36 kernels run
    beside them and are shown as advisory. A declaration

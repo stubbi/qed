@@ -135,8 +135,7 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
      lean4lean or con-leche commit targets v4.37.1;
    - v4.36.0 (`v4.36-six`) keeps the six it ships until its own pull request makes its nanoda
      0.4.17 advisory (ended by SIGKILL at 14.6 GB on v4.36.0's `Lean`) and counts QED's lean4lean
-     `d0d21c1` and con-leche `442df7e`. That change of kernels restarts v4.36.0's library replay
-     once.
+     `d0d21c1` and con-leche `442df7e`.
 
    Counting a kernel built for another toolchain, where the definitions its built-in support relies
    on are unchanged, is left open: no test is known that would catch a constant missing from such a
@@ -154,8 +153,7 @@ For a wanted toolchain T the pipeline runs in the library namespace at backgroun
    counted kernels load the run's `.olean` files through Lean's own import code, one reader: a
    known gap. The owner's reason its risk differs from a shared export parser's is that QED's own
    sandboxed compile writes those files, not the submitter. The follow-up is a second independent
-   counted kernel on v4.33.1, after its library replay seals, because a change of its kernels
-   restarts that replay.
+   counted kernel on v4.33.1. ADR 0058 removed the library replay prerequisite.
 5. Measure the time and memory of each kernel on the `Init` and `Lean` exports, for the step limits.
 6. Open a pull request with the environment file, the profile, the measurements and the corpus
    result. Toolchains that finish in the same week share one pull request and one trust-boundary
