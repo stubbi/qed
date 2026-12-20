@@ -72,8 +72,12 @@ partial def commands (msgs : Array Message) (trees : Array InfoTree) :
   Frontend.updateCmdPos
   let cmdState ← Frontend.getCommandState
   let scope := cmdState.scopes.head!
-  let pmctx : Parser.ParserModuleContext := { env := cmdState.env, options := scope.opts,
-    currNamespace := scope.currNamespace, openDecls := scope.openDecls }
+  let pmctx : Parser.ParserModuleContext := {
+    env := cmdState.env
+    options := scope.opts
+    currNamespace := scope.currNamespace
+    openDecls := scope.openDecls
+  }
   let (cmd, ps, parsed) :=
     Parser.parseCommand (← Frontend.getInputContext) pmctx (← Frontend.getParserState) {}
   Frontend.setParserState ps
@@ -104,7 +108,7 @@ def check (env : Environment) (request : String) : IO String := do
       ("text", "Lean in this browser has only Lean's own library; QED checks this file.")]
   let opts : Options := ({} : Options)
     |>.setBool `Elab.async false
-    |>.setNat `maxHeartbeats req.heartbeats
+    |>.set `maxHeartbeats req.heartbeats
   let env := env.setMainModule req.module.toName
   let cmdState := Command.mkState env {} opts
   let ((msgs, trees), _) ← (commands headerMsgs.toArray #[] { inputCtx }).run

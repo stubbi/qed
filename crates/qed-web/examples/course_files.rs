@@ -5,8 +5,9 @@
 //!
 //! usage: `cargo run -p qed-web --example course_files > course-files.json`
 //!
-//! Output: a JSON array of `{task, variant, file, line, column}`, where `line` and `column`
-//! (from 1 and 0) are the end of the learner's region, where the page asks for the goals.
+//! Output: a JSON array of `{task, variant, file, line, column, error}`, where `line` and
+//! `column` (from 1 and 0) are the end of the learner's region, where the page asks for the
+//! goals, and `error` is the error a task expects (`require.error`), or null.
 
 use qed_web::course::{Course, TaskKind};
 use serde_json::json;
@@ -35,6 +36,7 @@ fn main() {
                     "file": file,
                     "line": line,
                     "column": column,
+                    "error": t.require.error,
                 }));
             }
         }

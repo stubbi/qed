@@ -6,8 +6,9 @@
 // <course-files.json> comes from `cargo run -p qed-web --example course_files`: each task's file
 // as QED composes it, with the video's solution and with the starter. Every file is checked
 // twice in one session, as a learner checks again after each edit. Prints one line per check and
-// a summary, writes the numbers to [result.json], and exits 1 when a solution is not accepted
-// (an error or `sorry`) or Lean stops. The budgets are reported, not enforced.
+// a summary, writes the numbers to [result.json], and exits 1 when Lean stops or a solution is
+// not accepted: an error or `sorry`, or for a task that expects an error (`require.error`), no
+// error whose first line is the expected text, as `learn_rules` compares it. The budgets are reported, not enforced.
 
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
@@ -74,7 +75,9 @@ for (const round of [1, 2]) {
     const ms = performance.now() - start;
     const msgs = r.messages ?? [];
     const errors = msgs.filter((m) => m.severity === "error");
-    const accepted = !r.error && errors.length === 0 && !msgs.some(isSorry);
+    const accepted = !r.error && (f.error
+      ? errors.some((m) => (f.error.includes("\n") ? m.text : m.text.split("\n")[0]).trim() === f.error.trim())
+      : errors.length === 0 && !msgs.some(isSorry));
     const bad = f.variant === "solution" && !accepted;
     if (bad) failed++;
     const tasks = call("_qed_tasks");
