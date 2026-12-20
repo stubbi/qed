@@ -453,13 +453,14 @@ pub async fn namespace(
 /// The bytes `owner` used of its daily upload budget: exports uploaded, sources new to the account
 /// and uploads charged because QED stopped reading them, all in the last day.
 pub async fn uploaded_today(pool: &PgPool, owner: Uuid) -> Result<u64, sqlx::Error> {
+    // PostgreSQL returns numeric for sum(bigint). Decode the combined total as an i64.
     let bytes: i64 = sqlx::query_scalar(
-        "select (select coalesce(sum(bytes), 0) from check_exports
+        "select ((select coalesce(sum(bytes), 0) from check_exports
                   where owner_id = $1 and uploaded_at > now() - interval '1 day')
               + (select coalesce(sum(bytes), 0) from check_sources
                   where owner_id = $1 and created_at > now() - interval '1 day')
               + (select coalesce(sum(bytes), 0) from check_upload_charges
-                  where owner_id = $1 and created_at > now() - interval '1 day')",
+                  where owner_id = $1 and created_at > now() - interval '1 day'))::bigint",
     )
     .bind(owner)
     .fetch_one(pool)

@@ -19,7 +19,7 @@ the engine.
 qed-worker migrate                       apply migrations; the only command that does, run as
                                          the database owner
 qed-worker serve                         wait for the migrations, then job loops, housekeeping,
-                                         DOIs and reviews when enabled, /healthz and /metrics
+                                         DOIs and reviews when enabled, /healthz, /readyz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
 qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS
                                          until stopped; refuses to start without a key
@@ -222,7 +222,7 @@ on code older than 0457 still serves, update the three columns with it.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DATABASE_URL` | required | Postgres. Each component connects with a login of its own: `qed-worker serve` as a member of `qed_worker_access`, `qed-worker sign` as a member of `qed_signer_access`, the site as a member of `qed_web_access`, and `qed-worker migrate` as the owner (see "Database roles") |
-| `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
+| `QED_WORKER_ID` | `worker-<commit prefix>-<random>` on releases, `worker-<random>` otherwise | Lease owner name, unique per replica. On a release the first 12 hex digits of the build commit in `GET /api/v1/status` under `workers[].name` show which build last took work at `last_locked_at`. An older worker can appear for a day after it stops. A claim does not prove the worker is still ready. |
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
 | `QED_EXPORT_CHECKS` | none (off) | Environments, comma-separated ids, in which the worker records registry entries and registry modules from checked exports (ADR 0056, decision 6; "Registry entries" in verification.md). While it names none, nothing is written to the `registry_*` tables of `0450_registry_entries.sql` and every registry lookup finds nothing. On the site it also opens the check intake (`PUT /api/v1/exports/{sha256}`, `POST /api/v1/checks`, batch items of `kind: "export"`, the MCP tool `check_export`) in those environments, with the blob store of `QED_ARTIFACTS_BUCKET` or `QED_BLOB_DIR`; without a blob store the site keeps it off and logs why. While it names none, every request of that kind answers `export_checks_off`, the reads too, the MCP server does not list `check_export` and `get_check`, and nothing is recorded. While it names one, each site process sweeps hourly the uploads no check used for 7 days (`check_exports` rows; the bytes stay in the store), and idempotency keys, source rows (`check_sources`) and upload charges (`check_upload_charges`) older than that. Per account: `check_requests_per_minute`, `upload_bytes_per_day` and `export_uploads_at_once` in `account_limits` (600, 1 GiB and 1 by default; raise `export_uploads_at_once` with `update account_limits`, or insert the account's row, until `qed-worker limits` sets it). An upload waits up to 5 s for a slot, takes at most 120 s and sends at least 256 KiB in every 5 s; one stopped for its time or pace is charged its declared length (16 MiB without one). `QED_EXPORT_UPLOADS` uploads at once per site process (2 by default; docs/web.md), an account at most one less. A stopping site process waits up to 10 s for the checks it is making and recording. Leave it unset until ADR 0056's qualification gate passes for the environment. |
@@ -250,8 +250,8 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_ROOM_WAIT_SECS` | 21600 | The wait budget before a job ends `failed` and its candidate `fault` with the reason. It ends if its next backoff would exhaust that budget. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval; each pass validates the full chain and writes at most eight heads separated by at most 4,096 entries. At most twelve durable Rekor attempts per rolling hour in every mode. A real Rekor endpoint requires at least 3600 seconds until explicit faster opt-in. |
 | `QED_FAST_SIGNING_CADENCE` | off | `on` requires exactly `QED_HEAD_INTERVAL_SECS=300` and configured Rekor. At most one logical anchor attempt per pass. Enable only after the capped signer has replaced the older binary for at least one hour and the external rate is explicitly approved. |
-| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080`. It answers from the start, before the database and the environments (see "Health") |
-| `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
+| `QED_HTTP` | none (off) | `/healthz` and `/readyz` for the kubelet, for example `0.0.0.0:8080` (see "Health") |
+| `QED_METRICS` | none (off) | `/metrics` and both worker probes, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
 | `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
@@ -418,12 +418,12 @@ id: without it every open stream would read its check again on each change of an
 | `qed_elastic_borrowed_slots` | gauge | Global running S jobs above their reservation at the last queue snapshot. -1 while disabled or not yet measured; do not sum across worker replicas |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
 | `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
-| `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
+| `qed_verify_run_slots` | gauge | Verify runs the quotas of `qed-verify` leave room for across workers, or -1 when unknown or no quota applies |
 | `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 | `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
-| `qed_verify_lease_budget` | gauge | Verify jobs the job loops may lease at once, across workers: `qed_verify_run_slots`, since no library replay keeps a run any more (ADR 0058); 0 before the first reading; -1 when leasing is not limited |
+| `qed_verify_lease_budget` | gauge | Verify runs the job loops may lease across workers, including the cap from `QED_MAX_RUNS`. On Kubernetes this is 0 until the first successful quota read. A value of -1 means no limit |
 | `qed_interactive_notifications_total` | counter | Notifications of a queued interactive verify job the worker's listener received |
 | `qed_interactive_listening` | gauge | 1 while the worker listens for new interactive verify jobs, 0 while its job loops only look every 2 s |
 | `qed_step_memory_sized_total` | counter | `environment`, `role`: steps of a small source run that requested their role's memory from the step memory table |
@@ -557,8 +557,20 @@ stamp nothing here, so however long one runs it never fails the probe. The body 
 loop that panicked: how often, what it said last, when), and for `qed-worker serve` the `worker`,
 its `start_reason` and `starts_on_this_volume`.
 
-The health endpoints start before the database connection and the environments, and answer 200
-during start-up for five minutes. A start-up that takes longer fails the probe.
+Both probes start before the database connection and the environments. During start-up only
+`/healthz` answers 200, for up to five minutes.
+
+Use `/readyz` for readiness. It answers 503 until a job loop successfully polls the queue.
+On Kubernetes the worker must first read the quotas successfully. Until then it takes only work
+other than verification, even after a timeout. A response with no applicable quota counts as a
+successful read. An empty queue and a full cluster both count as a successful poll.
+A worker with no enabled classes stays unready. A failed poll takes readiness down until
+the next successful poll. The probe also answers 503 whenever liveness fails and from the start
+of shutdown, even if a poll finishes while jobs drain. Keep `/healthz` as the liveness probe.
+
+For a rolling release, first pin an image that serves `/readyz` on the worker's HTTP port.
+Then switch the readiness probe and allow the two workers to overlap. An older image answers
+404 and would stall the rollout.
 
 A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
 and uses its attempt; its lease ends with it. A loop the worker cannot do without that panics
