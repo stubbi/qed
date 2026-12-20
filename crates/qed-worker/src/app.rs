@@ -437,8 +437,7 @@ pub async fn release_held(app: &App, why: &str) -> anyhow::Result<u64> {
     .await
 }
 
-/// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
-/// left behind. A run's own end deletes them first.
+/// Delete the Jobs, volumes and stale kernel pods left behind by a stopped worker.
 pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
     k.reap(|| running_runs(&app.pool)).await
 }
@@ -909,13 +908,13 @@ pub(crate) async fn keep_house(
             if let Some(k) = &app.kube {
                 match keeper.bounded(reap(&app, k)).await {
                     Some(Ok(n)) if n > 0 => {
-                        tracing::info!(removed = n, "removed Jobs and volumes of runs that ended")
+                        tracing::info!(removed = n, "removed resources of runs that ended")
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
-                        tracing::warn!(error = %format!("{e:#}"), "reaping Jobs and volumes failed")
+                        tracing::warn!(error = %format!("{e:#}"), "reaping run resources failed")
                     }
-                    None => tracing::warn!("reaping Jobs and volumes took too long; trying again"),
+                    None => tracing::warn!("reaping run resources took too long; trying again"),
                 }
                 keeper.progress();
             }
