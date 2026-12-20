@@ -72,7 +72,12 @@ pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Option
     let Some(token) = token else {
         return Ok(None);
     };
-    match qed_core::db::verification_batches::owner(&st.db, token).await {
+    let owner = if st.callers.refused(token) {
+        Err(qed_core::db::verification_batches::Error::Unauthorized)
+    } else {
+        qed_core::db::verification_batches::owner(&st.db, token).await
+    };
+    match owner {
         Ok(owner) => Ok(Some(owner)),
         Err(qed_core::db::verification_batches::Error::Database(e)) => Err(e.into()),
         Err(_) => {
@@ -302,7 +307,7 @@ pub async fn find(
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     // A lookup counts against its address as a read, unless its account was raised; with a
     // credential, the account's own count and headers come from `api::read_limits`.
-    let account = st.callers.account(&st, &headers, &ip).await;
+    let account = st.callers.account(&st, &headers, &ip).await?;
     let read = match account {
         Some(a)
             if !crate::account_limits::counts_per_address(

@@ -255,6 +255,15 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
             "QED could not find this draft.",
             "Open a draft created by the current account.",
         ),
+        DraftLimit { limit, reset } => ApiError::account_limited(
+            &crate::ratelimit::Decision {
+                allowed: false,
+                limit,
+                remaining: 0,
+                reset,
+            },
+            qed_core::db::account_limits::Limit::DraftsPerHour.what(),
+        ),
         VerificationChanged | AlreadyPublished => ApiError::new(
             StatusCode::CONFLICT,
             "verification_changed",

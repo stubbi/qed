@@ -186,7 +186,11 @@ pub async fn read_limits(
     next: Next,
 ) -> Response {
     let ip = client_ip(req.headers(), peer, st.cfg.trust_proxy);
-    if let Some(account) = st.callers.account(&st, req.headers(), &ip).await {
+    let account = match st.callers.account(&st, req.headers(), &ip).await {
+        Ok(account) => account,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(account) = account {
         // A read also counts against its address, as before, unless the account was raised.
         let reads = (req.method() == Method::GET || req.method() == Method::HEAD).then_some((
             ratelimit::READ,
@@ -201,7 +205,25 @@ pub async fn read_limits(
         )
         .await;
         return match counted {
-            Ok(d) => with_limit_headers(next.run(req).await, &d),
+            Ok(d) => {
+                let mut resp = next.run(req).await;
+                // Even a public record now carries one account's remaining allowance.
+                // Keep the handler's stricter policies and never share these headers.
+                if resp
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .any(|v| v.trim().eq_ignore_ascii_case("public"))
+                {
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                with_limit_headers(resp, &d)
+            }
             Err(limited) => limited.into_response(),
         };
     }

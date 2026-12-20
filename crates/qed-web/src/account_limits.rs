@@ -34,11 +34,21 @@ impl Callers {
     /// The account whose current credential (`Bearer qed_…` or `Bearer qedv_…`) `headers` carry,
     /// if any. A credential QED has not seen lately costs one query, limited per address as a
     /// failed sign-in is; one that belongs to no account counts as a failure.
-    pub async fn account(&self, st: &AppState, headers: &HeaderMap, ip: &str) -> Option<Uuid> {
-        let token = crate::native::bearer(headers)?;
+    /// A refused or failed lookup must stop dispatch. Otherwise a private handler could
+    /// authenticate the credential a second time without charging its account.
+    pub async fn account(
+        &self,
+        st: &AppState,
+        headers: &HeaderMap,
+        ip: &str,
+    ) -> Result<Option<Uuid>, ApiError> {
+        // Match the module viewer, which accepts surrounding whitespace.
+        let Some(token) = crate::native::bearer(headers).map(str::trim) else {
+            return Ok(None);
+        };
         let verification = token.starts_with("qedv_");
         if !verification && !token.starts_with("qed_") {
-            return None;
+            return Ok(None);
         }
         let key = qed_core::sha256_hex(token.as_bytes());
         let now = Instant::now();
@@ -46,27 +56,25 @@ impl Callers {
             && let Some((at, account)) = seen.get(&key)
             && now.duration_since(*at) < CALLER_TTL
         {
-            return *account;
+            return Ok(*account);
         }
-        if !failures_allowed(&st.limiter, ip) {
-            return None;
+        let decision = failures_decision(&st.limiter, ip);
+        if !decision.allowed {
+            return Err(ApiError::limited(
+                &decision,
+                "authentication requests a minute",
+            ));
         }
         let found = if verification {
             match qed_core::db::verification_batches::owner(&st.db, token).await {
                 Ok(owner) => Some(owner),
                 Err(qed_core::db::verification_batches::Error::Unauthorized) => None,
-                Err(e) => {
-                    tracing::warn!(error = %e, "looking up a verification credential failed");
-                    return None;
-                }
+                Err(e) => return Err(lookup_failed(e)),
             }
         } else {
             match qed_core::db::native::authenticate(&st.db, token).await {
                 Ok(account) => account.map(|a| a.id),
-                Err(e) => {
-                    tracing::warn!(error = %e, "looking up an access token failed");
-                    return None;
-                }
+                Err(e) => return Err(lookup_failed(e)),
             }
         };
         if found.is_none() {
@@ -81,8 +89,18 @@ impl Callers {
             }
             seen.insert(key, (now, found));
         }
-        found
+        Ok(found)
     }
+}
+
+fn lookup_failed(error: impl std::fmt::Display) -> ApiError {
+    tracing::warn!(%error, "looking up a credential failed");
+    let mut e = ApiError::unavailable(
+        "QED could not check the credential.",
+        "Send the request again in a minute.",
+    );
+    e.header("retry-after", "60".into());
+    e
 }
 
 impl Callers {
@@ -203,7 +221,7 @@ pub(crate) async fn mcp(
     ip: &str,
 ) -> Result<Decision, ApiError> {
     let account = match headers {
-        Some(headers) => st.callers.account(st, headers, ip).await,
+        Some(headers) => st.callers.account(st, headers, ip).await?,
         None => None,
     };
     let what = "MCP requests a minute";
@@ -228,42 +246,17 @@ pub(crate) async fn mcp(
     }
 }
 
-/// Count one draft upload of `account`. Every upload counts in this process's window for the hour,
-/// as before; new drafts are also counted from their rows, so the limit holds across replicas.
-pub(crate) async fn draft(st: &AppState, account: Uuid) -> Result<Decision, ApiError> {
-    let what = "new drafts an hour";
+/// Count every upload in this process's hourly window, even a refused body or a resend.
+/// `native::enqueue_at` checks the shared limit when it inserts a new draft.
+pub(crate) async fn draft(st: &AppState, account: Uuid) -> Result<(), ApiError> {
     let attempt = hit(st, account, Limit::DraftsPerHour).await;
     if !attempt.allowed {
-        return Err(ApiError::account_limited(&attempt, what));
-    }
-    let (made, reset) = match qed_core::db::account_limits::drafts_window(&st.db, account).await {
-        Ok(counted) => counted,
-        Err(e) => {
-            tracing::warn!(error = %e, %account, "counting an account's drafts failed");
-            return Ok(attempt);
-        }
-    };
-    let limit = i64::from(attempt.limit);
-    let rows = Decision {
-        allowed: made < limit,
-        limit: attempt.limit,
-        remaining: u32::try_from((limit - made - 1).max(0)).unwrap_or(0),
-        reset,
-    };
-    if !rows.allowed {
         return Err(ApiError::account_limited(
-            &Decision {
-                remaining: 0,
-                ..rows
-            },
-            what,
+            &attempt,
+            Limit::DraftsPerHour.what(),
         ));
     }
-    Ok(if rows.remaining < attempt.remaining {
-        rows
-    } else {
-        attempt
-    })
+    Ok(())
 }
 
 /// The account a request to `GET /api/v1/account/limits` is for: a QED access token's, or a

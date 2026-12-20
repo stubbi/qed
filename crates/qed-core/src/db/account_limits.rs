@@ -328,7 +328,10 @@ pub struct Usage {
 /// How many new drafts `account` made in the last hour, across every web replica (index
 /// `account_limits_native_drafts`), and the seconds until the oldest of them leaves the hour (0 for
 /// none).
-pub async fn drafts_window(pool: &PgPool, account: Uuid) -> Result<(i64, u64), sqlx::Error> {
+pub async fn drafts_window<'e, E>(db: E, account: Uuid) -> Result<(i64, u64), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     let (made, reset): (i64, f64) = sqlx::query_as(
         "select count(*),
                 coalesce(extract(epoch from min(created_at) + interval '1 hour' - now()), 0)::float8
@@ -336,7 +339,7 @@ pub async fn drafts_window(pool: &PgPool, account: Uuid) -> Result<(i64, u64), s
          where source_id = 'native' and owner_id = $1 and created_at > now() - interval '1 hour'",
     )
     .bind(account)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?;
     Ok((made, reset.ceil().max(0.0) as u64))
 }

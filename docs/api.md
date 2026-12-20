@@ -514,6 +514,8 @@ ratelimit-reset: 51
   batch items are counted from what QED stored, so those hold across replicas. Authentications
   count against the address, 600 a minute: every failed one, and every successful one except a
   raised account's. Past that, the address's authentications are refused for the rest of the
-  minute, a raised account's too.
+  minute, a raised account's too. If QED cannot look up the account for a credential, it
+  returns `429` when the address has reached its authentication limit or `503` when the
+  lookup failed. Retry after the delay in `Retry-After`.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
