@@ -176,6 +176,9 @@ def gate_steps():
 
 
 class Actions(unittest.TestCase):
+    def test_the_pipeline_has_time_to_run_every_mutation(self):
+        self.assertEqual(WORKFLOWS["ci.yaml"]["jobs"]["pipeline"]["timeout-minutes"], 30)
+
     def test_every_action_is_pinned_to_a_commit(self):
         for file, name, job in jobs():
             uses = [job["uses"]] if "uses" in job else [s["uses"] for s in steps(job) if "uses" in s]
