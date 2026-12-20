@@ -26,6 +26,8 @@ pub struct AppState {
     pub cfg: Config,
     pub assets: Assets,
     pub limiter: RateLimiter,
+    /// The account each credential seen lately belongs to, for its limits.
+    pub callers: crate::account_limits::Callers,
     pub og: OgCache,
     pub metrics: Metrics,
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
@@ -117,6 +119,7 @@ impl AppState {
             cfg,
             assets: Assets::load(),
             limiter: RateLimiter::default(),
+            callers: Default::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,

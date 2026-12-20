@@ -108,6 +108,19 @@ impl ApiError {
         e.hints.get_or_insert_default().headers = d.headers();
         e
     }
+    /// [`ApiError::limited`] for a limit of the account the request's credential belongs to.
+    pub fn account_limited(d: &Decision, what: &str) -> ApiError {
+        let mut e = ApiError::limited(d, what);
+        e.message = format!(
+            "This account has used its {} {what} for this window.",
+            d.limit
+        );
+        e.next = format!(
+            "Wait {} seconds, then send the request again. GET /api/v1/account/limits shows this account's limits and what it used.",
+            d.reset.max(1)
+        );
+        e
+    }
     pub fn unavailable(message: impl Into<String>, next: impl Into<String>) -> ApiError {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -163,7 +176,9 @@ fn ok(v: impl Serialize) -> ApiResult {
     Ok(r)
 }
 
-/// Count reads against the read limit and add the rate-limit headers to every API response.
+/// Count each request against its limit and add the rate-limit headers to its response. A
+/// request with a current credential counts against its account, at the account's limit
+/// (`GET /api/v1/account/limits`), whatever its method. Any other read counts against its address.
 pub async fn read_limits(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -171,20 +186,69 @@ pub async fn read_limits(
     next: Next,
 ) -> Response {
     let ip = client_ip(req.headers(), peer, st.cfg.trust_proxy);
+    let account = match st.callers.account(&st, req.headers(), &ip).await {
+        Ok(account) => account,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(account) = account {
+        // A read also counts against its address, as before, unless the account was raised.
+        let reads = (req.method() == Method::GET || req.method() == Method::HEAD).then_some((
+            ratelimit::READ,
+            ip.as_str(),
+            "reads a minute",
+        ));
+        let counted = crate::account_limits::request(
+            &st,
+            account,
+            qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+            reads,
+        )
+        .await;
+        return match counted {
+            Ok(d) => {
+                let mut resp = next.run(req).await;
+                // Even a public record now carries one account's remaining allowance.
+                // Keep the handler's stricter policies and never share these headers.
+                if resp
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .any(|v| v.trim().eq_ignore_ascii_case("public"))
+                {
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                }
+                with_limit_headers(resp, &d)
+            }
+            Err(limited) => limited.into_response(),
+        };
+    }
     if req.method() == Method::GET || req.method() == Method::HEAD {
         let d = st.limiter.hit(ratelimit::READ, &ip);
         if !d.allowed {
             return ApiError::limited(&d, "reads a minute").into_response();
         }
-        let mut resp = next.run(req).await;
-        for (k, v) in d.headers() {
-            if let Ok(v) = HeaderValue::from_str(&v) {
-                resp.headers_mut().insert(k, v);
-            }
-        }
-        return resp;
+        return with_limit_headers(next.run(req).await, &d);
     }
     next.run(req).await
+}
+
+/// The rate-limit headers of `d`, unless the handler set its own: a draft refused for its hourly
+/// limit says when that limit resets.
+fn with_limit_headers(mut resp: Response, d: &Decision) -> Response {
+    if resp.headers().contains_key("ratelimit-limit") {
+        return resp;
+    }
+    for (k, v) in d.headers() {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp
 }
 
 /// The query parameters each endpoint takes. Any other parameter is refused, so that a typo such
@@ -2678,6 +2742,7 @@ pub async fn feed_json(
     after: Option<&str>,
     headers: Option<&HeaderMap>,
     ip: &str,
+    limit: qed_core::db::account_limits::Limit,
 ) -> Result<r::Feed, ApiError> {
     use read::feed::{Cursor, Scope};
     let tab: &'static str = match tab.filter(|t| !t.is_empty()).unwrap_or("all") {
@@ -2710,7 +2775,7 @@ pub async fn feed_json(
     let scope = match tab {
         "all" => Scope::All,
         _ => {
-            let account = crate::native::authenticate(st, headers, ip)
+            let account = crate::native::authenticate_for(st, headers, ip, limit)
                 .await
                 .map_err(|mut e| {
                     if e.code == "authentication_required" {
@@ -2750,6 +2815,7 @@ pub async fn get_feed(
         q.after.as_deref(),
         Some(&headers),
         &ip,
+        qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
     )
     .await?;
     let mut resp = Json(&feed).into_response();

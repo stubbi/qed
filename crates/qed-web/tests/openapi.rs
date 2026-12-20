@@ -419,8 +419,9 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-        // Needs a token: the test calls it below.
+        // Need a token: the test calls them below.
         ("put", "/api/v1/account/profile"),
+        ("get", "/api/v1/account/limits"),
         ("get", "/api/v1/packages/resolve"),
         (
             "get",
@@ -524,6 +525,14 @@ async fn answers_match_the_generated_schemas() {
             .await
         }
     };
+    let limits = a.req("GET", "/api/v1/account/limits", &headers, None).await;
+    assert_eq!(limits.status, StatusCode::OK, "{}", limits.body);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 200, &limits.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let anon = a.req("GET", "/api/v1/account/limits", &[], None).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    let problems = violations(&doc, "get", "/api/v1/account/limits", 401, &anon.body);
+    assert!(problems.is_empty(), "{problems:?}");
     let saved = put(json!({"biography": "Proves things.", "affiliation": "A university", "location": "", "website": "https://example.org", "orcid": "0000-0002-1825-0097"})).await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     let problems = violations(&doc, "put", "/api/v1/account/profile", 200, &saved.body);
@@ -711,6 +720,7 @@ async fn answers_match_the_generated_schemas() {
             "get_native_proof_graph",
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
+        ("get_account_limits", json!({})),
     ];
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
@@ -738,7 +748,8 @@ async fn answers_match_the_generated_schemas() {
             | "get_native_draft"
             | "get_native_run"
             | "publish_native_draft"
-            | "publish_collection" => {
+            | "publish_collection"
+            | "get_account_limits" => {
                 assert_eq!(out["error"]["code"], "authentication_required");
             }
             "get_native_release" | "get_collection_release" | "get_native_proof_graph" => {
