@@ -9,7 +9,8 @@
 # and the report names such jobs. Jobs of the cost classes in PARKED_CLASSES (comma-separated; XL
 # when unset, the class QED_CLASSES parks in stubbi/cloud) never run, so they do not count as
 # ready. A release whose status lacks these fields is reported and not judged. Worker restarts are
-# not judged here (docs/operations.md, "No run ends").
+# not judged here (docs/operations.md, "No run ends"). When verification work is active after the
+# release grace, a recent worker claim must name the revision advertised by /api/v1/version.
 #
 # Then it compares production with main's latest release when a hand-off exists. It reads the
 # newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment
@@ -97,6 +98,7 @@ stalls() {
 '
 }
 
+status=""
 if ! status="$(curl -fsS --max-time 20 --retry 2 "$SITE/api/v1/status" 2>/dev/null)"; then
   found "$SITE/api/v1/status does not answer. Check the web service's log and the database."
 elif ! stalled="$(stalls <<<"$status")"; then
@@ -122,6 +124,7 @@ else
 fi
 
 # Whether production runs main's latest release.
+handoff_age=""
 freshness() {
   local last released written age
   last="$(bash "$(dirname "${BASH_SOURCE[0]}")/last-deploy.sh" image-handoff images.yaml success)" || {
@@ -134,6 +137,7 @@ freshness() {
   fi
   read -r _ released written <<<"$last"
   age=$(((now - $(date -u -d "$written" +%s)) / 60))
+  handoff_age="$age"
   if [[ "$running" == "$released" ]]; then
     say "ok: production runs ${running:0:7}, main's latest release, handed off $age minutes ago."
   elif git merge-base --is-ancestor "$released" "$running" 2>/dev/null; then
@@ -146,4 +150,70 @@ freshness() {
 }
 
 freshness
+
+# Whether active verification work has recently been claimed by the advertised worker build.
+# A worker record remains visible for a day, so only a claim inside the release grace is evidence
+# that the deployed build is taking work. Idle systems and a rollout inside its grace are not
+# judged. The image revision is seven hex digits; release worker IDs include its first twelve.
+worker_revision() {
+  local active image revision recent
+  [[ -n "$status" ]] || return 0
+  active="$(jq -r --arg parked_classes "$PARKED_CLASSES" '
+    def count: type == "number" and . >= 0 and . == floor;
+    ($parked_classes | split(",") | map(select(. != ""))) as $parked
+    | if .queue.verify == null or .runs == null or .workers == null then "unknown"
+      elif (.queue.verify.classes | type) != "array" or (.workers | type) != "array"
+        or ((.queue.verify.ready | count) | not) or ((.runs.running | count) | not)
+        or any(.queue.verify.classes[];
+          (.cost_class | type) != "string" or ((.ready | count) | not))
+        then "malformed"
+      else ([.queue.verify.classes[].ready] | add // 0) as $all_ready
+        | ([.queue.verify.classes[]
+            | select(.cost_class | IN($parked[]) | not)
+            | .ready] | add // 0) as $runnable_ready
+        | if $all_ready != .queue.verify.ready then "malformed"
+          elif ($runnable_ready > 0 or .runs.running > 0) then "yes"
+          else "no"
+          end
+      end
+  ' <<<"$status" 2>/dev/null || echo malformed)"
+  if [[ "$active" == malformed ]]; then
+    found "$SITE/api/v1/status has malformed run or verify-class counts, so the active worker revision cannot be checked."
+    return 0
+  fi
+  [[ "$active" == yes ]] || return 0
+  [[ -n "$handoff_age" ]] || {
+    say "note: verification work is active, but no image hand-off records its rollout age, so the advertised worker revision cannot be judged."
+    return 0
+  }
+  if ((handoff_age < LAG_MINUTES)); then
+    say "ok: verification work is active; the advertised worker has until the $LAG_MINUTES-minute release grace ends to claim it."
+    return 0
+  fi
+
+  image="$(jq -r '.images.worker // empty' <<<"$version" 2>/dev/null || true)"
+  if [[ "$image" =~ :main-[0-9]{14}-([0-9a-f]{7})(@sha256:[0-9a-f]{64})?$ ]]; then
+    revision="${BASH_REMATCH[1]}"
+  else
+    found "$SITE/api/v1/version does not advertise a worker image with a source revision while verification work is active: ${image:-none}."
+    return 0
+  fi
+  recent="$(jq -r --arg revision "$revision" --argjson since "$((now - LAG_MINUTES * 60))" \
+    --argjson until "$((now + 300))" '
+    [.workers[]
+      | select((.name // "") | test("^worker-" + $revision + "[0-9a-f]{5}-"))
+      | select(.last_locked_at != null
+               and (.last_locked_at | fromdateiso8601) >= $since
+               and (.last_locked_at | fromdateiso8601) <= $until)]
+    | length
+  ' <<<"$status" 2>/dev/null || true)"
+  if [[ "$recent" =~ ^[1-9][0-9]*$ ]]; then
+    say "ok: worker revision $revision claimed verification work within the last $LAG_MINUTES minutes."
+  else
+    found "verification work is active, but no worker ID for advertised revision $revision claimed work in the last $LAG_MINUTES minutes. Check the worker rollout and logs."
+  fi
+}
+
+worker_revision
 finish
+

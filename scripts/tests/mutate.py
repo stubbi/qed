@@ -703,6 +703,11 @@ MUTATIONS = [
      "$oldest != null and $now - ($oldest | at) > 7200", "true", "test_check_production"),
     ("the production check counts jobs of a parked class as ready", PRODUCTION,
      "select(.cost_class | IN($parked[]) | not)", "select(true)", "test_check_production"),
+    ("the production check accepts an unclaimed worker revision", PRODUCTION,
+     '  if [[ "$recent" =~ ^[1-9][0-9]*$ ]]; then', "  if true; then", "test_check_production"),
+    ("the production check trusts inconsistent ready counts", PRODUCTION,
+     '        | if $all_ready != .queue.verify.ready then "malformed"',
+     '        | if false then "malformed"', "test_check_production"),
     ("the production check passes a status that does not answer", PRODUCTION,
      '  found "$SITE/api/v1/status does not answer.', '  true "$SITE/api/v1/status does not answer.',
      "test_check_production"),
@@ -861,3 +866,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
