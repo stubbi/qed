@@ -302,7 +302,7 @@ fn the_switch_names_environments() {
     assert!(!switched_on(Some("v4.33.1-fc"), "v4.33.1-fc-9097e2f9"));
 }
 
-fn fake_kernel(dir: &std::path::Path, script: &str) -> KernelSpec {
+pub(crate) fn fake_kernel(dir: &std::path::Path, script: &str) -> KernelSpec {
     let path = dir.join("kernel.sh");
     std::fs::write(&path, script).unwrap();
     KernelSpec {

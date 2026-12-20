@@ -259,6 +259,9 @@ pub struct PoolSpec {
     /// The exact import closure the slot loads before its lease; empty for a self-contained
     /// export.
     pub closure: Vec<String>,
+    /// Only a resident export checker has a table pin. Kept out of legacy pool IDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_table: Option<String>,
     /// The verifier image, by digest.
     pub image: String,
     /// The environment's image, by digest, where it has one of its own.
@@ -350,6 +353,26 @@ pub fn pod(
     if let Some(closure) = spec.closure_digest() {
         command.extend(["--closure".into(), closure]);
     }
+    if let Some(table) = &spec.resident_table {
+        use qed_core::library_replay::{image_sha256, is_sha256};
+        let image = spec
+            .environment_image
+            .as_deref()
+            .and_then(image_sha256)
+            .ok_or_else(|| anyhow::anyhow!("missing resident image digest"))?;
+        anyhow::ensure!(
+            !spec.closure.is_empty() && is_sha256(table),
+            "missing resident pins"
+        );
+        command.extend([
+            "--mode".into(),
+            "resident".into(),
+            "--resident".into(),
+            json!({"environment":spec.environment,"image_digest":format!("sha256:{image}"),
+                "name_table_sha256":table,"imports":spec.closure})
+            .to_string(),
+        ]);
+    }
     let mut mounts = Vec::new();
     let mut volumes = Vec::new();
     if let Some(image) = &spec.environment_image {
@@ -402,6 +425,10 @@ pub fn pod(
         }],
         "volumes": volumes,
     });
+    if spec.resident_table.is_some() {
+        pod_spec["containers"][0]["env"] =
+            json!([{"name":"QED_EXPORT_CHECKS","value":spec.environment}]);
+    }
     if let Some(p) = &pods.priority_class {
         pod_spec["priorityClassName"] = json!(p);
     }
@@ -661,6 +688,7 @@ impl Slots {
             kernel: kernel.then(|| plan.kernel.clone()),
             binary: kernel.then(|| plan.argv.first().cloned()).flatten(),
             closure: Vec::new(),
+            resident_table: None,
             image: self.pods.image.clone(),
             environment_image: self.pods.environment_images.get(&plan.environment).cloned(),
             runtime_class: self.pods.runtime_class.clone(),
@@ -673,8 +701,22 @@ impl Slots {
         self.pools.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Take a ready slot of `spec`'s pool and count the step that asked. `None` when none is ready.
+    /// Take a ready slot. Resident demand was counted at lane selection. `None` when none is ready.
     fn take(&self, spec: &PoolSpec) -> Option<Ready> {
+        self.demand(spec, true, spec.resident_table.is_none()).1
+    }
+
+    /// Register the operator-selected pool without taking a partial set of kernels.
+    pub(crate) fn demand_resident(&self, spec: &PoolSpec) -> bool {
+        spec.resident_table.is_some() && self.demand(spec, false, true).0
+    }
+
+    /// Recheck both pools without counting the same request again.
+    pub(crate) fn resident_ready(&self, spec: &PoolSpec) -> bool {
+        spec.resident_table.is_some() && self.demand(spec, false, false).0
+    }
+
+    fn demand(&self, spec: &PoolSpec, take: bool, count: bool) -> (bool, Option<Ready>) {
         let id = spec.id();
         let max_age = Duration::from_secs(self.settings.max_age_secs);
         let now = Instant::now();
@@ -687,7 +729,9 @@ impl Slots {
             asked: VecDeque::new(),
             refill: None,
         });
-        pool.asked.push_back(now);
+        if count {
+            pool.asked.push_back(now);
+        }
         while pool
             .asked
             .front()
@@ -697,7 +741,11 @@ impl Slots {
         }
         // The newest first: the oldest are the next to reach their age, and one past it is the
         // refill's to retire.
-        let taken = match pool.ready.pop_back() {
+        let available = pool
+            .ready
+            .back()
+            .is_some_and(|r| now.duration_since(r.ready_at) < max_age);
+        let taken = match take.then(|| pool.ready.pop_back()).flatten() {
             Some(r) if now.duration_since(r.ready_at) < max_age => Some(r),
             Some(r) => {
                 pool.ready.push_back(r);
@@ -711,7 +759,7 @@ impl Slots {
         metrics::ready(&spec.role, &id, pool.ready.len());
         drop(pools);
         self.wake.notify_one();
-        taken
+        (available, taken)
     }
 
     /// A slot of `spec`'s pool is done with: its pod goes.
@@ -730,6 +778,21 @@ impl Slots {
     /// Serve the step of `plan` in a ready slot, under `claim`. The caller runs the step as it
     /// would without slots when this returns [`Unserved`].
     pub async fn run(self: &Arc<Self>, claim: &SlotClaim, plan: &Plan) -> Result<Served, Unserved> {
+        self.run_in(claim, plan, self.pool_of(plan)).await
+    }
+
+    pub(crate) async fn run_in(
+        self: &Arc<Self>,
+        claim: &SlotClaim,
+        plan: &Plan,
+        spec: PoolSpec,
+    ) -> Result<Served, Unserved> {
+        let mut expected = self.pool_of(plan);
+        expected.resident_table = spec.resident_table.clone();
+        expected.closure = spec.closure.clone();
+        if expected != spec || spec.resident_table.is_some() != !spec.closure.is_empty() {
+            return Err(Unserved::NotTried("pool mismatch"));
+        }
         let role = plan.role;
         if !self.settings.environments.contains(&plan.environment) {
             return Err(Unserved::NotTried("environment"));
@@ -777,7 +840,6 @@ impl Slots {
                 return Err(Unserved::NotTried("busy"));
             }
         };
-        let spec = self.pool_of(plan);
         let Some(ready) = self.take(&spec) else {
             metrics::lease(role, "none_ready");
             return Err(Unserved::NotTried("none ready"));
@@ -999,7 +1061,15 @@ impl Slots {
         // A slot gives no writable scratch, no environment beyond the plan's and no working
         // directory but `/`: a command that needed one ends non-zero for that alone. Only an
         // accept is taken from a slot; any other end runs the step as a Job, whose verdict counts.
-        if answer.result.exit_code != Some(0) || answer.result.signal.is_some() {
+        let resident_end = spec.resident_table.is_some()
+            && matches!(
+                (answer.result.exit_code, answer.result.timed_out),
+                (Some(0 | 1), false) | (Some(124), true)
+            );
+        if answer.result.signal.is_some()
+            || (spec.resident_table.is_some() && !resident_end)
+            || (spec.resident_table.is_none() && answer.result.exit_code != Some(0))
+        {
             return Err((
                 "not_zero",
                 format!(

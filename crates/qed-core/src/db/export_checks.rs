@@ -1194,6 +1194,39 @@ pub async fn record_with_entries(
     let Some((owner, candidate)) = row else {
         return Ok(None);
     };
+    // Bind every resident placement to this job and run before publishing the seal.
+    // These updates commit atomically with the verification and log append.
+    let mut leases = Vec::new();
+    for step in &a.steps {
+        if let Some(value) = step.outputs.get("slot") {
+            #[derive(serde::Deserialize)]
+            struct Placement {
+                lease: Uuid,
+                generation: i64,
+                pod: String,
+            }
+            let p: Placement = serde_json::from_value(value.clone())?;
+            leases.push(super::slot_leases::Named {
+                lease: super::slot_leases::Lease {
+                    id: p.lease,
+                    generation: p.generation,
+                },
+                step: step.name.clone(),
+                pod: p.pod,
+            });
+        }
+    }
+    super::slot_leases::record(
+        &mut tx,
+        &super::slot_leases::Claim {
+            job: claim.job,
+            worker: claim.worker.to_owned(),
+            locked_at: claim.locked_at,
+            run,
+        },
+        &leases,
+    )
+    .await?;
     let kernels: Vec<Value> = a
         .steps
         .iter()

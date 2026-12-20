@@ -14,7 +14,7 @@ fn key() -> LeaseKey {
     LeaseKey([5u8; frame::KEY_BYTES])
 }
 
-fn header(role: &str, argv: &[&str], inputs: &[(&str, &[u8], bool)]) -> Header {
+pub(crate) fn header(role: &str, argv: &[&str], inputs: &[(&str, &[u8], bool)]) -> Header {
     Header {
         schema: SCHEMA.into(),
         lease: LEASE,
@@ -47,7 +47,7 @@ fn serve_with(
 }
 
 /// Serve `request` with `role` in a slot that loaded `closure`.
-fn serve_loaded(
+pub(crate) fn serve_loaded(
     role: &mut dyn role::Role,
     closure: Option<&str>,
     request: &[u8],
@@ -60,7 +60,7 @@ fn serve_loaded(
     (code, answer, String::from_utf8_lossy(&log).into_owned())
 }
 
-fn request(h: &Header, inputs: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn request(h: &Header, inputs: &[&[u8]]) -> Vec<u8> {
     frame::request_frames(h, &key(), inputs).unwrap().concat()
 }
 
@@ -70,6 +70,7 @@ fn test_role() -> Box<dyn role::Role> {
         kernel: None,
         binary: None,
         mode: KernelMode::OneShot,
+        resident: None,
         closure: None,
     })
     .unwrap()
@@ -175,6 +176,7 @@ fn a_kernel_slot_admits_only_its_own_kernel() {
         kernel: Some("shell".into()),
         binary: Some("/bin/sh".into()),
         mode: KernelMode::OneShot,
+        resident: None,
         closure: None,
     })
     .unwrap();
@@ -201,12 +203,13 @@ fn a_kernel_slot_admits_only_its_own_kernel() {
         assert_eq!(code, frame::FAULT_EXIT, "{kernel} {binary}");
         assert!(answer.unwrap().result.fault.is_some());
     }
-    // The resident mode is not built: such a slot never becomes ready.
+    // Without pinned resident settings a kernel must never become ready.
     let mut resident = role::from_args(&Args {
         role: "kernel".into(),
         kernel: Some("shell".into()),
         binary: Some("/bin/sh".into()),
         mode: KernelMode::Resident,
+        resident: None,
         closure: None,
     })
     .unwrap();
