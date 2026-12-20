@@ -60,7 +60,9 @@ Layout, from `theorem-v1.html`:
   - Reported credit and the notice stay in About, worded as today.
 - **Removed from the theorem page.** The kernel list section (the latest run bar and the run page carry it), "Check it yourself" (now the Reproduce menu), the Cite section (now the Cite menu) and the badge's Markdown and HTML blocks. Packages, reused modules and the verifier version move to the run page (Task 3).
 
-- [ ] **Step 1: Write the failing tests.** For a seeded verified theorem with a docstring, fields, licence, commit and two runs:
+- Docstrings are Markdown (SEO audit of 18 Dec found literal `**Alias**` and `### …` on theorem pages). Render them on the theorem page with the renderer the site already uses for Markdown, if there is one, with raw HTML disabled. Strip the Markdown markers to plain text in cards, suggestions and meta descriptions.
+
+- [ ] **Step 1: Write the failing tests.** For a seeded verified theorem with a docstring containing `**Alias**` and a `### Heading` (the theorem page shows `<strong>Alias</strong>`, and cards show `Alias` without asterisks), and fields, licence, commit and two runs:
   - the page has the five tab links;
   - `?tab=runs` marks Runs with `aria-current`;
   - the latest run bar contains the kernels line and a link to `/runs/{prefix}`;

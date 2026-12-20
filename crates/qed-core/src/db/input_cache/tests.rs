@@ -1140,9 +1140,10 @@ async fn latency_of_a_repeated_course_check() {
     for _ in 0..rounds {
         // What `learn::submit` did for a shared draft before: find it, then read its verdict.
         let start = std::time::Instant::now();
-        let (same, created) = native::enqueue_at(&pool, &course, "lean", &proof, at, &flag)
-            .await
-            .unwrap();
+        let (same, created) =
+            native::enqueue_at(&pool, &course, "lean", &proof, at, &flag, "learn")
+                .await
+                .unwrap();
         assert_eq!((same, created), (draft, false));
         assert_eq!(
             native::draft(&pool, course.id, same).await.unwrap().state,
@@ -1151,7 +1152,7 @@ async fn latency_of_a_repeated_course_check() {
         before.push(start.elapsed());
         // And now: also check that the verdict is the current verifier's.
         let start = std::time::Instant::now();
-        let (same, _) = native::enqueue_at(&pool, &course, "lean", &proof, at, &flag)
+        let (same, _) = native::enqueue_at(&pool, &course, "lean", &proof, at, &flag, "learn")
             .await
             .unwrap();
         assert!(

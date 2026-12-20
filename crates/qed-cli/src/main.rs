@@ -1,3 +1,4 @@
+mod check;
 mod hosted;
 
 use std::fs::{self, File};
@@ -92,9 +93,10 @@ enum Action {
     },
     /// Upload a private revision and queue verification.
     Push {
-        #[arg(long)]
-        project: String,
-        /// Standalone Lean file or prepared QED revision.
+        #[arg(long, required_unless_present = "check")]
+        project: Option<String>,
+        /// Standalone Lean file or prepared QED revision; with --check, the module's Lean file in
+        /// your Lake project.
         revision: PathBuf,
         /// Override the toolchain pin for a Lean file.
         #[arg(long)]
@@ -105,6 +107,12 @@ enum Action {
         /// a draft answered that way a run of its own, which publishing needs.
         #[arg(long)]
         fresh: bool,
+        /// Check what you compiled: build the file's module with lake, write its export with
+        /// qed-export --delta, and send the export to QED's kernels. QED compiles nothing.
+        #[arg(long, conflicts_with_all = ["project", "toolchain", "fresh"])]
+        check: bool,
+        #[command(flatten)]
+        check_args: Box<check::CheckArgs>,
         #[arg(long)]
         json: bool,
     },
@@ -190,13 +198,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
     let token = cli.token_file.as_deref();
     match cli.command {
         Action::Push {
+            check: true,
+            revision,
+            check_args,
+            json,
+            ..
+        } => check::push(server, token, &revision, *check_args, json).await,
+        Action::Push {
             project,
             revision,
             toolchain,
             citation,
             fresh,
             json,
+            ..
         } => {
+            let project =
+                project.context("give --project, or --check to check a compiled export")?;
             let citation = citation.into();
             let revision = if is_lean(&revision) {
                 snapshot(&revision, toolchain, citation)?

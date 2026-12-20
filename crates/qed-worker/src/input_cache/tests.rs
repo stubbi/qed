@@ -610,6 +610,19 @@ async fn only_an_attestation_of_this_worker_has_a_key() {
             None
         );
     }
+    // A worker that takes a library as given must not reuse a verdict under another basis.
+    let given = &qed_core::library_basis::GIVEN[0];
+    let mut other = att.clone();
+    other.environment.library = qed_core::library_basis::LibraryRecord::of(
+        given.environment,
+        Some(&format!("library@sha256:{}", given.image_sha256)),
+    );
+    assert!(other.environment.library.is_some());
+    let other = other.seal().unwrap();
+    assert_eq!(
+        run_key(&app, &spec, &env, &reference, false, &other).unwrap(),
+        None
+    );
     // The library replay set the run names is part of its key.
     let mut a = att.clone();
     a.library_replay = Some(LibraryReplayRef {

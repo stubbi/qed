@@ -26,7 +26,7 @@
 //!   or advisory policy and axiom policy (`standard_axioms_only`), the comparator, the step
 //!   limit; the SHA-256 of every tool binary the worker can read, as the attestation records
 //!   them; the reference table's digest (`evidence.reference_sha256`); the library image's
-//!   identity (its `kernels_sha256` and `modules_sha256`); and the sealed library replay set a
+//!   digest and basis (ADR 0058), plus any sealed library replay set a
 //!   run names (ADR 0048).
 //! - **The request.** A source, a course draft (which also records the module graph and closure
 //!   hashes the course's rules compare), or a pair.
@@ -124,7 +124,8 @@ pub fn settings(config: &Config, kube: Option<&JobSettings>) -> String {
         environment_images,
         shared_module_replay,
         pair_groups,
-        library_replay,
+        slots: _,
+        max_runs: _,
         replay_memory_canary,
         stage_codec_canary,
         comparator_derive_canary,
@@ -180,7 +181,7 @@ pub fn settings(config: &Config, kube: Option<&JobSettings>) -> String {
     // select records no row.
     let text = format!(
         "{registry_policy:?}|{environment_images:?}|{shared_module_replay:?}|{pair_groups:?}|\
-         {library_replay:?}|{replay_memory_canary:?}|{stage_codec_canary:?}|\
+         {replay_memory_canary:?}|{stage_codec_canary:?}|\
          {comparator_derive_canary:?}|{warm_placement_canary:?}|{first_placement_spread:?}|\
          {pair_readers_prestage_canary:?}|{fast_terminal_poll_canary:?}|\
          {early_reader_seed_canary:?}|{}|{}|{default_environment:?}|{keep_exports_up_to:?}|\
@@ -230,19 +231,15 @@ fn tools(env: &Environment) -> Vec<(String, String)> {
 
 /// What a verdict in `env` depends on: the whole descriptor, every field by name.
 pub fn environment(
-    app: &App,
+    _app: &App,
     env: &Environment,
     reference_sha256: &str,
     replay: Option<&LibraryReplayRef>,
 ) -> anyhow::Result<Value> {
-    let library = app.library_identities.get(&env.id).map(|id| {
-        json!({
-            "image": id.image,
-            "image_sha256": id.image_sha256,
-            "kernels_sha256": id.kernels_sha256,
-            "modules_sha256": id.modules_sha256,
-        })
-    });
+    let library = qed_core::library_basis::LibraryRecord::of(
+        &env.id,
+        env.images.get("environment").map(String::as_str),
+    );
     Ok(json!({
         "descriptor_sha256": qed_core::canonical::sha256_of_serializable(env)?,
         "tools": tools(env),
@@ -268,10 +265,8 @@ pub fn prefix(
 }
 
 /// The prefixes of the routes this worker serves now. A source route follows the environment a
-/// native draft of the toolchain would get; an environment whose runs wait for a library replay
-/// serves none.
+/// native draft of the toolchain would get.
 pub async fn routes(app: &App) -> anyhow::Result<BTreeMap<String, String>> {
-    let held = |env: &Environment| app.library_replay.as_ref().is_some_and(|rt| rt.holds(env));
     let mut routes = BTreeMap::new();
     let toolchains: BTreeSet<&str> = app
         .environments
@@ -287,27 +282,14 @@ pub async fn routes(app: &App) -> anyhow::Result<BTreeMap<String, String>> {
         ) else {
             continue;
         };
-        if held(env) {
-            continue;
-        }
-        let replay = crate::library_replay::named_set(app, env).await;
+
         for course in [false, true] {
-            let p = prefix(
-                app,
-                env,
-                reference_sha256,
-                replay.as_ref(),
-                Request::Source { course },
-            )?;
+            let p = prefix(app, env, reference_sha256, None, Request::Source { course })?;
             routes.insert(cache::source_route(toolchain, course), p);
         }
     }
     for (env, _, reference_sha256) in app.environments.by_id.values() {
-        if held(env) {
-            continue;
-        }
-        let replay = crate::library_replay::named_set(app, env).await;
-        let p = prefix(app, env, reference_sha256, replay.as_ref(), Request::Pair)?;
+        let p = prefix(app, env, reference_sha256, None, Request::Pair)?;
         routes.insert(cache::pair_route(&env.id), p);
     }
     Ok(routes)
@@ -390,6 +372,11 @@ pub fn run_key(
     };
     let e = &att.environment;
     if !att.check_seal()
+        || e.library
+            != qed_core::library_basis::LibraryRecord::of(
+                &env.id,
+                env.images.get("environment").map(String::as_str),
+            )
         || e.id != env.id
         || e.kernel_profile != env.kernel_profile
         || e.images != env.images

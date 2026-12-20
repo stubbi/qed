@@ -26,13 +26,27 @@ async fn the_site_the_api_and_mcp() {
     // Indexable pages.
     let home = a.get("/").await;
     check_head("/", &home, true);
-    let mut indexable: BTreeSet<String> = ["/explore", "/about", "/press", "/connect"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    indexable.extend(links(&home.body, "/t/"));
+    let mut indexable: BTreeSet<String> =
+        ["/explore", "/about", "/press", "/connect", "/toolchains"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    // Theorems are linked at their projects' addresses, never at the old `/t/` ones.
     let explore = a.get("/explore").await;
-    indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
+    for body in [&home.body, &explore.body] {
+        assert!(links(body, "/t/").is_empty(), "{}", body);
+    }
+    let mut theorems = BTreeSet::new();
+    for prefix in [
+        "/leanprover-community/mathlib4/",
+        "/lefttosolve2/open-math-agents/",
+        "/p/qed-dev-examples/",
+    ] {
+        theorems.extend(links(&home.body, prefix));
+        theorems.extend(links(&explore.body, prefix).into_iter().take(5));
+    }
+    assert!(theorems.len() > 1, "{theorems:?}");
+    indexable.extend(theorems.iter().cloned());
     // AGENTS.md, "Search and agents": titles and descriptions differ on every indexable page, and
     // every entry and the pages agents read first link their Markdown copy.
     let mut titles = std::collections::BTreeMap::new();
@@ -52,7 +66,7 @@ async fn the_site_the_api_and_mcp() {
         if let Some(other) = descriptions.insert(desc.to_string(), path.clone()) {
             panic!("{path} and {other} share the description {desc:?}");
         }
-        if path.starts_with("/t/") || path == "/connect" {
+        if theorems.contains(path) || path == "/connect" {
             assert!(
                 r.body
                     .contains("<link rel=\"alternate\" type=\"text/markdown\""),
@@ -74,7 +88,7 @@ async fn the_site_the_api_and_mcp() {
         .fetch_all(&db.pool)
         .await
         .expect("verifications");
-    hidden.extend(runs.iter().map(|v| format!("/v/{v}")));
+    hidden.extend(runs.iter().map(|v| format!("/runs/{v}")));
     let unlisted: Vec<String> = sqlx::query_scalar(
         "select slug from theorems where status not in ('verified','conditional')",
     )
@@ -85,7 +99,11 @@ async fn the_site_the_api_and_mcp() {
         !unlisted.is_empty(),
         "the fixtures should include unlisted theorems"
     );
-    hidden.extend(unlisted.iter().map(|s| qed_web::util::slug_path(s)));
+    let mut unlisted_pages = Vec::new();
+    for slug in &unlisted {
+        unlisted_pages.push(theorem_page(&db.pool, slug).await);
+    }
+    hidden.extend(unlisted_pages.iter().cloned());
     for path in &hidden {
         let r = a.get(path).await;
         check_head(path, &r, false);
@@ -93,19 +111,23 @@ async fn the_site_the_api_and_mcp() {
     // No listed page links to an unlisted theorem.
     for path in &indexable {
         let r = a.get(path).await;
-        for u in &unlisted {
+        for u in &unlisted_pages {
             assert!(
-                !r.body
-                    .contains(&format!("href=\"{}\"", qed_web::util::slug_path(u))),
+                !r.body.contains(&format!("href=\"{u}\"")),
                 "{path} links to unlisted {u}"
             );
         }
     }
 
     // Errors are pages with noindex and a 404.
-    let r = a.get("/t/mathlib/No.such.theorem").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    assert!(r.body.contains("noindex"));
+    for path in [
+        "/t/mathlib/No.such.theorem",
+        "/leanprover-community/mathlib4/No.such.theorem",
+    ] {
+        let r = a.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(r.body.contains("noindex"), "{path}");
+    }
     let r = a.get("/no/such/page").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
@@ -145,7 +167,7 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "GET",
-            "/t/mathlib/Nat.exists_infinite_primes",
+            "/leanprover-community/mathlib4/Nat.exists_infinite_primes",
             &[("accept", "text/markdown")],
             None,
         )
@@ -157,7 +179,9 @@ async fn the_site_the_api_and_mcp() {
             .starts_with("text/markdown")
     );
     assert!(r.body.starts_with("# Nat.exists_infinite_primes"));
-    let r = a.get("/t/mathlib/Nat.exists_infinite_primes.md").await;
+    let r = a
+        .get("/leanprover-community/mathlib4/Nat.exists_infinite_primes.md")
+        .await;
     assert!(r.body.contains("```lean"));
     for md in ["/index.md", "/about.md", "/connect.md"] {
         let r = a.get(md).await;
@@ -221,9 +245,9 @@ async fn the_site_the_api_and_mcp() {
     .await
     .expect("count");
     assert_eq!(r.body.matches("<loc>").count() as i64, listed);
-    for u in &unlisted {
+    for u in &unlisted_pages {
         assert!(
-            !r.body.contains(&qed_web::util::slug_path(u)),
+            !r.body.contains(&format!("https://qedsquare.com{u}</loc>")),
             "sitemap lists unlisted {u}"
         );
     }
@@ -247,6 +271,24 @@ async fn the_site_the_api_and_mcp() {
     ] {
         let r = a.get(path).await;
         assert_eq!(r.status, StatusCode::OK, "{path} answered {}", r.status);
+    }
+    // One browser colour (design.md, Colour tokens): the manifest's, every page's theme-color
+    // and the stylesheet's page colour agree, so the chrome does not change between pages.
+    let r = a.get("/site.webmanifest").await;
+    let m: serde_json::Value = serde_json::from_str(&r.body).expect("manifest");
+    assert_eq!(m["theme_color"], qed_web::seo::THEME_COLOR);
+    assert_eq!(m["background_color"], qed_web::seo::THEME_COLOR);
+    let css = include_str!("../../../web/static/site.css");
+    assert!(css.contains(&format!("--qa-paper:{}", qed_web::seo::THEME_COLOR)));
+    for path in ["/", "/explore", "/about", "/auth", "/connect", "/nope"] {
+        let r = a.get(path).await;
+        assert!(
+            r.body.contains(&format!(
+                "<meta name=\"theme-color\" content=\"{}\">",
+                qed_web::seo::THEME_COLOR
+            )),
+            "{path} has another theme-color"
+        );
     }
     let r = a.get("/data/theorems.jsonl").await;
     assert_eq!(r.body.lines().count() as i64, listed);
@@ -423,7 +465,10 @@ async fn the_site_the_api_and_mcp() {
         .split(".route(")
         .skip(1)
         .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
-        .map(|p| format!("/api/v1{}", p.replace("{*name}", "{name}")))
+        .map(|p| {
+            let p = p.replace("{*name}", "{name}").replace("{*path}", "{path}");
+            format!("/api/v1{p}")
+        })
         .chain(["/api/v1/version".to_string()])
         .collect();
     assert_eq!(
@@ -434,6 +479,10 @@ async fn the_site_the_api_and_mcp() {
         let concrete = path
             .replace("{project}", "mathlib")
             .replace("{name}", "Nat.exists_infinite_primes")
+            .replace(
+                "{path}",
+                "leanprover-community/mathlib4/Nat.exists_infinite_primes",
+            )
             .replace("{id}", &vid)
             .replace("{n}", "1")
             .replace("{seq}", "1")
@@ -518,7 +567,7 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "GET",
-            "/t/mathlib/Nat.exists_infinite_primes",
+            "/leanprover-community/mathlib4/Nat.exists_infinite_primes",
             &[("accept-encoding", "br")],
             None,
         )
@@ -528,17 +577,30 @@ async fn the_site_the_api_and_mcp() {
         "theorem page is {} bytes compressed",
         r.bytes
     );
-    let r = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
+    let r = a
+        .get("/leanprover-community/mathlib4/Nat.exists_infinite_primes")
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
     assert!(
         r.millis < PAGE_BUDGET_MS,
         "theorem page took {} ms",
         r.millis
     );
-    for path in ["/", "/explore", "/explore?q=prime", "/connect"] {
+    for path in [
+        "/",
+        "/explore",
+        "/explore?q=prime",
+        "/connect",
+        "/toolchains",
+    ] {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
     }
-    let plan: serde_json::Value = sqlx::query_scalar("explain (format json) select * from theorems where slug = 'mathlib/Nat.exists_infinite_primes'")
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "explain (format json) select * from theorems
+         where project_id = (select id from projects where address = 'leanprover-community/mathlib4')
+           and name = 'Nat.exists_infinite_primes'",
+    )
         .fetch_one(&db.pool)
         .await
         .expect("plan");
@@ -577,8 +639,10 @@ async fn the_site_the_api_and_mcp() {
         ("web_theorems_name_c", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.name collate \"C\" > 'Nat.Prime' and t.name collate \"C\" < 'Nat.Prime\u{10FFFF}'
              order by t.name collate \"C\" limit 50".to_string()),
-        ("web_theorems_listed_id|theorems_pkey", "select id, slug from theorems where status in ('verified', 'conditional')
-               and id >= '00000000-0000-0000-0000-000000000000' order by id limit 50000".to_string()),
+        ("web_theorems_listed_id|theorems_pkey", "select t.id, p.address, t.name, t.last_verified_at
+             from theorems t join projects p on p.id = t.project_id
+             where t.status in ('verified', 'conditional') and t.visibility = 'public'
+               and t.id >= '00000000-0000-0000-0000-000000000000' order by t.id limit 50000".to_string()),
         ("web_declarations_statement_key", "select d.id from declarations d
              where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5('x')".to_string()),
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
@@ -593,6 +657,11 @@ async fn the_site_the_api_and_mcp() {
         ("web_search_constants_last", "select name, last, n::int8 from web_search_constants
              where name = any(array['Nat.Prime']::text[]) or last = any(array['prime']::text[])".to_string()),
         ("web_search_constants_n", "select greatest(coalesce(max(n), 0), 1)::float8 from web_search_constants".to_string()),
+        // Every page under an address: qed_core::read::resolve looks up all its prefixes at once.
+        ("projects_address", "select id, address from projects
+             where address = any(array['leanprover-community', 'leanprover-community/mathlib4',
+                                       'leanprover-community/mathlib4/Nat.Prime.two_le'])
+               and visibility = 'public'".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
@@ -822,6 +891,39 @@ async fn the_site_the_api_and_mcp() {
             "Home's {what} scan {scanned:?}:\n{plan}"
         );
     }
+    // Project pages: a run address is a range of the primary key (the seed has too few runs of
+    // the engine for the planner to show it on `runs` too); the Lake projects of a repository
+    // are read by the repository part of their key; a project's runs are one page of their own
+    // index (`a_page_of_runs_costs_one_page_at_any_history` has the case of a long history).
+    let (prefix, project_runs) = qed_core::read::verifications::plan_project_runs(&mut conn, pid)
+        .await
+        .expect("run plans");
+    let repository = qed_core::read::registry::plan_repository_projects(&mut conn, pid)
+        .await
+        .expect("repository plan");
+    for (what, plan, indexes) in [
+        ("a run address", prefix, vec!["verifications_pkey"]),
+        (
+            "a project's runs",
+            project_runs,
+            vec!["web_project_runs_recent", "verifications_pkey"],
+        ),
+        (
+            "a repository's projects",
+            repository,
+            vec!["projects_pkey", "web_projects_repository"],
+        ),
+    ] {
+        let scans = index_scans(&plan);
+        for index in indexes {
+            assert!(
+                scans.iter().any(|(i, _)| i == index),
+                "{what} does not use {index}: {scans:#?}"
+            );
+        }
+        let scanned = seq_scans(&plan);
+        assert!(scanned.is_empty(), "{what} scans {scanned:?}:\n{plan}");
+    }
     use qed_core::db::follows::{Read as People, plan as people_plan};
     let people_plans = [
         (
@@ -946,6 +1048,126 @@ fn seq_scans(plans: &str) -> Vec<String> {
     out
 }
 
+/// A page of a project's runs reads one page of `web_project_runs_recent`, with no sort and no
+/// sequential scan, when the project has thousands of builds, each with runs, and candidates with
+/// runs of their own. The pages follow each other without a gap or a repeat.
+#[tokio::test]
+async fn a_page_of_runs_costs_one_page_at_any_history() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let _app = app(&db.pool).await;
+    let pool = &db.pool;
+    let pid: uuid::Uuid = sqlx::query_scalar("select id from projects where slug = 'mathlib'")
+        .fetch_one(pool)
+        .await
+        .expect("mathlib");
+    // 3,000 builds, two runs each, then 500 candidate runs, all copied from a sealed run.
+    sqlx::query(
+        "insert into builds (project_id, commit, environment_id, toolchain, created_at)
+         select $1, 'many-' || g, b.environment_id, b.toolchain, now() - g * interval '1 hour'
+         from generate_series(1, 3000) g,
+              (select environment_id, toolchain from builds where project_id = $1 limit 1) b",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("builds");
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at,
+                                    finished_at, result, kernels, stats, attestation,
+                                    attestation_sha256)
+         select b.id, b.environment_id, t.verifier_version, b.created_at + k * interval '1 minute',
+                b.created_at + k * interval '1 minute' + interval '30 seconds', t.result, t.kernels,
+                t.stats, t.attestation, md5(b.id::text || k)
+         from builds b cross join generate_series(0, 1) k,
+              (select * from verifications where runner = 'qed' and result = 'pass'
+               order by finished_at desc limit 1) t
+         where b.project_id = $1 and b.commit like 'many-%'",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("build runs");
+    sqlx::query(
+        "with c as (
+             insert into candidates (source_id, external_id, kind, project_id, payload, state)
+             select s.id, 'many-' || g, 'pair', $1, jsonb_build_object('commit', 'c' || g), 'verified'
+             from generate_series(1, 500) g, (select id from sources limit 1) s
+             returning id, external_id)
+         insert into verifications (candidate_id, verifier_version, started_at, finished_at,
+                                    result, kernels, stats, attestation, attestation_sha256)
+         select c.id, t.verifier_version, now() - interval '3 days', now() - interval '3 days'
+                + split_part(c.external_id, '-', 2)::int * interval '1 second', t.result,
+                t.kernels, t.stats, t.attestation, md5(c.id::text)
+         from c, (select * from verifications where runner = 'qed' and result = 'pass'
+                  order by finished_at desc limit 1) t",
+    )
+    .bind(pid)
+    .execute(pool)
+    .await
+    .expect("candidate runs");
+    sqlx::query("analyze").execute(pool).await.expect("analyze");
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    let (_, plan) = qed_core::read::verifications::plan_project_runs(&mut conn, pid)
+        .await
+        .expect("plan");
+    let scans = index_scans(&plan);
+    assert!(
+        scans
+            .iter()
+            .any(|(i, c)| i == "web_project_runs_recent" && c.contains("finished_at")),
+        "the cursor is not in the index condition: {scans:#?}\n{plan}"
+    );
+    // `environments` holds one row per toolchain and build environment: reading it whole is the
+    // cheapest join.
+    let scanned: Vec<String> = seq_scans(&plan)
+        .into_iter()
+        .filter(|t| t != "environments")
+        .collect();
+    assert!(
+        scanned.is_empty(),
+        "sequential scans of {scanned:?}:\n{plan}"
+    );
+    assert!(
+        !plan.contains("\"Sort\""),
+        "the runs are sorted, not read in order:\n{plan}"
+    );
+
+    // Two pages in a row: newest first, and the second starts after the first.
+    let first = qed_core::read::verifications::of_project(pool, pid, None, 30)
+        .await
+        .expect("first page");
+    assert_eq!(first.len(), 30);
+    let last = first.last().expect("a run");
+    let second =
+        qed_core::read::verifications::of_project(pool, pid, Some((last.finished_at, last.id)), 30)
+            .await
+            .expect("second page");
+    assert_eq!(second.len(), 30);
+    let all: Vec<_> = first.iter().chain(&second).collect();
+    assert!(
+        all.windows(2)
+            .all(|w| (w[0].finished_at, w[0].id) > (w[1].finished_at, w[1].id)),
+        "the runs are not newest first without repeats"
+    );
+    // A candidate's run is listed with the candidate's commit.
+    let older = qed_core::read::verifications::of_project(
+        pool,
+        pid,
+        Some((
+            chrono::Utc::now() - chrono::Duration::hours(72) + chrono::Duration::seconds(600),
+            uuid::Uuid::max(),
+        )),
+        1,
+    )
+    .await
+    .expect("a candidate's run");
+    assert_eq!(older[0].commit.as_deref(), Some("c500"));
+}
+
 /// UX3-3: an axiom is explained as `native_decide`'s only when the compiler made it. A source can
 /// write an axiom with that name; the page then says the source declares it.
 #[tokio::test]
@@ -964,7 +1186,8 @@ async fn only_the_compilers_axiom_reads_as_native_decide() {
     .fetch_one(pool)
     .await
     .expect("a theorem proved with native_decide");
-    let page = || async { a.get(&qed_web::util::slug_path(&slug)).await.body };
+    let address = theorem_page(pool, &slug).await;
+    let page = || async { a.get(&address).await.body };
     const NATIVE: &str = "The proof uses native_decide";
     const OWN: &str = "source declares this axiom.";
     let p = page().await;
@@ -1206,6 +1429,64 @@ async fn profiles_in_the_sitemap_and_within_budget() {
     let missing = a.get("/sitemaps/profiles-99.xml").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
+    // Project pages that list a theorem are in their own shards, each at its canonical address,
+    // and a project page in a shard is indexable.
+    let index = a.get("/sitemap.xml").await;
+    assert!(
+        index.body.contains("/sitemaps/projects-1.xml"),
+        "{}",
+        index.body
+    );
+    let projects = a.get("/sitemaps/projects-1.xml").await;
+    assert_eq!(projects.status, StatusCode::OK);
+    assert!(
+        projects
+            .body
+            .contains("<loc>https://qedsquare.com/leanprover-community/mathlib4</loc>"),
+        "{}",
+        projects.body
+    );
+    for loc in projects.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or("");
+        let path = url.trim_start_matches("https://qedsquare.com");
+        let page = a.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(
+            page.body
+                .contains(&format!("<link rel=\"canonical\" href=\"{url}\"")),
+            "{path} is not its own canonical address"
+        );
+        assert!(
+            !page
+                .body
+                .contains("<meta name=\"robots\" content=\"noindex"),
+            "{path} is listed but not indexable"
+        );
+    }
+    let every = qed_core::read::registry::indexed_addresses(&db.pool, "", None, 1000)
+        .await
+        .expect("addresses");
+    assert_eq!(projects.body.matches("<loc>").count(), every.len());
+    let bounds = qed_core::read::registry::indexed_address_bounds(&db.pool, 2)
+        .await
+        .expect("bounds");
+    let mut joined = vec![];
+    for (i, from) in bounds.iter().enumerate() {
+        joined.extend(
+            qed_core::read::registry::indexed_addresses(
+                &db.pool,
+                if i == 0 { "" } else { from },
+                bounds.get(i + 1).map(String::as_str),
+                1000,
+            )
+            .await
+            .expect("shard"),
+        );
+    }
+    assert_eq!(joined, every, "shards drop or repeat a project");
+    let missing = a.get("/sitemaps/projects-99.xml").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
     // The query reads indexed sources and stops at its limit; it never reads every account.
     let mut conn = db.pool.acquire().await.expect("connection");
     sqlx::query("analyze")
@@ -1249,11 +1530,11 @@ async fn profiles_in_the_sitemap_and_within_budget() {
     // Budgets: HTML under 48 KB, and a server time within the page budget.
     for path in [
         "/leanprover-community",
-        "/leanprover-community/results",
-        "/leanprover-community/projects",
+        "/leanprover-community?tab=results",
+        "/leanprover-community?tab=projects",
         "/heavy-sm",
-        "/heavy-sm/projects",
-        "/heavy-sm/results",
+        "/heavy-sm?tab=projects",
+        "/heavy-sm?tab=results",
         "/ada-sm",
     ] {
         let r = a.get(path).await;

@@ -16,12 +16,18 @@ use crate::metrics::Metrics;
 use crate::og::OgCache;
 use crate::ratelimit::RateLimiter;
 
+/// The first page of a sitemap shard of QED's own releases: a project address and an ordinal, 0
+/// for the release page.
+pub type ReleaseBound = (String, i64);
+
 /// Everything a handler needs.
 pub struct AppState {
     pub db: PgPool,
     pub cfg: Config,
     pub assets: Assets,
     pub limiter: RateLimiter,
+    /// The account each credential seen lately belongs to, for its limits.
+    pub callers: crate::account_limits::Callers,
     pub og: OgCache,
     pub metrics: Metrics,
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
@@ -52,6 +58,8 @@ pub struct AppState {
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     profile_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    project_bounds: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+    release_bounds: Mutex<Option<(Instant, Arc<Vec<ReleaseBound>>)>>,
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
@@ -65,6 +73,9 @@ pub struct AppState {
     pub avatar_budget: crate::avatar::budget::FetchBudget,
     /// When QED last asked GitHub again about a course finding that waits, by finding.
     finding_retries: Mutex<HashMap<uuid::Uuid, Instant>>,
+    /// Checks of submitted exports (ADR 0056): off unless `QED_EXPORT_CHECKS` names an
+    /// environment and the run kind is there.
+    pub checks: crate::checks::Checks,
 }
 
 /// Pictures QED decodes at the same time.
@@ -111,6 +122,7 @@ impl AppState {
             cfg,
             assets: Assets::load(),
             limiter: RateLimiter::default(),
+            callers: Default::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
@@ -124,6 +136,8 @@ impl AppState {
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
             profile_bounds: Mutex::new(None),
+            project_bounds: Mutex::new(None),
+            release_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
@@ -132,6 +146,7 @@ impl AppState {
             avatar_decodes: Arc::new(tokio::sync::Semaphore::new(AVATAR_DECODES)),
             avatar_budget: crate::avatar::budget::FetchBudget::default(),
             finding_retries: Mutex::new(HashMap::new()),
+            checks: crate::checks::Checks::off(),
         }
     }
 
@@ -315,6 +330,37 @@ impl AppState {
         }
         let b = Arc::new(qed_core::read::owners::indexed_bounds(&self.db, size).await?);
         if let Ok(mut guard) = self.profile_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first address of each project sitemap shard, read again at most every ten minutes.
+    pub async fn project_bounds(&self, size: i64) -> Result<Arc<Vec<String>>, sqlx::Error> {
+        if let Ok(guard) = self.project_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::read::registry::indexed_address_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.project_bounds.lock() {
+            *guard = Some((Instant::now(), b.clone()));
+        }
+        Ok(b)
+    }
+
+    /// The first page of each sitemap shard of QED's own releases, cached like
+    /// [`Self::project_bounds`].
+    pub async fn release_bounds(&self, size: i64) -> Result<Arc<Vec<ReleaseBound>>, sqlx::Error> {
+        if let Ok(guard) = self.release_bounds.lock()
+            && let Some((at, b)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(qed_core::db::native::sitemap_bounds(&self.db, size).await?);
+        if let Ok(mut guard) = self.release_bounds.lock() {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)

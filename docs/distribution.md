@@ -66,7 +66,7 @@ record at its apex. Glama lists the connector from the registry entry, as `com.q
   "host": "qedsquare.com",
   "key": "REPLACE",
   "keyLocation": "https://qedsquare.com/REPLACE.txt",
-  "urlList": ["https://qedsquare.com/t/mathlib/Nat.Prime.two_le", "https://qedsquare.com/p/mathlib"]
+  "urlList": ["https://qedsquare.com/leanprover-community/mathlib4/Nat.Prime.two_le", "https://qedsquare.com/leanprover-community/mathlib4"]
 }
 ```
 
@@ -114,9 +114,9 @@ Google's search gallery lists 25 features (updated 16 Oct 2026); none is for the
 | Every page | `BreadcrumbList` | Yes: Breadcrumb | |
 | Home | `Organization`, `WebSite` | Yes: Organization | |
 | `/data` | `Dataset` | Yes: Dataset (Dataset Search) | |
-| Theorem `/t/…` | `SoftwareSourceCode` with `codeRepository` (the only type that uses it, [schema.org](https://attic.schema.org/codeRepository)), `programmingLanguage` "Lean 4", `license`, `version` (commit), `isPartOf` the project | No rich result; read by Bing and AI crawlers | `ScholarlyArticle` (not an article), `ClaimReview` (implies a judgement of the claim, against principle 2), `MathSolver` (for solver home pages with `potentialAction` input, [Google](https://developers.google.com/search/docs/advanced/structured-data/math-solvers)) |
+| Theorem `/{owner}/{repo}/{Decl}` | `SoftwareSourceCode` with `codeRepository` (the only type that uses it, [schema.org](https://attic.schema.org/codeRepository)), `programmingLanguage` "Lean 4", `license`, `version` (commit), `isPartOf` the project | No rich result; read by Bing and AI crawlers | `ScholarlyArticle` (not an article), `ClaimReview` (implies a judgement of the claim, against principle 2), `MathSolver` (for solver home pages with `potentialAction` input, [Google](https://developers.google.com/search/docs/advanced/structured-data/math-solvers)) |
 | Project `/p/…`, source `/s/…` | `SoftwareSourceCode` or `CollectionPage` | No | |
-| Verification `/v/…`, log `/log/…` | none | No | Keep failed and queued runs `noindex` and out of sitemaps |
+| Run `/runs/…`, log `/log/…` | none | No | Keep failed and queued runs `noindex` and out of sitemaps |
 
 schema.org has a `Claim` type ([appearance](https://schema.org/appearance) is used on it); whether it is pending or core was
 not confirmed. It would describe the Lean statement as a claim, which is accurate, but no consumer is known to read it.
@@ -353,7 +353,7 @@ Categories: cs.LO, cross-list cs.DL.
 
 | # | Item | Done when |
 | --- | --- | --- |
-| 1 | `noindex` (meta and `X-Robots-Tag`) on every page that is not a passed verification: queued, failed, imported claims, failed `/v/…` runs | A crawl of unlisted URLs shows `noindex` on all |
+| 1 | `noindex` (meta and `X-Robots-Tag`) on every page that is not a passed verification: queued, failed, imported claims, failed `/runs/…` runs | A crawl of unlisted URLs shows `noindex` on all |
 | 2 | Canonical URL, title naming the thing, meta description on every listed page | Template test |
 | 3 | Sitemap index `/sitemap.xml` with child sitemaps of ≤ 50,000 listed URLs each and real `lastmod`; listed in robots.txt | Validator passes; counts match the database |
 | 4 | robots.txt as above | Served at `/robots.txt` |

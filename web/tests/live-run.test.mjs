@@ -52,7 +52,7 @@ const listeners = new Map();
 class EventSource {
   addEventListener(type, listener) { listeners.set(type, listener); }
 }
-vm.runInNewContext(source, {document, window: {EventSource}, EventSource, location: {hash: ''}});
+vm.runInNewContext(source, {document, window: {EventSource, addEventListener: () => {}}, EventSource, location: {hash: ''}});
 function update(steps) {
   listeners.get('steps')({data: JSON.stringify({
     steps, total: steps.length, passed: steps.filter(s => s.status === 'passed').length
@@ -60,7 +60,7 @@ function update(steps) {
 }
 
 const fetchStep = {index: 1, name: 'Fetch: inputs', status: 'passed', class: 'acc', duration: '1s'};
-const earlyKernel = {index: 4, name: 'Kernel: module', status: 'running', class: 'run', duration: ''};
+const earlyKernel = {index: 4, name: 'Kernel: module', label: 'Lean kernel', status: 'running', class: 'run', duration: ''};
 const lateExport = {index: 3, name: 'Export: solution', status: 'running', class: 'run', duration: ''};
 
 update([fetchStep, earlyKernel]);
@@ -72,8 +72,9 @@ update([fetchStep, lateExport, {...earlyKernel, status: 'passed', class: 'acc', 
 assert.deepEqual(list.children.map(e => e.id), ['step-1', 'step-3', 'step-4']);
 assert.equal(document.getElementById('step-4'), kernel, 'The existing row and its anchor stay the same');
 assert.equal(kernel.querySelector('details').open, true, 'An open step stays open');
-assert.equal(kernel.querySelector('.sname').textContent, '4. Kernel: module');
+// A step is named by the label the stream sends, else by its name, as the page names it.
+assert.equal(kernel.querySelector('.sname').textContent, 'Lean kernel');
 assert.equal(kernel.querySelector('.sstatus').textContent, 'passed');
-assert.equal(document.getElementById('step-3').querySelector('.sname').textContent, '3. Export: solution');
+assert.equal(document.getElementById('step-3').querySelector('.sname').textContent, 'Export: solution');
 assert.equal(document.getElementById('step-3').querySelector('.sstatus').textContent, 'running');
 assert.equal(count.textContent, '2 of 3 steps passed');

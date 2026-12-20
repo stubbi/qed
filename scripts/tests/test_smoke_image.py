@@ -154,7 +154,17 @@ class SmokeVerify(unittest.TestCase):
         self.assertEqual(logged, (ROOT / "deploy/verify/keyed-binaries.sha256").read_text().splitlines())
         self.assertEqual([line.split("  ")[1] for line in logged],
                          ["/opt/qed-export/v4.33.1/bin/qed-modcheck", "/opt/qed-export/v4.36.0/bin/qed-modcheck",
-                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"])
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker-export",
+                          "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export"])
+
+    def test_checks_both_export_inputs_in_the_final_image(self):
+        for binary in ("/opt/qed-export/v4.33.1/bin/qed-leanchecker-export",
+                       "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export"):
+            with self.subTest(binary=binary):
+                result = self.smoke(SMOKE_JOBS="4", WRONG_HASH=binary)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{binary} in qed-verify:smoke has SHA-256 {7:064d}", result.stderr)
 
     def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
         result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")

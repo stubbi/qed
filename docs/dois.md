@@ -9,7 +9,7 @@ and registers them; the worker calls it, and the site resolves them. This page s
 | --- | --- |
 | DataCite repository | `QAPM.QED`, under Aqora Quantum SAS's membership `QAPM` |
 | Prefix | `10.82995` |
-| Allowed domains | Add `qedsquare.com` before registering DOIs on the new origin; retain `qed.so` and `*.qed.so` for existing records |
+| Allowed domains | `qedsquare.com` |
 | Password | 1Password item `qed-datacite` in vault `ScienceHub` (created by the owner), fields `repository-id` and `password` |
 | API | `https://api.datacite.org`; development uses `https://api.test.datacite.org` |
 
@@ -20,7 +20,7 @@ The server holds the repository password and nothing else of the membership.
 `10.82995/qed.2612.k7q2m`: the namespace `qed`, the year and month of minting, and five characters
 of Crockford base 32 (`0-9a-z` without `i`, `l`, `o`, `u`) drawn from the operating system's random
 source. That gives 33,554,432 suffixes a month. The suffix never names the entry, because names
-change and a DOI does not. Every DOI resolves to `https://qedsquare.com/doi/{doi}`.
+change and a DOI does not. Every DOI resolves to `https://qedsquare.com/doi/{doi}`, which redirects to the theorem address, such as `https://qedsquare.com/stubbi/qed-examples/Nat.add_comm` (ADR 0059).
 
 A DOI names QED's verification record of one entry:
 
@@ -110,9 +110,10 @@ Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
   `DoiService::new(store, registrar, settings.service)`.
 - Every minute, a sweep reserves a DOI for up to 1,000 public `verified` or `conditional`
   theorems without a `dois` row (`EntryRef { kind: Theorem, id: theorems.id, subject:
-  statement_sha256 }`) and up to 1,000 public project versions with a passing run
-  (`EntryRef { kind: ProjectVersion, id: projects.id, subject: commit }`). `reserve` is
-  idempotent, so the sweep also covers entries verified while DOIs were off.
+  statement_sha256 }`) and up to 1,000 public project versions with a passing run whose counted
+  kernels meet the listing rule (step 6 below; `EntryRef { kind: ProjectVersion, id: projects.id,
+  subject: commit }`). `reserve` is idempotent, so the sweep also covers entries verified while
+  DOIs were off.
 - Then `register_due(&registry, now)`. `Registry` implements `EntrySource` from `theorems`,
   `declarations`, `projects`, `builds` and `candidates`; a private or missing entry reads as
   `Ok(None)`. Papers and authors are not recorded yet, so records carry none.
@@ -180,8 +181,18 @@ DataCite's test system. Each step is done and recorded before the next.
    the DOI's metadata reads as intended and that `{origin}/doi/{doi}` redirects to the record.
 5. Aqora tells DataCite the expected volume (Mathlib alone about 194,000 theorem declarations)
    before production minting is switched on.
-6. Project-version DOIs check the same listing rule as theorems: a build whose run took a library
-   as given (ADR 0021) gets no "verified" DOI (stubbi/qed#158).
+6. Project-version DOIs check the same listing rule as theorems (stubbi/qed#158). Implemented ahead
+   of steps 4-5. A project version is due a DOI only from a passing run whose counted kernels meet
+   the listing rule, so that a declaration with only the standard axioms would list from it as
+   verified. A run fails it when it took its library as given with no basis QED accepts
+   (ADR 0021, ADR 0048, ADR 0058), when it is a private research dependency trial, or when its
+   kernels are too few or of one family. The worker stores that judgement in
+   `verifications.kernels_meet_listing_rule` when it records the run, from the same counted kernels
+   that judge the run's declarations. A run recorded before that column existed has none and gets
+   no project-version DOI. A DOI is permanent, so such a version waits for a new run. The tests are
+   `a_project_version_is_due_a_doi_only_from_a_run_that_lists` and
+   `the_version_sweep_does_not_grow_with_builds_that_list_nothing` in `qed-core`, and
+   `reserve_due_mints_project_dois_only_from_runs_that_list` in `qed-worker`.
 7. A `stubbi/cloud` pull request sets `QED_DOI_ENABLED=true`,
    `QED_DATACITE_ENDPOINT=https://api.datacite.org` and `QED_DOI_PREFIX=10.82995` for the worker.
 

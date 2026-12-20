@@ -10,6 +10,12 @@ of the compiled environment, a replay through several independent kernels and an
 Every record names its project, commit, toolchain, axioms, kernel verdicts and run, with a sealed
 attestation in a signed, append-only log.
 
+In a library environment such as `v4.33.1-fc-9097e2f9` (Formal Conjectures with Mathlib), the
+kernels replay the run's own declarations on top of the library's compiled modules. Library
+constants rest on QED's own build of the pinned sources, which Lean's kernel checked at build time;
+QED's counted kernels do not check them again (ADR 0058). A record's `environment.library` says so
+(`basis: given`), and its `note` repeats it. Report a result there that way.
+
 A listed theorem proves its exact Lean statement. QED did not check whether that statement means
 what a docstring, a README or a paper says. Report it that way.
 
@@ -55,7 +61,7 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    statement to `find_statement`. When nothing matches, QED corrects misspelt words and names the query it searched in
    `corrected_query`; pass `as_typed: true` to search only as written. Filter with `field` and
    `status`; page with `cursor`.
-3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
+3. Call `get_theorem` (`path`, or `project` and `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
 ## While proving: search first, compile last
@@ -104,8 +110,9 @@ by a key over its environment, its source and the modules compiled before it.
   statement module does. Never report a module record as a proof.
 - `status` says what the kernels did and nothing about axioms or `sorry`: `kernels_accepted`
   means every counted kernel of that run accepted the module, as many kernels as QED's listing
-  rule needs; `unchecked` means they replayed it on top of a library whose replay by the same
-  kernels the run does not name, or were fewer than the rule needs.
+  rule needs; `unchecked` means they replayed it on top of a library whose record names neither
+  QED's decision to take it as given nor a replay of it by the same kernels, or were fewer than
+  the rule needs.
   `verification.result` is the run's own result: the kernels accepted the module whatever it was.
 - A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
   own private modules.
@@ -146,8 +153,38 @@ when it changes, so there is no need to poll; it ends when the draft has its ver
 follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
 `GET /api/v1/native/drafts/{id}`.
 
-Each client address can send 300 MCP requests a minute. A refused call returns `isError` with
-code `rate_limited`.
+## Check what you compiled
+
+Not on yet: QED takes no checks of exports until its operators turn them on. Until then
+`check_export`, `get_check` and `get_check_verification` are not in the tool list and the check routes answer
+`export_checks_off`; send the source with `push_native_draft`. Use this section once the tools are
+listed.
+
+QED verifies; it does not have to compile. Search QED first (`search_theorems`, `find_statement`):
+a theorem it lists needs no new check. When you compiled the proof yourself, send its export
+instead of its source: in your Lake project, `lake build Module`, then
+`lake env qed-export --delta Module > module.ndjson`, and call `check_export` with the export
+text (at most 1 MiB), your source, the `module`, the `environment`, a `namespace` such as
+`yourname/pr-12` (its first part is your account's name), and for a pair its `target` and
+`expected_names`. QED's counted kernels check the
+exact declarations in the export, and the record says the source is as you sent it, not compiled
+by QED. Call `get_check` until its `state` is `ended`, then use the check `id` with
+`get_check_verification` for its private attestation and log entry. A reused answer has no
+seal of its own. Check the entry against a signed log head before relying on it. An ended check names what it registered: `registry_module` (its
+`module_sha256` is what a later check names in `imports`; null when nothing was registered) and
+`entries`, each with its `entry_sha256` and `names`. `qed push --check Module.lean --environment ENV --namespace NS` does all of it
+from the command line. Larger exports go through `PUT /api/v1/exports/{sha256}` and
+`POST /api/v1/checks`; many checks go as batch items of `kind: "export"`.
+
+The answer `export_checks_off` means QED does not take checks in that environment yet: send the
+source with `push_native_draft` instead. An account has 4 checks in flight; one more waits as
+`queued` for 60 s and then ends with `in_flight_cap`, unless QED's cluster has no room, when it
+keeps its place. `uploads_busy` means send it again after `Retry-After`. `module` is the module
+the export's header names (`module_mismatch` otherwise).
+
+Each client address can send 300 MCP requests a minute; a request with a QED access token also
+counts against its account, 300 a minute by default. `get_account_limits` (or
+`GET /api/v1/account/limits`) shows the account's limits and what it used. A refused call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 
@@ -156,7 +193,7 @@ code `rate_limited`.
 | `verified` | The latest run passed in every kernel that counts for its Lean version, and the theorem uses only `propext`, `Classical.choice` and `Quot.sound` | Yes |
 | `conditional` | The latest run passed, and the theorem uses another axiom, named in `nonstandard_axioms` (for example `Lean.ofReduceBool` from `native_decide`, or an axiom the project declares). A kernel that does not support it declines | Yes, labelled |
 | `incomplete` | The theorem uses `sorry` | No |
-| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given and names no replay of that library by the same kernels; `note` says so | No |
+| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given, and its record names neither QED's decision to take that library as given nor a replay of it by the same kernels; `note` says so | No |
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
@@ -191,7 +228,7 @@ call a review a check or a verification.
 
 - When `get_theorem` returns a `doi` (with `doi_url`), cite the DOI. It resolves through
   `https://qedsquare.com/doi/{doi}` to the theorem page.
-- Otherwise cite the theorem page, `https://qedsquare.com/t/{project}/{name}`, with the verification id
+- Otherwise cite the theorem page, `https://qedsquare.com/{owner}/{repo}/{name}`, with the verification id
   and the date. The page and its markdown (the MCP resource at the same address) carry BibTeX
   under "Cite".
 
@@ -229,6 +266,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |
+| `list_toolchains` | The Lean releases QED checks, their kernels, and the releases people asked for. A release is wanted when 3 accounts at least 7 days old ask for it within 180 days |
 | `get_profile` | An account or GitHub owner by handle: the owner's own words, result counts, last run, pinned results |
 | `get_feed` | What changed in QED, newest first. `tab` all needs no token; following and you need one |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
@@ -238,10 +276,14 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_log_entries` | Log entries, to walk the hash chain |
 | `push_native_draft` | Upload a native revision in private |
 | `get_native_draft`, `get_native_run` | Read a draft and its verification |
+| `check_export` | Check a delta export you compiled; QED compiles nothing |
+| `get_check` | Read a check: queued, started, or ended with its outcome |
+| `get_check_verification` | Read the sealed attestation and log entry of your private check |
 | `publish_native_draft` | Release an exact passing run |
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `get_native_proof_graph` | Read connections among released theorems |
+| `get_account_limits` | Your account's limits and what it used |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

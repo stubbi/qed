@@ -130,46 +130,6 @@ pub fn modules_sha256(modules: &[String]) -> String {
     canonical::sha256_of_serializable(&sorted).expect("a list of strings serializes")
 }
 
-/// What a root's row says of it, for [`cover`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootOutcome {
-    pub root: String,
-    pub modules_sha256: String,
-    pub modules: Vec<String>,
-    /// `running`, `waiting`, `pass`, `fail` or `fault`.
-    pub state: String,
-    pub record_sha256: Option<String>,
-}
-
-/// The passing roots that cover every one of `modules`, sorted, or `None` when some module has no
-/// passing root or any root failed. A failed root is a counted kernel or check that rejected a
-/// module of the image: no run in it lists, whatever else passed.
-pub fn cover(outcomes: &[RootOutcome], modules: &[String]) -> Option<Vec<SetRecord>> {
-    if outcomes.iter().any(|o| o.state == "fail") {
-        return None;
-    }
-    let passed: Vec<&RootOutcome> = outcomes.iter().filter(|o| o.state == "pass").collect();
-    let covered: std::collections::BTreeSet<&str> = passed
-        .iter()
-        .flat_map(|o| o.modules.iter().map(String::as_str))
-        .collect();
-    if modules.is_empty() || !modules.iter().all(|m| covered.contains(m.as_str())) {
-        return None;
-    }
-    let mut records: Vec<SetRecord> = passed
-        .iter()
-        .map(|o| {
-            Some(SetRecord {
-                root: o.root.clone(),
-                modules_sha256: o.modules_sha256.clone(),
-                record_sha256: o.record_sha256.clone()?,
-            })
-        })
-        .collect::<Option<_>>()?;
-    records.sort();
-    Some(records)
-}
-
 /// What ended a step that faulted for want of a resource, as its record shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,65 +303,11 @@ impl RootEvidence {
             steps,
         })
     }
-
-    /// Whether the attempt faulted only for want of memory or time: a step faulted, and every step
-    /// that faulted ran out of memory, ended with exit code 128 or reached its time limit, or was
-    /// a step the cluster had no room for at the memory it asked for (`refused_memory_bytes` and
-    /// `refused_steps`). Fewer modules in a step need less of both, so the worker may split such a
-    /// root (ADR 0048, decision 8). Any other fault, such as a kernel's exit 1 without a verdict,
-    /// is not one, also beside a refusal, and neither is an attempt in which a step rejected.
-    pub fn resource_fault(&self) -> bool {
-        let refused = |s: &StepEvidence| {
-            self.refused_memory_bytes.is_some() && self.refused_steps.contains(&s.name)
-        };
-        let mut faults = self
-            .steps
-            .iter()
-            .filter(|s| s.verdict == "fault")
-            .peekable();
-        faults.peek().is_some()
-            && faults.all(|s| s.resource.is_some() || refused(s))
-            && self.steps.iter().all(|s| s.verdict != "rejected")
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    fn outcome(root: &str, modules: &[&str], state: &str) -> RootOutcome {
-        let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
-        RootOutcome {
-            root: root.into(),
-            modules_sha256: modules_sha256(&modules),
-            modules,
-            state: state.into(),
-            record_sha256: matches!(state, "pass" | "fail" | "fault").then(|| "e".repeat(64)),
-        }
-    }
-
-    #[test]
-    fn a_set_needs_every_module_passed_and_no_failure() {
-        let all: Vec<String> = ["A", "B", "C"].iter().map(|m| m.to_string()).collect();
-        let ab = outcome("A..B", &["A", "B"], "pass");
-        let c = outcome("C", &["C"], "pass");
-        let covered = cover(&[c.clone(), ab.clone()], &all).unwrap();
-        assert_eq!(
-            covered.iter().map(|r| r.root.as_str()).collect::<Vec<_>>(),
-            ["A..B", "C"]
-        );
-        for missing in ["running", "waiting", "fault"] {
-            let c = outcome("C", &["C"], missing);
-            assert!(cover(&[ab.clone(), c], &all).is_none(), "{missing}");
-        }
-        // Another split of the same modules may cover what a fault left out.
-        let c_alone = outcome("=C", &["C"], "pass");
-        assert!(cover(&[ab.clone(), outcome("C", &["C"], "fault"), c_alone], &all).is_some());
-        // One rejection anywhere blocks the set.
-        let failed = outcome("Z", &["Z"], "fail");
-        assert!(cover(&[ab.clone(), c.clone(), failed], &all).is_none());
-        assert!(cover(&[ab, c], &[]).is_none());
-    }
 
     pub fn set() -> LibraryReplaySet {
         LibraryReplaySet {
@@ -515,77 +421,35 @@ pub(crate) mod tests {
         let limits: Vec<u64> = k.runs.iter().map(|r| r.memory_limit_bytes >> 30).collect();
         assert_eq!(limits, [10, 16]);
         assert_eq!(k.runs[1].exit_code, Some(128));
-        assert!(e.resource_fault());
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["steps"][2]["resource"], "exit_128");
     }
 
+    /// What ended a fault is read from the record: memory, time, or a refusal of room at the
+    /// memory the attempt asked for, with the steps refused. A record without steps gives none.
     #[test]
-    fn only_memory_and_time_are_resource_faults() {
+    fn what_ended_a_fault_is_read_from_the_record() {
         let mut oom = step("kernel:lean", "fault", None, &[(20, None)]);
         oom["outputs"]["out_of_memory_limit_bytes"] = serde_json::json!(20u64 << 30);
         let mut time = step("kernel:lean4lean", "fault", None, &[(10, None)]);
         time["reason"] = serde_json::json!("time limit: the step did not finish within 1800s");
-        let e = RootEvidence::of(&root_record(vec![oom.clone(), time.clone()])).unwrap();
+        let crash = step("kernel:lean", "fault", Some(1), &[(10, Some(1))]);
+        let e = RootEvidence::of(&root_record(vec![oom, time, crash])).unwrap();
         assert_eq!(e.steps[0].resource, Some(Resource::Memory));
         assert_eq!(e.steps[1].resource, Some(Resource::Time));
-        assert!(e.resource_fault());
-        // An exit 1 without a verdict, or a fault that is anything else, is no resource fault.
-        let crash = step("kernel:lean", "fault", Some(1), &[(10, Some(1))]);
-        assert!(
-            !RootEvidence::of(&root_record(vec![oom.clone(), crash]))
-                .unwrap()
-                .resource_fault()
+        assert_eq!(
+            e.steps[2].resource, None,
+            "an exit 1 is no want of a resource"
         );
-        let mut setup = step("kernel:lean", "fault", None, &[]);
-        setup["reason"] = serde_json::json!("the step could not be run: no such image");
-        assert!(
-            !RootEvidence::of(&root_record(vec![setup]))
-                .unwrap()
-                .resource_fault()
-        );
-        // Steps the cluster had no room for, at the memory the attempt asked for, are want of
-        // memory; a crash beside them is the step's own and is not.
         let mut refused = step("kernel:lean4lean", "fault", None, &[]);
         refused["reason"] =
             serde_json::json!("the step could not be run: no node had room for the step's pod");
-        let with = |steps: Vec<Value>, names: &[&str]| {
-            let mut r = root_record(steps);
-            r["refused_memory_bytes"] = serde_json::json!(20u64 << 30);
-            r["refused_steps"] = serde_json::json!(names);
-            RootEvidence::of(&r).unwrap()
-        };
-        let ok = step("check:modules", "ok", Some(0), &[(10, Some(0))]);
-        let e = with(vec![ok.clone(), refused.clone()], &["kernel:lean4lean"]);
+        let mut r = root_record(vec![refused]);
+        r["refused_memory_bytes"] = serde_json::json!(20u64 << 30);
+        r["refused_steps"] = serde_json::json!(["kernel:lean4lean"]);
+        let e = RootEvidence::of(&r).unwrap();
         assert_eq!(e.refused_memory_bytes, Some(20 << 30));
-        assert!(e.resource_fault());
-        let crash = step("kernel:lean", "fault", Some(1), &[(20, Some(1))]);
-        assert!(
-            !with(vec![crash.clone(), refused.clone()], &["kernel:lean4lean"]).resource_fault(),
-            "a crash before the refusal is no want of memory"
-        );
-        assert!(
-            !with(vec![refused.clone(), crash], &["kernel:lean4lean"]).resource_fault(),
-            "nor beside it"
-        );
-        assert!(
-            !with(vec![ok, refused], &[]).resource_fault(),
-            "a refusal names its steps"
-        );
-        // A pass, or a fail, has no fault to split for.
-        let ok = step("kernel:lean", "ok", Some(0), &[(10, Some(0))]);
-        assert!(
-            !RootEvidence::of(&root_record(vec![ok]))
-                .unwrap()
-                .resource_fault()
-        );
-        let rejected = step("kernel:lean", "rejected", Some(1), &[(10, Some(1))]);
-        assert!(
-            !RootEvidence::of(&root_record(vec![rejected, oom]))
-                .unwrap()
-                .resource_fault()
-        );
-        // A record without steps (an abandoned root, an error on QED's side) gives none.
+        assert_eq!(e.refused_steps, ["kernel:lean4lean"]);
         assert_eq!(RootEvidence::of(&serde_json::json!({})), None);
         assert_eq!(
             RootEvidence::of(&serde_json::json!({"schema": "qed.library-replay-error/v1"})),

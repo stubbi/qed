@@ -28,6 +28,12 @@ use std::collections::HashMap;
 /// visitor is refused above it before anything recurses.
 pub const MAX_DEPTH: usize = 400;
 
+/// The longest statement text QED compares, in bytes. The API refuses a longer statement to look
+/// up. The shape index computes nothing for a longer stored statement, and statement lookups read
+/// only stored statements up to this length, so that each candidate a lookup reads is bounded.
+/// A theorem's own page shows its whole statement.
+pub const MAX_STATEMENT_BYTES: usize = 20_000;
+
 /// Why a text does not read as a Lean statement, or `None` when it does.
 pub fn problem(text: &str) -> Option<String> {
     let key = super::search::statement_key(text);

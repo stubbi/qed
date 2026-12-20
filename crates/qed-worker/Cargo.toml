@@ -27,6 +27,7 @@ qed-review.workspace = true
 qed-verify.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,5 +39,10 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hyper.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
 qed-source = { path = "../qed-source", version = "0.1.0" }
+tokio-tungstenite.workspace = true
+qed-verify = { workspace = true, features = ["test-role"] }
+tower.workspace = true

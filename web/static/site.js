@@ -1,33 +1,48 @@
-// QED: the one script. Copy buttons, find-in-log, search as you type, suggestions, explore, and live
-// run updates.
-// Every page works without it.
+// QED: the one script. Every page works without it.
 (function () {
   "use strict";
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var all = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
-  // Copy buttons: <button data-copy="id"> copies the text of #id.
+  // Copy: data-copy="id" copies #id's text, data-copy-text a value, data-copy-url a response,
+  // written in the click as Safari needs. If that fails, the link is followed.
   var initCopy = function (root) {
-    all("button[data-copy]", root).forEach(function (b) {
-      var target = document.getElementById(b.getAttribute("data-copy"));
-      if (!target || !navigator.clipboard) return;
+    all("[data-copy],[data-copy-text],[data-copy-url]", root).forEach(function (b) {
+      var id = b.getAttribute("data-copy"), target = id && document.getElementById(id), url = b.getAttribute("data-copy-url");
+      if ((id && !target) || !navigator.clipboard) return;
       b.hidden = false;
-      var label = b.textContent, name = b.getAttribute("aria-label");
+      var label = b.innerHTML, name = b.getAttribute("aria-label"), cb = navigator.clipboard;
       var say = function (t) { b.textContent = t; if (name) b.setAttribute("aria-label", t); };
-      b.addEventListener("click", function () {
-        var text = target.classList.contains("log")
+      b.addEventListener("click", function (e) {
+        e.preventDefault();
+        var text = !target ? b.getAttribute("data-copy-text") : target.classList.contains("log")
           ? all(".ln > span", target).map(function (s) { return s.textContent; }).join("\n")
           : target.textContent;
-        navigator.clipboard.writeText(text).then(function () {
+        var got = url && fetch(url).then(function (r) { if (!r.ok) throw r; return r.text(); });
+        (!url ? cb.writeText(text) : window.ClipboardItem
+          ? cb.write([new ClipboardItem({ "text/plain": got.then(function (t) { return new Blob([t], { type: "text/plain" }); }) })])
+          : got.then(function (t) { return cb.writeText(t); })).then(function () {
           say("Copied");
-          setTimeout(function () { b.textContent = label; if (name) b.setAttribute("aria-label", name); }, 1600);
-        }, function () { say("Copy failed"); });
+          setTimeout(function () { b.innerHTML = label; if (name) b.setAttribute("aria-label", name); }, 1600);
+        }, function () { if (url && b.href) location.href = b.href; else say("Copy failed"); });
       });
     });
   };
 
-  // Signing out forgets which course tasks this browser last saw solved (learn.js), so the next
-  // learner's rows do not fold by the last one's.
+  // details.menu closes on a click or focus outside it, and on Escape.
+  document.addEventListener("click", function (e) {
+    all("details.menu[open]").forEach(function (d) { if (!d.contains(e.target)) d.open = false; });
+  });
+  document.addEventListener("focusout", function (e) {
+    var d = e.target.closest && e.target.closest("details.menu[open]");
+    if (d && e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false;
+  });
+  document.addEventListener("keydown", function (e) {
+    var d = e.key === "Escape" && e.target.closest && e.target.closest("details.menu[open]");
+    if (d) { d.open = false; $("summary", d).focus(); }
+  });
+
+  // Signing out forgets the course tasks this browser saw solved (learn.js).
   all('form[action="/auth/sign-out"]').forEach(function (f) {
     f.addEventListener("submit", function () {
       try {
@@ -64,8 +79,7 @@
   initCopy(document);
   initFind(document);
 
-  // Passkeys on /auth: sign in with one, or add one when signed in. Without WebAuthn the buttons
-  // stay hidden and the other ways to sign in remain.
+  // Passkeys on /auth. Without WebAuthn the buttons stay hidden.
   var b64u = {
     enc: function (buf) {
       var s = "";
@@ -128,9 +142,8 @@
     });
   });
 
-  // The header says who is signed in. Pages are cached for everyone, so it asks; without the
-  // script the link still leads to /auth, which says the same.
-  // The copper home is only sent to visitors who are not signed in, and is never cached.
+  // The header says who is signed in: pages are cached for everyone, so it asks. The copper home
+  // is only sent to visitors who are not signed in.
   var signIn = $('header nav a[href="/auth"]');
   if (signIn && window.fetch && !document.getElementById("qed-home")) {
     fetch("/auth/me", { credentials: "same-origin", headers: { Accept: "application/json" } })
@@ -223,11 +236,12 @@
     if (el) el.scrollIntoView({ block: "center" });
   }
 
-  // Suggestions under a search field, in the ARIA combobox pattern: searches that complete what
-  // was typed, theorems by Lean name, fields, and statement search. Arrow keys move through them
-  // and copy a search into the field, Enter picks, Escape closes and restores what was typed.
-  // pick(kind, value, url) acts on a choice: kind is q (a search), t (a theorem), f (a field) or
-  // s (statement search). Without this script the field is a plain search field.
+  // A fragment opens the details it names.
+  function openHash() { var t = document.getElementById(location.hash.slice(1)); if (t && t.open === false) t.open = true; }
+  openHash(); window.addEventListener("hashchange", openHash);
+
+  // Suggestions in the ARIA combobox pattern: searches, theorems, fields and statement search.
+  // pick(kind, value, url): kind is q (search), t (theorem), f (field) or s (statement search).
   var initSuggest = function (input, pick) {
     if (!input || !input.form || !window.fetch || !window.JSON) return;
     var form = input.form, id = input.id + "-sg";
@@ -277,7 +291,7 @@
       (d.theorems || []).forEach(function (x, i) { theorems[i].project = x.project_name; theorems[i].used = x.used_by; theorems[i].status = x.status; });
       var fields = rows(d.fields, "f", "id", "name");
       var statement = d.statement_search ? [{ kind: "s", value: t, text: "Search by Lean statement", url: d.statement_search }] : [];
-      // At most eight rows: fields and statement search keep their place, theorems give way first.
+      // At most eight rows; theorems give way first.
       var room = 8 - fields.length - statement.length;
       searches = searches.slice(0, Math.min(searches.length, Math.max(room - Math.min(theorems.length, 2), 2)));
       theorems = theorems.slice(0, Math.max(room - searches.length, 0));
@@ -343,14 +357,15 @@
     var ask = function (text) {
       var key = text.replace(/^\s+/, "").slice(0, 120);
       if (key.trim().length < 2) { box.innerHTML = ""; options = []; shown = null; open(false); return; }
-      if (cache[key]) { render(cache[key]); return; }
+      var w = form.elements.project, u = "/api/v1/suggest?q=" + encodeURIComponent(key) + (w ? "&project=" + encodeURIComponent(w.value) : "");
+      if (cache[u]) { render(cache[u]); return; }
       if (ctl) ctl.abort();
       ctl = window.AbortController ? new AbortController() : null;
-      fetch("/api/v1/suggest?q=" + encodeURIComponent(key), { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
+      fetch(u, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) {
           if (!d) return;
-          cache[key] = d;
+          cache[u] = d;
           if (input.value === text) render(d);
         })
         .catch(function () {});
@@ -376,7 +391,7 @@
         e.preventDefault();
         if (!shown) { open(true); return; }
         var n = options.length, i = active;
-        // Past the last row the field holds what was typed again, as it does before the first.
+        // Past the last row the field holds what was typed.
         if (e.key === "ArrowDown") i = i + 1 >= n ? -1 : i + 1;
         else i = i < 0 ? n - 1 : i - 1;
         setActive(i);
@@ -402,9 +417,8 @@
     form.addEventListener("submit", function () { open(false); });
   };
 
-  // Explore: load the list in place as the reader types or follows a link in it, keep the address
-  // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed
-  // on so that it can count towards the week's popular searches. Every link works without this.
+  // Explore: load the list in place, keep the address in step, open the filters as a sheet on
+  // narrow screens, and report a search the reader stayed on for the week's popular searches.
   var xinput = document.getElementById("xq"), xform = xinput && xinput.form;
   var xregion = document.getElementById("xp-live"), xroot = document.getElementById("qed-explore");
   var xwired = false;
@@ -416,7 +430,7 @@
     var addressOf = function (p) { p.delete("partial"); var s = p.toString(); return "/explore" + (s ? "?" + s : ""); };
     var keepInForm = function (p) {
       all("input[type=hidden]", xform).forEach(function (h) { h.remove(); });
-      ["field", "status", "since", "sort"].forEach(function (k) {
+      ["field", "status", "since", "sort", "project"].forEach(function (k) {
         var v = p.get(k);
         if (!v || (k === "sort" && v === "best")) return;
         var h = document.createElement("input");
@@ -552,8 +566,7 @@
     wire();
   }
 
-  // Every other search field: a search runs on explore; a theorem, a field or a statement search
-  // opens its page.
+  // Other search fields: a search runs on explore; a suggestion opens its page.
   all("input[data-suggest]").forEach(function (input) {
     if (xwired && input === xinput) return;
     initSuggest(input, function (kind, value, url) {
@@ -562,8 +575,7 @@
     });
   });
 
-  // "/" from anywhere outside a text field puts the cursor in the page's search field. Shift is
-  // allowed: some keyboard layouts need it to type "/".
+  // "/" outside a text field focuses the search field. Some layouts need Shift for "/".
   document.addEventListener("keydown", function (e) {
     var t = e.target;
     if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
@@ -575,13 +587,12 @@
     field.select();
   });
 
-  // A run in progress: follow its steps through server-sent events. Steps that start later are
-  // added to the list. When QED has recorded the run, its page replaces this one in place.
+  // A live run follows its steps through server-sent events until QED records it.
   var runEl = $("[data-live-run]");
   if (runEl && window.EventSource) {
     var es = new EventSource(runEl.getAttribute("data-live-run"));
     var said = $("#run-live");
-    var list = $("ol.steps", runEl), count = $("#run-steps", runEl);
+    var count = $("#run-steps", runEl);
     if (said) said.textContent = "This run is in progress. This page follows it and shows the result when QED has recorded it.";
     var el = function (tag, cls, text) {
       var e = document.createElement(tag);
@@ -596,14 +607,15 @@
       li.id = "step-" + s.index;
       meta.appendChild(el("span", "sstatus", s.status));
       sum.appendChild(k);
-      sum.appendChild(el("span", "sname", s.index + ". " + s.name));
-      sum.appendChild(el("span", "sdur", s.duration));
+      sum.appendChild(el("span", "sname", s.label || s.name));
       sum.appendChild(meta);
+      sum.appendChild(el("span", "sdur", s.duration));
       var body = el("div", "stepbody stack");
       body.appendChild(el("p", "small muted", "This step's log shows here once QED has recorded the run."));
       d.appendChild(sum);
       d.appendChild(body);
       li.appendChild(d);
+      var list = $('ol[data-group="' + s.group + '"]', runEl) || $("ol.steps", runEl);
       // An independent step can start before a step with a lower index.
       var next = Array.prototype.find.call(list.children, function (row) {
         return Number(row.id.slice(5)) > s.index;
@@ -617,7 +629,7 @@
       var data = JSON.parse(e.data || "{}");
       (data.steps || []).forEach(function (s) {
         var li = document.getElementById("step-" + s.index);
-        var added = !li && list;
+        var added = !li;
         if (added) li = addStep(s);
         if (!li) return;
         var k = $(".k", li), st = $(".sstatus", li), name = $(".sname", li), dur = $(".sdur", li);
@@ -628,7 +640,7 @@
         if (k) k.className = "k " + s["class"];
         if (dur && s.duration) dur.textContent = s.duration;
       });
-      if (count && data.total !== undefined) count.textContent = data.passed + " of " + data.total + " steps passed";
+      if (count && data.total >= 0) count.textContent = data.passed + " of " + data.total + " steps passed";
     });
     var finished = function (url) {
       if (!said) return;
@@ -649,11 +661,11 @@
           var doc = res && new DOMParser().parseFromString(res[1], "text/html");
           var next = doc && doc.querySelector("article[aria-labelledby='h-run']");
           if (!next) return finished(url);
-          // Keep focus where the reader was, and keep the live region so the result is announced.
+          // Keep focus, and the live region so the result is announced.
           var active = document.activeElement, holder = null;
           if (active && runEl.contains(active)) holder = active.closest("[id]");
-          var row = $(".runhead .row", next);
-          if (said && row) row.parentNode.insertBefore(said, row.nextSibling);
+          var hd = $("header", next);
+          if (said && hd) hd.appendChild(said);
           runEl.replaceWith(next);
           // The recorded run has an id of its own: the breadcrumb names it too.
           var crumbs = $("nav.crumbs"), nextCrumbs = doc.querySelector("nav.crumbs");
@@ -679,7 +691,7 @@
   }
 })();
 
-// Settings: a live count for the biography and for the pinned results. The pages work without it.
+// Settings: a live count for the biography and the pinned results.
 (function () {
   var bio = document.querySelector("textarea[data-count]");
   if (bio) {
@@ -707,8 +719,8 @@
     form.addEventListener("change", update);
     update();
   }
-  // Home: below 768 px your projects and runs scroll sideways. Only while the row scrolls is it a
-  // named region that takes focus, so that the keyboard can scroll it; wider, it is plain lists.
+  // Home: below 768 px a row of projects and runs scrolls sideways, and is then a named region
+  // that takes focus, so that the keyboard can scroll it.
   Array.prototype.forEach.call(document.querySelectorAll(".hm-row"), function (row) {
     var mark = function () {
       if (row.scrollWidth > row.clientWidth + 1) {

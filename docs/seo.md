@@ -6,7 +6,7 @@ research behind these choices is in [distribution.md](distribution.md).
 ## What is indexed
 
 Only listed theorems and the pages that describe the registry. Everything else carries
-`noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/v/…`),
+`noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/runs/…`),
 theorems that failed or have no passing run, Explore with a query or a filter, statement search
 results, discussions, the workspace, sign-in and settings pages, and error pages. Robots.txt allows every crawler, so that they can read the `noindex`.
 `crates/qed-web/tests/site.rs` checks both lists on every run, checks that no listed page links to
@@ -39,12 +39,24 @@ Runs carry no type of their own: they are evidence for a theorem page.
 ## Sitemaps
 
 `/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, Explore, About, Press, Connect and the
-course), `/sitemaps/profiles-{n}.xml` and `/sitemaps/theorems-{n}.xml`. A profile is listed when QED
+course), `/sitemaps/profiles-{n}.xml`, `/sitemaps/theorems-{n}.xml`, `/sitemaps/projects-{n}.xml`
+and `/sitemaps/releases-{n}.xml`. A profile is listed when QED
 verified a result of its projects, the same rule as its `noindex`; each profile file is a range of
 handles that held 45,000 profiles when the files were cut. Each shard is a range of listed
 theorem ids that held 45,000 theorems when the shards were cut, so a theorem stays in the same file
 and a shard can take new theorems before it reaches the limit of 50,000. The cut is cached for ten
 minutes so that the index and its shards agree. Every theorem URL has a `lastmod` from its last run.
+
+`/sitemaps/projects-{n}.xml` lists the project pages QED indexes. `/sitemaps/releases-{n}.xml`
+lists QED's own projects: the latest release of each, the one its bare address shows, at the
+address pinned with `?release=` that its canonical names, then each theorem in it, with the
+release's date as `lastmod`. When the latest release is withdrawn, the project leaves the file,
+even if an older release was not withdrawn. Older releases keep their addresses but are not listed,
+so each theorem has one listed page. Rows are keyed by address and the theorem's place in the
+release, and a shard reads only the projects in its range. Release pages and the theorem pages in
+them have Markdown copies at the path with `.md` before the query, or with
+`Accept: text/markdown`. A name that itself ends in `.md` keeps its page; its copy then needs the
+`Accept` header.
 
 ## Feeds
 
@@ -52,7 +64,7 @@ minutes so that the index and its shards agree. Every theorem URL has a `lastmod
 
 ## Open Graph images
 
-`/og/site.png` and `/og/t/{project}/{name}.png` are drawn as SVG and rendered
+`/og/site.png` and `/og/{owner}/{repo}/{name}.png` are drawn as SVG and rendered
 to PNG with resvg, using the site's own fonts, and kept in memory by theorem and run date. Both use the
 document shell's charcoal and warm white. A theorem card has the wordmark, the owner and
 repository, the Lean name, the start of the statement, the six kernel squares with their
@@ -79,8 +91,10 @@ pages whose status, statement or visibility changed (`seo::send_changed_pages`, 
 - When IndexNow refuses, the rows stay; the next round after the claim runs out sends them, after
   `Retry-After` on a 429 and ten minutes otherwise. A change during a round queues its row again
   with a newer time, and the round leaves it.
-- A re-check that changes only the date queues nothing. Pages listed before the migration were not
-  queued; the sitemaps carry them.
+- A re-check that changes only the date queues nothing. Pages listed before migration 0444 were
+  not queued; the sitemaps carry them.
+- Migration 0449 queued every listed public theorem once, when theorem pages moved to readable
+  addresses (#359), so that IndexNow learns each new canonical address.
 - `/metrics` shows `qed_indexnow_queued` (counted up to 100,000) and `qed_indexnow_oldest_seconds`.
   A lasting refusal other than 429 (a key file IndexNow cannot read, a host it does not accept)
   holds the oldest rows and everything behind them, so an alert on `qed_indexnow_oldest_seconds`

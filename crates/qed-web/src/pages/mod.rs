@@ -12,10 +12,12 @@ pub mod keys;
 pub mod learn;
 pub mod press;
 pub mod profile;
+pub mod project;
 pub mod run;
 pub mod search;
 pub mod settings;
 pub mod theorem;
+pub mod toolchains;
 
 use askama::Template;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -286,8 +288,8 @@ pub fn strip_html(marks: &[Mark], large: bool) -> String {
 }
 
 /// A repository as result cards name it, after its owner: the rest of a GitHub address
-/// (`mathlib4`), or the project's own name for a repository elsewhere; with the address.
-pub fn repository(name: &str, repo_url: Option<&str>) -> (String, Option<String>) {
+/// (`mathlib4`), or the project's own name for a repository elsewhere.
+pub fn repository(name: &str, repo_url: Option<&str>) -> String {
     let short = repo_url.and_then(|u| {
         let owner = qed_core::read::owners::github_owner(u)?;
         let (_, rest) = u.split_once(&format!("github.com/{owner}/"))?;
@@ -297,10 +299,7 @@ pub fn repository(name: &str, repo_url: Option<&str>) -> (String, Option<String>
                 .to_string(),
         )
     });
-    (
-        short.unwrap_or_else(|| name.to_string()),
-        repo_url.map(String::from),
-    )
+    short.unwrap_or_else(|| name.to_string())
 }
 
 /// A statement as lists show it: without universe parameters or a leading colon.
@@ -421,6 +420,12 @@ pub enum PageError {
         /// Places the reader may have meant, shown first.
         links: Vec<(String, String)>,
     },
+    /// The address names more than one page: a 300 that lists them.
+    Ambiguous {
+        what: String,
+        hint: String,
+        links: Vec<(String, String)>,
+    },
     BadRequest(String),
     Db(sqlx::Error),
 }
@@ -459,6 +464,10 @@ impl PageError {
             PageError::NotFound { what, hint, links } => {
                 near = links;
                 (StatusCode::NOT_FOUND, what, hint)
+            }
+            PageError::Ambiguous { what, hint, links } => {
+                near = links;
+                (StatusCode::MULTIPLE_CHOICES, what, hint)
             }
             PageError::BadRequest(m) => (
                 StatusCode::BAD_REQUEST,

@@ -305,10 +305,16 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
         .await?;
     let priority = share_priority(active, LEARNER_SHARE);
     let course = serde_json::json!({"course": true});
-    let mut drafts =
-        vec![native::enqueue_at(pool, &account, s.course, s.revision, priority, &course).await?];
+    let mut drafts = vec![
+        native::enqueue_at(
+            pool, &account, s.course, s.revision, priority, &course, "learn",
+        )
+        .await?,
+    ];
     if let Some(r) = s.reference {
-        drafts.push(native::enqueue_at(pool, &account, s.course, r, priority, &course).await?);
+        drafts.push(
+            native::enqueue_at(pool, &account, s.course, r, priority, &course, "learn").await?,
+        );
     }
     let revisions = std::iter::once(s.revision).chain(s.reference);
     for (&(c, _), revision) in drafts.iter().zip(revisions) {

@@ -22,6 +22,7 @@ pub mod native_search;
 pub mod owners;
 pub mod query;
 pub mod registry;
+pub mod resolve;
 pub mod runs;
 pub mod search;
 pub mod shapes;
@@ -29,6 +30,7 @@ pub mod statement;
 pub mod stats;
 pub mod suggest;
 pub mod theorems;
+pub mod toolchains;
 pub mod trust;
 pub mod verifications;
 
@@ -228,6 +230,7 @@ mod tests {
             ("statement.rs", include_str!("statement.rs")),
             ("stats.rs", include_str!("stats.rs")),
             ("theorems.rs", include_str!("theorems.rs")),
+            ("toolchains.rs", include_str!("toolchains.rs")),
             ("trust.rs", include_str!("trust.rs")),
             ("verifications.rs", include_str!("verifications.rs")),
         ];

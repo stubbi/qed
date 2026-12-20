@@ -20,33 +20,57 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::modules::DbModules;
 
-/// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens.
+/// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens, while the run's lease
+/// may not have run out.
 pub struct DbObserver {
     pool: PgPool,
     run: Uuid,
     seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
+    /// Whether the fence of the run's job's lease holds (ADR 0053, decision 10). Once it no
+    /// longer does, another worker may have taken the run up and cleared its live record, which
+    /// it writes again from its own steps; this worker then writes nothing more of it. Each write
+    /// asks it before it starts and again right before its commit (`runs::Holds`).
+    fence: runs::Holds,
 }
 
 impl DbObserver {
-    /// The live record of run `run`.
-    pub fn new(pool: PgPool, run: Uuid) -> DbObserver {
+    /// The live record of run `run`, written while `fence` holds.
+    pub fn new(pool: PgPool, run: Uuid, fence: crate::kube::Fence) -> DbObserver {
         DbObserver {
             pool,
             run,
             seq: Default::default(),
+            fence: Arc::new(move || fence.holds()),
         }
+    }
+
+    /// Whether the live record may still be written.
+    fn holds(&self) -> bool {
+        if (self.fence)() {
+            return true;
+        }
+        tracing::debug!(run = %self.run, "the run's lease may have run out; its live record is left as it is");
+        false
     }
 }
 
 #[async_trait]
 impl Observer for DbObserver {
     async fn step_started(&self, idx: u32, name: &str, kind: StepKind, command: &[String]) {
-        if let Err(e) = runs::step_started(&self.pool, self.run, idx, name, kind, command).await {
+        if !self.holds() {
+            return;
+        }
+        let started =
+            runs::step_started_while(&self.pool, self.run, idx, name, kind, command, &self.fence);
+        if let Err(e) = started.await {
             tracing::warn!(run = %self.run, step = name, error = %e, "could not record a step start");
         }
     }
 
     async fn step_log(&self, idx: u32, chunk: &[u8]) {
+        if !self.holds() {
+            return;
+        }
         let seq = {
             let mut steps = self.seq.lock().await;
             let Some(seq) = steps.entry(idx).or_insert(Some(0)).as_mut() else {
@@ -55,7 +79,7 @@ impl Observer for DbObserver {
             *seq += 1;
             *seq
         };
-        let store = runs::append_log(&self.pool, self.run, idx, seq, chunk);
+        let store = runs::append_log_while(&self.pool, self.run, idx, seq, chunk, &self.fence);
         match tokio::time::timeout(Duration::from_secs(2), store).await {
             Ok(Ok(true)) => return,
             Ok(Ok(false)) => {}
@@ -71,19 +95,28 @@ impl Observer for DbObserver {
     }
 
     async fn step_log_truncated(&self, idx: u32) {
-        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        if !self.holds() {
+            return;
+        }
+        let mark = runs::mark_live_log_truncated_while(&self.pool, self.run, idx, &self.fence);
         let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
     }
 
     async fn step_finished(&self, step: &StepRecord) {
         crate::metrics::step_finished(step);
-        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+        if !self.holds() {
+            return;
+        }
+        if let Err(e) = runs::step_finished_while(&self.pool, self.run, step, &self.fence).await {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
 
     async fn step_amended(&self, step: &StepRecord) {
-        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+        if !self.holds() {
+            return;
+        }
+        if let Err(e) = runs::step_finished_while(&self.pool, self.run, step, &self.fence).await {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
@@ -207,8 +240,8 @@ pub(crate) async fn prepare<'a>(
 }
 
 /// Read a verify job's candidate and choose its environment, without making a run. `None` when
-/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted) or
-/// waits for its environment's library replay; the job is then complete, skipped or held.
+/// the job ended (its inputs changed, no environment serves it, or it is no longer wanted); the
+/// job is then complete or skipped. No job waits for a library replay (ADR 0058).
 pub(crate) async fn inspect<'a>(
     app: &'a App,
     job: &jobs::Job,
@@ -282,32 +315,11 @@ pub(crate) async fn inspect<'a>(
             .values()
             .map(|(e, _, _)| e.toolchain.as_str())
             .collect();
-        let why = match toolchain {
-            Some(t) => format!(
-                "QED has no environment for {}; it checks {}",
-                t.trim(),
-                have.join(", ")
-            ),
-            None => format!(
-                "QED could not tell which Lean toolchain this needs; it checks {}",
-                have.join(", ")
-            ),
-        };
+        let why = unserved_reason(toolchain, &have);
         registry::skip_candidate_input(&app.pool, input, &why).await?;
         jobs::complete_claimed(&app.pool, job.id, &app.config.worker_id, job.locked_at).await?;
         return Ok(None);
     };
-    // A run in a library image whose replay is pending would name no replay and list nothing
-    // (ADR 0048). The job waits for the replay without using an attempt.
-    if app.library_replay.as_ref().is_some_and(|rt| rt.holds(env)) {
-        if qed_core::db::library_replay::hold_job(&app.pool, job.id, &app.config.worker_id, &env.id)
-            .await?
-        {
-            tracing::debug!(job = %job.id, environment = %env.id,
-                "verify job held until the library replay of its environment ends");
-        }
-        return Ok(None);
-    }
     if let Some(retry) = job.payload.get("registry_capture_retry") {
         let allowed = crate::registry_retry::authorized(app, job, retry, input, &spec, env).await?;
         if !allowed {
@@ -522,13 +534,21 @@ pub(crate) async fn run_created(
         (None, Some(k)) => Some(k.fence(&dir, lease.fence(0))?),
         _ => None,
     };
+    // The claim its slot leases are made under, while the run's task lives (ADR 0055).
+    let _slot_claim = app.kube.as_ref().map(|k| {
+        k.slot_claim(
+            &dir,
+            qed_core::db::slot_leases::Claim {
+                job: job.id,
+                worker: app.config.worker_id.clone(),
+                locked_at: job.locked_at,
+                run: run_id,
+            },
+        )
+    });
     let work_dir = WorkDir::create(dir)?;
     let work = work_dir.path().to_path_buf();
-    let observer = DbObserver {
-        pool: app.pool.clone(),
-        run: run_id,
-        seq: Default::default(),
-    };
+    let observer = DbObserver::new(app.pool.clone(), run_id, lease.fence(0));
     // A registry that cannot be read leaves the run to build every module.
     let module_registry = match DbModules::for_candidate(&app.pool, input.id).await {
         Ok(r) => Some(r),
@@ -620,12 +640,6 @@ pub(crate) async fn run_created(
         .as_ref()
         .map(|trial| &trial.environment)
         .unwrap_or(env);
-    // The replay of the library image the run takes its compiled modules from (ADR 0048). A
-    // private trial runs in another environment and names none.
-    let library_replay = match private_policy {
-        false => crate::library_replay::named_set(app, env).await,
-        true => None,
-    };
     let ctx = Context {
         env: effective_env,
         reference,
@@ -656,7 +670,6 @@ pub(crate) async fn run_created(
         pair_readers_prestage_canary: !private_policy
             && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
-        library_replay,
         analyzer: &app.analyzer,
         modules: module_registry
             .as_ref()
@@ -819,6 +832,20 @@ pub(crate) async fn record_run(
         jobs::lock_running(&mut tx, job.id, &app.config.worker_id, job.locked_at).await?,
         "the job's lease was lost before the result was recorded"
     );
+    // Every slot lease the record names is this claim's and ended, or nothing is recorded (ADR
+    // 0055; `slot_leases::record`).
+    let leases = crate::slots::leases_of(&att.steps)?;
+    qed_core::db::slot_leases::record(
+        &mut tx,
+        &qed_core::db::slot_leases::Claim {
+            job: job.id,
+            worker: app.config.worker_id.clone(),
+            locked_at: job.locked_at,
+            run: run_id,
+        },
+        &leases,
+    )
+    .await?;
     let rows = declaration_rows(out);
     let recorded = record::record_with_intent(
         &mut tx,
@@ -1247,11 +1274,128 @@ pub(crate) async fn wait_for_room(
     Ok(())
 }
 
+/// Why a candidate was skipped for want of an environment. The worker has no public origin, so
+/// the link is the path on the site where the reason is shown.
+fn unserved_reason(toolchain: Option<&str>, have: &[&str]) -> String {
+    let have = have.join(", ");
+    match toolchain {
+        Some(t) => format!(
+            "QED has no environment for {}; it checks {have}. See /toolchains for the releases QED checks.",
+            t.trim()
+        ),
+        None => format!(
+            "QED could not tell which Lean toolchain this needs; it checks {have}. See /toolchains for the releases QED checks."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::room::NoRoom;
     use qed_verify::local::{Command, Outcome};
+
+    /// A finished step `idx` of run's live record, with `reason` to tell its writes apart.
+    fn finished_step(idx: u32, reason: &str) -> StepRecord {
+        serde_json::from_value(serde_json::json!({
+            "idx": idx, "name": format!("build:{idx}"), "kind": "build", "command": [],
+            "image": "i", "sandbox": "none", "started_at": "2026-12-19T00:00:00Z",
+            "finished_at": "2026-12-19T00:00:01Z", "wall_ms": 0, "cpu_ms": 0,
+            "peak_memory_bytes": 0, "exit_code": 0, "signal": null, "verdict": "ok",
+            "reason": reason, "log": null, "outputs": {}
+        }))
+        .unwrap()
+    }
+
+    /// Every write the observer makes for step `idx`.
+    async fn observe_step(observer: &DbObserver, idx: u32) {
+        observer
+            .step_started(idx, &format!("build:{idx}"), StepKind::Build, &[])
+            .await;
+        observer.step_log(idx, b"line\n").await;
+        observer.step_log_truncated(idx).await;
+        observer.step_finished(&finished_step(idx, "first")).await;
+    }
+
+    /// Run `run`'s live record: each step's index, state, reason, whether its live log was cut
+    /// short, and how many live log chunks it has.
+    async fn live_record(pool: &PgPool, run: Uuid) -> Vec<(i32, String, String, bool, i64)> {
+        sqlx::query_as(
+            "select s.idx, s.state, coalesce(s.reason, ''), coalesce(s.log_truncated, false),
+                    (select count(*) from run_log_chunks c
+                     where c.run_id = s.run_id and c.step_idx = s.idx)
+             from run_steps s where s.run_id = $1 order by s.idx",
+        )
+        .bind(run)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A run's live record is written while its lease's fence holds, and not at all once the fence
+    /// is revoked or may have run out on the worker's clock: by then another worker may have taken
+    /// the run up and cleared the record, which it writes again from its own steps (ADR 0053,
+    /// decision 10).
+    #[tokio::test]
+    async fn the_live_record_is_written_only_while_the_lease_holds() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::query("insert into environments (id, toolchain) values ('live-test', 'test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let run = Uuid::new_v4();
+        runs::create_run(&pool, run, None, None, "project", "qed", "live-test")
+            .await
+            .unwrap();
+        let fence = crate::kube::Fence::new(60);
+        let observer = DbObserver::new(pool.clone(), run, fence.clone());
+        observe_step(&observer, 0).await;
+        observer
+            .step_started(1, "build:1", StepKind::Build, &[])
+            .await;
+        let written = live_record(&pool, run).await;
+        assert_eq!(
+            written,
+            vec![
+                // Step 0's live log was marked cut while it ran, and its end keeps the mark.
+                (0, "done".to_string(), "first".to_string(), true, 1),
+                (1, "running".to_string(), String::new(), false, 0),
+            ]
+        );
+        // The worker's lease is lost, or it put the job back, while step 1 runs: its log, the
+        // cut of its log and its end are not written, nor anything after.
+        fence.revoke();
+        observer.step_log(1, b"line\n").await;
+        observer.step_log_truncated(1).await;
+        observer.step_finished(&finished_step(1, "first")).await;
+        observer.step_amended(&finished_step(0, "amended")).await;
+        observe_step(&observer, 2).await;
+        assert_eq!(live_record(&pool, run).await, written);
+        // A lease that may have run out by the worker's own clock, without a revocation.
+        let late = Uuid::new_v4();
+        runs::create_run(&pool, late, None, None, "project", "qed", "live-test")
+            .await
+            .unwrap();
+        let asked = std::time::Instant::now() - Duration::from_secs(60);
+        let observer = DbObserver::new(pool.clone(), late, crate::kube::Fence::since(60, asked));
+        observe_step(&observer, 0).await;
+        assert_eq!(live_record(&pool, late).await, vec![]);
+    }
+
+    #[test]
+    fn the_skip_reason_names_the_releases_and_links_the_toolchains_page() {
+        let have = ["leanprover/lean4:v4.36.0", "leanprover/lean4:v4.37.0"];
+        assert_eq!(
+            unserved_reason(Some(" leanprover/lean4:v4.99.0 "), &have),
+            "QED has no environment for leanprover/lean4:v4.99.0; it checks leanprover/lean4:v4.36.0, leanprover/lean4:v4.37.0. See /toolchains for the releases QED checks."
+        );
+        assert!(
+            unserved_reason(None, &have).ends_with("See /toolchains for the releases QED checks.")
+        );
+    }
 
     /// A deadline can expire while waiting inside a transaction independently of PostgreSQL's
     /// statement timer. The connection from such an attempt must not return to the pool.

@@ -4,12 +4,12 @@
 # whether production works through its queue, then whether it keeps up with main's latest release.
 #
 # From $SITE/api/v1/status it finds verify jobs that have been ready for over two hours while no
-# run of any visibility ended with a result in two hours. A job held for a library replay is not
-# ready, so a backlog released when a replay ends has two hours to start ending runs. Jobs of the
-# cost classes in PARKED_CLASSES (comma-separated; XL when unset, the class QED_CLASSES parks in
-# stubbi/cloud) never run, so they do not count as ready. A release whose status lacks these
-# fields is reported and not judged. Worker restarts and library replays are not judged here
-# (docs/operations.md, "No run ends").
+# run of any visibility ended with a result in two hours. QED no longer holds a job for a library
+# replay (ADR 0058); a job an older release held is not ready until a worker starts and lets it go,
+# and the report names such jobs. Jobs of the cost classes in PARKED_CLASSES (comma-separated; XL
+# when unset, the class QED_CLASSES parks in stubbi/cloud) never run, so they do not count as
+# ready. A release whose status lacks these fields is reported and not judged. Worker restarts are
+# not judged here (docs/operations.md, "No run ends").
 #
 # Then it compares production with main's latest release when a hand-off exists. It reads the
 # newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment
@@ -25,7 +25,7 @@
 #
 # While QED_PRODUCTION is `held` (stubbi/cloud has not activated QED) it reports what it finds and
 # exits 0. Needs a checkout with main's history, curl, gh and jq; the token needs read access to
-# deployments and actions.
+# deployments and actions. The log check uses Python 3 and OpenSSL 3 or later.
 
 set -euo pipefail
 
@@ -91,7 +91,7 @@ stalls() {
   | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
     + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
     + (if .queue.verify.held > 0 then
-         " \(.queue.verify.held) verify jobs are held for a library replay, which keeps up to QED_LIBRARY_REPLAY_RUNS runs of room for its roots while it is pending: where that is all the room, no other verify job runs until the replay ends or stalls."
+         " \(.queue.verify.held) verify jobs are still held for a library replay, which QED no longer runs (ADR 0058): a worker that starts lets them go, and each is due when its hold runs out at the latest."
        else "" end)
     + " Check the worker log, worker_starts and runs in \($site)/api/v1/status, and the Jobs in qed-verify."
 '
@@ -105,6 +105,11 @@ else
   while IFS= read -r line; do
     [[ -z "$line" ]] || found "$line"
   done <<<"$stalled"
+  if seq="$(env -u GH_TOKEN -u GITHUB_TOKEN python3 -I "$(dirname "${BASH_SOURCE[0]}")/check-log-head.py" "$SITE" <<<"$status")"; then
+    say "ok: verified log entry $seq against the pinned production key."
+  else
+    found "$SITE signed log check failed. Check the latest signed head, its public entry and the pinned signing key."
+  fi
   if jq -e '.runs.last_hour.ended != null and .queue.verify != null and .worker_starts != null' \
     <<<"$status" >/dev/null; then
     say "$([[ -z "$stalled" ]] && echo ok || echo status): $(jq -r '

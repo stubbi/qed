@@ -1,0 +1,38 @@
+{% extends "layout.html" %}
+{% block root %}qed-project{% endblock %}
+{% block main %}
+    <article class="th qa-gutter" aria-labelledby="h-name">
+    {%- let runs_tab = false %}
+{% include "parts/project_head.html" %}
+
+    <div class="th-grid">
+    <div class="th-main">
+      <h2 class="sr-only" id="h-results">Verified results</h2>
+      <div class="th-box">
+        <p class="th-run">{% if let Some(l) = latest %}<span class="rc-result {{ l.class }}"><i aria-hidden="true"></i>{{ l.result }}</span>{% else %}<span class="rc-muted">No run has finished yet</span>{% endif %}{% if let Some(w) = pending %}<span class="rc-muted">{{ w }}</span>{% endif %}<span class="th-r">{% if let Some(l) = latest %}<span><a href="{{ l.href }}" class="mono">run {{ l.short }}</a> · <time datetime="{{ l.date_iso }}" title="{{ l.date_title }}">{{ l.date }}</time></span>{% endif %}<a href="{{ shell.runs_href }}">{{ shell.runs_n }} run{% if shell.runs_n != "1" %}s{% endif %}</a></span></p>
+      </div>
+      {%- if !cards.is_empty() %}
+      {%- let search_id = "pj-q" %}
+      {%- let search_label = "Search this project" %}
+      {%- let search_size = "header" %}
+      {%- let search_value = "" %}
+      {%- let search_keep = within.as_slice() %}
+      {%- include "parts/search.html" %}
+      {%- endif %}
+      {%- if cards.is_empty() %}
+      <p class="rc-caption">None yet. Results appear here once QED verifies a theorem of this project.</p>
+      {%- else %}
+      <ol class="xp-list">
+        {%- for c in cards %}
+        {% include "parts/explore_card.html" %}
+        {%- endfor %}
+      </ol>
+      {%- endif %}
+      {%- if let Some(h) = next %}
+      <p class="pf-next"><a href="{{ h }}" rel="next">More results <span aria-hidden="true">→</span></a></p>
+      {%- endif %}
+    </div>
+{% include "parts/project_side.html" %}
+    </div>
+    </article>
+{% endblock %}

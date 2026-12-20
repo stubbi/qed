@@ -23,6 +23,10 @@ pub const SITEMAP_SIZE: i64 = 45_000;
 pub const SITEMAP_MAX: i64 = 50_000;
 /// Profiles per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
 pub const PROFILE_SHARD: i64 = 45_000;
+/// Project pages per sitemap shard, below the limit for the same reason as [`SITEMAP_SIZE`].
+pub const PROJECT_SHARD: i64 = 45_000;
+/// Pages of QED's own releases per sitemap shard, below the limit for the same reason.
+pub const RELEASE_SHARD: i64 = 45_000;
 
 pub(crate) fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
@@ -74,6 +78,14 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
         Ok(b) => b.len().max(1),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     };
+    let project_shards = match st.project_bounds(PROJECT_SHARD).await {
+        Ok(b) => b.len().max(1),
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    let release_shards = match st.release_bounds(RELEASE_SHARD).await {
+        Ok(b) => b.len().max(1),
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
     let last = theorems::latest(&st.db, 1)
         .await
         .ok()
@@ -103,6 +115,20 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
             i + 1
         ));
     }
+    for i in 0..project_shards {
+        s.push_str(&format!(
+            "<sitemap><loc>{}/sitemaps/projects-{}.xml</loc></sitemap>\n",
+            st.cfg.origin,
+            i + 1
+        ));
+    }
+    for i in 0..release_shards {
+        s.push_str(&format!(
+            "<sitemap><loc>{}/sitemaps/releases-{}.xml</loc></sitemap>\n",
+            st.cfg.origin,
+            i + 1
+        ));
+    }
     s.push_str("</sitemapindex>\n");
     text(s, "application/xml; charset=utf-8", 600)
 }
@@ -110,10 +136,17 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
 /// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
-    let mut urls: Vec<(String, Option<String>)> = ["/", "/explore", "/about", "/press", "/connect"]
-        .iter()
-        .map(|p| (st.cfg.url(p), None))
-        .collect();
+    let mut urls: Vec<(String, Option<String>)> = [
+        "/",
+        "/explore",
+        "/about",
+        "/press",
+        "/connect",
+        "/toolchains",
+    ]
+    .iter()
+    .map(|p| (st.cfg.url(p), None))
+    .collect();
     // The course, and the episodes whose video is out with their tasks; the others are
     // placeholders.
     let course = &st.course;
@@ -156,6 +189,12 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     if file.starts_with("profiles-") {
         return sitemap_profiles(st, &file).await;
     }
+    if file.starts_with("projects-") {
+        return sitemap_projects(st, &file).await;
+    }
+    if file.starts_with("releases-") {
+        return sitemap_releases(st, &file).await;
+    }
     let n: i64 = match file
         .strip_prefix("theorems-")
         .and_then(|f| f.strip_suffix(".xml"))
@@ -191,11 +230,110 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     for r in rows {
         s.push_str(&format!(
             "<url><loc>{}</loc>{}</url>\n",
-            xml(&st.cfg.url(&util::slug_path(&r.slug))),
+            xml(&st.cfg.url(&qed_core::address::theorem_path(
+                &r.project_address,
+                &r.name
+            ))),
             r.last_verified_at
                 .as_ref()
                 .map(|t| format!("<lastmod>{}</lastmod>", util::rfc3339(t)))
                 .unwrap_or_default()
+        ));
+    }
+    s.push_str("</urlset>\n");
+    text(s, "application/xml; charset=utf-8", 600)
+}
+
+/// `/sitemaps/projects-{n}.xml`: one shard of the project pages QED indexes, in address order,
+/// each at its canonical address. A shard runs from its first address to the next shard's.
+async fn sitemap_projects(st: Shared, file: &str) -> Response {
+    let n: usize = match file
+        .strip_prefix("projects-")
+        .and_then(|f| f.strip_suffix(".xml"))
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if n >= 1 => n,
+        _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
+    };
+    let bounds = match st.project_bounds(PROJECT_SHARD).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    if n > bounds.len().max(1) {
+        return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
+    }
+    let i = n - 1;
+    // The first shard is open at its start, as for profiles.
+    let from = if i == 0 { "" } else { bounds[i].as_str() };
+    let addresses = match qed_core::read::registry::indexed_addresses(
+        &st.db,
+        from,
+        bounds.get(i + 1).map(String::as_str),
+        SITEMAP_MAX,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
+    let mut s = String::with_capacity(addresses.len() * 80 + 200);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for a in addresses {
+        s.push_str(&format!(
+            "<url><loc>{}</loc></url>\n",
+            xml(&st.cfg.url(&qed_core::address::project_path(&a)))
+        ));
+    }
+    s.push_str("</urlset>\n");
+    text(s, "application/xml; charset=utf-8", 600)
+}
+
+/// `/sitemaps/releases-{n}.xml`: one shard of the pages of QED's own projects: the latest
+/// release of each, at its pinned address, and each theorem in it, with the release's date
+/// (`qed_core::db::native::sitemap_pages`).
+async fn sitemap_releases(st: Shared, file: &str) -> Response {
+    let n: usize = match file
+        .strip_prefix("releases-")
+        .and_then(|f| f.strip_suffix(".xml"))
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if n >= 1 => n,
+        _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
+    };
+    let bounds = match st.release_bounds(RELEASE_SHARD).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    if n > bounds.len().max(1) {
+        return (StatusCode::NOT_FOUND, "no such sitemap").into_response();
+    }
+    let i = n - 1;
+    // The first shard is open at its start, as for profiles.
+    let from = match bounds.get(i) {
+        Some((a, o)) if i > 0 => (a.as_str(), *o),
+        _ => ("", 0),
+    };
+    let to = bounds.get(i + 1).map(|(a, o)| (a.as_str(), *o));
+    let pages = match qed_core::db::native::sitemap_pages(&st.db, from, to, SITEMAP_MAX).await {
+        Ok(p) => p,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        }
+    };
+    let mut s = String::with_capacity(pages.len() * 120 + 200);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for p in pages {
+        let path = if p.name.is_empty() {
+            crate::native::release_path(&p.address, p.release)
+        } else {
+            crate::proof_graph::path(&p.address, p.release, &p.name)
+        };
+        s.push_str(&format!(
+            "<url><loc>{}</loc><lastmod>{}</lastmod></url>\n",
+            xml(&st.cfg.url(&path)),
+            util::rfc3339(&p.published_at)
         ));
     }
     s.push_str("</urlset>\n");
@@ -270,7 +408,10 @@ pub(crate) fn atom(
         xml(&st.cfg.origin)
     );
     for r in rows {
-        let url = st.cfg.url(&util::slug_path(&r.slug));
+        let url = st.cfg.url(&qed_core::address::theorem_path(
+            &r.project_address,
+            &r.name,
+        ));
         // One entry per theorem, dated by its first verification: a feed of new results.
         let when = r
             .first_verified_at
@@ -328,7 +469,8 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          ## Use\n\n\
          - [Explore]({o}/explore?q=prime): find theorems by Lean name or words, then filter by field, status and date, or order them by use\n\
          - [Connect your agent]({o}/connect.md): the MCP server at {o}/mcp, the REST API with OpenAPI at {o}/api/openapi.json, the CLI, the data files and witnesses\n\
-         - [About]({o}/about.md): what a verification checks and what it does not\n\n\
+         - [About]({o}/about.md): what a verification checks and what it does not\n\
+         - [Lean versions]({o}/toolchains): the Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for; as JSON at {o}/api/v1/toolchains\n\n\
          ## Optional\n\n\
          - [Lean 4 from Scratch]({o}/learn/lean-4-from-scratch): a free Lean 4 course in episodes, with tasks QED checks\n\
          - [Press]({o}/press): official logos and media kit\n\
@@ -391,7 +533,17 @@ pub async fn indexnow_hook(
         })
         .filter(|u| u.starts_with(&st.cfg.origin))
         .collect();
-    urls.extend(b.theorems.iter().map(|s| st.cfg.url(&util::slug_path(s))));
+    if !b.theorems.is_empty() {
+        match theorems::addresses_of_slugs(&st.db, &b.theorems).await {
+            Ok(found) => urls.extend(found.iter().map(|(_, address, name)| {
+                st.cfg.url(&qed_core::address::theorem_path(address, name))
+            })),
+            Err(e) => {
+                tracing::error!(error = %e, "indexnow: the theorem addresses could not be read");
+                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+            }
+        }
+    }
     urls.sort();
     urls.dedup();
     if st.cfg.indexnow_key.is_none() {
@@ -509,7 +661,7 @@ pub async fn send_changed_round(st: &Shared) -> Result<(usize, usize), RoundFail
     let urls: Vec<String> = claimed
         .iter()
         .filter(|c| c.public)
-        .map(|c| st.cfg.url(&util::slug_path(&c.slug)))
+        .map(|c| st.cfg.url(&c.path))
         .collect();
     if !urls.is_empty() {
         submit(st, &urls).await.map_err(RoundFailed::Refused)?;
@@ -559,11 +711,15 @@ pub async fn opensearch(State(st): State<Shared>) -> Response {
     text(body, "application/opensearchdescription+xml", 86400)
 }
 
+/// The page colour, `--qa-paper` in the stylesheet: the browser chrome of every page and of an
+/// installed app (design.md, Colour tokens). `layout.html` and a test in `tests/site.rs` keep to it.
+pub const THEME_COLOR: &str = "#10100f";
+
 /// `/site.webmanifest`
 pub async fn manifest(State(st): State<Shared>) -> Response {
     let body = json!({
         "name": "QED", "short_name": "QED", "start_url": "/", "display": "browser",
-        "background_color": "#f3f4ef", "theme_color": "#141920",
+        "background_color": THEME_COLOR, "theme_color": THEME_COLOR,
         "icons": [
             {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
             {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
@@ -601,6 +757,7 @@ type ExportRow = (
     String,
     String,
     String,
+    String,
     Option<String>,
     Option<String>,
     Option<Vec<String>>,
@@ -620,8 +777,8 @@ fn async_stream(
             return None;
         }
         let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
-            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
-             from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
+            "select t.id, t.slug, p.address, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
+             from theorems t join projects p on p.id = t.project_id left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
              where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
         )
         .bind(&listed)
@@ -632,10 +789,10 @@ fn async_stream(
             Ok(rows) if !rows.is_empty() => {
                 let last = rows.last().map(|r| r.0);
                 let mut chunk = String::new();
-                for (_, slug, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
+                for (_, slug, address, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
                     chunk.push_str(&json!({"slug": slug, "name": name, "status": status, "polarity": polarity, "type": ty, "module": module, "axioms": axioms,
                         "verified_at": at.as_ref().map(util::rfc3339), "verification_id": vid, "attestation_sha256": ah,
-                        "url": format!("{origin}{}", util::slug_path(&slug))}).to_string());
+                        "url": format!("{origin}{}", qed_core::address::theorem_path(&address, &name))}).to_string());
                     chunk.push('\n');
                 }
                 Some((Ok(chunk), (db, listed, origin, last, false)))

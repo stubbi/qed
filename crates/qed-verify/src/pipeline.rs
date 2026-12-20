@@ -250,9 +250,6 @@ pub struct Context<'a> {
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
-    /// The passing replay of the library image's own modules, which the trusted worker found for
-    /// this environment and the attestation names (ADR 0048). `None` names none.
-    pub library_replay: Option<qed_core::attestation::LibraryReplayRef>,
     /// Where a pair's exports are parsed for its analysis and for the files its export kernels
     /// check: in a child process ([`Analyzer::this_binary`]), or here ([`IN_PROCESS`]).
     pub analyzer: &'a Analyzer,
@@ -668,6 +665,14 @@ impl<'a> Recorder<'a> {
         if let Some(batch) = &outcome.batch {
             outputs.insert("batch".into(), json!(batch));
         }
+        // Which path served the step (ADR 0055): a slot, or the executor's own after a slot could
+        // not.
+        if let Some(slot) = &outcome.slot {
+            outputs.insert("slot".into(), json!(slot));
+        }
+        if let Some(why) = &outcome.slot_fault {
+            outputs.insert("slot_fault".into(), json!(why));
+        }
         let record = StepRecord {
             idx,
             name: name.into(),
@@ -675,9 +680,10 @@ impl<'a> Recorder<'a> {
             command,
             image: self.ctx.executor.image(),
             sandbox: outcome
-                .batch
+                .slot
                 .as_ref()
-                .map(|b| b.sandbox.clone())
+                .map(|s| s.sandbox.clone())
+                .or_else(|| outcome.batch.as_ref().map(|b| b.sandbox.clone()))
                 .unwrap_or_else(|| self.ctx.executor.sandbox()),
             started_at: started,
             finished_at: now(),
@@ -1087,6 +1093,7 @@ impl<'a> Context<'a> {
             warm_placement_canary: self.warm_placement_canary,
             strict_dependency_readback: false,
             hide: vec![],
+            slot: None,
         }
     }
 
@@ -1145,6 +1152,12 @@ impl<'a> Context<'a> {
             verifier: format!("qed-verify {VERSION}"),
             verifier_sha256,
             kernel_profile: self.env.kernel_profile.clone(),
+            // The library image QED takes as given, when it is one (ADR 0058): the record says
+            // so, so that the trust basis of the run's kernels is in what the log seals.
+            library: qed_core::library_basis::LibraryRecord::of(
+                &self.env.id,
+                self.env.images.get("environment").map(String::as_str),
+            ),
         }
     }
 
@@ -1442,7 +1455,7 @@ impl KernelExport<'_> {
         axioms: &[String],
         evidence: &mut BTreeMap<String, Value>,
         turn: &ExportReads,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, SlotInputs), String> {
         mkdir(&self.dir).map_err(|e| e.to_string())?;
         evidence.insert(
             "export_sha256".into(),
@@ -1465,6 +1478,7 @@ impl KernelExport<'_> {
             evidence.insert("checked_export_sha256".into(), json!(c.sha256));
         }
         let checked = c.path.as_path();
+        let mut slot = SlotInputs::default();
         let config = self
             .dir
             .join(format!("{}.json", k.name.replace(['/', ' '], "-")));
@@ -1481,18 +1495,81 @@ impl KernelExport<'_> {
             } else {
                 axioms
             };
-            let cfg = json!({"use_stdin": false, "export_file_path": checked,
-                "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
-                "num_threads": 2, "nat_extension": true, "string_extension": true});
+            let cfg = nanoda_config(&checked.display().to_string(), allowed);
             std::fs::write(&config, cfg.to_string()).map_err(|e| e.to_string())?;
+            slot.config = Some(
+                nanoda_config(&crate::slot::placeholder("export"), allowed)
+                    .to_string()
+                    .into_bytes(),
+            );
         }
-        Ok(k.argv
+        slot.checked = checked.to_path_buf();
+        Ok((
+            k.argv
+                .iter()
+                .map(|a| {
+                    a.replace("{export}", &checked.display().to_string())
+                        .replace("{config}", &config.display().to_string())
+                })
+                .collect(),
+            slot,
+        ))
+    }
+}
+
+/// What a slot needs of one export kernel's input: the file the kernel checks, and its
+/// configuration where it takes one, which names the file as the slot's input `export`.
+#[derive(Default)]
+struct SlotInputs {
+    checked: PathBuf,
+    config: Option<Vec<u8>>,
+}
+
+/// nanoda's configuration for the export at `path`, with `allowed` the axioms it may use.
+fn nanoda_config(path: &str, allowed: &[String]) -> Value {
+    json!({"use_stdin": false, "export_file_path": path,
+        "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
+        "num_threads": 2, "nat_extension": true, "string_extension": true})
+}
+
+/// The slot plan of export kernel `k` on one export (ADR 0055): its command with the slot's
+/// inputs in place of the files, the same environment, the checked export and, for a kernel
+/// that takes one, its configuration.
+fn kernel_slot_plan(
+    env: &Environment,
+    step: &str,
+    k: &KernelSpec,
+    cmd_env: &[(String, String)],
+    inputs: SlotInputs,
+) -> crate::slot::Plan {
+    use crate::slot::{PlanInput, PlanSource, placeholder};
+    let mut plan_inputs = vec![PlanInput {
+        name: "export".into(),
+        source: PlanSource::File(inputs.checked),
+        template: false,
+    }];
+    if let Some(config) = inputs.config {
+        plan_inputs.push(PlanInput {
+            name: "config".into(),
+            source: PlanSource::Bytes(config),
+            template: true,
+        });
+    }
+    crate::slot::Plan {
+        role: crate::slot::RoleKind::Kernel,
+        environment: env.id.clone(),
+        step: step.into(),
+        kernel: k.name.clone(),
+        argv: k
+            .argv
             .iter()
             .map(|a| {
-                a.replace("{export}", &checked.display().to_string())
-                    .replace("{config}", &config.display().to_string())
+                a.replace("{export}", &placeholder("export"))
+                    .replace("{config}", &placeholder("config"))
             })
-            .collect())
+            .collect(),
+        env: cmd_env.to_vec(),
+        inputs: plan_inputs,
     }
 }
 
@@ -1694,12 +1771,14 @@ async fn prepare_kernels(
                     continue;
                 };
                 let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+                let mut slot_inputs = Vec::new();
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
                         let mut evidence = BTreeMap::new();
-                        let argv =
+                        let (argv, slot) =
                             input.arguments(k, ctx.limits, axioms, &mut evidence, exports)?;
+                        slot_inputs.push(slot);
                         if let Some((role, module)) = input.module {
                             evidence.insert("module".into(), json!(module));
                             compared_evidence.entry(role).or_default().push(evidence);
@@ -1748,6 +1827,13 @@ async fn prepare_kernels(
                 // counts asks for the executor's default until it is measured where it counts.
                 if !k.counts {
                     c.memory = Some(export_memory);
+                }
+                // A kernel of the run's one export may run in a slot instead (ADR 0055); one that
+                // checks compared exports too runs them in one command, as a Job.
+                if slot_inputs.len() == 1
+                    && let Some(slot) = slot_inputs.pop()
+                {
+                    c.slot = Some(kernel_slot_plan(ctx.env, &name, k, &c.env, slot));
                 }
                 c
             }
@@ -3426,7 +3512,8 @@ async fn run_pair_inner(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: dependency_record.clone(),
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -3459,6 +3546,7 @@ async fn run_pair_inner(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;
@@ -4669,7 +4757,8 @@ async fn run_project_input(
     let attestation = Attestation {
         schema: SCHEMA.into(),
         research_dependency: None,
-        library_replay: ctx.library_replay.clone(),
+        // QED no longer replays library images (ADR 0058): a run names no replay set.
+        library_replay: None,
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {
@@ -4694,6 +4783,7 @@ async fn run_project_input(
         },
         steps,
         run: ctx.run_info(&started),
+        export_check: None,
         attestation_sha256: String::new(),
     }
     .seal()?;
@@ -5425,6 +5515,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
         let k = kernel(
             &[
@@ -5770,6 +5861,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
         // As `prepare_kernels` does before any kernel's arguments are made.
         input
@@ -5781,7 +5873,7 @@ mod tests {
             )
             .await;
         let mut evidence = BTreeMap::new();
-        let argv = input
+        let (argv, slot) = input
             .arguments(
                 &nanoda,
                 Limits::default(),
@@ -5793,6 +5885,16 @@ mod tests {
         let cfg: Value = serde_json::from_slice(&std::fs::read(&argv[1]).unwrap()).unwrap();
         let checked = PathBuf::from(cfg["export_file_path"].as_str().unwrap());
         assert_ne!(checked, file);
+        // A slot checks the same file, and its configuration names it as the slot's input.
+        assert_eq!(slot.checked, checked);
+        let slot_cfg: Value = serde_json::from_slice(slot.config.as_deref().unwrap()).unwrap();
+        assert_eq!(slot_cfg["export_file_path"], "{input:export}");
+        let mut same = slot_cfg.clone();
+        same["export_file_path"] = cfg["export_file_path"].clone();
+        assert_eq!(
+            same, cfg,
+            "the slot's configuration differs only in the path"
+        );
         let text = std::fs::read_to_string(&checked).unwrap();
         assert!(
             text.contains(r#""name":5,"#) && !text.contains(r#""name":6,"#),

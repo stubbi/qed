@@ -6,6 +6,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use qed_core::read::search;
+use qed_core::read::statement::MAX_STATEMENT_BYTES;
 use serde::Deserialize;
 
 use super::explore::Card;
@@ -86,7 +87,8 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         return to_explore(&q);
     }
     let r: PageResult = async {
-        let statement: String = q.statement.unwrap_or_default().chars().take(20_000).collect();
+        let mut statement = q.statement.unwrap_or_default();
+        statement.truncate(statement.floor_char_boundary(MAX_STATEMENT_BYTES));
         let found = if statement.trim().is_empty() {
             None
         } else {

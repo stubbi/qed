@@ -76,8 +76,8 @@ fi
 # user with HOME on the only writable path, and the binaries the environments name. The batch pod's
 # bubblewrap is the pinned package, and not setuid (docs/decisions/0046-multi-pair-runs.md).
 # qed-modcheck and the counted module kernels key the library replay
-# (docs/decisions/0048-library-environment-replay.md): the image must have exactly the SHA-256
-# that deploy/verify/keyed-binaries.sha256 names. A change that moves one moves that file too.
+# (docs/decisions/0048-library-environment-replay.md). Their binaries and both export inputs
+# must have the SHA-256 values in deploy/verify/keyed-binaries.sha256. Update pins together.
 bubblewrap="$(sed -n 's/^ARG BUBBLEWRAP_VERSION=//p' deploy/verify/Dockerfile)"
 [[ -n "$bubblewrap" ]] || fail "deploy/verify/Dockerfile pins no BUBBLEWRAP_VERSION"
 keyed_file=deploy/verify/keyed-binaries.sha256
@@ -91,6 +91,7 @@ done
 # shellcheck disable=SC2016 # the image's shell expands these
 checks='set -e
 git --version
+test "$(cat /opt/qed/environments/qed-verify.sha256)" = "$(sha256sum /usr/local/bin/qed-verify)"
 test "$(dpkg-query -W -f "\${Version}" bubblewrap)" = "$BUBBLEWRAP_VERSION"
 test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION%%-*}"
 test ! -u /usr/bin/bwrap && test ! -g /usr/bin/bwrap
@@ -105,6 +106,8 @@ for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron
   test -x /opt/lean/v4.36.0/bin/$k
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
+test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
+test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 test -x /opt/qed-export/v4.33.1/bin/qed-view-report
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
@@ -134,7 +137,7 @@ for line in "${expected[@]}"; do
   binary="${line#*  }"
   actual="$(grep -E "^[0-9a-f]{64}  $binary\$" <<<"$out")" || fail "$ref gave no SHA-256 of $binary: $out"
   [[ "$actual" == "$line" ]] ||
-    fail "$binary in $ref has SHA-256 ${actual%%  *}, not the ${line%%  *} that $keyed_file names; the library replay is keyed by it"
+    fail "$binary in $ref has SHA-256 ${actual%%  *}, expected ${line%%  *} from $keyed_file"
   echo "sha256: $actual"
 done
 echo "ok: $ref has /bin/sh, git, bubblewrap $bubblewrap and both Lean toolchains with their kernels, exporters and module checkers"

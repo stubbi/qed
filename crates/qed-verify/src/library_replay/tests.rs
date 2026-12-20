@@ -478,6 +478,7 @@ fn kernel(name: &str, input: KernelInput, binary: &Path, counts: bool) -> Kernel
         standard_axioms_only: false,
         family: Some(name.into()),
         own: name == "lean",
+        export_input: None,
     }
 }
 

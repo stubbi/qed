@@ -2,7 +2,7 @@
 mod dependency_report;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::response::Response;
 use qed_core::db::batch_publications as publications;
 use qed_core::db::verification_batches as db;
@@ -16,6 +16,12 @@ use crate::{
 };
 
 fn api_error(error: db::Error) -> ApiError {
+    api_error_at("", error)
+}
+
+/// [`api_error`] where the site's origin is known, so an unserved toolchain links to the absolute
+/// `/toolchains` page.
+fn api_error_at(origin: &str, error: db::Error) -> ApiError {
     use db::Error::*;
     match error {
         Unauthorized => {
@@ -69,27 +75,38 @@ fn api_error(error: db::Error) -> ApiError {
             error.to_string(),
             "Withdraw only items requested for publication; the batch status shows each item's publication.",
         ),
+        // The same words as a native push of a release QED does not check.
+        UnservedToolchain(toolchain) => {
+            let (message, next) = crate::native::unsupported_toolchain_copy(&toolchain, origin);
+            ApiError::bad_request(message, next)
+        }
         UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
             error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
+        ),
+        ExportNotUploaded(key) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "export_not_uploaded",
+            format!("Item {key} names an export this client did not upload."),
+            "Upload each item's export with PUT /api/v1/exports/{sha256} first, then send the batch again.",
         ),
         Database(e) => e.into(),
     }
 }
 
-fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(s, _)| s.eq_ignore_ascii_case("Bearer"))
-        .map(|(_, t)| t)
+// A credential refused during rate limiting cannot authenticate independently here,
+// even if its grant has since been re-enabled.
+fn token<'a>(state: &Shared, headers: &'a HeaderMap) -> Result<&'a str, ApiError> {
+    crate::native::bearer(headers)
+        .filter(|token| !state.callers.refused(token))
         .ok_or_else(|| api_error(db::Error::Unauthorized))
 }
 
 // Authenticate and bound admission before the JSON extractor allocates the body.
 pub(crate) struct Admission {
     token: String,
+    owner: Uuid,
+    environments: Vec<String>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl FromRequestParts<Shared> for Admission {
@@ -111,8 +128,8 @@ impl FromRequestParts<Shared> for Admission {
         if !decision.allowed {
             return Err(ApiError::limited(&decision, "batch submissions a minute"));
         }
-        let token = token(&parts.headers)?.to_owned();
-        db::owner(&state.db, &token).await.map_err(api_error)?;
+        let token = token(state, &parts.headers)?.to_owned();
+        let (owner, environments) = db::client(&state.db, &token).await.map_err(api_error)?;
         let permit = SLOTS
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
             .clone()
@@ -129,6 +146,8 @@ impl FromRequestParts<Shared> for Admission {
             })?;
         Ok(Self {
             token,
+            owner,
+            environments,
             _permit: permit,
         })
     }
@@ -137,13 +156,39 @@ impl FromRequestParts<Shared> for Admission {
 pub(crate) async fn post(
     State(state): State<Shared>,
     admission: Admission,
-    body: Result<Json<Batch>, JsonRejection>,
+    body: crate::native::JsonWithBytes<Batch>,
 ) -> Result<Response, ApiError> {
     let token = &admission.token;
-    let Json(batch) = body.map_err(body_error)?;
+    let batch = match body.json {
+        Ok(Json(batch)) => batch,
+        Err(rejection) => {
+            let pointer = "/input/revision/source/toolchain";
+            let owner = admission.owner;
+            crate::native::record_refused_toolchains(
+                &state,
+                &body.bytes,
+                true,
+                pointer,
+                owner,
+                "batch",
+            )
+            .await;
+            return Err(body_error(rejection));
+        }
+    };
+    // Checks of submitted exports (ADR 0056): every limit is checked before the batch is recorded,
+    // and while the kind is off in an item's environment the batch is refused whole.
+    let checks = batch.items.iter().any(|i| i.input.is_export());
+    if checks {
+        crate::checks::admissible_batch(&state, admission.owner, admission.environments, &batch)
+            .await?;
+    }
     let (id, created) = db::submit(&state.db, token, &batch)
         .await
-        .map_err(api_error)?;
+        .map_err(|e| api_error_at(&state.cfg.origin, e))?;
+    if checks {
+        crate::checks::make_batch_checks(&state, admission.owner, id).await?;
+    }
     let status = db::status(&state.db, token, id).await.map_err(api_error)?;
     Ok(no_store(
         if created {
@@ -160,7 +205,7 @@ pub(crate) async fn get(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let status = db::status(&state.db, token(&headers)?, id)
+    let status = db::status(&state.db, token(&state, &headers)?, id)
         .await
         .map_err(api_error)?;
     Ok(no_store(StatusCode::OK, status))
@@ -230,7 +275,7 @@ pub(crate) async fn evidence(
     Path((batch, item)): Path<(Uuid, Uuid)>,
     ApiQuery(query): ApiQuery<EvidenceQuery>,
 ) -> Result<Response, ApiError> {
-    let token = token(&headers)?;
+    let token = token(&state, &headers)?;
     if let Some(ReportQuery::Dependency) = query.report {
         let verification = query.verification_id.ok_or_else(|| {
             ApiError::bad_request(

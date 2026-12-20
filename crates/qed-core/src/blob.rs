@@ -52,6 +52,18 @@ pub trait BlobStore: Send + Sync {
         let bytes = tokio::fs::read(path).await?;
         self.put(bytes).await
     }
+    /// Store `bytes` whether or not the store holds them already, and return their SHA-256. A
+    /// caller that answers someone else's upload uses it: [`BlobStore::put`] skips the write for
+    /// bytes already stored, so how long it took would tell the sender whether anyone stored
+    /// them. The same bytes again change nothing. The default is [`BlobStore::put`].
+    async fn put_always(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        self.put(bytes).await
+    }
+    /// [`BlobStore::put_always`] of a file from disk.
+    async fn put_file_always(&self, path: &Path) -> anyhow::Result<String> {
+        let bytes = tokio::fs::read(path).await?;
+        self.put_always(bytes).await
+    }
 }
 
 fn check_hex(sha256: &str) -> anyhow::Result<()> {
@@ -84,10 +96,15 @@ impl LocalBlobStore {
 impl BlobStore for LocalBlobStore {
     async fn put(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
         let sha = hex::encode(Sha256::digest(&bytes));
-        let path = self.path(&sha);
-        if tokio::fs::try_exists(&path).await? {
+        if tokio::fs::try_exists(&self.path(&sha)).await? {
             return Ok(sha);
         }
+        self.put_always(bytes).await
+    }
+
+    async fn put_always(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        let sha = hex::encode(Sha256::digest(&bytes));
+        let path = self.path(&sha);
         let dir = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
@@ -198,6 +215,12 @@ impl BlobStore for S3BlobStore {
         if self.exists(&sha).await? {
             return Ok(sha);
         }
+        self.store.put(&self.path(&sha), bytes.into()).await?;
+        Ok(sha)
+    }
+
+    async fn put_always(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        let sha = hex::encode(Sha256::digest(&bytes));
         self.store.put(&self.path(&sha), bytes.into()).await?;
         Ok(sha)
     }
@@ -456,6 +479,33 @@ mod tests {
         assert!(s.get(&sha).await.is_err());
         assert!(s.get("../../etc/passwd").await.is_err());
         assert!(!s.exists(&"0".repeat(64)).await.unwrap());
+    }
+
+    /// `put_always` writes even when the object is there, so its time tells nothing about what
+    /// others stored: over a wrong object, `put` leaves it and `put_always` writes the bytes.
+    #[tokio::test]
+    async fn put_always_writes_whether_or_not_the_object_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalBlobStore::new(dir.path());
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let bucket = S3BlobStore::on(memory.clone(), "b");
+        let sha = hex::encode(Sha256::digest(b"hello"));
+        std::fs::create_dir_all(local.path(&sha).parent().unwrap()).unwrap();
+        std::fs::write(local.path(&sha), b"jello").unwrap();
+        memory
+            .put(&bucket.path(&sha), b"jello".to_vec().into())
+            .await
+            .unwrap();
+        let stores: [&dyn BlobStore; 2] = [&local, &bucket];
+        for s in stores {
+            assert_eq!(s.put(b"hello".to_vec()).await.unwrap(), sha);
+            assert!(s.get(&sha).await.is_err(), "put skips bytes it holds");
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), b"hello").unwrap();
+            assert_eq!(s.put_file_always(file.path()).await.unwrap(), sha);
+            assert_eq!(s.get(&sha).await.unwrap(), b"hello");
+            assert_eq!(s.put_always(b"hello".to_vec()).await.unwrap(), sha);
+        }
     }
 
     async fn collect(s: BlobStream) -> (Vec<Vec<u8>>, Option<String>) {
