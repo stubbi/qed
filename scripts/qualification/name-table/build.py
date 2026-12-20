@@ -172,6 +172,10 @@ def build(verify, output, pin):
             raise
         table = work / "table"
         digest = check_table(table, modules, work / "reading", expected)
+        if os.getenv("FC_PROBE") == "1":
+            from probe import probe
+            (source / "packages").mkdir()
+            probe(verify, source, work, ENV, SHA, digest, ["--user", f"{os.getuid()}:{os.getgid()}"])
         table.chmod(0o444)
         os.link(table, target)  # Atomic, same filesystem, no replacement.
     print(f"{'Reproduced' if expected else 'Unpinned candidate'}: {target}\n"

@@ -1,0 +1,43 @@
+name: Probe both FC export kernels on the deployed image
+on:
+  push:
+    branches: [bench/fc-counted-probe]
+    paths:
+      - .github/workflows/fc-table.yaml
+      - scripts/qualification/name-table/**
+permissions: {}
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERIFY: ghcr.io/stubbi/qed-verify@sha256:50c2afc31b81549751261019fdadb0c141e902e2d928662ce3d2648953fefe13
+      # Reviewed candidate from run 50572456896, job 156047293633.
+      PIN: "v4.33.1-fc-9097e2f9:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef:f9f1ddd2fb148c85488fd707b68a21b0a413949e97f6e988e08ea546847703fc"
+      COMMIT: c9fb6c44344d0a93ddd99dbeadcbce0c12f507f7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the operator recipe
+        run: python3 -m unittest discover -s scripts/tests -p test_name_table_recipe.py
+      - run: scripts/free-runner-disk.sh
+      - run: scripts/install-ci-tools.sh cosign
+      - name: Verify the two signed releases and pull by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          trap 'docker logout ghcr.io' EXIT
+          python3 scripts/qualification/name-table/build.py prepare "$VERIFY" "$COMMIT"
+      - name: Rebuild and probe the pinned table in a networkless container
+        run: |
+          set -euo pipefail
+          df -h /
+          FC_PROBE=1 python3 scripts/qualification/name-table/build.py build "$VERIFY" "$RUNNER_TEMP/reproduced" --pin "$PIN"
+          cd "$RUNNER_TEMP/reproduced"
+          echo "${PIN##*:}  v4.33.1-fc-9097e2f9.bin" | sha256sum --check
