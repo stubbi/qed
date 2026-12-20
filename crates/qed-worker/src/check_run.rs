@@ -28,6 +28,7 @@
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
 mod builds;
+pub mod closure_input;
 mod entries;
 mod input;
 mod reader;
