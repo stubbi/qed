@@ -114,8 +114,8 @@ pub(crate) fn failures_decision(limiter: &RateLimiter, ip: &str) -> Decision {
     limiter.peek(limit, &key)
 }
 
-/// Count one authentication of `ip`: a failed one, or one of an account not raised past the
-/// default.
+/// Count one authentication of `ip`: a failed one, or one of an account not raised above its
+/// plan.
 pub(crate) fn count_failure(limiter: &RateLimiter, ip: &str) {
     let (limit, key) = failures(ip);
     limiter.hit(limit, &key);
@@ -137,11 +137,12 @@ fn window(limits: &Limits, limit: Limit) -> Option<ratelimit::Limit> {
 }
 
 /// Whether a request of an account with `limits` also counts against its address, as every
-/// request did before limits per account: unless the operator raised `limit` for it past the
-/// built-in default. A few accounts on one address then get no more from it than before, and a
-/// raised account, such as the throughput benchmark's, gets what it was given.
+/// request did before limits per account: unless the operator raised `limit` for it above its
+/// plan's value. A few accounts on one address then get no more from it than before, and a raised
+/// account, such as the throughput benchmark's, gets what it was given. Raising the plan raises no
+/// account above it.
 pub(crate) fn per_address(limits: &Limits, limit: Limit) -> bool {
-    limits.get(limit) <= limit.default_value()
+    !limits.raised(limit)
 }
 
 /// [`per_address`] for `account`, read through the cache.
@@ -151,7 +152,7 @@ pub(crate) async fn counts_per_address(st: &AppState, account: Uuid, limit: Limi
 
 /// Count one request of `account` against `limit`, at the account's limit; and against the
 /// address's window `address` (`ratelimit::READ` or `MCP`, its address, what it counts) unless the
-/// account was raised past the default ([`per_address`]). The answer is the account's.
+/// account was raised above its plan ([`per_address`]). The answer is the account's.
 pub(crate) async fn request(
     st: &AppState,
     account: Uuid,

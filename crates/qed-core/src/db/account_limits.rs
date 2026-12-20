@@ -141,6 +141,7 @@ pub struct Limits {
     pub plan: String,
     values: [i64; 10],
     overridden: [bool; 10],
+    plan_values: [i64; 10],
 }
 
 impl Limits {
@@ -150,6 +151,7 @@ impl Limits {
             plan: DEFAULT_PLAN.into(),
             values: Limit::ALL.map(Limit::default_value),
             overridden: [false; 10],
+            plan_values: Limit::ALL.map(Limit::default_value),
         }
     }
 
@@ -162,19 +164,29 @@ impl Limits {
         self.overridden[limit.index()]
     }
 
+    /// The plan's value of `limit`, whatever the account's own.
+    pub fn plan_value(&self, limit: Limit) -> i64 {
+        self.plan_values[limit.index()]
+    }
+
+    /// Whether the operator raised `limit` for this account above its plan's value.
+    pub fn raised(&self, limit: Limit) -> bool {
+        self.get(limit) > self.plan_value(limit)
+    }
+
     /// `get` as a request count for an in-memory window, which counts in `u32`.
     pub fn per_window(&self, limit: Limit) -> u32 {
         u32::try_from(self.get(limit).max(0)).unwrap_or(u32::MAX)
     }
 }
 
-/// `coalesce(a.x, p.x), a.x is not null` for each limit, in [`Limit::ALL`]'s order.
+/// `coalesce(a.x, p.x), a.x is not null, p.x` for each limit, in [`Limit::ALL`]'s order.
 fn effective_columns() -> String {
     Limit::ALL
         .iter()
         .map(|l| {
             let c = l.name();
-            format!("coalesce(a.{c}, p.{c}), a.{c} is not null")
+            format!("coalesce(a.{c}, p.{c}), a.{c} is not null, p.{c}")
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -196,10 +208,12 @@ fn limits_from(row: &sqlx::postgres::PgRow) -> Result<Limits, sqlx::Error> {
         plan: row.try_get(0)?,
         values: [0; 10],
         overridden: [false; 10],
+        plan_values: [0; 10],
     };
     for i in 0..Limit::ALL.len() {
-        limits.values[i] = row.try_get(1 + 2 * i)?;
-        limits.overridden[i] = row.try_get(2 + 2 * i)?;
+        limits.values[i] = row.try_get(1 + 3 * i)?;
+        limits.overridden[i] = row.try_get(2 + 3 * i)?;
+        limits.plan_values[i] = row.try_get(3 + 3 * i)?;
     }
     Ok(limits)
 }
@@ -775,7 +789,7 @@ async fn record(
 pub async fn plan(pool: &PgPool, name: &str) -> Result<Limits, Error> {
     let columns = Limit::ALL
         .iter()
-        .map(|l| format!("{}, false", l.name()))
+        .map(|l| format!("{0}, false, {0}", l.name()))
         .collect::<Vec<_>>()
         .join(", ");
     let row = sqlx::query(&format!(

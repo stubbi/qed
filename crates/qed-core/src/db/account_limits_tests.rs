@@ -368,6 +368,47 @@ async fn a_failed_read_keeps_the_last_known_limits() {
     assert_eq!(cache.get_or_last(&closed, bob).await, Limits::defaults());
 }
 
+/// An account is raised for a limit when its value is above its plan's: an override at or below
+/// the plan is not, and raising the plan raises no account.
+#[tokio::test]
+async fn raised_is_above_the_plan() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let alice = identity(&pool, "qed:alice").await;
+    let bob = identity(&pool, "qed:bob").await;
+    let api = Limit::ApiRequestsPerMinute;
+    assert!(!Limits::defaults().raised(api));
+    set(&pool, &account(alice), &change(&[(api, 1200)]), "operator")
+        .await
+        .unwrap();
+    set(&pool, &account(bob), &change(&[(api, 600)]), "operator")
+        .await
+        .unwrap();
+    let a = load(&pool, alice).await.unwrap();
+    assert!(a.raised(api) && a.plan_value(api) == 600);
+    assert!(!load(&pool, bob).await.unwrap().raised(api));
+    set(
+        &pool,
+        &Target::Plan(DEFAULT_PLAN.into()),
+        &change(&[(api, 1500)]),
+        "operator",
+    )
+    .await
+    .unwrap();
+    let (a, b) = (
+        load(&pool, alice).await.unwrap(),
+        load(&pool, bob).await.unwrap(),
+    );
+    assert_eq!((a.plan_value(api), b.plan_value(api)), (1500, 1500));
+    assert!(!a.raised(api) && !b.raised(api));
+    let other = load(&pool, identity(&pool, "qed:carol").await)
+        .await
+        .unwrap();
+    assert!(!other.raised(api) && other.get(api) == 1500);
+}
+
 /// An account is named by its id, its full handle, or a QED account's handle; a plan by
 /// `plan:NAME`.
 #[tokio::test]
