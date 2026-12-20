@@ -5515,6 +5515,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
         let k = kernel(
             &[
@@ -5860,6 +5861,7 @@ mod tests {
             standard_axioms_only: false,
             family: None,
             own: false,
+            export_input: None,
         };
         // As `prepare_kernels` does before any kernel's arguments are made.
         input

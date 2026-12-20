@@ -1213,12 +1213,14 @@ mod tests {
                 family: "lean".into(),
                 own: true,
                 standard_axioms_only: false,
+                parser: None,
             },
             CountedKernel {
                 name: "kernel:nanoda".into(),
                 family: "nanoda".into(),
                 own: false,
                 standard_axioms_only: false,
+                parser: None,
             },
         ]
     }
