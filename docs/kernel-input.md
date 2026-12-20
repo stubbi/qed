@@ -19,8 +19,8 @@ own that takes only the canonical spelling (keys in byte order, each once, no sp
 Each kernel's parser is named in the environment file (`export_input.parser`, with the SHA-256 of
 its source file), and a check's step outputs name it (`parser`). `qed_core::listing::enough` counts
 two kernels that read with one parser as one family (rule 2). The export inputs are binaries of
-their own, so the module kernels and their keyed binaries (`deploy/verify/keyed-binaries.sha256`)
-do not change.
+their own. The module kernels keep their existing digests. The release smoke test also compares
+both installed export inputs with their own pins in `deploy/verify/keyed-binaries.sha256`.
 
 ## What the kernel does
 
@@ -80,7 +80,9 @@ imports them: the submission's library imports, then those of each registry modu
 `kind` is `entries` for every unit but the last and `submission` for the last. `lines` is the
 number of lines of the unit, a canonical export with its meta line. `copies` are the ordinals, from
 0, of the unit's declaration lines that are marked as copies of a library theorem (decision 2); the
-submission marks none. Every header is spelled exactly as here: keys sorted, no spaces, and the
+submission marks none. In `qed.kernel-request/v1`, a copied registry entry is restricted to its meta
+line and one theorem declaration, so its only possible ordinal is 0. A later request schema may
+carry an authenticated ordinal for a copied theorem with dependency declarations. Every header is spelled exactly as here: keys sorted, no spaces, and the
 kernel refuses another spelling.
 
 Each registry entry is a unit of its own, in the order of the closure: each registry module after

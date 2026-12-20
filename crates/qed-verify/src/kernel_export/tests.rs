@@ -59,7 +59,7 @@ fn request() -> KernelRequest {
         vec![lib("Init")],
         vec![
             entry("A.x", &["{\"a\":1}"], false),
-            entry("A.t", &["{\"t\":1}"], true),
+            entry("A.t", &["{\"meta\":1}", "{\"t\":1}"], true),
         ],
     );
     let b = module(
@@ -93,7 +93,7 @@ fn a_request_becomes_the_kernel_input_of_its_closure_in_import_order() {
         text,
         "{\"format\":\"qed.kernel-input/v1\",\"imports\":[[\"Mathlib\",\"Data\",\"Nat\"],[\"Init\"]],\"units\":4}\n\
          {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"a\":1}\n\
-         {\"copies\":[0],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"t\":1}\n\
+         {\"copies\":[0],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":2}\n{\"meta\":1}\n{\"t\":1}\n\
          {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"entries\",\"lines\":1}\n{\"b\":1}\n\
          {\"copies\":[],\"form\":\"qed.canonical-export/v1\",\"kind\":\"submission\",\"lines\":2}\n{\"s\":1}\n{\"s\":2}\n"
     );
@@ -164,6 +164,26 @@ fn a_slot_refuses_lines_that_do_not_hash_to_what_the_request_names() {
         en.lines_sha256 = lines_sha256(&en.lines);
     });
     assert!(matches!(e, RequestError::ModuleHash { .. }), "{e}");
+}
+
+#[test]
+fn a_copy_is_exactly_one_theorem_declaration_until_its_ordinal_is_authenticated() {
+    let e = refusal(|r| {
+        let m = &mut r.registry_modules[1];
+        let copy = &mut m.entries[1];
+        copy.lines.insert(1, "{\"dependency\":1}".into());
+        copy.lines_sha256 = lines_sha256(&copy.lines);
+        rehash(m);
+    });
+    assert!(matches!(e, RequestError::CopyShape { lines: 3, .. }), "{e}");
+    let e = refusal(|r| {
+        let m = &mut r.registry_modules[1];
+        let copy = &mut m.entries[1];
+        copy.lines.truncate(1);
+        copy.lines_sha256 = lines_sha256(&copy.lines);
+        rehash(m);
+    });
+    assert!(matches!(e, RequestError::CopyShape { lines: 1, .. }), "{e}");
 }
 
 #[test]
