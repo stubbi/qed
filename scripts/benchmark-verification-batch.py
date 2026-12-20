@@ -7,6 +7,7 @@ measurements and refuses a replayed batch for a fresh benchmark. Alternatively, 
 submits just the verifier's good and wrong-statement fixtures as private checks.
 """
 import argparse
+import base64
 import datetime as dt
 import json
 import hashlib
@@ -21,6 +22,9 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "qualification" / "check-only"))
+import log_proof  # noqa: E402
 
 
 def timestamp(value):
@@ -318,6 +322,74 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def path_id(value):
+    """Server-supplied identifiers are single path segments, never links."""
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
+        raise ValueError("invalid QED response identifier")
+    return value
+
+
+def smoke_trust():
+    """Require the independent key and offline verifier before submitting any work."""
+    key = Path(os.environ.get("QED_GATE_LOG_PUBLIC_KEY_FILE", ""))
+    if not key.is_file():
+        raise ValueError("set QED_GATE_LOG_PUBLIC_KEY_FILE to the independently pinned public key")
+    with key.open("rb") as f:
+        data = f.read(65)
+    raw = base64.b64decode(data.strip(), validate=True)
+    if len(data) > 64 or len(raw) != 32:
+        raise ValueError("expected the base64 Ed25519 public key")
+    if not log_proof.VERIFIER.is_file() or not os.access(log_proof.VERIFIER, os.X_OK):
+        raise ValueError("build the check_log_inclusion example from qed-core")
+    return key, hashlib.sha256(raw).hexdigest()
+
+
+class PublicLog:
+    """An anonymous connection to the public log, subject to the same overall deadline."""
+    def __init__(self, deadline):
+        self.opener = urllib.request.build_opener(NoRedirect())
+        self.deadline = deadline
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline reached waiting for signed log inclusion")
+        return left
+
+    def open(self, request, timeout):
+        return self.opener.open(request, timeout=min(timeout, self.remaining()))
+
+
+def smoke_inclusion(origin, evidence, trust, deadline):
+    key, expected = trust
+    targets = sorted((e["log_entry"] for e in evidence.values()), key=lambda e: e["seq"])
+    first, last = (t["seq"] for t in targets)
+    if first == last:
+        raise ValueError("repeated private log entry")
+    log = PublicLog(deadline)
+    while True:
+        seq = log_proof.public_get(log, origin, "/api/v1/log/head")["seq"]
+        if type(seq) is not int or seq < 0:
+            raise ValueError("invalid signed head sequence")
+        if seq >= last:
+            break
+        time.sleep(min(30, log.remaining()))
+    proof = log_proof.fetch(log, origin, first, last)
+    if log_proof.verify(proof, targets, key, timeout=min(30, log.remaining())) != expected:
+        raise ValueError("the pinned log key changed during the smoke")
+    log.remaining()
+    return {"proof": proof, "trusted_key_sha256": expected}
+
+
+def smoke_target(value):
+    seq = value.get("log_seq")
+    if (type(seq) is not int or seq <= 0 or not digest(value.get("prev"))
+            or not digest(value.get("entry_sha256"))):
+        raise ValueError("missing or invalid private log entry")
+    return {"seq": seq, "prev": value["prev"], "entry_sha256": value["entry_sha256"],
+            "attestation_sha256": value["attestation_sha256"]}
+
+
 def request(opener, origin, token, path, body=None, timeout=60):
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     data = None
@@ -327,7 +399,7 @@ def request(opener, origin, token, path, body=None, timeout=60):
     req = urllib.request.Request(origin + "/api/v1/" + path, data=data, headers=headers)
     try:
         with opener.open(req, timeout=timeout) as response:
-            return response.status, json.load(response)
+            return response.status, log_proof.bounded_json(response, 16 << 20)
     except urllib.error.HTTPError as error:
         if error.code == 429:
             try:
@@ -404,7 +476,9 @@ def private_report(path):
 
 
 def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval, timeout,
-                  out_path, request_fn=request, capacity=MAX_BATCH_ITEMS):
+                  out_path, request_fn=request, capacity=MAX_BATCH_ITEMS, trust=None):
+    if baseline is None and trust is None:
+        raise ValueError("the private smoke requires independent log verification")
     began = time.monotonic()
     deadline = began + timeout
     statuses, identities, observed, submitted, submissions = {}, {}, {}, {}, []
@@ -418,11 +492,11 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
             submit_end = time.monotonic() - began
             if code != 202:
                 raise RuntimeError("a fresh accepted batch is required; do not measure a replayed request")
-            batch_id = status["id"]
+            batch_id = path_id(status["id"])
             if batch_id in statuses:
                 raise RuntimeError("duplicate accepted batch identity")
             statuses[batch_id] = status
-            ids = {item["key"]: item["id"] for item in status["items"]}
+            ids = {item["key"]: path_id(item["id"]) for item in status["items"]}
             if (len(status["items"]) != len(part["items"]) or len(ids) != len(part["items"])
                     or set(ids) != {item["key"] for item in part["items"]}):
                 raise RuntimeError("QED accepted a different set of benchmark items")
@@ -484,14 +558,19 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
                                                 batch_id=batch_id, item_id=item["id"], attestation=value["attestation"])
                     if baseline is None:
                         validate_smoke(item, value["attestation"])
+                        evidence[item["id"]]["log_entry"] = smoke_target(value)
         if len(terminal) != len(by_key) or {item["key"] for item in terminal} != set(by_key):
             raise RuntimeError("QED returned a different set of benchmark items")
         evidence_time = time.monotonic() - began
         if baseline is None:
             if len(evidence) != 2 or set(by_key) != {"good", "wrong_statement"}:
                 raise RuntimeError("private smoke requires both sealed fixture results")
+            stage = "signed_log"
+            print("Checking signed log inclusion. The next signed head can take an hour.", flush=True)
+            inclusion = smoke_inclusion(origin, evidence, trust, deadline)
             return {"mode": "private_smoke", "server": origin, "batch_ids": list(statuses),
-                    "environment": SMOKE_ENV, "elapsed_seconds": evidence_time,
+                    "environment": SMOKE_ENV, "elapsed_seconds": time.monotonic() - began,
+                    "all_evidence_observed_seconds": evidence_time, "log_inclusion": inclusion,
                     "results": {item["key"]: {"verdict": item["verdict"],
                                               "evidence": evidence[item["id"]]} for item in terminal}}
         rows, summary = compare(by_key, {"items": terminal}, evidence, observed, submitted)
@@ -524,6 +603,8 @@ def console_summary(report):
     """Progress and CI logs must never include private batch or evidence identifiers."""
     if report.get("mode") == "private_smoke":
         return {"elapsed_seconds": report["elapsed_seconds"],
+                "all_evidence_observed_seconds": report["all_evidence_observed_seconds"],
+                "log_entries_verified": len(report["results"]),
                 "verdicts": {name: result["verdict"] for name, result in report["results"].items()}}
     return {key: report[key] for key in (
         "observed_batch_seconds", "submission_burst_seconds", "evidence_collection_seconds",
@@ -537,7 +618,7 @@ def main():
         "Use --smoke or both --batch and --baseline. Both modes require --token-file and a new "
         "--out file. The current account limits must cover the whole run's hourly usage."))
     parser.add_argument("--server", default="https://qedsquare.com")
-    parser.add_argument("--smoke", action="store_true", help=f"check two private source pairs on {SMOKE_ENV}")
+    parser.add_argument("--smoke", action="store_true", help=f"check two private source pairs on {SMOKE_ENV} with QED_GATE_LOG_PUBLIC_KEY_FILE")
     parser.add_argument("--batch", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--token-file", type=Path, required=True)
@@ -547,7 +628,8 @@ def main():
     args = parser.parse_args()
     origin = args.server.rstrip("/")
     url = urllib.parse.urlsplit(origin)
-    if not url.hostname or url.scheme != "https" or url.username or url.password or url.query or url.fragment or url.path:
+    if (not url.hostname or url.scheme != "https" or url.username is not None or url.password is not None
+            or url.query or url.fragment or url.path or url.geturl() != origin):
         parser.error("use an HTTPS server origin")
     if args.out.exists() or args.out.with_name(args.out.name + ".incomplete.json").exists():
         parser.error("output or incomplete state already exists")
@@ -555,9 +637,11 @@ def main():
         parser.error("timeout must be positive")
     if not 0.25 <= args.poll_interval_seconds <= 5.0:
         parser.error("poll interval must be between 0.25 and 5 seconds")
+    trust = None
     if args.smoke:
         if args.batch or args.baseline:
             parser.error("--smoke uses only the built-in fixtures")
+        trust = smoke_trust()
         baseline = None
         batch, by_key = smoke_batch()
     else:
@@ -577,7 +661,7 @@ def main():
     parts, capacity = batch_plan(batch, account)
     output = run_benchmark(opener, origin, token, baseline, by_key, parts,
                            args.poll_interval_seconds, deadline - time.monotonic(), args.out,
-                           request_fn=request, capacity=capacity)
+                           request_fn=request, capacity=capacity, trust=trust)
     with private_report(args.out) as f:
         json.dump(output, f, indent=2)
         f.write("\n")
