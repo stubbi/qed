@@ -116,6 +116,8 @@ create table account_limit_changes (
 );
 create index account_limit_changes_account on account_limit_changes (account_id, changed_at)
     where account_id is not null;
+-- The record of changes only grows: the worker appends to it, and no role changes or removes a row.
+revoke update, delete on account_limit_changes from qed_worker_access, qed_web_access;
 
 -- Each verification client keeps its limits: they become the account's overrides.
 insert into account_limits (account_id, batch_items_per_hour, batch_bytes_per_hour,
