@@ -7,6 +7,7 @@ pub const VERSION: &str = env!("QED_VERSION");
 #[cfg(test)]
 mod build_version;
 
+pub mod account_limits;
 pub mod api;
 pub mod assets;
 mod auth;
@@ -18,6 +19,7 @@ pub mod downloads;
 mod filters;
 pub mod identity;
 mod lean_messages;
+pub mod library;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
@@ -79,6 +81,7 @@ pub fn app(st: Shared) -> Router {
         .route("/suggest", get(api::suggest))
         .route("/accounts/{handle}", get(api::get_account))
         .route("/account/profile", axum::routing::put(api::put_profile))
+        .route("/account/limits", get(account_limits::get))
         .route("/feed", get(api::get_feed))
         .route(
             "/statements/find",
@@ -599,9 +602,8 @@ async fn mcp_dispatch(State(st): State<Shared>, mut req: Request) -> Response {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
     let ip = net::client_ip(req.headers(), peer, st.cfg.trust_proxy);
-    let d = st.limiter.hit(ratelimit::MCP, &ip);
-    if !d.allowed {
-        return api::ApiError::limited(&d, "MCP requests a minute").into_response();
+    if let Err(limited) = account_limits::mcp(&st, Some(req.headers()), &ip).await {
+        return limited.into_response();
     }
     let svc = mcp::service(st.clone());
     let Ok(mut r) = svc.oneshot(req).await;

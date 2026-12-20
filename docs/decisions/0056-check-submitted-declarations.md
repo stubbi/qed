@@ -6,6 +6,14 @@ library images.
 Touches verdict soundness and the trust boundary (decisions 1 to 8, 12 and 13), so a second
 reviewer reviewed it in every round, as AGENTS.md ("Architecture") requires.
 
+Amended 19 Dec 2026, owner accepted: two reader rules, found when the reader met real modules of
+`Init` and judged sound by the second reviewer of stubbi/qed#355. In decision 2, a new private
+constant whose display name is a library constant's is accepted when it is the same declaration as
+each library constant it prints as and every name it mentions resolves to one declaration across
+the whole image. In decision 4, the `_unsafe_rec` Lean adds for a safe recursive definition is left
+out of the canonical export; a `partial def`'s `_unsafe_rec` is still refused, and a `partial def`
+sent without that line is read as a plain opaque.
+
 **Preconditions.** AGENTS.md principle 1 made an entry public only after "a sandboxed build, an
 export of the compiled environment, a replay through every kernel QED runs, and an axiom check". On
 this path QED builds nothing: the submitter sends the export. Every entry this record makes public,
@@ -237,11 +245,25 @@ A submission may only add names. A new name is refused when:
 - it is a private name (`_private.M.N.…`) whose module part `M` is not the submission's `module`;
 - its display name, the name with any private prefix removed as the printer shows it
   (`display_name` in `pretty.rs`), is the display name of a constant of the library image, of an
-  entry of the submission's closure, or of an entry the namespace binds. Display names are
-  compared with display names. Otherwise an export could declare `_private.X.0.Nat.Prime`, which
-  no module declares, and a page would print it as `Nat.Prime`; and a new `Nat.foo` would print as
-  the library's `_private.M.0.Nat.foo` does. An honest submission that meets such a clash renames
-  its declaration.
+  entry of the submission's closure, of an entry the namespace binds, or of another new name of the
+  submission. Display names are compared with display names. Otherwise an export could declare
+  `_private.X.0.Nat.Prime`, which no module declares, and a page would print it as `Nat.Prime`; and
+  a new `Nat.foo` would print as the library's `_private.M.0.Nat.foo` does. An honest submission
+  that meets such a clash renames its declaration.
+
+  One such clash is allowed (amended 19 Dec 2026, owner accepted): a new private constant that is
+  the same declaration as each library constant it prints as, with the same kind, universe
+  parameters, type hash and value hash, and every name it mentions a library constant that
+  resolves to one declaration across the whole image, not only within the submission's closure.
+  Lean realizes some private constants again in each module that needs them, under that module's
+  private prefix (a match splitter such as
+  `_private.Init.Data.List.Lemmas.0.List.filter.match_1.splitter`, which other modules of `Init`
+  realize too, or an equation lemma), and their author cannot rename them. Such a constant prints
+  as the library's and is the same declaration, so a page that prints it says nothing false. The
+  hashes name the constants a term mentions, so the second condition keeps a page from printing a
+  statement about another module's constant of the same name. A definition is accepted on the same
+  terms; a constant whose kind differs from the library's is refused. The constant still goes
+  through both counted kernels as the submission's own.
 
 An imported entry is refused, and the request names it, when:
 
@@ -349,6 +371,16 @@ name table, and from each imported entry's recorded axioms. It refuses a submiss
 - any declaration other than a definition, a theorem, an opaque or an inductive block with its
   constructors and recursors: a new `axiom` or a `quot` line is refused;
 - any `unsafe` or `partial` declaration, the `_unsafe_rec` Lean adds for a `partial def` included.
+
+Lean also adds `X._unsafe_rec`, with `partial` safety, for its compiler alone when it defines a safe
+`X` by recursion (`Init.Data.List.Lemmas` has `List.foldlRecOn._unsafe_rec`). Amended 19 Dec 2026,
+owner accepted: when `X` is a safe definition and no kept declaration mentions `X._unsafe_rec`, the
+reader leaves it out of the canonical export, and the reading names it; no kernel, entry or page
+sees it. `X` itself goes to both counted kernels as a safe definition. The `_unsafe_rec` of a
+`partial def`, whose `X` is an opaque, is still refused. A `partial def` sent without that line is
+read as the plain opaque it then is: both kernels check its value against its type, and no kernel
+unfolds an opaque, so the refusal of `partial` rests on the line being there, and soundness does
+not.
 
 This is stricter than the listing rule, which lists a result that rests on other axioms as
 conditional (`docs/verification.md`, "Listing"). This path gives verified results only. The error
@@ -1095,7 +1127,10 @@ the Work step that adds its cases with the code they attack; step 10 runs the wh
   `X`, refused for its module part; the same from module `X`, refused because its display name
   `Nat.Prime` is the library's; a new public `Nat.foo` where the library has
   `_private.M.0.Nat.foo`, refused because the display names are the same; a private helper of the
-  submission's own module with a fresh name, which passes.
+  submission's own module with a fresh name, which passes; a private constant that is the same
+  declaration as the library private constant it prints as, which passes, and the same with
+  another kind, or mentioning a name that another module of the image declares otherwise, both
+  refused.
 - **A smuggled axiom** (steps 3 and 5): a new `axiom`; an axiom named `propext` in another namespace
   (`n05_axiom_named_propext`); a `quot` line; a library theorem that rests on `sorryAx`, used as a
   lemma; a statement entry used as a lemma; an entry whose stored export no longer hashes to its

@@ -242,9 +242,10 @@ async fn setup() -> Option<Setup> {
             Grant {
                 owner,
                 environments: &["test".into()],
-                items_per_hour: 100,
-                in_flight: 100,
-                bytes_per_hour: 1 << 20,
+                items_per_hour: Some(100),
+                in_flight: Some(100),
+                bytes_per_hour: Some(1 << 20),
+                by: "test",
             },
             &crate::sha256_hex(token.as_bytes()),
         )
@@ -296,55 +297,6 @@ async fn submitted_in(
         finish_in(pool, item.id, &item.key, result, polarity, environment).await;
     }
     id
-}
-
-/// An item of a new client's batch in `environment` whose publication waits, as one whose run
-/// took its library as given does. Returns the publication's source.
-pub(crate) async fn waiting_item(pool: &PgPool, environment: &str) -> Uuid {
-    let web = as_role(pool, "qed_web_access").await;
-    let owner: Uuid = sqlx::query_scalar(
-        "insert into identities (kind, handle, display_name) values ('agent', 'qed:waiting', 'Waiting') returning id",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let token = format!("qedv_{}", "c".repeat(64));
-    batches::issue(
-        pool,
-        Grant {
-            owner,
-            environments: &[environment.into()],
-            items_per_hour: 100,
-            in_flight: 100,
-            bytes_per_hour: 1 << 20,
-        },
-        &crate::sha256_hex(token.as_bytes()),
-    )
-    .await
-    .unwrap();
-    let id = submitted_in(
-        pool,
-        &web,
-        &token,
-        "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-        &["pass"],
-        environment,
-    )
-    .await;
-    assert!(
-        publish(&web, &token, id, &request(Some(&["pass"])))
-            .await
-            .unwrap()
-    );
-    let source: Uuid = sqlx::query_scalar(
-        "update batch_publications set state = 'waiting', reason = 'library_replay_required'
-         where batch_id = $1 returning source_id",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    source
 }
 
 fn request(items: Option<&[&str]>) -> Request {
@@ -1866,39 +1818,6 @@ fn assert_bounded(plan: &Value) {
     assert!(filtered(plan) < 100 && blocks < 100, "{plan}");
 }
 
-/// A waiting item is decided again once QED can replay its environment's library.
-#[tokio::test]
-async fn waiting_items_are_read_again() {
-    let Some(s) = setup().await else {
-        eprintln!("DATABASE_URL not set; skipped");
-        return;
-    };
-    assert!(
-        publish(&s.web, &s.token, s.batch, &request(Some(&["pass"])))
-            .await
-            .unwrap()
-    );
-    sqlx::query(
-        "update batch_publications set state = 'waiting', reason = 'library_replay_required'",
-    )
-    .execute(&s.pool)
-    .await
-    .unwrap();
-    let mut tx = s.worker.begin().await.unwrap();
-    assert_eq!(requeue_waiting(&mut tx, "another").await.unwrap(), 0);
-    assert_eq!(requeue_waiting(&mut tx, "test").await.unwrap(), 1);
-    tx.commit().await.unwrap();
-    assert_eq!(
-        publication(&s, "pass").await.unwrap().state,
-        "checking_source"
-    );
-    let jobs: i64 = sqlx::query_scalar("select count(*) from publication_source_jobs")
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
-    assert_eq!(jobs, 2);
-}
-
 #[test]
 fn every_state_says_what_happened_and_what_to_do() {
     let base = Shown {
@@ -1940,10 +1859,24 @@ fn every_state_says_what_happened_and_what_to_do() {
     let waiting = shown(Shown {
         row_state: "waiting".into(),
         row_reason: Some("library_replay_required".into()),
-        row_detail: Some(rules::library_replay_required("e")),
+        row_detail: Some(rules::library_replay_required("v4.33.1-fc-9097e2f9")),
         ..base.clone()
     });
     assert_eq!(waiting.reason.as_deref(), Some("library_replay_required"));
+    // In an environment QED takes no library of as given, a new batch does not help (ADR 0058).
+    let stays = shown(Shown {
+        row_state: "waiting".into(),
+        row_reason: Some("library_replay_required".into()),
+        row_detail: Some(rules::library_replay_required("e")),
+        ..base.clone()
+    });
+    assert!(
+        stays
+            .message
+            .ends_with("so a new run of it cannot be listed either."),
+        "{}",
+        stays.message
+    );
     assert!(
         waiting.message.starts_with("Its run took"),
         "{}",

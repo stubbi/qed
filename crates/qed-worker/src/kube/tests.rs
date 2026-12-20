@@ -3380,7 +3380,6 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer: &qed_verify::pipeline::IN_PROCESS,
         modules: None,
     };

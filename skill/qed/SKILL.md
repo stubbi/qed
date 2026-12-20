@@ -10,6 +10,12 @@ of the compiled environment, a replay through several independent kernels and an
 Every record names its project, commit, toolchain, axioms, kernel verdicts and run, with a sealed
 attestation in a signed, append-only log.
 
+In a library environment such as `v4.33.1-fc-9097e2f9` (Formal Conjectures with Mathlib), the
+kernels replay the run's own declarations on top of the library's compiled modules. Library
+constants rest on QED's own build of the pinned sources, which Lean's kernel checked at build time;
+QED's counted kernels do not check them again (ADR 0058). A record's `environment.library` says so
+(`basis: given`), and its `note` repeats it. Report a result there that way.
+
 A listed theorem proves its exact Lean statement. QED did not check whether that statement means
 what a docstring, a README or a paper says. Report it that way.
 
@@ -104,8 +110,9 @@ by a key over its environment, its source and the modules compiled before it.
   statement module does. Never report a module record as a proof.
 - `status` says what the kernels did and nothing about axioms or `sorry`: `kernels_accepted`
   means every counted kernel of that run accepted the module, as many kernels as QED's listing
-  rule needs; `unchecked` means they replayed it on top of a library whose replay by the same
-  kernels the run does not name, or were fewer than the rule needs.
+  rule needs; `unchecked` means they replayed it on top of a library whose record names neither
+  QED's decision to take it as given nor a replay of it by the same kernels, or were fewer than
+  the rule needs.
   `verification.result` is the run's own result: the kernels accepted the module whatever it was.
 - A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
   own private modules.
@@ -146,8 +153,9 @@ when it changes, so there is no need to poll; it ends when the draft has its ver
 follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends early, poll
 `GET /api/v1/native/drafts/{id}`.
 
-Each client address can send 300 MCP requests a minute. A refused call returns `isError` with
-code `rate_limited`.
+Each client address can send 300 MCP requests a minute; a request with a QED access token also
+counts against its account, 300 a minute by default. `get_account_limits` (or
+`GET /api/v1/account/limits`) shows the account's limits and what it used. A refused call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 
@@ -156,7 +164,7 @@ code `rate_limited`.
 | `verified` | The latest run passed in every kernel that counts for its Lean version, and the theorem uses only `propext`, `Classical.choice` and `Quot.sound` | Yes |
 | `conditional` | The latest run passed, and the theorem uses another axiom, named in `nonstandard_axioms` (for example `Lean.ofReduceBool` from `native_decide`, or an axiom the project declares). A kernel that does not support it declines | Yes, labelled |
 | `incomplete` | The theorem uses `sorry` | No |
-| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given and names no replay of that library by the same kernels; `note` says so | No |
+| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given, and its record names neither QED's decision to take that library as given nor a replay of it by the same kernels; `note` says so | No |
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
@@ -243,6 +251,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `get_native_proof_graph` | Read connections among released theorems |
+| `get_account_limits` | Your account's limits and what it used |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

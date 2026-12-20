@@ -56,7 +56,7 @@ pub struct FindModuleBody {
 }
 
 const NOTE_ACCEPTED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it and accepted it, as many kernels as QED's listing rule needs. The status says what the kernels did, and nothing of what the module proves: it may declare axioms or contain sorry, as a statement module does. Later checks use the reused module if they run. That run shows their results.";
-const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose replay by the same kernels the run does not name, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
+const NOTE_UNCHECKED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it, but on top of a library whose record names neither QED's decision to take it as given nor a replay of it by the same kernels, or with fewer kernels than QED's listing rule needs (docs/decisions/0021-library-module-replay.md, docs/decisions/0058-library-images-taken-as-given.md). The module may declare axioms or contain sorry. Later checks use the reused module if they run. That run shows their results.";
 
 /// The identity a request reads modules as. A verification client's credential
 /// (`Authorization: Bearer qedv_…`) adds its own private modules; without one, or with any other
@@ -72,7 +72,12 @@ pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Option
     let Some(token) = token else {
         return Ok(None);
     };
-    match qed_core::db::verification_batches::owner(&st.db, token).await {
+    let owner = if st.callers.refused(token) {
+        Err(qed_core::db::verification_batches::Error::Unauthorized)
+    } else {
+        qed_core::db::verification_batches::owner(&st.db, token).await
+    };
+    match owner {
         Ok(owner) => Ok(Some(owner)),
         Err(qed_core::db::verification_batches::Error::Database(e)) => Err(e.into()),
         Err(_) => {
@@ -291,7 +296,8 @@ pub async fn get(
     Ok(resp)
 }
 
-/// `POST /api/v1/modules/find`. Counted against the read limit, as a `GET` is.
+/// `POST /api/v1/modules/find`. Counted against the read limit, as a `GET` is. With a current
+/// credential it counted against its account already (`api::read_limits`).
 pub async fn find(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -299,8 +305,23 @@ pub async fn find(
     body: Result<Json<FindModuleBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let d = st.limiter.hit(ratelimit::READ, &ip);
-    if !d.allowed {
+    // A lookup counts against its address as a read, unless its account was raised; with a
+    // credential, the account's own count and headers come from `api::read_limits`.
+    let account = st.callers.account(&st, &headers, &ip).await?;
+    let read = match account {
+        Some(a)
+            if !crate::account_limits::counts_per_address(
+                &st,
+                a,
+                qed_core::db::account_limits::Limit::ApiRequestsPerMinute,
+            )
+            .await =>
+        {
+            None
+        }
+        _ => Some(st.limiter.hit(ratelimit::READ, &ip)),
+    };
+    if let Some(d) = read.filter(|d| !d.allowed) {
         return Err(ApiError::limited(&d, "reads a minute"));
     }
     let Json(b) = body.map_err(|e| {
@@ -313,7 +334,8 @@ pub async fn find(
     let mut resp = Json(find_json(&st, &b, viewer).await?).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    for (k, v) in d.headers() {
+    let anonymous = read.filter(|_| account.is_none());
+    for (k, v) in anonymous.iter().flat_map(|d| d.headers()) {
         if let Ok(v) = HeaderValue::from_str(&v) {
             resp.headers_mut().insert(k, v);
         }

@@ -28,8 +28,11 @@ use crate::native;
 use crate::net::client_ip;
 use crate::openapi;
 use crate::proof_graph;
-use crate::ratelimit;
 use crate::responses as r;
+
+/// The limit a tool's request counts against, for the per-address count of its authentication.
+const MCP: qed_core::db::account_limits::Limit =
+    qed_core::db::account_limits::Limit::McpRequestsPerMinute;
 use crate::schema_check;
 use crate::state::Shared;
 use crate::util;
@@ -435,6 +438,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a theorem's proof connections")
         .with_raw_output_schema(output::<qed_core::db::native_graph::Graph>())
         .with_annotations(read_only("Read a theorem's proof connections")),
+        Tool::new(
+            "get_account_limits",
+            "The limits of the account in the HTTP Authorization header (a QED access token or a verification credential): requests a minute over the API and MCP, new drafts an hour, batch items for an account with batch access, and what the account used of each where QED counts it. Every account gets the plan default unless QED's operator raised a limit for it.",
+            input::<NoArgs>(),
+        )
+        .with_title("Read your account's limits")
+        .with_raw_output_schema(output::<r::AccountLimits>())
+        .with_annotations(read_only("Read your account's limits")),
     ]
 }
 
@@ -655,7 +666,10 @@ impl QedMcp {
             }
             "get_feed" => {
                 let a: FeedArgs = read_args(name, args)?;
-                done(api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip).await?)
+                done(
+                    api::feed_json(st, a.tab.as_deref(), a.after.as_deref(), headers, ip, MCP)
+                        .await?,
+                )
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;
@@ -705,24 +719,24 @@ impl QedMcp {
                 done(api::entries_json(st, a.after.unwrap_or(0), a.limit.unwrap_or(100)).await?)
             }
             "push_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeDraftArgs = read_args(name, args)?;
                 let (draft, _) =
                     native::push_reply(st, &owner, &args.project, &args.revision).await?;
                 done(draft)
             }
             "get_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeIdArgs = read_args(name, args)?;
                 done(native::draft_reply(st, owner.id, args.id).await?)
             }
             "get_native_run" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeRunArgs = read_args(name, args)?;
                 done(native::run_reply(st, owner.id, args.draft_id, args.run_id).await?)
             }
             "publish_native_draft" => {
-                let owner = native::authenticate(st, headers, ip).await?;
+                let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativePublishArgs = read_args(name, args)?;
                 done(native::publication(st, owner.id, args.draft_id, args.verification_id).await?)
             }
@@ -733,6 +747,11 @@ impl QedMcp {
             "get_native_proof_graph" => {
                 let args: NativeProofArgs = read_args(name, args)?;
                 done(proof_graph::load(st, args.release_id, &args.name).await?)
+            }
+            "get_account_limits" => {
+                let _: NoArgs = read_args(name, args)?;
+                let headers = headers.ok_or_else(crate::native::unauthenticated)?;
+                done(crate::account_limits::reply(st, headers, ip, MCP).await?)
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),
@@ -784,13 +803,12 @@ impl ServerHandler for QedMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let ip = self.client(&ctx);
-        let d = self.st.limiter.hit(ratelimit::MCP, &ip);
-        if !d.allowed {
-            return Ok(tool_error(ApiError::limited(&d, "MCP requests a minute")).into());
+        let headers = ctx.extensions.get::<Parts>().map(|parts| &parts.headers);
+        if let Err(limited) = crate::account_limits::mcp(&self.st, headers, &ip).await {
+            return Ok(tool_error(limited).into());
         }
         let args = request.arguments.clone().unwrap_or_default();
         let name: Cow<'static, str> = request.name.clone();
-        let headers = ctx.extensions.get::<Parts>().map(|parts| &parts.headers);
         Ok(match self.call(&name, args, &ip, headers).await {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => tool_error(e),

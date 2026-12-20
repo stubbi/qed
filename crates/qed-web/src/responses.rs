@@ -215,6 +215,33 @@ pub struct Environment {
     pub image_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<String>,
+    /// What the library the run took as given rests on. Absent when the run took no library's
+    /// compiled modules as given: an environment without a library, or kernels that check the
+    /// library declarations a run uses in the run itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<Library>,
+}
+
+/// What the compiled library under a run's own modules rests on (ADR 0021, ADR 0048, ADR 0058).
+/// The run's counted kernels replayed the run's own modules on top of it.
+#[derive(Serialize, JsonSchema)]
+pub struct Library {
+    /// `given`: the run's sealed record says QED took this library image as given. Library
+    /// constants rest on QED's own build of the pinned sources, which Lean's kernel checked at
+    /// build time; QED's counted kernels do not check them again (ADR 0058). When QED no longer
+    /// takes the image as given, `note` says so. `replayed`: every counted kernel of the run also replayed
+    /// every module of the image, in a replay QED holds (ADR 0048). `none`: neither, so the run's
+    /// kernels count for nothing and its declarations are `unchecked` (ADR 0021).
+    #[schemars(extend("enum" = ["given", "replayed", "none"]))]
+    pub basis: &'static str,
+    /// The library image, pinned by digest, when it is taken as given.
+    pub image: Option<String>,
+    /// The decision that takes it as given, as a path in QED's repository.
+    pub decision: Option<String>,
+    /// The SHA-256 of the replay set the run names, when QED holds it.
+    pub replay_set_sha256: Option<String>,
+    /// What this means, in one or two sentences.
+    pub note: String,
 }
 
 /// A file of a pair in its repository.
@@ -747,7 +774,8 @@ pub struct VerifyQueue {
     /// class and the cluster has room for a run.
     pub ready: i64,
     /// Put back without using an attempt while QED's replay of the library of their environment
-    /// is pending (`library_replays`). They are due once the replay is sealed or ends.
+    /// was pending (ADR 0048). QED no longer replays library images (ADR 0058) and holds no new
+    /// job; a worker that starts makes every job still held due, so this is 0 once one has.
     pub held: i64,
     /// Due later for another reason: the backoff after a fault or a failed attempt, or after the
     /// cluster had no room for the run.
@@ -843,9 +871,11 @@ pub struct Status {
     pub verifications_last_day: i64,
     pub log_head: Option<LogHead>,
     pub fixtures: bool,
-    /// QED's replay of each library image's own modules, root by root (ADR 0048), by environment.
-    /// A run in a library environment is listed only once a set of passing roots covers every
-    /// module of its image. Empty when no library image was replayed.
+    /// The record of QED's replay of each library image's own modules, root by root (ADR 0048),
+    /// by environment. QED no longer replays library images (ADR 0058): this is history, and
+    /// nothing in it changes now. Where QED takes the image as given (`basis: given`), a run lists
+    /// without a replay. Elsewhere only a run recorded with a sealed set of the replay counts its
+    /// kernels. Empty when no library image was replayed.
     pub library_replays: Vec<LibraryReplay>,
     pub indexnow: IndexNow,
 }
@@ -872,7 +902,14 @@ pub struct LibraryReplay {
     /// The image's digest, 64 hexadecimal digits.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub image_sha256: String,
-    /// The key the image is replayed under now: the one whose newest root started last.
+    /// `given`: QED takes this image as given (ADR 0058). Runs on it count their kernels without
+    /// a replay. `replayed`: QED does not; only a run recorded with a sealed set of this replay
+    /// counts its kernels (ADR 0048), and since QED no longer replays images, no new run does.
+    #[schemars(extend("enum" = ["given", "replayed"]))]
+    pub basis: &'static str,
+    /// What `basis` means for this image's runs, in one or two sentences.
+    pub note: String,
+    /// The key the image was last replayed under: the one whose newest root started last.
     pub current: LibraryReplayCurrent,
     /// Up to 3 keys before the current one, newest first.
     pub older: Vec<LibraryReplayKey>,
@@ -901,21 +938,22 @@ pub struct LibraryReplayCurrent {
     /// waiting, then running ones, then roots split into halves, each the most recently updated
     /// first.
     pub not_passed: Vec<LibraryReplayRoot>,
-    /// What the worker that replays the image plans for this key; null until it wrote it.
+    /// What the worker that replayed the image last planned for this key; null when it wrote none.
     pub plan: Option<LibraryReplayPlan>,
-    /// Verify jobs of the environment that wait for the replay now. They wait without using an
-    /// attempt while the plan is pending.
+    /// Verify jobs of the environment still held for the replay (ADR 0048). A worker that starts
+    /// makes them due (ADR 0058), so this is 0 once one has.
     pub held_jobs: i64,
 }
 
-/// What the worker plans for a library image under one key, and where the replay stands.
+/// What the worker planned for a library image under one key, and where the replay stood when it
+/// last wrote the plan.
 #[derive(Serialize, JsonSchema)]
 pub struct LibraryReplayPlan {
-    /// pending: roots are left and the environment's verify jobs wait for the set. stalled: roots
-    /// are left, but none ended for six hours, so the jobs run without a set until one does.
-    /// stuck: a root faulted on each attempt and cannot be split, so no set can be sealed under
-    /// this key; the other roots still run and the jobs run without a set. failed: a root was
-    /// rejected. sealed: a set covers the image.
+    /// pending: roots were left and the environment's verify jobs waited for the set. stalled:
+    /// roots were left, but none ended for six hours, so the jobs ran without a set. stuck: a root
+    /// faulted on each attempt and could not be split, so no set could be sealed under this key.
+    /// failed: a root was rejected. sealed: a set covers the image. A plan that was not sealed
+    /// when QED stopped replaying (ADR 0058) keeps the state it had.
     #[schemars(extend("enum" = ["pending", "stalled", "stuck", "failed", "sealed"]))]
     pub state: String,
     /// per-module or shared: how a root's targets share a kernel process.
@@ -943,8 +981,8 @@ pub struct LibraryReplayPlan {
     pub started_at: Option<String>,
     /// When a root under this key last ended with a record, in RFC 3339.
     pub progress_at: Option<String>,
-    /// When the worker last wrote the plan, in RFC 3339. It writes it about once a minute while
-    /// it runs.
+    /// When the worker last wrote the plan, in RFC 3339. It wrote it about once a minute while
+    /// the replay ran.
     pub updated_at: String,
 }
 
@@ -1138,8 +1176,9 @@ pub struct ModuleRecord {
     pub imports: Vec<String>,
     /// What the kernels did, and nothing more. kernels_accepted: every counted kernel of the run
     /// replayed the module and accepted it, and they meet the kernel count of QED's listing rule.
-    /// unchecked: they replayed it on top of a library whose replay by the same kernels the run
-    /// does not name, or were fewer than the rule needs. Neither says anything of the axioms or
+    /// unchecked: they replayed it on top of a library whose record names neither QED's decision
+    /// to take it as given (ADR 0058) nor a replay by the same kernels, or were fewer than the
+    /// rule needs. Neither says anything of the axioms or
     /// sorry the module holds.
     #[schemars(extend("enum" = ["kernels_accepted", "unchecked"]))]
     pub status: String,
@@ -1299,4 +1338,69 @@ pub struct Feed {
     pub events: Vec<FeedEvent>,
     /// Pass as `after` for the next page; null on the last page. The text is opaque.
     pub next_cursor: Option<String>,
+}
+
+/// `GET /api/v1/account/limits`: the limits in force for the account the credential belongs to.
+/// Every account is on the plan `default` and gets the same limits, unless QED's operator raised
+/// one for it.
+#[derive(Serialize, JsonSchema)]
+pub struct AccountLimits {
+    /// The account the credential belongs to.
+    pub account: Uuid,
+    /// The plan the account is on.
+    pub plan: String,
+    /// Whether the account holds a verification client grant. Only such an account can send
+    /// verification batches, so the three batch limits apply to it alone. QED's operator grants
+    /// access; raising a limit is a step of its own.
+    pub batch_access: bool,
+    pub limits: LimitValues,
+}
+
+/// Each limit by its name, whose last words are its unit.
+#[derive(Serialize, JsonSchema)]
+pub struct LimitValues {
+    /// Requests to `/api/v1` with this account's QED access token or verification credential, a
+    /// minute. They do not count against the address's reads.
+    pub api_requests_per_minute: LimitValue,
+    /// MCP requests with this account's credential, a minute.
+    pub mcp_requests_per_minute: LimitValue,
+    /// New drafts in the last hour, from the API, MCP and `/workspace`.
+    pub drafts_per_hour: LimitValue,
+    /// Verification batch items accepted in the last hour.
+    pub batch_items_per_hour: LimitValue,
+    /// Bytes of verification batch requests accepted in the last hour.
+    pub batch_bytes_per_hour: LimitValue,
+    /// Verification batch items queued or running at once.
+    pub batch_items_in_flight: LimitValue,
+    /// Check requests of submitted exports, a minute. Not counted yet.
+    pub check_requests_per_minute: LimitValue,
+    /// Checks of submitted exports in flight at once. Not counted yet.
+    pub export_checks_in_flight: LimitValue,
+    /// Kernel-CPU seconds past each counted kernel's first 30 s, a month, for checks that ask for
+    /// more time. Not counted yet.
+    pub kernel_seconds_past_30s_per_month: LimitValue,
+    /// Bytes of exports uploaded in the last 24 hours. Not counted yet.
+    pub upload_bytes_per_day: LimitValue,
+}
+
+/// One limit and what the account used of it.
+#[derive(Serialize, JsonSchema)]
+pub struct LimitValue {
+    /// The limit in force. 0 means the action is refused for this account.
+    pub limit: i64,
+    /// `account` when QED's operator set this value for the account, `plan` when it is the
+    /// plan's.
+    pub from: LimitFrom,
+    /// What the account used of it now; null where QED does not count it yet. A count a minute is
+    /// that of the server process that answered. The others come from the database and hold across
+    /// processes.
+    pub used: Option<i64>,
+}
+
+/// Where a limit's value comes from.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitFrom {
+    Plan,
+    Account,
 }

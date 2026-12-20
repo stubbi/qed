@@ -325,9 +325,10 @@ async fn a_batch_of_an_unserved_release_is_told_what_a_push_is_told() {
         qed_core::db::verification_batches::Grant {
             owner,
             environments: std::slice::from_ref(&env),
-            items_per_hour: 10,
-            in_flight: 10,
-            bytes_per_hour: 1_000_000,
+            items_per_hour: Some(10),
+            in_flight: Some(10),
+            bytes_per_hour: Some(1_000_000),
+            by: "test",
         },
         &qed_core::sha256_hex(token.as_bytes()),
     )
