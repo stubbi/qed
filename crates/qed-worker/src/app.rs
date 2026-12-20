@@ -220,7 +220,11 @@ enum ClaimPolicy {
 }
 
 // A pin change affects only verification on this worker. Keep polling for other jobs.
-fn claim_budget(lease: crate::room::Lease, reserved: u32, paused: bool) -> (Option<i64>, i64) {
+pub(crate) fn claim_budget(
+    lease: crate::room::Lease,
+    reserved: u32,
+    paused: bool,
+) -> (Option<i64>, i64) {
     if paused {
         (Some(0), 0)
     } else {
