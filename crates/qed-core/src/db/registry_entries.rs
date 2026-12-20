@@ -1347,7 +1347,8 @@ async fn record_module_in(
 
     // The namespace binds the Lean module name, and every declaration name and display name,
     // once and for good, whatever the scope. A name it binds to the same module or entry already
-    // stays as it is.
+    // stays as it is. Names are inserted in (display name, name) order, the order of both unique
+    // indexes' conflicts, so two records into one namespace never wait on each other in a cycle.
     let bound: Option<i32> = sqlx::query_scalar(
         "insert into registry_bindings (namespace_id, kind, name, display_name, module_id,
              scope_owner)
@@ -1397,6 +1398,7 @@ async fn record_module_in(
          select $1, 'constant', b.name, b.display_name, $2, b.entry_id, b.position, $3
          from jsonb_to_recordset($4) as b(name text, display_name text, entry_id bigint,
               position int)
+         order by b.display_name, b.name
          on conflict do nothing returning name",
     )
     .bind(namespace_id)
@@ -1429,7 +1431,16 @@ async fn record_module_in(
         }
     }
 
-    insert_check(conn, id, "made", m.verification_id, &run.facts).await?;
+    if !insert_check(conn, id, "made", m.verification_id, &run.facts).await? {
+        // Another call recorded this run while this one ran: what it recorded stands, if it is
+        // this module. A re-check, or another module, refuses.
+        return match recorded(conn, m.verification_id).await? {
+            Some(done) if done.id == ModuleId(id) => Ok(done),
+            _ => Err(RecordError::Verification(
+                "it is recorded as the check of another module".into(),
+            )),
+        };
+    }
     // The run's own trusted checks passed, or it would not have passed.
     record_trusted_check(
         &mut *conn,
@@ -1449,22 +1460,28 @@ async fn record_module_in(
     })
 }
 
-/// What the run `verification_id` recorded, if it recorded a module: a retry gets it again.
+/// What the run `verification_id` recorded, if it recorded a module: a retry gets it again. A
+/// run recorded as a re-check made no module, and makes none.
 async fn recorded(
     conn: &mut PgConnection,
     verification_id: Uuid,
 ) -> Result<Option<Recorded>, RecordError> {
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "select m.id, m.module_sha256
+    let row: Option<(i64, String, String)> = sqlx::query_as(
+        "select m.id, m.module_sha256, c.kind
          from registry_checks c join registry_modules m on m.id = c.module_id
-         where c.verification_id = $1 and c.kind = 'made'",
+         where c.verification_id = $1",
     )
     .bind(verification_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((id, module_sha256)) = row else {
+    let Some((id, module_sha256, kind)) = row else {
         return Ok(None);
     };
+    if kind != "made" {
+        return Err(RecordError::Verification(
+            "it is recorded as a re-check, which makes no module".into(),
+        ));
+    }
     let entries: Vec<String> = sqlx::query_scalar(
         "select e.entry_sha256
          from registry_module_entries me join registry_entries e on e.id = me.entry_id
@@ -1521,6 +1538,11 @@ fn unresolved_reference<'a>(
     })
 }
 
+/// The longest name the registry indexes: a declaration name a namespace binds, and a library
+/// constant's name an entry refers to. A btree index entry holds at most about 2.7 KB, so a longer
+/// name would fail its insert with an error instead of a refusal that names it.
+pub const MAX_INDEXED_NAME_BYTES: usize = 1024;
+
 /// Why `m` cannot be recorded in `environment`, before anything is read.
 fn module_problem(m: &NewModule, limits: &Limits, environment: &str) -> Option<String> {
     if !is_lean_module(&m.lean_module) {
@@ -1555,6 +1577,18 @@ fn module_problem(m: &NewModule, limits: &Limits, environment: &str) -> Option<S
         }
         if let Some(p) = e.problem(limits) {
             return Some(p);
+        }
+        let long = e
+            .constants
+            .iter()
+            .map(|c| &c.name)
+            .chain(e.library.iter().map(|r| &r.name))
+            .find(|n| n.len() > MAX_INDEXED_NAME_BYTES);
+        if let Some(n) = long {
+            return Some(format!(
+                "the name {}... is longer than the {MAX_INDEXED_NAME_BYTES} bytes the registry takes",
+                n.chars().take(64).collect::<String>()
+            ));
         }
         for c in &e.constants {
             if !names.insert(c.name.as_str()) {

@@ -214,6 +214,10 @@ pub enum RequestError {
     ClosureTooLarge(usize),
     #[error("the export has no lines")]
     EmptyExport,
+    #[error(
+        "{what}: a copied entry must contain only its meta line and copied theorem, not {lines} lines"
+    )]
+    CopyShape { what: String, lines: usize },
     #[error("registry module {hash}: its fields hash to {computed}")]
     ModuleHash { hash: String, computed: String },
     #[error("registry module {0} is in the request twice")]
@@ -405,6 +409,15 @@ impl KernelRequest {
                     });
                 }
                 closure_bytes += check_lines(&what, &e.lines)?;
+                // Until qed.registry-module/v2 authenticates a declaration ordinal, a copy is
+                // deliberately one theorem declaration. The kernel input's copies:[0] can then
+                // refer only to that theorem, never to an earlier dependency declaration.
+                if e.copy && e.lines.len() != 2 {
+                    return Err(RequestError::CopyShape {
+                        what,
+                        lines: e.lines.len(),
+                    });
+                }
                 if lines_sha256(&e.lines) != e.lines_sha256 {
                     return Err(RequestError::LinesHash {
                         what,
