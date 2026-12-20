@@ -318,10 +318,31 @@ impl Checker {
                 )
                 .await;
         }
-        let identities: Vec<&str> = std::iter::once(req.environment.as_str())
-            .chain(environment.images.values().map(String::as_str))
-            .collect();
-        if let Some(record) = defects::gate(self.defects, &identities) {
+        let blocking = builds::blocking_defect(
+            self.defects,
+            &req.environment,
+            environment,
+            self.counted
+                .get(&req.environment)
+                .map_or(&[], Vec::as_slice),
+        );
+        let blocking = match blocking {
+            Ok(record) => record,
+            Err(error) => {
+                return self
+                    .end(
+                        claim,
+                        check,
+                        first,
+                        fault(
+                            Code::Fault,
+                            format!("cannot check mounted profile: {error:#}"),
+                        ),
+                    )
+                    .await;
+            }
+        };
+        if let Some(record) = blocking {
             let refusal = defects::refusal(record, &req.environment);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
