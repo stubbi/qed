@@ -243,7 +243,7 @@ An upload takes at most 120 s and sends at least 256 KiB in every 5 s. Every upl
 no export counts against the day's bytes: one QED stops reading because it does not keep that pace
 (`408` `upload_too_slow`, `upload_timeout`) or breaks off counts its `Content-Length`, or 16 MiB
 without one, and one QED reads and refuses (a limit, the budget, a SHA-256 other than its address)
-counts the bytes it read. An account never streams all of a site process's uploads at once: at most
+counts the bytes it read. An upload QED fails to stage, store or record (`503`) counts nothing. An account never streams all of a site process's uploads at once: at most
 one less, whatever its `export_uploads_at_once`. Uploads that start at once each read against what
 was left when they started, so an account can pass its day's bytes by what those hold, at most 16
 MiB for each of its uploads at once on each site process; its next upload then answers

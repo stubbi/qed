@@ -763,10 +763,12 @@ pub async fn put_export(
     }
     let left = budget(&st, owner.id, declared.unwrap_or(0)).await?;
     let slot = slot(&st, owner.id, declared).await?;
-    // Every upload that records no export is charged, so holding a slot is never free: one stopped
-    // at its declared length, one read and refused at the bytes read.
+    // Every upload that records no export for the sender's doing is charged, so holding a slot is
+    // never free: one stopped at its declared length, one read and refused at the bytes read. One
+    // QED failed to stage, store or record charges nothing.
     match take(&st, owner.id, &sha256, request, left, &slot).await {
         Ok(response) => Ok(response),
+        Err(Failed::Ours(e)) => Err(e),
         Err(Failed::Stopped(e, reason)) => {
             charge(&st, owner.id, declared.unwrap_or(MAX_EXPORT_BYTES), reason).await;
             Err(e)
@@ -826,26 +828,25 @@ async fn take(
         )));
     }
     let Some(store) = st.checks.store.as_ref() else {
-        return Err(off(None).into());
+        return Err(Failed::Ours(off(None)));
     };
     let stored = store.put_file_always(file.path()).await.map_err(|e| {
         tracing::error!(error = %e, "storing an uploaded export failed");
-        ApiError::unavailable(
+        Failed::Ours(ApiError::unavailable(
             "QED could not store the export.",
             "Send the upload again in a minute.",
-        )
+        ))
     })?;
     if stored != summary.sha256 {
         tracing::error!(stored, scanned = %summary.sha256, "an export changed while it was stored");
-        return Err(ApiError::unavailable(
+        return Err(Failed::Ours(ApiError::unavailable(
             "QED could not store the export.",
             "Send the upload again in a minute.",
-        )
-        .into());
+        )));
     }
     let created = db::record_export(&st.db, owner, &summary)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| Failed::Ours(ApiError::from(e)))?;
     Ok(no_store(
         if created {
             StatusCode::CREATED
@@ -913,17 +914,13 @@ pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<Check
     Ok(reply(check))
 }
 
-/// Why an upload was not taken: refused for what it is, or stopped for how it came, which is
-/// charged against the account's budget ([`charge`]) with the reason.
+/// Why an upload was not taken. The sender's doing is charged against the account's budget
+/// ([`charge`]): refused for what it is (a limit of the scan, the budget, a SHA-256 other than its
+/// address), or stopped for how it came, with the reason. QED's own failure is not.
 enum Failed {
     Refused(ApiError),
     Stopped(ApiError, &'static str),
-}
-
-impl From<ApiError> for Failed {
-    fn from(e: ApiError) -> Failed {
-        Failed::Refused(e)
-    }
+    Ours(ApiError),
 }
 
 /// Charge `owner` `bytes` for an upload that recorded no export, so holding a slot is never free.
@@ -945,11 +942,12 @@ async fn receive(
 ) -> Result<(ExportSummary, tempfile::NamedTempFile), Failed> {
     let unavailable = |e: std::io::Error| {
         tracing::error!(error = %e, "staging an upload failed");
-        ApiError::unavailable(
+        Failed::Ours(ApiError::unavailable(
             "QED could not stage the upload.",
             "Send it again in a minute.",
-        )
+        ))
     };
+    let refused = |r: Refusal| Failed::Refused(refused(r));
     let staged = tempfile::Builder::new()
         .prefix("qed-export-")
         .tempfile_in(staging)

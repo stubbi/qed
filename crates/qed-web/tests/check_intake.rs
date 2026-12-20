@@ -1190,6 +1190,37 @@ async fn charges(pool: &sqlx::PgPool, owner: Uuid) -> Vec<(i64, String)> {
     .unwrap()
 }
 
+/// A blob store that takes nothing: QED's own failure after an upload was read.
+struct Unstorable;
+
+#[async_trait::async_trait]
+impl BlobStore for Unstorable {
+    async fn put(&self, _: Vec<u8>) -> anyhow::Result<String> {
+        anyhow::bail!("the store is down")
+    }
+    async fn get(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("the store is down")
+    }
+    async fn exists(&self, _: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("the store is down")
+    }
+}
+
+#[tokio::test]
+async fn an_upload_qed_failed_to_store_is_not_charged() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let site = site_with(&db.pool, true, |c| c.store = Some(Arc::new(Unstorable))).await;
+    let (alice, alice_id) = token(&db.pool, "alice", "a").await;
+    let r = put(&site.app, &alice, export("t").as_bytes()).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(charges(&db.pool, alice_id).await, vec![]);
+    assert_eq!(count(&db.pool, "check_exports").await, 0);
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn an_upload_read_and_refused_or_broken_off_is_charged() {
     let Some(db) = fresh_db().await else {
