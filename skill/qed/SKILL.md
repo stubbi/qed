@@ -156,7 +156,7 @@ follows at most 4 drafts at once; when a stream is refused (429 or 503) or ends 
 ## Check what you compiled
 
 Not on yet: QED takes no checks of exports until its operators turn them on. Until then
-`check_export` and `get_check` are not in the tool list and the check routes answer
+`check_export`, `get_check` and `get_check_verification` are not in the tool list and the check routes answer
 `export_checks_off`; send the source with `push_native_draft`. Use this section once the tools are
 listed.
 
@@ -168,8 +168,9 @@ text (at most 1 MiB), your source, the `module`, the `environment`, a `namespace
 `yourname/pr-12` (its first part is your account's name), and for a pair its `target` and
 `expected_names`. QED's counted kernels check the
 exact declarations in the export, and the record says the source is as you sent it, not compiled
-by QED. Call `get_check` until its `state` is `ended`, then `get_verification` with its
-`verification_id`. An ended check names what it registered: `registry_module` (its
+by QED. Call `get_check` until its `state` is `ended`, then use the check `id` with
+`get_check_verification` for its private attestation and log entry. A reused answer has no
+seal of its own. Check the entry against a signed log head before relying on it. An ended check names what it registered: `registry_module` (its
 `module_sha256` is what a later check names in `imports`; null when nothing was registered) and
 `entries`, each with its `entry_sha256` and `names`. `qed push --check Module.lean --environment ENV --namespace NS` does all of it
 from the command line. Larger exports go through `PUT /api/v1/exports/{sha256}` and
@@ -277,6 +278,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_native_draft`, `get_native_run` | Read a draft and its verification |
 | `check_export` | Check a delta export you compiled; QED compiles nothing |
 | `get_check` | Read a check: queued, started, or ended with its outcome |
+| `get_check_verification` | Read the sealed attestation and log entry of your private check |
 | `publish_native_draft` | Release an exact passing run |
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |

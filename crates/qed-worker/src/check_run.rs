@@ -1212,6 +1212,7 @@ pub fn classes(opt_in: bool) -> Vec<String> {
 /// besides.
 pub async fn check_loop(
     checker: Arc<Checker>,
+    paused: Arc<dyn Fn() -> bool + Send + Sync>,
     at_once: usize,
     mut rooms: watch::Receiver<crate::room::Lease>,
     mut stop: watch::Receiver<bool>,
@@ -1229,7 +1230,8 @@ pub async fn check_loop(
             p = places.take() => p,
             _ = stop.changed() => break,
         };
-        let (budget, for_checks) = crate::lane::split(*rooms.borrow(), checker.reserved);
+        let (budget, for_checks) =
+            crate::app::claim_budget(*rooms.borrow(), checker.reserved, paused());
         let job = match jobs::claim_counted(
             &checker.pool,
             &checker.worker,
@@ -1361,8 +1363,10 @@ pub fn start(
         "checking submitted exports");
     let checker = Arc::new(checker);
     let wake = Arc::new(Notify::new());
+    let pause_app = Arc::clone(app);
     loops.spawn(check_loop(
         checker.clone(),
+        Arc::new(move || pause_app.verifier_paused()),
         at_once,
         rooms,
         stop.clone(),

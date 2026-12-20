@@ -2,6 +2,10 @@
 //! checks and their account's cap, batch items, MCP, and the intake's throughput.
 
 mod common;
+#[path = "check_intake/retry.rs"]
+mod retry;
+#[path = "check_intake/verification.rs"]
+mod verification;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -267,6 +271,7 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         "/api/v1/checks".to_string(),
         format!("/api/v1/checks/{}", Uuid::new_v4()),
         format!("/api/v1/checks/{}/events", Uuid::new_v4()),
+        format!("/api/v1/checks/{}/verification", Uuid::new_v4()),
         format!("/api/v1/exports/{}", sha(&bytes)),
     ] {
         let r = site
@@ -290,20 +295,25 @@ async fn while_off_every_surface_says_so_and_records_nothing() {
         .collect();
     assert!(names.contains(&"push_native_draft"), "{names:?}");
     assert!(
-        !names.contains(&"check_export") && !names.contains(&"get_check"),
+        !names.contains(&"check_export")
+            && !names.contains(&"get_check")
+            && !names.contains(&"get_check_verification"),
         "{names:?}"
     );
-    let got = mcp_call(&site.app, &auth, "get_check", json!({"id": Uuid::new_v4()})).await;
-    assert_eq!(
-        got["result"]["structuredContent"]["error"]["code"],
-        "export_checks_off"
-    );
+    for name in ["get_check", "get_check_verification"] {
+        let got = mcp_call(&site.app, &auth, name, json!({"id": Uuid::new_v4()})).await;
+        assert_eq!(
+            got["result"]["structuredContent"]["error"]["code"],
+            "export_checks_off"
+        );
+    }
     let connect = site.app.get("/connect.md").await.body;
     assert!(connect.contains("Not on yet"), "{connect}");
 
     for table in [
         "check_exports",
         "check_requests",
+        "check_sources",
         "export_checks",
         "verification_batches",
         "verification_batch_checks",
@@ -741,7 +751,7 @@ async fn batch_items_are_checks_on_the_batch_path() {
         return;
     };
     let site = site(&db.pool, true).await;
-    let (auth, _) = client(&db.pool, "c").await;
+    let (auth, owner) = client(&db.pool, "c").await;
     let a = export("a").into_bytes();
     let b = export("b").into_bytes();
     // The client's credential uploads too.
@@ -804,6 +814,30 @@ async fn batch_items_are_checks_on_the_batch_path() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(body(&r)["checks"][0]["pending"], false);
     assert_eq!(count(&db.pool, "export_checks").await, 4);
+    // A retry can recover a pending item, but only while the environment is still granted.
+    sqlx::query("update verification_batch_checks set check_id = null, settled_at = null, claimed_at = null where batch_id = $1")
+        .bind(batch_id).execute(&db.pool).await.unwrap();
+    // The same grant controls the nested check metadata in the batch response.
+    sqlx::query("update verification_clients set environments = array['v4.36.0-ca45ccf8'] where owner_id = $1")
+        .bind(owner).execute(&db.pool).await.unwrap();
+    for batch_id in [
+        batch_id,
+        Uuid::parse_str(status["id"].as_str().unwrap()).unwrap(),
+    ] {
+        let hidden = site
+            .app
+            .req(
+                "GET",
+                &format!("/api/v1/verification-batches/{batch_id}"),
+                &[("authorization", &auth)],
+                None,
+            )
+            .await;
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.body);
+    }
+    let retry = send(&site.app, &auth, &pending).await;
+    assert_eq!(retry.status, StatusCode::FORBIDDEN, "{}", retry.body);
+    assert_eq!(count(&db.pool, "export_checks").await, 4);
     db.drop().await;
 }
 
@@ -854,8 +888,8 @@ async fn mcp_checks_an_inline_export_and_reads_it_back() {
     db.drop().await;
 }
 
-/// What the web tier takes, in one process on the test database: check requests one after
-/// another, and batch items 100 a batch. Written to the job summary in CI.
+/// The web tier on the test database and local blob store. Repeated sources measure
+/// receipt hits. Distinct sources include storage before every commit. No kernels run.
 #[tokio::test]
 async fn intake_throughput() {
     let Some(db) = fresh_db().await else {
@@ -903,8 +937,33 @@ async fn intake_throughput() {
         count(&db.pool, "export_checks").await as usize,
         SINGLE + BATCHES * 100
     );
+    // Send 4 MiB in one batch, comfortably below the 8 MiB limit. Time only the request.
+    const DISTINCT: usize = 16;
+    let items = (0..DISTINCT)
+        .map(|i| {
+            let mut item = item(&format!("new-{i}"), &sha(&bytes));
+            let mut source = format!("theorem t : True := trivial\n-- {i}: ");
+            source.push_str(&"x".repeat(qed_source::check::MAX_SOURCE_BYTES - source.len()));
+            item["input"]["source"] = json!(source);
+            item
+        })
+        .collect();
+    let request = batch(items);
+    let start = Instant::now();
+    let response = send(&site.app, &client_auth, &request).await;
+    let distinct = DISTINCT as f64 / start.elapsed().as_secs_f64();
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.body);
+    let reply = body(&response);
+    let checks = reply["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), DISTINCT);
+    assert!(checks.iter().all(|c| c["check"]["id"].is_string()));
+    let store = site.store();
+    for item in request["items"].as_array().unwrap() {
+        let bytes = item["input"]["source"].as_str().unwrap().as_bytes();
+        assert!(store.get(&sha(bytes)).await.unwrap() == bytes);
+    }
     let report = format!(
-        "### Check intake throughput (one process, sequential)\n\n| Path | Checks a second |\n| --- | --- |\n| POST /api/v1/checks | {single:.0} |\n| Batch items, 100 a batch | {batched:.0} |\n"
+        "### Check intake throughput (one process, local storage, no kernels)\n\n| Path | Checks a second |\n| --- | --- |\n| POST /api/v1/checks, repeated source | {single:.0} |\n| 100 items per batch, repeated source | {batched:.0} |\n| {DISTINCT} items in one batch, distinct 256 KiB sources | {distinct:.1} |\n"
     );
     // Straight to stderr, which the test harness does not capture, so the CI log shows it too.
     let _ = std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes());
@@ -1527,12 +1586,18 @@ async fn the_sweep_removes_unused_uploads_and_old_keys() {
     .unwrap();
     // As the site runs it, with the site's privileges.
     let web = common::web_pool(&db.pool).await;
-    let swept = qed_core::db::checks::sweep(&web).await.unwrap();
+    // With checks off, the hourly task releases pending quota only.
+    assert_eq!(
+        qed_core::db::checks::sweep(&web, false).await.unwrap(),
+        qed_core::db::checks::Swept::default()
+    );
+    let swept = qed_core::db::checks::sweep(&web, true).await.unwrap();
     assert_eq!(
         swept,
         qed_core::db::checks::Swept {
             exports: 1,
             requests: 1,
+            expired_items: 0,
             sources: 1,
             charges: 1,
         }
@@ -1755,10 +1820,9 @@ async fn an_idempotency_key_answers_the_check_it_made() {
     use qed_core::db::checks::{Keyed, keyed};
     let web = common::web_pool(&db.pool).await;
     let digest = "d".repeat(64);
-    assert_eq!(
-        keyed(&web, owner, "k-3", &digest).await.unwrap(),
-        Keyed::Make
-    );
+    let Keyed::Make(stale) = keyed(&web, owner, "k-3", &digest).await.unwrap() else {
+        panic!("a new key must be claimable")
+    };
     assert_eq!(
         keyed(&web, owner, "k-3", &digest).await.unwrap(),
         Keyed::InProgress
@@ -1773,9 +1837,16 @@ async fn an_idempotency_key_answers_the_check_it_made() {
     .execute(&db.pool)
     .await
     .unwrap();
+    let Keyed::Make(current) = keyed(&web, owner, "k-3", &digest).await.unwrap() else {
+        panic!("a lost key must be claimable")
+    };
+    assert_ne!(stale, current);
+    qed_core::db::checks::keyed_failed(&web, owner, &stale)
+        .await
+        .unwrap();
     assert_eq!(
         keyed(&web, owner, "k-3", &digest).await.unwrap(),
-        Keyed::Make
+        Keyed::InProgress
     );
     db.drop().await;
 }
@@ -2108,7 +2179,7 @@ async fn a_request_dropped_after_its_check_is_made_still_records_it() {
         put(&site.app, &alice, &bytes).await.status,
         StatusCode::CREATED
     );
-    // A keyed request, dropped once its check is made, before the key records it.
+    // The check and the key are already visible together before the first reply.
     let request = check(&sha(&bytes), "alice/pr-1");
     let sent = {
         let app = App {
@@ -2120,6 +2191,10 @@ async fn a_request_dropped_after_its_check_is_made_still_records_it() {
     tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
         .await
         .expect("request did not reach the post-create pause");
+    assert_eq!(
+        count(&db.pool, "check_requests where check_id is not null").await,
+        1
+    );
     sent.abort();
     assert!(sent.await.is_err_and(|e| e.is_cancelled()));
     hold.release.add_permits(1000);
@@ -2158,6 +2233,14 @@ async fn a_request_dropped_after_its_check_is_made_still_records_it() {
     tokio::time::timeout(Duration::from_secs(10), hold_batch.reached.notified())
         .await
         .expect("batch did not reach the post-create pause");
+    assert_eq!(
+        count(
+            &db.pool,
+            "verification_batch_checks where check_id is not null"
+        )
+        .await,
+        1
+    );
     sent.abort();
     assert!(sent.await.is_err_and(|e| e.is_cancelled()));
     hold_batch.release.add_permits(1000);

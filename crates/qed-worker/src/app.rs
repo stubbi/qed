@@ -37,6 +37,10 @@ pub struct App {
 }
 
 impl App {
+    pub(crate) fn verifier_paused(&self) -> bool {
+        self.kube.as_ref().is_some_and(|k| k.verifier_paused())
+    }
+
     /// How long a run of a stopped worker may be taken up by the next one (`QED_ADOPT_SECS`, ADR
     /// 0053); 0 when this worker does not adopt step Jobs, which only the Kubernetes executor does.
     pub fn adopt_secs(&self) -> i64 {
@@ -215,6 +219,19 @@ enum ClaimPolicy {
     Elastic(jobs::ElasticClasses),
 }
 
+// A pin change affects only verification on this worker. Keep polling for other jobs.
+pub(crate) fn claim_budget(
+    lease: crate::room::Lease,
+    reserved: u32,
+    paused: bool,
+) -> (Option<i64>, i64) {
+    if paused {
+        (Some(0), 0)
+    } else {
+        crate::lane::split(lease, reserved)
+    }
+}
+
 /// Take and run jobs within the configured local slot count and the latest
 /// global verify room. Wait for already claimed tasks before returning, or
 /// abort them on cancel: the caller then puts their leases back.
@@ -262,7 +279,8 @@ async fn job_loop(
         }
         // Room held for checks is never batch work's (`lane::split`).
         let lease = *room.borrow();
-        let (budget, for_checks) = crate::lane::split(lease, app.config.interactive.reserved);
+        let paused = app.verifier_paused();
+        let (budget, for_checks) = claim_budget(lease, app.config.interactive.reserved, paused);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let claimed = match &policy {
             ClaimPolicy::Fixed { class, .. } => jobs::claim_within_reserving(
@@ -291,7 +309,8 @@ async fn job_loop(
         // Until a quota read succeeds, only non-verification jobs can be claimed. After
         // that, a full cluster is a normal wait, even if the previous worker holds every slot.
         if lease != crate::room::Lease::Unread {
-            crate::health::HEALTH.claim_result(claimed.is_ok());
+            crate::health::HEALTH
+                .claim_result(!paused && !app.verifier_paused() && claimed.is_ok());
         }
         let delay = match claimed {
             Ok(Some((job, borrowed))) => {
@@ -1398,6 +1417,15 @@ mod tests {
         }
         async fn delete_prefix(&self, _prefix: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_verifier_pin_pause_blocks_batch_and_interactive_verification_claims() {
+        use crate::room::Lease;
+        for lease in [Lease::Any, Lease::Within(8), Lease::Unread] {
+            assert_eq!(claim_budget(lease, 2, true), (Some(0), 0));
+            assert_eq!(claim_budget(lease, 2, false), crate::lane::split(lease, 2));
         }
     }
 

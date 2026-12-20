@@ -4,6 +4,7 @@
 //! kernel and slot pods also need create, attach and delete.
 
 mod kernel_pods;
+mod verifier_pin;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -148,6 +149,11 @@ pub fn ended_status(pod: &Pod) -> Option<k8s_openapi::api::core::v1::PodStatus> 
 
 #[async_trait]
 pub trait Cluster: Send + Sync {
+    /// The worker's configured verifier was just refused during a pin change.
+    fn verifier_paused(&self) -> bool {
+        false
+    }
+
     /// Create the volume; one that exists already is fine.
     async fn create_volume(&self, pvc: &PersistentVolumeClaim) -> anyhow::Result<()>;
     /// Delete the volume; one that is gone already is fine.
@@ -250,6 +256,7 @@ pub struct KubeCluster {
     events: Api<Event>,
     quotas: Api<ResourceQuota>,
     patience: Patience,
+    verifier_pin: verifier_pin::VerifierPin,
 }
 
 impl KubeCluster {
@@ -262,20 +269,40 @@ impl KubeCluster {
             events: Api::namespaced(client.clone(), namespace),
             quotas: Api::namespaced(client, namespace),
             patience: PATIENCE,
+            verifier_pin: Default::default(),
         }
     }
 
+    pub(super) fn with_verifier(mut self, image: &str) -> Self {
+        self.verifier_pin = verifier_pin::VerifierPin::new(image);
+        self
+    }
+
     /// Why the Job cannot make its pod, from its events (an admission policy, the quota).
-    async fn create_failure(&self, job: &str) -> Option<String> {
+    async fn create_failure(&self, job: &str, receipt_uid: Option<&str>) -> Option<Event> {
         let lp = ListParams::default().fields(&format!(
             "involvedObject.kind=Job,involvedObject.name={job},reason=FailedCreate"
         ));
-        let events = self.events.list(&lp).await.ok()?;
-        events
-            .items
-            .last()
-            .and_then(|e| e.message.clone())
-            .map(|m| m.chars().take(500).collect())
+        let mut events = self.events.list(&lp).await.ok()?.items;
+        // A list is not chronological. Prefer the latest observation of this Job over a
+        // previous use of its name. Without a match, retain the old diagnostic fallback.
+        if let Some(uid) = receipt_uid.filter(|uid| !uid.is_empty())
+            && let Some((index, _)) = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.involved_object.uid.as_deref() == Some(uid))
+                .max_by_key(|(_, e)| {
+                    e.series
+                        .as_ref()
+                        .and_then(|s| s.last_observed_time.as_ref().map(|t| t.0))
+                        .or_else(|| e.last_timestamp.as_ref().map(|t| t.0))
+                        .or_else(|| e.event_time.as_ref().map(|t| t.0))
+                        .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0))
+                })
+        {
+            return Some(events.swap_remove(index));
+        }
+        events.pop()
     }
 
     fn job_failed(j: &Job) -> Option<(bool, String)> {
@@ -414,6 +441,7 @@ impl KubeCluster {
                 spread.as_ref(),
                 None,
                 owner,
+                owner.or_else(|| submission?.1.metadata.uid.as_deref()),
             )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
@@ -447,6 +475,7 @@ impl KubeCluster {
                 spread.as_ref(),
                 Some(&mut strict),
                 None,
+                created.metadata.uid.as_deref(),
             )
             .await?;
         let mut timing = observed.finish();
@@ -471,6 +500,8 @@ impl KubeCluster {
         mut strict: Option<&mut super::strict_dependency::Readback>,
         // The UID of the Job followed: only it and a pod it owns count.
         owner: Option<&str>,
+        // Even fresh Jobs need the server receipt to attribute a pin denial.
+        receipt_uid: Option<&str>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -493,7 +524,7 @@ impl KubeCluster {
             }
             // Read the Job first so a failure cannot take precedence over a stale Pod listing.
             // The newer Pod status can still supply the process exit and retained log.
-            let (job_failure, pod) = if let Some(strict) = strict.as_deref_mut() {
+            let (job, pod) = if let Some(strict) = strict.as_deref_mut() {
                 let (job, pod) = strict
                     .read(
                         &self.client,
@@ -502,8 +533,7 @@ impl KubeCluster {
                         deadline,
                     )
                     .await?;
-                observed.job(&job);
-                (Self::job_failed(&job), pod)
+                (Some(job), pod)
             } else {
                 let job = self.jobs.get(name).await.ok();
                 if let (Some(uid), Some(job)) = (owner, &job) {
@@ -512,17 +542,40 @@ impl KubeCluster {
                         "the Job {name} is another Job than the one followed"
                     );
                 }
-                let failed = job.and_then(|job| {
-                    observed.job(&job);
-                    Self::job_failed(&job)
-                });
-                (failed, self.the_pod_of(name, owner).await?)
+                (job, self.the_pod_of(name, owner).await?)
             };
+            let job_failure = job.as_ref().and_then(|job| {
+                observed.job(job);
+                Self::job_failed(job)
+            });
             match pod {
                 None => {
                     if started.elapsed() > self.patience.create
-                        && let Some(why) = self.create_failure(name).await
+                        && let Some(event) = self.create_failure(name, receipt_uid).await
+                        && let Some(message) = event.message.as_deref()
                     {
+                        if waiting.is_none()
+                            && job_failure.is_none()
+                            && let (Some(job), Some(uid)) = (&job, receipt_uid)
+                            && self.verifier_pin.pause_if_changed(
+                                name,
+                                uid,
+                                job,
+                                &event,
+                                Instant::now(),
+                            )
+                        {
+                            tracing::warn!(
+                                job = name,
+                                "verifier pin changed; pausing verification claims"
+                            );
+                            return Err(NoRoom::new(
+                                "the cluster refused this worker's verifier after an image pin change",
+                                started.elapsed(),
+                            )
+                            .into());
+                        }
+                        let why: String = message.chars().take(500).collect();
                         // The Job controller makes the pod once the quota has room again.
                         if !exceeded_quota(&why) {
                             return Ok(Outcome {
@@ -1062,6 +1115,10 @@ fn gone(e: &kube::Error) -> bool {
 
 #[async_trait]
 impl Cluster for KubeCluster {
+    fn verifier_paused(&self) -> bool {
+        self.verifier_pin.paused(Instant::now())
+    }
+
     async fn create_volume(&self, pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
         match self.claims.create(&PostParams::default(), pvc).await {
             Ok(_) => Ok(()),

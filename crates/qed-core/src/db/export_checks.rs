@@ -131,6 +131,12 @@ pub enum CreateError {
     /// The request breaks a rule the intake checks before it calls [`create`].
     #[error("{0}")]
     Invalid(String),
+    /// The new source would exceed this account's daily upload budget.
+    #[error("the check source exceeds the daily upload budget")]
+    UploadBudget { limit: u64, used: u64 },
+    /// Intake could not confirm the source bytes. The entire attempt must roll back.
+    #[error("the check source could not be stored")]
+    SourceUnavailable,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -221,7 +227,19 @@ pub async fn create(
     serving: &Serving,
     request: &Request,
 ) -> Result<Created, CreateError> {
-    let created = create_private(pool, serving, request).await;
+    let mut tx = pool.begin().await?;
+    let created = create_in(&mut tx, serving, request).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// Intake binds the request key or batch item before it commits this transaction.
+pub(super) async fn create_in(
+    tx: &mut Transaction<'_, Postgres>,
+    serving: &Serving,
+    request: &Request,
+) -> Result<Created, CreateError> {
+    let created = create_private(tx, serving, request).await;
     if let Err(CreateError::Refused(r)) = &created {
         crate::export_check::note_intake_refusal(r.code);
     }
@@ -229,7 +247,7 @@ pub async fn create(
 }
 
 async fn create_private(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     serving: &Serving,
     request: &Request,
 ) -> Result<Created, CreateError> {
@@ -255,8 +273,7 @@ async fn create_private(
         visibility: Visibility::Private,
         ..request.clone()
     };
-    let mut tx = pool.begin().await?;
-    let Some(identities) = environment_identities(&mut tx, &request.environment).await? else {
+    let Some(identities) = environment_identities(tx, &request.environment).await? else {
         return Err(CreateError::Refused(Refusal::off(&request.environment)));
     };
     let ids: Vec<&str> = identities.iter().map(String::as_str).collect();
@@ -266,10 +283,10 @@ async fn create_private(
             &request.environment,
         )));
     }
-    lock_account(&mut tx, request.owner).await?;
-    let limits = limits(&mut tx, request.owner).await?;
+    lock_account(tx, request.owner).await?;
+    let limits = limits(tx, request.owner).await?;
     if request.via == Via::Batch && request.kernel_time == KernelTime::Batch {
-        let left = budget_left(&mut tx, request.owner, limits).await?;
+        let left = budget_left(tx, request.owner, limits).await?;
         if left < budget::RESERVATION_SECS {
             return Err(CreateError::Refused(Refusal::kernel_budget(
                 left,
@@ -284,11 +301,10 @@ async fn create_private(
         let ahead: i64 = sqlx::query_scalar(BATCH_IN_FLIGHT_SQL)
             .bind(request.owner)
             .bind(i64::from(BATCH_RANKS))
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-        let job = insert_job(&mut tx, id, request, Path::Batch, ahead).await?;
-        insert_check(&mut tx, id, request, &stored, "started", Some(job)).await?;
-        tx.commit().await?;
+        let job = insert_job(tx, id, request, Path::Batch, ahead).await?;
+        insert_check(tx, id, request, &stored, "started", Some(job)).await?;
         return Ok(Created::Started {
             id,
             path: Path::Batch,
@@ -296,29 +312,28 @@ async fn create_private(
     }
     let in_flight: i64 = sqlx::query_scalar(IN_FLIGHT_SQL)
         .bind(request.owner)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let waiting: bool = sqlx::query_scalar(QUEUED_SQL)
         .bind(request.owner)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let created = if !waiting && in_flight < i64::from(limits.in_flight_cap) {
-        let job = insert_job(&mut tx, id, request, Path::Lane, in_flight).await?;
-        insert_check(&mut tx, id, request, &stored, "started", Some(job)).await?;
+        let job = insert_job(tx, id, request, Path::Lane, in_flight).await?;
+        insert_check(tx, id, request, &stored, "started", Some(job)).await?;
         Created::Started {
             id,
             path: Path::Lane,
         }
     } else {
-        insert_check(&mut tx, id, request, &stored, "queued", None).await?;
+        insert_check(tx, id, request, &stored, "queued", None).await?;
         let deadline: DateTime<Utc> =
             sqlx::query_scalar("select deadline from export_checks where id = $1")
                 .bind(id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         Created::Queued { id, deadline }
     };
-    tx.commit().await?;
     Ok(created)
 }
 

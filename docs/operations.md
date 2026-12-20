@@ -573,6 +573,14 @@ For a rolling release, first pin an image that serves `/readyz` on the worker's 
 Then switch the readiness probe and allow the two workers to overlap. An older image answers
 404 and would stall the rollout.
 
+The verifier image can change between steps during a release. If the Job controller reports
+that the sandbox policy now requires a different pinned verifier digest for this worker's
+Job, the run returns to the queue without using an attempt, under the same backoff and
+`QED_ROOM_WAIT_SECS` limit as a quota wait. This worker pauses verification claims for
+60 seconds and reports unready on its next poll until a successful poll after the pause.
+Other jobs and liveness continue. No worker takes an image from an event. A different
+admission denial remains a fault.
+
 A job whose task panics is recorded as failed with "the worker panicked while running the job: …"
 and uses its attempt; its lease ends with it. A loop the worker cannot do without that panics
 (housekeeping, a job loop, the room loop) stops the worker the way SIGTERM
