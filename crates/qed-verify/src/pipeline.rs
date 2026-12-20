@@ -3919,7 +3919,8 @@ async fn fetch_repository(
     })
 }
 
-const SOURCE_MODULE: &str = "Proof";
+// The course's check in the browser lists the same module (`qed_learn::declarations`).
+const SOURCE_MODULE: &str = qed_learn::declarations::SOURCE_MODULE;
 const SOURCE_LAKEFILE: &str = r#"name = "qed_standalone"
 defaultTargets = ["Proof"]
 

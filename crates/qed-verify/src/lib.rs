@@ -12,7 +12,9 @@ pub mod comparator;
 pub mod comparator_derivation;
 pub mod delta;
 pub mod env;
-pub mod export;
+/// The export parser and its hashes, in `qed-learn` so that the course's check in the browser runs
+/// it too.
+pub use qed_learn::export;
 pub mod group;
 pub mod kernel_export;
 mod lake_archive_readback;

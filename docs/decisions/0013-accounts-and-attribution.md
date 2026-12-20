@@ -53,7 +53,7 @@ repositories, `/@name` shows that owner, because GitHub's ownership is evidence 
 source's attribution in every case, and a person cannot delete a credit.
 
 An open statement is a theorem whose own proof is `sorry`. The listing rules in
-`crates/qed-core/src/listing.rs` already judge every declaration that rests on `sorryAx` as
+`crates/qed-learn/src/listing.rs` already judge every declaration that rests on `sorryAx` as
 `incomplete` and never list it. They gain one case: an incomplete theorem whose proof term is `sorry`
 itself is listed with status `open`. A theorem that rests on another declaration's `sorry` stays
 unlisted, because its author presents it as proved. An open statement is never counted as a verified

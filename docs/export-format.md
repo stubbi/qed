@@ -11,7 +11,7 @@ Everything here is off until an environment is named in `QED_EXPORT_CHECKS` (ADR
 
 | Format | Written by | Read by |
 | --- | --- | --- |
-| `qed.delta-export/v1` | `qed-export --delta` on the client (untrusted) | the reader (`crates/qed-verify/src/export.rs`, delta mode) |
+| `qed.delta-export/v1` | `qed-export --delta` on the client (untrusted) | the reader (`crates/qed-learn/src/export.rs`, delta mode) |
 | `qed.library-name-table/v1` | `qed-verify name-table`, from `qed-export --library` of the pinned image, in a trusted step | the reader |
 | `qed.canonical-export/v1` | the reader | the counted kernels' export input (ADR 0056, decision 5) and the registry (decision 6) |
 | `qed.delta-reading/v1` | the reader, in the analysis child | the worker |

@@ -35,8 +35,8 @@ LEAN4LEAN_FORM = "deploy/lean/export-input/lean4lean/QedLean4leanForm.lean"
 DIFFERENTIAL = "deploy/lean/export-input/differential.sh"
 FC_TABLE = "scripts/qualification/name-table/build.py"
 FC_PROBE = "scripts/qualification/name-table/build.sh"
-REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
-FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
+REQUIRED = '\'["rust", "pipeline", "wasm", "image (web)", "image (worker)", "image (verify)"]\''
+FEWER = '\'["rust", "pipeline", "wasm", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 # The order in which scripts/smoke-image.sh starts its verifications, slowest first.
@@ -419,7 +419,9 @@ MUTATIONS = [
     ("the verifier's inputs leave out its own crate", IMAGES,
      "    crates/qed-verify/**\n    deploy/verify/**\n", "    deploy/verify/**\n", "test_pipeline"),
     ("the verifier's inputs leave out the source crate", IMAGES,
-     "    !crates/qed-core/src/read/**\n    crates/qed-source/**\n", "    !crates/qed-core/src/read/**\n", "test_pipeline"),
+     "    crates/qed-learn/**\n    crates/qed-source/**\n", "    crates/qed-learn/**\n", "test_pipeline"),
+    ("the verifier's inputs leave out the course judge's crate", IMAGES,
+     "    !crates/qed-core/src/read/**\n    crates/qed-learn/**\n", "    !crates/qed-core/src/read/**\n", "test_pipeline"),
     ("the worker's inputs leave out the verifier it bundles", IMAGES,
      "    crates/qed-verify/**\n    crates/qed-worker/**\n", "    crates/qed-worker/**\n", "test_pipeline"),
     ("the worker's inputs leave out the site's manifest", IMAGES,
@@ -609,7 +611,7 @@ MUTATIONS = [
     ("the gate takes any tested tree for this one", GATE,
      ".name == $name and", '(.name | startswith("tested ")) and', "test_check_merged_pr"),
     ("CI names a tree before every job passed", CI,
-     "    needs: [tree, rust, rust-checks, rust-test, pipeline, image]\n", "    needs: [tree]\n", "test_pipeline"),
+     "    needs: [tree, rust, rust-checks, rust-test, pipeline, wasm, image]\n", "    needs: [tree]\n", "test_pipeline"),
     ("rust passes without waiting for the test shards", CI,
      "    needs: [rust-checks, rust-test]\n", "    needs: [rust-checks]\n", "test_pipeline"),
     ("rust passes without waiting for the checks", CI,
@@ -859,7 +861,7 @@ def copy():
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
     shutil.copytree(ROOT / ".config", scratch / ".config")
     shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
-    for crate in ("qed-core", "qed-source", "qed-verify"):
+    for crate in ("qed-core", "qed-learn", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)
         shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
     # Which qed-core modules the verifier builds without.

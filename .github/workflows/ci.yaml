@@ -36,6 +36,7 @@ env:
     crates/qed-core/**
     !crates/qed-core/src/db/**
     !crates/qed-core/src/read/**
+    crates/qed-learn/**
     crates/qed-source/**
     crates/qed-verify/**
     deploy/verify/**
@@ -336,6 +337,31 @@ jobs:
       - name: Check that the tests catch each weakening
         run: python-ci scripts/tests/mutate.py
 
+  # QED's course judge for the browser (crates/qed-learn-wasm, docs/learn.md): it builds for
+  # wasm32, stays within its size budget, and gives in Node the outcomes its tests give natively.
+  wasm:
+    name: wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup default "$RUST_VERSION"
+
+      # The rust job lints the host build, which leaves out the module's C ABI.
+      - name: Lint for wasm32
+        run: cargo clippy --locked -p qed-learn -p qed-learn-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build, check the size budget and run the smoke test
+        run: scripts/check-learn-wasm.sh
+
   # Builds each image the Images workflow publishes, with the same script, from the merge of the
   # pull request, and checks it without pushing it anywhere.
   image:
@@ -462,7 +488,7 @@ jobs:
   # publishes it without waiting for CI on main (scripts/check-merged-pr.sh, rule 4).
   tested:
     name: tested ${{ needs.tree.outputs.tree }}
-    needs: [tree, rust, rust-checks, rust-test, pipeline, image]
+    needs: [tree, rust, rust-checks, rust-test, pipeline, wasm, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

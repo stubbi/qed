@@ -38,6 +38,7 @@ OWN_INPUTS = {
             "crates/*/Cargo.toml",
             "crates/qed-core/**",
             "crates/qed-doi/**",
+            "crates/qed-learn/**",
             "crates/qed-review/**",
             "crates/qed-source/**",
             "crates/qed-verify/**",
@@ -55,6 +56,7 @@ OWN_INPUTS = {
             "Cargo.toml",
             "Cargo.lock",
             "crates/qed-core/**",
+            "crates/qed-learn/**",
             "crates/qed-source/**",
             "crates/qed-verify/**",
             "deploy/verify/**",
@@ -723,8 +725,9 @@ class Publishing(unittest.TestCase):
     def test_verifier_workspace_dependencies_are_covered_by_the_rebuild_filter(self):
         # Adding another dependency can change the image without triggering a rebuild.
         dependencies = {
-            "qed-verify": {"qed-core", "qed-source"},
-            "qed-core": {"qed-source"},
+            "qed-verify": {"qed-core", "qed-learn", "qed-source"},
+            "qed-core": {"qed-learn", "qed-source"},
+            "qed-learn": set(),
             "qed-source": set(),
         }
         for crate, allowed in dependencies.items():

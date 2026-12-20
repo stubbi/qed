@@ -223,7 +223,7 @@ class ImageInputs(unittest.TestCase):
 
     def test_the_worker_inputs_cover_its_build(self):
         crates, reads = self.check("worker", "WORKER_PATHS")
-        self.assertEqual(crates, {"qed-worker", "qed-verify", "qed-core", "qed-source", "qed-doi", "qed-review"})
+        self.assertEqual(crates, {"qed-worker", "qed-verify", "qed-core", "qed-learn", "qed-source", "qed-doi", "qed-review"})
         # The migration Job runs the worker image, so a migration alone moves the worker.
         self.assertTrue(filtered_in(ENV["WORKER_PATHS"].split(), "migrations/0999_new.sql"))
         self.assertIn("included by qed-core", {reads[p] for p in reads if p.startswith("migrations/")})
@@ -237,7 +237,7 @@ class ImageInputs(unittest.TestCase):
 
     def test_the_verifier_inputs_cover_its_build(self):
         crates, reads = self.check("verify", "VERIFY_PATHS")
-        self.assertEqual(crates, {"qed-verify", "qed-core", "qed-source"})
+        self.assertEqual(crates, {"qed-verify", "qed-core", "qed-learn", "qed-source"})
         self.assertIn("deploy/verify/environments/env-v4.33.1-core.json", reads)
         self.assertIn("crates/qed-core/tests/fixtures/licences/Apache-2.0.txt", reads)
 

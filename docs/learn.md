@@ -88,7 +88,7 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 - The page shows the video's Lean as it is. In the checked file only, each `example` at a line
   start becomes `theorem qed_example_{k}`, counted from 1: the fixed parts first, then the
   region, so a learner's examples never rename a fixed one.
-- `require` lists what QED must find beyond a verified file (`qed_core::learn_rules`):
+- `require` lists what QED must find beyond a verified file (`qed_learn::learn_rules`):
   `clean`, `forbid`, `error` with `max_declarations`, `equivalent`, `sorry`, `contains`,
   `plan_of`, `min_theorems`. With `equivalent`, `def qed_statement : Prop := ({statement})`
   follows `given`, before the region, and the file ends with
@@ -123,7 +123,7 @@ When a task has expected names, the reference's region is part of the task's has
 it starts the task's checks afresh. Without expected names there is no reference, and the hash
 leaves the solution out: rewording a comment in a video's solution unsolves nothing. A check
 waits for both.
-`qed_core::learn_rules::evaluate` then decides, in this order:
+`qed_learn::learn_rules::evaluate` then decides, in this order:
 
 - the region's text: with `clean`, `error`, `equivalent` or `forbid`, no metaprogramming outside
   comments and strings (`set_option`, `#guard_msgs`, macros, syntax, notation, elaborators,
@@ -159,6 +159,8 @@ waits for both.
   definitions: name."), since a later task's `plan_of` compares statements about it. Then any axiom beyond
   `propext`, `Classical.choice` and `Quot.sound` (`axioms`), then the kernels: the toolchain's
   own checker and one of another family must have accepted the run (`fault` otherwise).
+  `evaluate_in_file` applies every rule of this list but the kernels, and `evaluate` runs it and
+  then counts them (below, "Checking in the browser").
 
 A final project counts for one learner. The final submission is the last Lean task with
 `plan_of` on the last episode of the path, when that episode is the project's (C.3.1); QED marks
@@ -184,6 +186,41 @@ or out a backoff after a fault. A file QED already has a verdict for gets it at 
 shown with line numbers counted from the learner's first line. Faults are retried by the worker
 and the check waits meanwhile; a draft whose every attempt faulted is queued again when someone
 sends it. Learners' proofs are never published.
+
+## Checking in the browser
+
+The code that judges a check is the crate `qed-learn`: the rules (`learn_rules`), the file the
+site builds for a region (`course`), the reader of a LeanExport export (`export`), what a run's
+export and describe lines record for a check (`declarations`, `describe`), the listing rule
+(`listing`) and the table of Lean's messages (`lean_messages`). It does no IO and has no network
+or database code, so it builds for `wasm32-unknown-unknown`. `qed-core`, `qed-verify` and
+`qed-web` call it as it is, so a page and QED's servers judge with the same code.
+
+`qed-learn-wasm` builds it as a WebAssembly module with a C ABI and no imports. It exports its
+memory, `alloc` and `free`, and two calls that take JSON and give JSON:
+
+- `file(task, region)`: the file QED checks for the learner's region, the region taken out of a
+  pasted file as the site takes it, the lines that hold it, and why the site would refuse it
+  (`bad_proof`, `not_a_deletion`);
+- `judge(task, region, reference, messages, plan)`, with the file's export in LeanExport NDJSON
+  (format 3.1.0) and its describe lines: the outcome code and detail, and for a failed check the
+  sentence the page shows (`explain`).
+
+The task is `qed_learn::course::LeanTask`, which has no `solution`. `judge` applies
+`evaluate_in_file`, every rule above except the kernels, which only QED's run has. A `solved` in
+the browser says that the file meets the task, and only QED's check counts: the page sends the
+region to QED for it. The module must be named `Proof`, as in QED's build. A task with expected
+names needs the declarations QED recorded of its reference file; without them the outcome is the
+`fault` QED gives while that file is not verified. As on the servers, Lean's messages count only
+for a failed build or a `clean` task, and the module graph only for `forbid` and `equivalent`.
+
+`scripts/check-learn-wasm.sh` builds the module with the profile `wasm` (`opt-level = "z"`, `lto`,
+`panic = "abort"`), fails when it is larger than 1 MB after `wasm-opt -Oz`, or as built when
+wasm-opt is not installed, and runs `crates/qed-learn-wasm/smoke/smoke.mjs` in Node. The smoke
+test composes the file of task 1.1.1 and judges a hand-made export of it as solved, failed and
+changed. The crate's tests check that the same cases give the same outcomes natively. CI's `wasm`
+job runs the script and lints the module for wasm32. In December 2026 the module is 348 kB as
+built.
 
 ## Questions, registry traces and pull requests
 
@@ -212,7 +249,7 @@ alternative), the theorems it judged (`theorems`), the axioms of the file (`axio
 `axioms_text`), what `#eval` printed in the learner's lines (`outputs`) and those lines
 (`region`). A failed check has `error`: the line of the learner's code, one plain sentence, Lean's
 first message and the goal left. The sentence comes from a fixed table of how Lean's messages
-start (`crates/qed-web/src/lean_messages.rs`); a message outside it gets "Lean reported an error
+start (`crates/qed-learn/src/lean_messages.rs`); a message outside it gets "Lean reported an error
 on line 3" and no guess. A registry trace's `verification` may be the address of a run page
 (`/runs/{id}`) as well as its ID.
 

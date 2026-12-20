@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qed-cli", "crates/qed-core", "crates/qed-web", "crates/qed-worker", "crates/qed-verify", "crates/qed-doi", "crates/qed-review", "crates/qed-source", "crates/qed-search-eval"]
+members = ["crates/qed-cli", "crates/qed-core", "crates/qed-web", "crates/qed-worker", "crates/qed-verify", "crates/qed-doi", "crates/qed-review", "crates/qed-source", "crates/qed-search-eval", "crates/qed-learn", "crates/qed-learn-wasm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -77,3 +77,12 @@ http-body-util = "0.1"
 lto = "thin"
 codegen-units = 1
 
+
+# The course judge for the browser (`qed-learn-wasm`): small before fast, and a panic aborts.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,19 @@
+[package]
+name = "qed-learn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "QED's course judge without IO: the export parser and its hashes, the listing rule, and the course's file builders and rules"
+
+# Builds for wasm32-unknown-unknown (crates/qed-learn-wasm), so it reads no files, starts no tasks
+# and depends on nothing that does.
+[features]
+# The export builder of this crate's tests, for the tests of crates that read exports (qed-verify).
+testing = []
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

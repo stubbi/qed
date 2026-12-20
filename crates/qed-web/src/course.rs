@@ -10,20 +10,20 @@
 //! of a Lean file, between fixed Lean before it (`given`) and after it (`after`), and QED checks
 //! the file [`Course::file`] writes as a private native revision against the task's
 //! [`Requirements`]. The others are questions, a trace of a registry entry, and a pull request.
+//! The file is written by `qed_learn::course`, which the check in the browser runs too.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use qed_core::learn_rules::Requirements;
+pub use qed_learn::course::only_deletes;
+use qed_learn::course::{self as lean, LeanTask, name_examples};
 use serde::{Deserialize, Serialize};
 
 /// The course definition QED serves.
 const BUILTIN: &str = include_str!("../../../web/courses/lean-4-from-scratch.json");
 
-/// Longest region a learner can send, in bytes.
-pub const MAX_PROOF: usize = 16 * 1024;
-/// Longest region of a project task, which holds a whole development, in bytes.
-pub const MAX_FILE: usize = 64 * 1024;
+pub use qed_learn::course::{MAX_FILE, MAX_PROOF};
 
 /// The environments a task may need beyond Lean's own library.
 const NEEDS: &[&str] = &["mathlib"];
@@ -235,34 +235,38 @@ impl Task {
 
     /// Whether the region is the tactic proof of the last line of `given`.
     pub fn is_proof(&self) -> bool {
-        self.kind == TaskKind::Lean && self.given.trim_end().ends_with(":= by")
+        self.kind == TaskKind::Lean && lean::proves(&self.given)
     }
 
     /// The theorem whose proof the region is, when `given` ends with a named one. Its statement
     /// may run over several lines: the theorem is the last declaration at the margin.
     pub fn proof_theorem(&self) -> Option<&str> {
-        if !self.is_proof() {
+        if self.kind != TaskKind::Lean {
             return None;
         }
-        let last = self
-            .given
-            .trim_end()
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with('\t'))?;
-        let rest = last.strip_prefix("theorem ")?;
-        rest.split(|c: char| c.is_whitespace() || c == ':')
-            .next()
-            .filter(|n| !n.is_empty())
+        lean::proved_theorem(&self.given)
+    }
+
+    /// The task as `qed_learn::course` reads it, as task `n` of episode `episode` of the course
+    /// `course`. Only a Lean task has Lean (`Course::validate`), so the file of any other kind
+    /// holds no fixed Lean either.
+    fn lean(&self, course: &str, episode: &str, n: usize) -> LeanTask {
+        LeanTask {
+            course: course.to_string(),
+            episode: episode.to_string(),
+            n,
+            preamble: self.preamble.clone(),
+            given: self.given.clone(),
+            starter: self.starter.clone(),
+            after: self.after.clone(),
+            expect: self.expect.clone(),
+            require: self.require.clone(),
+        }
     }
 
     /// Longest region QED takes for this task, in bytes.
     pub fn max_region(&self) -> usize {
-        if self.require.plan_of.is_some() || self.require.min_theorems > 0 {
-            MAX_FILE
-        } else {
-            MAX_PROOF
-        }
+        lean::max_region(&self.require)
     }
 
     /// Whether the task counts toward a part. One that needs an environment QED lacks waits.
@@ -357,29 +361,6 @@ fn declared(text: &str) -> impl Iterator<Item = &str> {
             .next()
             .filter(|n| !n.is_empty())
     })
-}
-
-/// `text` with every `example` at a line start named `theorem qed_example_{k}`, counting from
-/// `k`, and the next free number. QED records named declarations only, and the course's text
-/// keeps the video's `example`.
-fn name_examples(text: &str, mut k: usize) -> (String, usize) {
-    let lines: Vec<String> = text
-        .split('\n')
-        .map(|l| match l.strip_prefix("example") {
-            Some(rest)
-                if rest
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || "({[:⦃".contains(c)) =>
-            {
-                let named = format!("theorem qed_example_{k}{rest}");
-                k += 1;
-                named
-            }
-            _ => l.to_string(),
-        })
-        .collect();
-    (lines.join("\n"), k)
 }
 
 /// Whether `t` is a moment of a video as the course writes it: `m:ss` or `h:mm:ss`.
@@ -862,114 +843,40 @@ impl Course {
         Some(self.file(e, n, task, task.reference_region()))
     }
 
-    /// The Lean file QED checks for a learner's `region` of `task`: the header comment, the
-    /// preamble, `given`, for an equivalence `def qed_statement : Prop := ({statement})`, the
-    /// region, `after`, and for an equivalence
-    /// `theorem qed_same : qed_statement ↔ type_of% @{theorem} := by {tactic}`.
-    /// Examples at a line start are named `theorem qed_example_{k}`: those of the fixed parts
-    /// first, so a region can never change the name of a fixed one.
-    ///
-    /// Everything after the region is text the learner can reach: notation, macros, an open
-    /// `namespace`, `#exit` or `end` in the region change what Lean makes of `after` and of
-    /// `qed_same`, or keep them from being elaborated at all. The position of a fixed
-    /// declaration in this file therefore proves nothing. Judging must hold to these rules:
-    ///
-    /// - Every `expect` name must exist in the learner's verification under exactly that name,
-    ///   with the exported type the same name has in [`Course::reference`]. A missing name
-    ///   leaves the task unsolved, never solved. The reference is built from the fixed parts and
-    ///   the course's own region ([`Task::reference_region`]), so a region whose notation
-    ///   changes a fixed theorem's type gives a mismatch.
-    /// - For an equivalence, `qed_same` must exist under exactly that name, be verified, and
-    ///   have an exported type that is structurally `Iff qed_statement T`, where `qed_statement`
-    ///   is the constant declared before the region and `T` the exported type of
-    ///   `equivalent.theorem`. The course's proposition sits in `qed_statement`, before the
-    ///   region, so no learner text can change it. Its proof may come from anywhere: the kernel
-    ///   checks it, and only its type matters.
+    /// Task `n` of episode `e` as the checked file and the rules read it: what the check in the
+    /// browser is sent. It holds no solution.
+    pub fn lean_task(&self, e: &Episode, n: usize, task: &Task) -> LeanTask {
+        task.lean(&self.title, &e.code, n)
+    }
+
+    /// The Lean file QED checks for a learner's `region` of `task` ([`qed_learn::course::file`],
+    /// which says what judging must hold to).
     pub fn file(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
-        let (given, k) = checked_given(task);
-        let (after, k) = name_examples(&task.after, k);
-        let (region, _) = name_examples(&region_text(task, region), k);
-        let mut s = self.compose(e, n, task, &given, &region, &after);
-        if let Some(eq) = &task.require.equivalent {
-            s.push_str(&format!(
-                "\ntheorem qed_same : qed_statement ↔ type_of% @{} := by {}\n",
-                eq.theorem.trim(),
-                eq.tactic.trim()
-            ));
-        }
-        s
+        lean::file(&self.lean_task(e, n, task), region)
     }
 
     /// The file as the page shows it: the video's text, without QED's names and additions.
     fn page_file(&self, e: &Episode, n: usize, task: &Task, region: &str) -> String {
-        self.compose(
-            e,
-            n,
-            task,
-            &task.given,
-            &region_text(task, region),
-            &task.after,
-        )
-    }
-
-    fn compose(
-        &self,
-        e: &Episode,
-        n: usize,
-        task: &Task,
-        given: &str,
-        region: &str,
-        after: &str,
-    ) -> String {
-        let mut s = self.header(e, n, task, given);
-        s.push_str(region);
-        s.push('\n');
-        if !after.trim().is_empty() {
-            s.push('\n');
-            s.push_str(after.trim_end());
-            s.push('\n');
-        }
-        s
-    }
-
-    /// The file's lines up to the region: where the learner's text starts is one line after.
-    fn header(&self, e: &Episode, n: usize, task: &Task, given: &str) -> String {
-        let mut s = format!("-- {}, episode {}, task {n}\n", self.title, e.code);
-        if !task.preamble.trim().is_empty() {
-            s.push_str(task.preamble.trim_end());
-            s.push('\n');
-        }
-        s.push('\n');
-        if !given.trim().is_empty() {
-            s.push_str(given.trim_end());
-            s.push('\n');
-        }
-        s
+        let t = self.lean_task(e, n, task);
+        lean::compose(&t, &task.given, &lean::region_text(&t, region), &task.after)
     }
 
     /// The lines of the page's file before the region, for the script's playground links.
     pub fn before_region(&self, e: &Episode, n: usize, task: &Task) -> String {
-        self.header(e, n, task, &task.given).trim_end().to_string()
+        lean::header(&self.lean_task(e, n, task), &task.given)
+            .trim_end()
+            .to_string()
     }
 
     /// The line of [`Course::file`] where the learner's region starts, counted from 1.
     pub fn region_line(&self, e: &Episode, n: usize, task: &Task) -> i32 {
-        self.header(e, n, task, &checked_given(task).0)
-            .lines()
-            .count() as i32
-            + 1
+        lean::region_line(&self.lean_task(e, n, task))
     }
 
     /// The lines of [`Course::file`] that hold the learner's `region`, end exclusive, and the
     /// SHA-256 of the region as the file has it.
     pub fn region(&self, e: &Episode, n: usize, task: &Task, region: &str) -> (Range<i32>, String) {
-        let text = region_text(task, region);
-        let start = self.region_line(e, n, task);
-        let lines = text.lines().count().max(1) as i32;
-        (
-            start..start + lines,
-            crate::util::sha256_hex(text.as_bytes()),
-        )
+        lean::region(&self.lean_task(e, n, task), region)
     }
 
     /// The assignment file of an episode: every Lean task with its starter.
@@ -1032,109 +939,16 @@ impl Episode {
     }
 }
 
-/// `given` as the checked file has it, and the next free example number: examples named, then
-/// the course's proposition of an equivalence, where no learner text can reach it.
-fn checked_given(task: &Task) -> (String, usize) {
-    let (mut given, k) = name_examples(&task.given, 1);
-    if let Some(eq) = &task.require.equivalent {
-        if !given.trim().is_empty() {
-            given = format!("{}\n\n", given.trim_end());
-        }
-        // Parenthesised, so a statement with a binder cannot swallow what follows; continuation
-        // lines indented, so Lean does not read them as new commands.
-        let statement = eq.statement.trim().lines().collect::<Vec<_>>().join("\n  ");
-        given.push_str(&format!("def qed_statement : Prop := ({statement})"));
-    }
-    (given, k)
-}
-
-/// A learner's region as it goes into the file: a proof as [`proof_body`] places it, any other
-/// region with Windows line ends and the blank lines around it removed.
-fn region_text(task: &Task, region: &str) -> String {
-    if task.is_proof() {
-        return proof_body(task, region);
-    }
-    region
-        .replace("\r\n", "\n")
-        .trim_end()
-        .trim_start_matches('\n')
-        .to_string()
-}
-
-/// Whether `region` only deletes lines of `starter`: its lines, blank ones aside, are lines of
-/// the starter in the same order (trailing whitespace ignored). An expected-error task takes
-/// only this, so the error comes from the starter's own code and not from text that prints it.
-/// The error names the first line that is new.
-pub fn only_deletes(starter: &str, region: &str) -> Result<(), String> {
-    let mut left = starter.lines().map(str::trim_end);
-    for line in region.replace("\r\n", "\n").lines().map(str::trim_end) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !left.any(|s| s == line) {
-            return Err(line.trim().to_string());
-        }
-    }
-    Ok(())
-}
-
-/// A learner's proof as it goes under the statement: without a copy of the statement pasted
-/// above it, and indented when it starts at the margin, where Lean would read a new command.
+/// A learner's proof as it goes under the statement ([`qed_learn::course::proof_body`]). Only the
+/// task's statement decides where it goes.
 pub fn proof_body(task: &Task, proof: &str) -> String {
-    let proof = proof.replace("\r\n", "\n");
-    let mut text = proof.trim_end().to_string();
-    // Someone who pasted the whole theorem: keep what follows its `:= by`.
-    if let Some(name) = task.proof_theorem()
-        && text.trim_start().starts_with(&format!("theorem {name}"))
-        && let Some(i) = text.find(":= by")
-    {
-        text = text[i + ":= by".len()..].to_string();
-    }
-    let text = text.trim_start_matches('\n').trim_end();
-    let lines: Vec<&str> = text.lines().collect();
-    let at_margin = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .any(|l| !l.starts_with(' ') && !l.starts_with('\t'));
-    if at_margin {
-        lines
-            .iter()
-            .map(|l| {
-                if l.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("  {l}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        text.to_string()
-    }
+    lean::proof_body(&task.lean("", "", 0), proof)
 }
 
-/// The proof of `task` inside a whole file, such as one copied from the playground: the lines
-/// after the theorem's `:= by` up to the next declaration at the margin.
+/// The proof of `task` inside a whole file, such as one copied from the playground
+/// ([`qed_learn::course::proof_in_file`]).
 pub fn proof_in_file(task: &Task, file: &str) -> Option<String> {
-    let file = file.replace("\r\n", "\n");
-    let head = format!("theorem {} ", task.proof_theorem()?);
-    let start = file
-        .match_indices(&head)
-        .map(|(i, _)| i)
-        .find(|&i| i == 0 || file.as_bytes()[i - 1] == b'\n')?;
-    let after = &file[start..];
-    let by = after.find(":= by")?;
-    let body = &after[by + ":= by".len()..];
-    let mut out = Vec::new();
-    for (i, line) in body.split('\n').enumerate() {
-        if i > 0 && !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
-            break;
-        }
-        out.push(line);
-    }
-    let text = out.join("\n");
-    let text = text.trim_matches('\n');
-    (!text.trim().is_empty()).then(|| text.to_string())
+    lean::proof_in_file(&task.lean("", "", 0), file)
 }
 
 #[cfg(test)]

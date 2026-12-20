@@ -8,8 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::Reference;
 use crate::export::{Export, Kind, STANDARD_AXIOMS, hx, plain_name};
-use qed_core::learn_rules::{MAX_GRAPH_NAMES, ModuleGraph};
 use qed_core::witness::DeclarationHashes;
+pub use qed_learn::declarations::{is_auxiliary, module_graph, run_names};
+use qed_learn::describe::MAX_DESCRIBE_BYTES;
+pub use qed_learn::describe::{Described, MAX_DOC_BYTES, cut_doc};
+#[cfg(test)]
+use qed_learn::describe::{MAX_BINDERS, MAX_DESCRIBE_LINE, MAX_NAME_PARTS};
 
 /// A finding that decides the analysis step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,132 +409,6 @@ fn is_prop_sort(e: &Export, c: &crate::export::Const) -> bool {
     e.type_hash(c) == prop
 }
 
-/// What the export step wrote beside the export for one own declaration
-/// (`qed-export --describe-out`): its name's parts, its module, its position, its docstring and the
-/// binders of its type. The export step runs no code the modules registered; QED still treats these
-/// lines as data: a name must be a constant of the export, and the statement text comes from the
-/// export ([`crate::pretty`]).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Described {
-    #[serde(default, deserialize_with = "bounded_parts")]
-    pub parts: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub module: String,
-    #[serde(default)]
-    pub line: u64,
-    #[serde(default)]
-    pub doc: Option<String>,
-    #[serde(default, deserialize_with = "bounded_binders")]
-    pub binders: Option<Vec<(String, String)>>,
-}
-
-/// A name's parts, refused past [`MAX_NAME_PARTS`] before more are read.
-fn bounded_parts<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Vec<serde_json::Value>, D::Error> {
-    struct Parts;
-    impl<'de> serde::de::Visitor<'de> for Parts {
-        type Value = Vec<serde_json::Value>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "a list of name parts")
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut s: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
-            while let Some(v) = s.next_element::<serde_json::Value>()? {
-                if out.len() == MAX_NAME_PARTS {
-                    return Err(serde::de::Error::custom(format!(
-                        "a name with more than {MAX_NAME_PARTS} parts"
-                    )));
-                }
-                out.push(v);
-            }
-            Ok(out)
-        }
-    }
-    d.deserialize_seq(Parts)
-}
-
-/// A type's binders, each name cut to [`MAX_BINDER_NAME`] characters as it is read; past
-/// [`MAX_BINDERS`] the rest are skipped unread and the type keeps none.
-fn bounded_binders<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<(String, String)>>, D::Error> {
-    struct Binders;
-    impl<'de> serde::de::Visitor<'de> for Binders {
-        type Value = Option<Vec<(String, String)>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "a list of binders or null")
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_seq(self)
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut s: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
-            while let Some((mut name, kind)) = s.next_element::<(String, String)>()? {
-                if out.len() == MAX_BINDERS {
-                    while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                    return Ok(None);
-                }
-                if let Some((i, _)) = name.char_indices().nth(MAX_BINDER_NAME) {
-                    name.truncate(i);
-                    name.shrink_to_fit();
-                }
-                out.push((name, kind));
-            }
-            Ok(Some(out))
-        }
-    }
-    d.deserialize_option(Binders)
-}
-
-/// Longest line of a describe file QED reads.
-const MAX_DESCRIBE_LINE: usize = 8 << 20;
-/// Largest describe file QED reads.
-const MAX_DESCRIBE_BYTES: u64 = 64 << 20;
-/// Most parts a declaration's name may have.
-const MAX_NAME_PARTS: usize = 256;
-/// Longest binder name QED keeps, in characters.
-const MAX_BINDER_NAME: usize = 256;
-/// Longest docstring QED keeps; a longer one is cut at a character boundary and marked.
-pub const MAX_DOC_BYTES: usize = 16 << 10;
-/// Most binders QED takes for one type.
-const MAX_BINDERS: usize = 4096;
-
-impl Described {
-    /// The declaration's name as the export parser writes it, from its parts.
-    pub fn name(&self) -> Option<String> {
-        crate::export::name_from_parts(&self.parts)
-    }
-
-    /// The type's own binders, when the exporter wrote them all and they read as binders.
-    pub fn own_binders(&self) -> Option<Vec<crate::pretty::Binder>> {
-        let b = self.binders.as_ref()?;
-        if b.len() > MAX_BINDERS {
-            return None;
-        }
-        b.iter()
-            .map(|(n, k)| {
-                Some(crate::pretty::Binder {
-                    name: n.chars().take(MAX_BINDER_NAME).collect(),
-                    kind: crate::pretty::binder_kind(k)?,
-                })
-            })
-            .collect()
-    }
-}
-
 /// Read a describe file the export step wrote: line by line, each line bounded, every docstring
 /// cut to [`MAX_DOC_BYTES`], without following a link. A line that does not parse is an error: the
 /// file says which declarations the run lists, so it is read whole or not at all.
@@ -538,10 +416,9 @@ pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> 
     read_described_within(path, MAX_DESCRIBE_BYTES)
 }
 
-/// [`read_described`] for a file of at most `max_bytes`. What it keeps of each line is bounded too:
-/// a docstring is cut, binder names are cut, and a type with more binders than QED takes keeps none.
+/// [`read_described`] for a file of at most `max_bytes`, read by [`qed_learn::describe::read`],
+/// which bounds what it keeps of each line too.
 fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<Described>, String> {
-    use std::io::{BufRead, Read};
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -551,58 +428,7 @@ fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<D
     if !f.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("the declaration list is not a regular file".into());
     }
-    let mut r = std::io::BufReader::with_capacity(1 << 20, f);
-    let mut out = Vec::new();
-    let mut buf = Vec::new();
-    let mut line = 0u64;
-    let mut total = 0u64;
-    loop {
-        buf.clear();
-        let n = std::io::Read::by_ref(&mut r)
-            .take(MAX_DESCRIBE_LINE as u64 + 1)
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        line += 1;
-        total += n as u64;
-        if total > max_bytes {
-            return Err(format!(
-                "the declaration list is larger than {} MiB",
-                max_bytes >> 20
-            ));
-        }
-        if n > MAX_DESCRIBE_LINE {
-            return Err(format!(
-                "line {line} of the declaration list is longer than {MAX_DESCRIBE_LINE} bytes"
-            ));
-        }
-        if buf.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let mut d: Described = serde_json::from_slice(&buf)
-            .map_err(|e| format!("line {line} of the declaration list does not parse: {e}"))?;
-        if let Some(doc) = d.doc.as_mut() {
-            cut_doc(doc);
-        }
-        out.push(d);
-    }
-    Ok(out)
-}
-
-/// Cut a docstring to [`MAX_DOC_BYTES`] at a character boundary, and say so.
-pub fn cut_doc(doc: &mut String) {
-    if doc.len() <= MAX_DOC_BYTES {
-        return;
-    }
-    let mut end = MAX_DOC_BYTES;
-    while !doc.is_char_boundary(end) {
-        end -= 1;
-    }
-    doc.truncate(end);
-    doc.push_str("\n\n[QED shows the first 16 KiB of this docstring.]");
-    doc.shrink_to_fit();
+    qed_learn::describe::read(std::io::BufReader::with_capacity(1 << 20, f), max_bytes)
 }
 
 /// One declaration QED lists from a run.
@@ -627,52 +453,9 @@ pub struct Listed {
     pub closure_sha256: Option<String>,
 }
 
-/// What the constants of the run's own `modules` refer to: each with the constants its type and
-/// value name directly, sorted. The run's own constants are those of the describe lines, which
-/// the export step writes for every constant a module adds, auxiliary and private ones included.
-/// Past [`MAX_GRAPH_NAMES`] names in all, the graph is cut: empty, and marked so.
-pub fn module_graph(export: &Export, described: &[Described], modules: &[String]) -> ModuleGraph {
-    let mut refs = std::collections::BTreeMap::new();
-    let mut names = 0usize;
-    for d in described {
-        if !modules.contains(&d.module.replace(['«', '»'], "")) {
-            continue;
-        }
-        let Some(i) = d.name().and_then(|n| export.index_of(&n)) else {
-            continue;
-        };
-        let mut to: Vec<String> = export
-            .refs(i)
-            .map(|r| export.consts[r].name.clone())
-            .collect();
-        to.sort();
-        to.dedup();
-        names += 1 + to.len();
-        if names > MAX_GRAPH_NAMES {
-            return ModuleGraph {
-                refs: Default::default(),
-                cut: true,
-            };
-        }
-        refs.insert(export.consts[i].name.clone(), to);
-    }
-    ModuleGraph { refs, cut: false }
-}
-
-/// Names Lean generates for its own bookkeeping, which are checked but not listed
-/// ([`qed_core::listing::auxiliary`], shared with the course's checks, which must know which
-/// constants QED does not list).
-pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
-    qed_core::listing::auxiliary(name, kind.as_str())
-}
-
-/// The declarations a project run lists: the own declarations the export step named (its describe
-/// lines), each found in the export by name, without Lean's auxiliary ones. Kinds, hashes and axioms
-/// come from the export, the statement text from [`crate::pretty`]. A named declaration the export
-/// does not contain, or one placed in a module the run did not build, is an error: the two files
-/// come from one process, which describes only those modules. Declarations of `packages` (the
-/// modules of the packages the run fetched and built) are not listed; with the own ones they are
-/// the constants the run declared, which the statement text never hides behind notation.
+/// The declarations a project run lists ([`qed_learn::declarations::list`]), each with the text of
+/// its statement from [`crate::pretty`] and its docstring. The statement text never hides a
+/// constant the run declared behind notation.
 /// With `course`, each listed declaration also records [`Listed::closure_sha256`].
 pub fn list(
     export: &Export,
@@ -681,62 +464,34 @@ pub fn list(
     packages: &[String],
     course: bool,
 ) -> Result<Vec<Listed>, String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let run = run_names(described);
-    for d in described {
-        let Some(name) = d.name() else {
-            return Err("the declaration list names a declaration without a name".into());
-        };
-        let Some(i) = export.index_of(&name) else {
-            return Err(format!(
-                "the declaration list names {name}, which the export does not contain"
-            ));
-        };
-        // Lean escapes a module part such as `fun` as `«fun»`; QED's module names are unescaped.
-        let module = d.module.replace(['«', '»'], "");
-        if packages.contains(&module) {
-            continue;
-        }
-        if !modules.contains(&module) {
-            return Err(format!(
-                "the declaration list puts {name} in module {}, which this run did not build",
-                d.module
-            ));
-        }
-        let c = &export.consts[i];
-        // No kernel checks an unsafe or partial declaration (`Export::unchecked`), so none is
-        // listed. A `partial def` is listed by its safe opaque constant; its twin is left out.
-        if export.is_unchecked(i) || is_auxiliary(&name, c.kind) || !seen.insert(name) {
-            continue;
-        }
-        let binders = d.own_binders();
-        out.push(Listed {
-            hashes: DeclarationHashes {
-                name: c.name.clone(),
-                kind: c.kind.as_str().to_string(),
-                type_sha256: hx(&export.type_hash(c)),
-                statement_sha256: hx(&export.statement_hash(i)),
-                axioms: export.axioms(i),
-            },
-            value_sha256: export.value_hash(c).map(|h| hx(&h)),
-            module: d.module.clone(),
-            line: d.line,
-            type_text: crate::pretty::type_text(export, i, binders.as_deref(), &run),
-            doc: d.doc.clone(),
-            uses: export.uses(i),
-            sorry_in_statement: export.statement_rests_on_sorry(i),
-            sorry_in_proof: export.proof_mentions_sorry(i),
-            closure_sha256: course.then(|| hx(&export.closure_hash(i))),
-        });
-    }
-    out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
-    Ok(out)
-}
-
-/// The names of the declarations the describe lines name: the constants the run declared.
-pub fn run_names(described: &[Described]) -> std::collections::HashSet<String> {
-    described.iter().filter_map(|d| d.name()).collect()
+    Ok(
+        qed_learn::declarations::list(export, described, modules, packages, course)?
+            .into_iter()
+            .map(|o| {
+                let d = &described[o.described];
+                let binders = d.own_binders();
+                Listed {
+                    hashes: DeclarationHashes {
+                        name: o.name,
+                        kind: o.kind,
+                        type_sha256: o.type_sha256,
+                        statement_sha256: o.statement_sha256,
+                        axioms: o.axioms,
+                    },
+                    value_sha256: o.value_sha256,
+                    module: o.module,
+                    line: o.line,
+                    type_text: crate::pretty::type_text(export, o.index, binders.as_deref(), &run),
+                    doc: d.doc.clone(),
+                    uses: o.uses,
+                    sorry_in_statement: o.sorry_in_statement,
+                    sorry_in_proof: o.sorry_in_proof,
+                    closure_sha256: o.closure_sha256,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Status of a listed theorem from its axioms.

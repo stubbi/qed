@@ -65,6 +65,8 @@ When two of these pull in different directions, the earlier one wins.
 | `crates/qed-web` | The site (server-rendered HTML), the REST API `/api/v1`, the MCP server `/mcp`, sitemaps, feeds, badges |
 | `crates/qed-worker` | Declared projects (`QED_PROJECTS`), the job queue, verification orchestration, re-verification sweeps, log signing |
 | `crates/qed-verify` | The verifier that runs inside a sandboxed job: build, export, multi-kernel replay, statement extraction |
+| `crates/qed-learn` | Code without IO that the servers and the browser share: the export reader, the listing rule, the course's checked file and rules (`docs/learn.md`) |
+| `crates/qed-learn-wasm` | `qed-learn` as a WebAssembly module with a C ABI, for the course check in the browser |
 | `crates/qed-doi` | DOIs for verified records: suffixes, the `dois` table, the DataCite registrar (ADR 0002) |
 | `crates/qed-review` | Model reviews of statements, stored as labelled opinions, within a monthly budget (ADR 0001) |
 | `skill/` | The QED skill for agents (`skill/qed/SKILL.md`) |
@@ -83,6 +85,7 @@ When two of these pull in different directions, the earlier one wins.
 | Tests | `cargo test --all` (needs `DATABASE_URL` for database tests; `scripts/dev-db.sh` starts one) |
 | Run the site | `scripts/dev.sh` |
 | Licences and advisories | `cargo deny check` |
+| Course judge for the browser | `rustup target add wasm32-unknown-unknown && scripts/check-learn-wasm.sh` (size budget and Node smoke test) |
 | Pipeline tests | `TOOLS_DIR=.tools scripts/install-ci-tools.sh python && .tools/bin/python-ci -m unittest discover -s scripts/tests -t scripts/tests` |
 | Check the tests catch each weakening | `.tools/bin/python-ci scripts/tests/mutate.py` |
 | Build and check an image | `c=$(git rev-parse HEAD); t=main-$(date -u +%Y%m%d%H%M%S)-${c::7}; scripts/build-image.sh web $c $t load && scripts/smoke-image.sh web ghcr.io/stubbi/qed-web:$t $c $t` |

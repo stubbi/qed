@@ -24,6 +24,10 @@
 //! of their own in the export: until [`Export::settle_externs`] gives each the closure hash and
 //! axioms QED trusts for that name, the closure hashes of everything that mentions one are
 //! placeholders, and no statement hash of it means anything.
+//!
+//! The verifier reads every export with this module (`qed-verify` re-exports it as `export`). It
+//! lives in `qed-learn`, which does no IO, so that the course's check in the browser hashes a
+//! learner's file exactly as the verifier does (`crates/qed-learn-wasm`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -64,20 +68,49 @@ pub struct DeltaLimits {
     pub max_walk: u64,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ExportError {
-    #[error("line {line}: {msg}")]
     Malformed { line: u64, msg: String },
-    #[error("the export is larger than {0} bytes")]
     TooLarge(u64),
-    #[error("line {0} is longer than the limit")]
     LineTooLong(u64),
-    #[error("line {line}: a name is longer than {max} bytes")]
     NameTooLong { line: u64, max: usize },
-    #[error("finding what each declaration refers to visits more than {0} expressions")]
     Walk(u64),
-    #[error("reading the export: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
+}
+
+// Written out, not derived: this crate builds for the browser with serde, serde_json, sha2 and
+// hex alone (crates/qed-learn-wasm).
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportError::Malformed { line, msg } => write!(f, "line {line}: {msg}"),
+            ExportError::TooLarge(max) => write!(f, "the export is larger than {max} bytes"),
+            ExportError::LineTooLong(line) => write!(f, "line {line} is longer than the limit"),
+            ExportError::NameTooLong { line, max } => {
+                write!(f, "line {line}: a name is longer than {max} bytes")
+            }
+            ExportError::Walk(n) => write!(
+                f,
+                "finding what each declaration refers to visits more than {n} expressions"
+            ),
+            ExportError::Io(e) => write!(f, "reading the export: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ExportError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ExportError {
+    fn from(e: std::io::Error) -> Self {
+        ExportError::Io(e)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,9 +182,10 @@ impl Kind {
 }
 
 /// An expression of the export, by the indices of its parts: what the reference walk and
-/// [`crate::pretty`] read. Binder kinds and names are kept for display only; hashes leave them out.
+/// the verifier's printer (`qed-verify`, `pretty`) read. Binder kinds and names are kept for
+/// display only; hashes leave them out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Expr {
+pub enum Expr {
     BVar(u32),
     /// A level index.
     Sort(u32),
@@ -179,7 +213,7 @@ pub(crate) enum Expr {
 
 /// A universe level of the export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Level {
+pub enum Level {
     Zero,
     Succ(u32),
     Max(u32, u32),
@@ -190,7 +224,7 @@ pub(crate) enum Level {
 
 /// The last part of a name, as the export writes it: a string or a number.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum NamePart {
+pub enum NamePart {
     Anonymous,
     Str(String),
     Num(u64),
@@ -811,26 +845,26 @@ impl Export {
         self.walked
     }
 
-    pub(crate) fn expr(&self, e: u32) -> &Expr {
+    pub fn expr(&self, e: u32) -> &Expr {
         &self.exprs[e as usize]
     }
 
-    pub(crate) fn level(&self, l: u32) -> &Level {
+    pub fn level(&self, l: u32) -> &Level {
         &self.levels[l as usize]
     }
 
-    pub(crate) fn name_str(&self, n: u32) -> &str {
+    pub fn name_str(&self, n: u32) -> &str {
         &self.names[n as usize]
     }
 
     /// Name `n`'s prefix and last part.
-    pub(crate) fn name_part(&self, n: u32) -> &(u32, NamePart) {
+    pub fn name_part(&self, n: u32) -> &(u32, NamePart) {
         &self.name_parts[n as usize]
     }
 
     /// The index of the name spelled `name`, when the export has it: the first, where two names
     /// are spelled alike.
-    pub(crate) fn name_index(&self, name: &str) -> Option<u32> {
+    pub fn name_index(&self, name: &str) -> Option<u32> {
         let ids = self.name_ids.get_or_init(|| {
             let mut m = HashMap::with_capacity(self.names.len());
             for (k, n) in self.names.iter().enumerate() {
@@ -842,23 +876,23 @@ impl Export {
     }
 
     /// The universe arguments of a `const` expression, by the index [`Expr::Const`] holds.
-    pub(crate) fn level_list(&self, ls: u32) -> &[u32] {
+    pub fn level_list(&self, ls: u32) -> &[u32] {
         &self.level_lists[ls as usize]
     }
 
     /// Recursor rules and constructor links of constant `i`: `(constructor or type name, fields,
     /// right-hand side)`; see [`Const`].
-    pub(crate) fn rules_of(&self, i: usize) -> &[(String, u64, u32)] {
+    pub fn rules_of(&self, i: usize) -> &[(String, u64, u32)] {
         &self.consts[i].rules
     }
 
     /// The numbers that make up the shape of an inductive type, a constructor or a recursor.
-    pub(crate) fn shape_of(&self, i: usize) -> &[u64] {
+    pub fn shape_of(&self, i: usize) -> &[u64] {
         &self.consts[i].shape
     }
 
     /// The members of inductive block `b`, by constant index, in the order of the export.
-    pub(crate) fn block(&self, b: usize) -> &[usize] {
+    pub fn block(&self, b: usize) -> &[usize] {
         &self.blocks[b]
     }
 
@@ -882,26 +916,26 @@ impl Export {
         max
     }
 
-    pub(crate) fn let_name(&self, e: u32) -> Option<u32> {
+    pub fn let_name(&self, e: u32) -> Option<u32> {
         self.let_names.get(&e).copied()
     }
 
-    pub(crate) fn literal(&self, k: u32) -> &str {
+    pub fn literal(&self, k: u32) -> &str {
         &self.literals[k as usize]
     }
 
     /// The root expression of constant `i`'s type.
-    pub(crate) fn type_root(&self, i: usize) -> u32 {
+    pub fn type_root(&self, i: usize) -> u32 {
         self.consts[i].ty
     }
 
     /// The root expression of constant `i`'s value, for a definition, theorem or opaque.
-    pub(crate) fn value_root(&self, i: usize) -> Option<u32> {
+    pub fn value_root(&self, i: usize) -> Option<u32> {
         self.consts[i].value
     }
 
     /// The type of the constant called `name`, when the export declares it.
-    pub(crate) fn const_type_by_name(&self, name: &str) -> Option<u32> {
+    pub fn const_type_by_name(&self, name: &str) -> Option<u32> {
         self.by_name.get(name).map(|&i| self.consts[i].ty)
     }
 
@@ -1591,7 +1625,7 @@ impl Export {
     /// The binder kinds of the leading `∀`s of constant `i`'s type, one digit each: `0` default,
     /// `1` implicit, `2` strict implicit, `3` instance implicit. A delta export shares expressions
     /// only where binder kinds agree, so there these are the declaration's own; in a whole export
-    /// they can be another declaration's (module documentation of [`crate::pretty`]).
+    /// they can be another declaration's (module documentation of `qed-verify`'s `pretty`).
     pub fn binder_kinds(&self, i: usize) -> String {
         let mut out = String::new();
         let mut e = self.consts[i].ty;
@@ -1939,7 +1973,7 @@ fn delta_header(p: &Parser, q: &Value) -> Result<DeltaHeader, ExportError> {
 
 /// A name from its parts (strings and numbers, as the exporter writes them), spelled as this
 /// parser spells the export's names.
-pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
+pub fn name_from_parts(parts: &[Value]) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
@@ -2017,7 +2051,7 @@ fn block_in_order(
 
 /// Lean's `Name.quickCmp` of names `a` and `b` of `parts`: by [`lean_name_hash`] first, then part
 /// by part from the last (`Lean.Name.quickCmpAux`).
-pub(crate) fn quick_cmp(parts: &[(u32, NamePart)], a: u32, b: u32) -> std::cmp::Ordering {
+pub fn quick_cmp(parts: &[(u32, NamePart)], a: u32, b: u32) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
     match lean_name_hash(parts, a).cmp(&lean_name_hash(parts, b)) {
         Equal => {}
@@ -2049,7 +2083,7 @@ pub(crate) fn quick_cmp(parts: &[(u32, NamePart)], a: u32, b: u32) -> std::cmp::
 
 /// Lean's `Name.hash` of name `n` of `parts`: 1723 for the anonymous name, and `mixHash` of the
 /// prefix's hash with the part's (a string's `String.hash`, a number itself).
-pub(crate) fn lean_name_hash(parts: &[(u32, NamePart)], n: u32) -> u64 {
+pub fn lean_name_hash(parts: &[(u32, NamePart)], n: u32) -> u64 {
     let mut chain = Vec::new();
     let mut at = n;
     while at != 0 {
@@ -2102,7 +2136,7 @@ fn lean_string_hash(data: &[u8]) -> u64 {
 }
 
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
-pub(crate) fn escape_part(part: &str) -> String {
+pub fn escape_part(part: &str) -> String {
     if plain_name(part) {
         part.to_string()
     } else {
@@ -2116,8 +2150,8 @@ pub(crate) fn escape_part(part: &str) -> String {
 /// and `«ж»`, which this accepts, and not `℘`, which this refuses. QED's parser quotes every part
 /// this refuses, so it spells no other name like one this accepts. A reader that joins parts with
 /// `.` and quotes nothing does: it spells `«».u` (an empty part, then `u`) as `u`. The comparator's
-/// copy therefore tells names apart by their parts ([`crate::comparator_derivation::Names`]).
-pub(crate) fn plain_name(name: &str) -> bool {
+/// copy therefore tells names apart by their parts (`qed-verify`, `comparator_derivation::Names`).
+pub fn plain_name(name: &str) -> bool {
     name.chars()
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_')
@@ -2126,7 +2160,7 @@ pub(crate) fn plain_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
 }
 
-pub(crate) fn join_name(pre: &str, part: &str) -> String {
+pub fn join_name(pre: &str, part: &str) -> String {
     if pre.is_empty() {
         part.to_string()
     } else {
@@ -2591,17 +2625,17 @@ mod tests {
 "#;
 
     /// The course judges an equivalence from recorded hashes alone
-    /// (`qed_core::learn_rules::iff_type_sha256`); it must hash `Iff` as this parser does.
+    /// (`crate::learn_rules::iff_type_sha256`); it must hash `Iff` as this parser does.
     #[test]
     fn the_course_hashes_an_equivalence_as_the_export_does() {
         let e = Export::parse(EQUIVALENCE.as_bytes(), Limits::default()).unwrap();
         let ty = |n: &str| hx(&e.type_hash(&e.consts[e.index_of(n).unwrap()]));
         assert_eq!(
-            qed_core::learn_rules::iff_type_sha256("qed_statement", &ty("mine")),
+            crate::learn_rules::iff_type_sha256("qed_statement", &ty("mine")),
             Some(ty("qed_same"))
         );
         assert_ne!(
-            qed_core::learn_rules::iff_type_sha256("Mine.qed_statement", &ty("mine")),
+            crate::learn_rules::iff_type_sha256("Mine.qed_statement", &ty("mine")),
             Some(ty("qed_same"))
         );
     }
@@ -2926,11 +2960,13 @@ mod tests {
 
 /// A writer of small exports for tests: names, levels and expressions are written on first use
 /// and shared when the same line would be written again.
-#[cfg(test)]
-pub(crate) mod testing {
+/// A writer of small exports for tests, here and in the crates that read exports (feature
+/// `testing`).
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     use std::collections::HashMap;
 
-    pub(crate) struct W {
+    pub struct W {
         lines: Vec<String>,
         names: HashMap<String, u32>,
         levels: HashMap<String, u32>,
@@ -2951,7 +2987,7 @@ pub(crate) mod testing {
         }
 
         /// A delta export of `module`, which imports `imports`.
-        pub(crate) fn delta(module: &str, imports: &[&str]) -> W {
+        pub fn delta(module: &str, imports: &[&str]) -> W {
             let parts = |n: &str| serde_json::to_string(&n.split('.').collect::<Vec<_>>()).unwrap();
             let imports: Vec<String> = imports.iter().map(|i| parts(i)).collect();
             W::start(Some(format!(
@@ -2962,12 +2998,12 @@ pub(crate) mod testing {
         }
 
         /// A whole export.
-        pub(crate) fn whole() -> W {
+        pub fn whole() -> W {
             W::start(None)
         }
 
         /// A name, by its dotted spelling: plain parts, and numeric parts of digits only.
-        pub(crate) fn name(&mut self, n: &str) -> u32 {
+        pub fn name(&mut self, n: &str) -> u32 {
             if let Some(&i) = self.names.get(n) {
                 return i;
             }
@@ -3000,17 +3036,17 @@ pub(crate) mod testing {
             i
         }
 
-        pub(crate) fn param(&mut self, u: &str) -> u32 {
+        pub fn param(&mut self, u: &str) -> u32 {
             let n = self.name(u);
             self.level(format!(r#""param":{n}"#))
         }
 
-        pub(crate) fn succ(&mut self, l: u32) -> u32 {
+        pub fn succ(&mut self, l: u32) -> u32 {
             self.level(format!(r#""succ":{l}"#))
         }
 
         /// An expression line with the given body, shared with an equal one written before.
-        pub(crate) fn e(&mut self, body: String) -> u32 {
+        pub fn e(&mut self, body: String) -> u32 {
             if let Some(&i) = self.exprs.get(&body) {
                 return i;
             }
@@ -3020,39 +3056,39 @@ pub(crate) mod testing {
             i
         }
 
-        pub(crate) fn sort(&mut self, l: u32) -> u32 {
+        pub fn sort(&mut self, l: u32) -> u32 {
             self.e(format!(r#""sort":{l}"#))
         }
 
-        pub(crate) fn prop(&mut self) -> u32 {
+        pub fn prop(&mut self) -> u32 {
             self.sort(0)
         }
 
-        pub(crate) fn bvar(&mut self, k: u32) -> u32 {
+        pub fn bvar(&mut self, k: u32) -> u32 {
             self.e(format!(r#""bvar":{k}"#))
         }
 
-        pub(crate) fn c(&mut self, name: &str, us: &[u32]) -> u32 {
+        pub fn c(&mut self, name: &str, us: &[u32]) -> u32 {
             let n = self.name(name);
             self.e(format!(r#""const":{{"name":{n},"us":{us:?}}}"#))
         }
 
         /// `∀`, with binder kind `bi` (`default`, `implicit`, `strictImplicit`, `instImplicit`).
-        pub(crate) fn pi(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
+        pub fn pi(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
             let n = self.name(x);
             self.e(format!(
                 r#""forallE":{{"binderInfo":"{bi}","body":{body},"name":{n},"type":{ty}}}"#
             ))
         }
 
-        pub(crate) fn lam(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
+        pub fn lam(&mut self, x: &str, bi: &str, ty: u32, body: u32) -> u32 {
             let n = self.name(x);
             self.e(format!(
                 r#""lam":{{"binderInfo":"{bi}","body":{body},"name":{n},"type":{ty}}}"#
             ))
         }
 
-        pub(crate) fn mdata(&mut self, x: u32) -> u32 {
+        pub fn mdata(&mut self, x: u32) -> u32 {
             self.e(format!(r#""mdata":{{"data":{{}},"expr":{x}}}"#))
         }
 
@@ -3060,7 +3096,7 @@ pub(crate) mod testing {
             lps.iter().map(|l| self.name(l)).collect()
         }
 
-        pub(crate) fn axiom(&mut self, name: &str, lps: &[&str], ty: u32) {
+        pub fn axiom(&mut self, name: &str, lps: &[&str], ty: u32) {
             let n = self.name(name);
             let l = self.lps(lps);
             self.lines.push(format!(
@@ -3068,18 +3104,11 @@ pub(crate) mod testing {
             ));
         }
 
-        pub(crate) fn def(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
+        pub fn def(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
             self.def_with(name, lps, ty, value, "safe");
         }
 
-        pub(crate) fn def_with(
-            &mut self,
-            name: &str,
-            lps: &[&str],
-            ty: u32,
-            value: u32,
-            safety: &str,
-        ) {
+        pub fn def_with(&mut self, name: &str, lps: &[&str], ty: u32, value: u32, safety: &str) {
             let n = self.name(name);
             let l = self.lps(lps);
             self.lines.push(format!(
@@ -3087,7 +3116,7 @@ pub(crate) mod testing {
             ));
         }
 
-        pub(crate) fn thm(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
+        pub fn thm(&mut self, name: &str, lps: &[&str], ty: u32, value: u32) {
             let n = self.name(name);
             let l = self.lps(lps);
             self.lines.push(format!(
@@ -3095,7 +3124,7 @@ pub(crate) mod testing {
             ));
         }
 
-        pub(crate) fn ext(&mut self, name: &str, lps: &[&str], ty: u32) {
+        pub fn ext(&mut self, name: &str, lps: &[&str], ty: u32) {
             let n = self.name(name);
             let l = self.lps(lps);
             self.lines.push(format!(
@@ -3106,7 +3135,7 @@ pub(crate) mod testing {
         /// An inductive line as given, every member of type `ty` with no parameters: the types
         /// with their `all` and `ctors`, the constructors with the type each names, and the
         /// recursors.
-        pub(crate) fn inductive(
+        pub fn inductive(
             &mut self,
             types: &[(&str, &[&str], &[&str])],
             ctors: &[(&str, &str)],
@@ -3146,11 +3175,11 @@ pub(crate) mod testing {
         }
 
         /// A raw line.
-        pub(crate) fn raw(&mut self, line: &str) {
+        pub fn raw(&mut self, line: &str) {
             self.lines.push(line.to_string());
         }
 
-        pub(crate) fn finish(&self) -> String {
+        pub fn finish(&self) -> String {
             let mut s = self.lines.join("\n");
             s.push('\n');
             s

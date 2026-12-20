@@ -60,7 +60,7 @@ holder's statement about AI tools is stored and shown as theirs.
 A Lean task now has fixed Lean before and after the region the learner edits, names the task
 fixes (`expect`), constants of the task the learner defines (`varies`) and requirements (`clean`,
 `forbid`, an expected `error`, `equivalent`, `sorry`, `contains`, `plan_of`, `min_theorems`). The
-site builds one file from them and QED verifies it as before. `qed_core::learn_rules::evaluate`
+site builds one file from them and QED verifies it as before. `qed_learn::learn_rules::evaluate`
 decides the outcome from what the verification recorded: the declarations of the export with
 their hashes, axioms and the constants they use, the kernels that accepted the run, and Lean's
 build log. The site writes the outcome of a check. It writes no verdict.

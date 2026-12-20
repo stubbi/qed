@@ -821,7 +821,7 @@ fn spell(v: &Value) -> Option<String> {
     Some(out)
 }
 
-/// `plain_name` of QED's reader (`crates/qed-verify/src/export.rs`).
+/// `plain_name` of QED's reader (`crates/qed-learn/src/export.rs`).
 fn plain(s: &str) -> bool {
     s.chars()
         .next()

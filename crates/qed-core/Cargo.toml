@@ -8,6 +8,8 @@ repository.workspace = true
 [dependencies]
 schemars = { workspace = true, features = ["chrono04", "uuid1"] }
 qed-source = { path = "../qed-source", version = "0.1.0" }
+# The course judge and the listing rule, which this crate re-exports (`learn_rules`, `listing`).
+qed-learn = { path = "../qed-learn", version = "0.1.0" }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
