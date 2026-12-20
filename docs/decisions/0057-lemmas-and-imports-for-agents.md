@@ -9,11 +9,11 @@ of the trust boundary, so decision 4 and its pull requests also get a second rev
 that touches the boundary gets a second reviewer" (AGENTS.md:110). Decisions 1 to 3 and 5 to 8 do
 not touch the boundary.
 
-Builds on ADR 0058 (proposed, branch `feat/library-given` at 0ad4428a, on the owner's decision of
-19 Dec 2026): QED takes the pinned library image as given, and its counted kernels no longer replay
+Builds on ADR 0058 (accepted, 19 Dec 2026). QED takes the pinned library image as given.
+Its counted kernels no longer replay
 it, as ADR 0048 had them do. Library constants rest on QED's own build of the pinned sources, which
 Lean's kernel checked at build time; QED's counted kernels do not check them again (ADR 0058). Also
-builds on ADR 0056 (proposed, stubbi/qed#327, revised at e9a1ec87: QED checks a compiled export
+builds on ADR 0056 (accepted, 19 Dec 2026: QED checks a compiled export
 against the pinned library image and the registry), ADR 0055 (accepted: the interactive lane, warm
 sandboxes, the quota, the library name table), ADR 0054 (proposed: the dense lane and fusion by
 rank), stubbi/qed#317 (the MathlibQR benchmark and the constants lane), the premise benchmark
