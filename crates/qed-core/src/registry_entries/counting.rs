@@ -59,7 +59,7 @@ impl Link<'_> {
 
 /// A library image as its name table answers (ADR 0055, decision 5; ADR 0056, decision 2), keyed
 /// on the image's digest alone (ADR 0058).
-pub trait LibraryImage {
+pub trait LibraryImage: Sync {
     /// The image's digest.
     fn digest(&self) -> &str;
     /// The `closure_sha256` of the constant `name` that the library module `module` declares, or

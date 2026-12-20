@@ -607,6 +607,60 @@ async fn closure_members<'e, E: PgExecutor<'e>>(
         .collect()
 }
 
+/// A private worker must defer an import that needs a fresh trusted
+/// check. Only Ready contains bytes that may be passed to the reader.
+#[derive(Debug)]
+pub enum CurrentImports {
+    Ready(Vec<LoadedModule>),
+    Recheck(Vec<Due>),
+}
+
+/// Resolve only the authenticated owner's visible closure for the current
+/// environment and image. The caller supplies the mounted link, its verifier
+/// digest and active policy. A different release must run its own trusted
+/// checks before any stored lines are returned for dispatch.
+pub async fn current_imports(
+    pool: &PgPool,
+    owner: Uuid,
+    roots: &[crate::export_check::Import],
+    export: Sizes,
+    link: &Link<'_>,
+    defects: &[Defect],
+    verifier: &str,
+) -> Result<CurrentImports, IntakeError> {
+    let limits = Limits::INITIAL;
+    if roots.len() as u64 > limits.imports {
+        return Err(IntakeError::TooManyImports {
+            count: roots.len() as u64,
+            limit: limits.imports,
+        });
+    }
+    let hashes: Vec<_> = roots.iter().map(|r| r.hash.clone()).collect();
+    let c = closure(pool, Scope::Owner(owner), &hashes, export, &limits).await?;
+    limits.check(c.sizes())?;
+    let mut names = HashSet::new();
+    for root in roots {
+        if !names.insert(&root.module)
+            || !c
+                .imports()
+                .iter()
+                .any(|m| m.module_sha256 == root.hash && m.lean_module == root.module)
+        {
+            return Err(IntakeError::UnknownModule(root.hash.clone()));
+        }
+    }
+    for m in c.modules() {
+        if m.environment != link.environment || m.image_digest != link.image.digest() {
+            return Err(IntakeError::UnknownModule(m.module_sha256.clone()));
+        }
+    }
+    let due = counting(pool, &c, link, defects, verifier).await?;
+    if !due.is_empty() {
+        return Ok(CurrentImports::Recheck(due));
+    }
+    Ok(CurrentImports::Ready(load(pool, &c).await?))
+}
+
 /// Whether every module of `closure` counts in `link` under the active `defects`, as
 /// [`counting`](crate::registry_entries::counting) defines it. On success, the modules whose
 /// trusted checks under `verifier` in the link are due: the caller runs them from stored data and
