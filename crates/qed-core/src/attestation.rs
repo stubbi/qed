@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::{self, CanonicalError};
+pub use crate::library_basis::LibraryRecord;
 pub use crate::library_replay::LibraryReplayRef;
 use crate::run::{RunResult, StepRecord, StepVerdict};
 
@@ -142,6 +143,21 @@ pub struct EnvironmentRecord {
     pub verifier_sha256: String,
     /// The kernel configuration this toolchain gets, by name (see `docs/verification.md`).
     pub kernel_profile: String,
+    /// The library image QED takes as given, by digest, and the decision that does (ADR 0058).
+    /// Left out in every other environment, so that earlier attestations keep their digests.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_library"
+    )]
+    pub library: Option<LibraryRecord>,
+}
+
+fn deserialize_library<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LibraryRecord>, D::Error> {
+    // The absent field is the ordinary form; an explicit null records no basis and is refused.
+    LibraryRecord::deserialize(deserializer).map(Some)
 }
 
 /// An export file the run produced and checked.
@@ -343,6 +359,9 @@ impl Attestation {
         if self.library_replay.as_ref().is_some_and(|r| !r.valid()) {
             return Err(SealError::LibraryReplay);
         }
+        if !self.library_well_formed() {
+            return Err(SealError::Library);
+        }
         self.attestation_sha256 = self.compute_digest()?;
         Ok(self)
     }
@@ -356,7 +375,18 @@ impl Attestation {
                 .library_replay
                 .as_ref()
                 .is_none_or(LibraryReplayRef::valid)
+            && self.library_well_formed()
             && matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
+    }
+
+    /// The library the record takes as given, if any, is well formed and is the image the run
+    /// mounted (`environment.images.environment`). Whether QED takes that image as given is the
+    /// listing rule's question (`listing::library_given`), not the seal's: a record stays sealed
+    /// when the table of given images changes.
+    fn library_well_formed(&self) -> bool {
+        self.environment.library.as_ref().is_none_or(|l| {
+            l.valid() && self.environment.images.get("environment") == Some(&l.image)
+        })
     }
 
     /// The canonical bytes of the sealed record, as stored and published.
@@ -378,6 +408,8 @@ pub enum SealError {
     ResearchDependency,
     #[error("the library replay the run names is not well formed")]
     LibraryReplay,
+    #[error("the library the run takes as given is not well formed, or not the image it mounted")]
+    Library,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -431,6 +463,7 @@ pub(crate) mod tests {
                 verifier: "qed-verify 0.1.0".into(),
                 verifier_sha256: "00".into(),
                 kernel_profile: "lean-4.36-six".into(),
+                library: None,
             },
             steps: vec![step],
             evidence: Evidence {
@@ -547,6 +580,63 @@ pub(crate) mod tests {
         let mut raw = serde_json::to_value(sample()).unwrap();
         raw["library_replay"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<Attestation>(raw).is_err());
+    }
+
+    /// A library taken as given (ADR 0058) is part of the seal, and leaves every other record as
+    /// it was.
+    #[test]
+    fn a_library_taken_as_given_is_sealed_without_changing_old_seals() {
+        let ordinary = sample().seal().unwrap();
+        let raw = serde_json::to_value(&ordinary).unwrap();
+        assert!(raw["environment"].get("library").is_none());
+        let image = crate::library_basis::tests::given_image();
+        let mut given = ordinary.clone();
+        given.environment.id = "v4.33.1-fc-9097e2f9".into();
+        given
+            .environment
+            .images
+            .insert("environment".into(), image.clone());
+        let unnamed = given.clone().seal().unwrap();
+        given.environment.library = LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        let given = given.seal().unwrap();
+        assert!(given.check_seal());
+        assert_ne!(given.attestation_sha256, unnamed.attestation_sha256);
+        let raw = serde_json::to_value(&given).unwrap();
+        assert_eq!(raw["environment"]["library"]["basis"], "given");
+        assert_eq!(raw["environment"]["library"]["image"], image.as_str());
+        let mut dropped = raw.clone();
+        dropped["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("library");
+        let dropped: Attestation = serde_json::from_value(dropped).unwrap();
+        assert!(
+            !dropped.check_seal(),
+            "removing the library breaks the seal"
+        );
+        let mut null = raw;
+        null["environment"]["library"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Attestation>(null).is_err());
+    }
+
+    /// The library a record takes as given must be the image the run mounted.
+    #[test]
+    fn a_library_taken_as_given_must_be_the_mounted_image() {
+        let image = crate::library_basis::tests::given_image();
+        let mut a = sample();
+        a.environment.id = "v4.33.1-fc-9097e2f9".into();
+        a.environment.library = LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        assert!(matches!(a.clone().seal(), Err(SealError::Library)));
+        a.environment
+            .images
+            .insert("environment".into(), image.replace("ab24", "ab25"));
+        assert!(matches!(a.clone().seal(), Err(SealError::Library)));
+        a.environment.images.insert("environment".into(), image);
+        assert!(a.clone().seal().is_ok());
+        if let Some(l) = a.environment.library.as_mut() {
+            l.basis = crate::library_basis::Basis::Replayed;
+        }
+        assert!(matches!(a.seal(), Err(SealError::Library)));
     }
 
     #[test]
