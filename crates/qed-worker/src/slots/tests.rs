@@ -42,6 +42,8 @@ pub(crate) struct FakeSlots {
     pub attach_hangs: AtomicBool,
     /// Slot pods another worker process left, listed with the fake's own.
     pub left: Mutex<Vec<SlotPod>>,
+    /// Simulate a pod that starts after the refill lists it.
+    pub start_before_delete: AtomicBool,
 }
 
 impl FakeSlots {
@@ -177,9 +179,19 @@ impl SlotCluster for FakeSlots {
         })
     }
 
-    async fn delete(&self, name: &str) -> anyhow::Result<()> {
+    async fn delete(&self, name: &str, version: Option<&str>) -> anyhow::Result<()> {
+        let mut left = self.left.lock().unwrap();
+        if let Some(p) = left.iter_mut().find(|p| p.name == name) {
+            if self.start_before_delete.swap(false, Ordering::SeqCst) {
+                p.phase = "Running".into();
+                p.version = "2".into();
+                p.active_secs = Some(0);
+            }
+            anyhow::ensure!(version.is_none_or(|v| v == p.version), "pod changed");
+        }
+        left.retain(|p| p.name != name);
+        drop(left);
         self.pods.lock().unwrap().remove(name);
-        self.left.lock().unwrap().retain(|p| p.name != name);
         self.deleted.lock().unwrap().push(name.to_string());
         Ok(())
     }
@@ -196,6 +208,7 @@ impl SlotCluster for FakeSlots {
             })
             .map(|p| SlotPod {
                 name: p.metadata.name.clone().unwrap(),
+                version: "1".into(),
                 owner: p
                     .metadata
                     .labels
@@ -203,6 +216,8 @@ impl SlotCluster for FakeSlots {
                     .and_then(|l| l.get(OWNER_LABEL).cloned()),
                 phase: "Running".into(),
                 age_secs: 1,
+                active_secs: Some(1),
+                deadline_secs: p.spec.as_ref().unwrap().active_deadline_seconds.unwrap() as u64,
             })
             .chain(self.left.lock().unwrap().iter().cloned())
             .collect())
@@ -955,56 +970,94 @@ async fn a_slot_that_stays_pending_is_deleted_and_made_again() {
     );
 }
 
-/// The refill deletes any slot pod Pending past the bound, also one another worker process left;
-/// one that is younger, or running, stays.
+/// A replacement sees a draining worker's slot at its first refill. The owner can still use
+/// that slot even after the replacement refilled again and cleared its own pool.
 #[tokio::test]
-async fn the_refill_deletes_pods_pending_past_the_bound() {
+async fn overlapping_workers_keep_each_others_slots() {
     let cluster = Arc::new(FakeSlots::default());
-    let left = |name: &str, phase: &str, age_secs| SlotPod {
-        name: name.into(),
-        owner: Some("gone".into()),
-        phase: phase.into(),
-        age_secs,
-    };
-    *cluster.left.lock().unwrap() = vec![
-        left("qed-slot-pending-long", "Pending", 121),
-        left("qed-slot-pending-new", "Pending", 30),
-        left("qed-slot-running", "Running", 200),
-    ];
-    let pods = std::mem::take(&mut *cluster.left.lock().unwrap());
-    let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
-    assert_eq!(slots.settings.pending_secs, 120);
-    // The first refill deletes every earlier process's slot; this one is not the first.
-    slots.refill_once().await.unwrap();
-    *cluster.left.lock().unwrap() = pods;
-    slots.refill_once().await.unwrap();
-    assert_eq!(cluster.deleted(), vec!["qed-slot-pending-long".to_string()]);
-}
-
-/// A worker that starts deletes every slot an earlier worker process left, whatever its age,
-/// rather than waiting for it to go stale; one that stops deletes its own.
-#[tokio::test]
-async fn a_restart_deletes_the_earlier_slots_and_a_stop_its_own() {
-    let cluster = Arc::new(FakeSlots::default());
-    *cluster.left.lock().unwrap() = vec![SlotPod {
-        name: "qed-slot-earlier".into(),
-        owner: Some("earlier".into()),
-        phase: "Running".into(),
-        age_secs: 5,
-    }];
     let leases = Arc::new(MemoryLeases::default());
     leases.hold(&claim());
-    let slots = slots(cluster.clone(), leases);
-    let p = plan("true");
-    warm(&slots, &p).await;
-    assert_eq!(cluster.deleted(), vec!["qed-slot-earlier".to_string()]);
-    let mine = cluster.made()[0].metadata.name.clone().unwrap();
-    slots.clear().await;
-    assert_eq!(
-        cluster.deleted(),
-        vec!["qed-slot-earlier".to_string(), mine]
-    );
-    assert_eq!(slots.ready_in(&slots.pool_of(&p)), 0);
+    let old = slots(cluster.clone(), leases.clone());
+    let new = slots(cluster.clone(), leases);
+    let mut p = plan("true");
+    p.inputs.clear();
+    warm(&old, &p).await;
+    warm(&new, &p).await;
+    old.refill_once().await.unwrap();
+    new.refill_once().await.unwrap();
+    assert!(cluster.deleted().is_empty());
+    let made = cluster.made();
+    let earlier = made[0].metadata.name.as_ref().unwrap();
+    let mine = made[1].metadata.name.as_ref().unwrap();
+    new.clear().await;
+    assert_eq!(cluster.deleted(), vec![mine.clone()]);
+    assert_eq!(new.ready_in(&new.pool_of(&p)), 0);
+    let served = old.run(&slot_claim(), &p).await.unwrap();
+    assert_eq!(&served.placement.pod, earlier);
+    assert_eq!(cluster.attaches(earlier), 1);
+}
+
+/// A pending pod has no active deadline yet. A pod that has started may have a longer
+/// deadline than ours. An owner that is still reading a terminal pod's exit needs it too.
+#[tokio::test]
+async fn refill_reclaims_orphans_only_after_their_owners_limits() {
+    let cluster = Arc::new(FakeSlots::default());
+    let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
+    let foreign = |name: &str, phase: &str, age_secs| SlotPod {
+        name: name.into(),
+        version: "1".into(),
+        owner: Some("earlier".into()),
+        phase: phase.into(),
+        age_secs,
+        active_secs: None,
+        deadline_secs: 1800,
+    };
+    let lifetime = MAX_PENDING_SECS + 1800;
+    *cluster.left.lock().unwrap() = vec![
+        foreign("qed-slot-pending", "Pending", MAX_PENDING_SECS),
+        foreign("qed-slot-running", "Running", lifetime),
+        foreign("qed-slot-reading", "Succeeded", lifetime),
+        foreign("qed-slot-failed", "Failed", lifetime),
+        SlotPod {
+            owner: None,
+            ..foreign("qed-slot-unknown", "", lifetime)
+        },
+        SlotPod {
+            owner: Some(slots.owner.clone()),
+            ..foreign("qed-slot-ours", "Pending", slots.settings.pending_secs + 1)
+        },
+    ];
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.deleted(), ["qed-slot-ours"]);
+    for pod in cluster.left.lock().unwrap().iter_mut() {
+        pod.age_secs += 1;
+    }
+    slots.refill_once().await.unwrap();
+    assert!(cluster.list().await.unwrap().is_empty());
+    assert_eq!(cluster.deleted().len(), 6);
+}
+
+#[tokio::test]
+async fn refill_does_not_delete_a_pod_that_started_since_the_list() {
+    let cluster = Arc::new(FakeSlots::default());
+    let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
+    cluster.left.lock().unwrap().push(SlotPod {
+        name: "qed-slot-waking".into(),
+        version: "1".into(),
+        owner: Some("earlier".into()),
+        phase: "Pending".into(),
+        age_secs: MAX_PENDING_SECS + 1801,
+        active_secs: None,
+        deadline_secs: 1800,
+    });
+    cluster.start_before_delete.store(true, Ordering::SeqCst);
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.list().await.unwrap()[0].phase, "Running");
+    slots.refill_once().await.unwrap();
+    assert!(cluster.deleted().is_empty());
+    cluster.left.lock().unwrap()[0].active_secs = Some(1801);
+    slots.refill_once().await.unwrap();
+    assert_eq!(cluster.deleted(), ["qed-slot-waking"]);
 }
 
 /// A slot is attached at most once (`stdinOnce` closes standard input only when the first attach
