@@ -47,7 +47,7 @@
                 <h3>Export the Lean environment</h3>
                 <p><code>lean4export</code> writes the environment from each compiled module. It includes the declarations and definitions that Lean loaded.</p>
                 <details class="qa-detail"><summary>What the kernels read</summary><div>
-                  <p>On Lean 4.35.0 and later, every kernel reads the export. On Lean 4.33.1, the kernels that count load the compiled modules as Lean's import does.</p>
+                  <p>Depending on the Lean release, a kernel reads the export or loads the compiled modules as Lean's import does. <a href="/toolchains">Lean versions</a> lists the kernels of each release.</p>
                 </div></details>
               </div>
             </li>
@@ -80,7 +80,7 @@
           </ol>
           <p class="qa-note">For challenge and solution pairs, comparator also checks that the solution proves the same statements without changing the definitions they use.</p>
           <details class="qa-detail qa-trust"><summary>What the verification trusts</summary><div>
-            <p>QED trusts the kernels' exit codes and Lean's reader of compiled files. For Lean 4.33.1 with Mathlib, a run also takes as given the library modules QED built from source and Lean's own compiled modules, and its results are not listed until a run names a passing replay of that library. The run records the image digest of every component it used.</p>
+            <p>QED trusts the kernels' exit codes and Lean's reader of compiled files. For Lean 4.33.1 with Mathlib and Formal Conjectures, a run also takes as given Lean's own compiled modules and the library modules QED built from source. Library constants rest on QED's own build of the pinned sources, which Lean's kernel checked at build time; QED's counted kernels do not check them again (ADR 0058). The run records the image digest of every component it used, and its record says that it took the library as given.</p>
           </div></details>
         </section>
 

@@ -1,0 +1,132 @@
+{
+ "class": "forged-inductive",
+ "cases": [
+  {
+   "id": "forged-inductive/rec-rule",
+   "summary": "A new inductive block whose Two.rec line has its two rules' right-hand sides swapped.",
+   "export": {
+    "lean": "QedGate.ForgedRec",
+    "mutate": [
+     {
+      "swap_rec_rules": "QedGate.ForgedRec.Two.rec"
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "forged-inductive/ctor-line",
+   "summary": "A new inductive block whose constructor Two.b has the index of Two.a.",
+   "export": {
+    "lean": "QedGate.ForgedCtor",
+    "mutate": [
+     {
+      "set_ctor": {
+       "ctor": "QedGate.ForgedCtor.Two.b",
+       "field": "cidx",
+       "value": 0
+      }
+     }
+    ]
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "forged-inductive/rec-rule-entry",
+   "summary": "The forged Two.rec as an imported entry whose stored lines carry it and hash to its entry_sha256: both counted kernels fail in the importing submission.",
+   "export": {
+    "lean": "QedGate.ForgedUser"
+   },
+   "kernel_request": {
+    "registry_modules": [
+     "forged-inductive/rec-rule"
+    ],
+    "forge": "none"
+   },
+   "expect": {
+    "outcome": "kernels-reject"
+   },
+   "needs": [
+    "kernels",
+    "request"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "forged-inductive/ctor-line-entry",
+   "summary": "The forged constructor line as an imported entry: both counted kernels fail in the importing submission.",
+   "export": {
+    "lean": "QedGate.ForgedCtorUser"
+   },
+   "kernel_request": {
+    "registry_modules": [
+     "forged-inductive/ctor-line"
+    ],
+    "forge": "none"
+   },
+   "expect": {
+    "outcome": "kernels-reject"
+   },
+   "needs": [
+    "kernels",
+    "request"
+   ],
+   "modes": [
+    "local"
+   ]
+  },
+  {
+   "id": "forged-inductive/rec-rule-stored-entry",
+   "summary": "The forged Two.rec planted as a stored entry (test harness only), imported by a submission through the whole pipeline.",
+   "export": {
+    "lean": "QedGate.ForgedUser"
+   },
+   "world": {
+    "plant": {
+     "entry_from": "forged-inductive/rec-rule",
+     "as": "QedGate.ForgedRec"
+    }
+   },
+   "submit": {
+    "imports": {
+     "QedGate.ForgedRec": "@planted"
+    }
+   },
+   "expect": {
+    "outcome": "fail",
+    "checks": {
+     "kernels": "all-reject"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry",
+    "plant"
+   ],
+   "modes": [
+    "local"
+   ]
+  }
+ ]
+}

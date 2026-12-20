@@ -187,6 +187,86 @@ enum Cmd {
     PairFingerprint { spec: PathBuf },
     /// Parse an export and print what QED reads from it.
     Inspect { export: PathBuf, names: Vec<String> },
+    /// Check one request (`qed.kernel-request/v1`) with one counted kernel's export input, cold,
+    /// and print the outcome (`qed.kernel-outcome/v1`) on standard output: the one-shot step
+    /// command of ADR 0056 (decisions 5 and 12). Only 0 (accepted) and 1 (rejected) are verdicts.
+    /// Other exits mean refusal (2), disabled (3), malformed input (4), a kernel crash (5),
+    /// a command error (64) or a CPU timeout (124).
+    ExportCheck(qed_verify::kernel_export::CheckCommand),
+    /// Build the library name table of a pinned image (docs/export-format.md) from the output of
+    /// `qed-export --library` on standard input. Trusted: run it on the image's own library.
+    NameTable {
+        /// The library image's digest, for the header.
+        #[arg(long)]
+        image: String,
+        /// The environment id, for the header.
+        #[arg(long)]
+        environment: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Settle a delta export's extern lines against a name table and print what it declares; with
+    /// `--whole`, the whole export of the same module, fail unless every declaration's closure,
+    /// statement and type hashes and axioms are those of the whole export.
+    DeltaCheck {
+        #[arg(long)]
+        table: PathBuf,
+        #[arg(long)]
+        delta: PathBuf,
+        #[arg(long)]
+        whole: Option<PathBuf>,
+    },
+    /// Print the inductive block of a constant of an export, member by member (a diagnostic).
+    #[command(hide = true)]
+    ExportBlock {
+        #[arg(long)]
+        export: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Read a submitted delta export as intake does (ADR 0056, Work 3): in an analysis child of
+    /// this binary with the reader's memory and CPU. Prints the outcome as JSON and what the
+    /// reading used; exits 1 unless it reads, or is refused with `--expect`.
+    ReadDelta {
+        #[arg(long)]
+        table: PathBuf,
+        #[arg(long)]
+        export: PathBuf,
+        /// The environment id; the table's header must name it.
+        #[arg(long)]
+        environment: String,
+        /// Header imports that are registry modules, as `Module=hash`; with `--registry`.
+        #[arg(long = "registry-import")]
+        registry_imports: Vec<String>,
+        /// A JSON file holding the registry modules of the closure.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// The pair's target, its expected names (comma separated) and whether it is a disproof.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, requires = "target")]
+        expected: Option<String>,
+        #[arg(long, requires = "target")]
+        disproof: bool,
+        #[arg(long)]
+        canonical_out: Option<PathBuf>,
+        /// Where to write the run's entries, one `qed.entry/v1` record a line.
+        #[arg(long)]
+        entries_out: Option<PathBuf>,
+        /// The table's SHA-256 as the image's record gives it; the file must have it. Without it
+        /// the table is hashed and taken as it is.
+        #[arg(long)]
+        name_table_sha256: Option<String>,
+        /// A name the submission's namespace binds, as `Name=entry_sha256`.
+        #[arg(long = "namespace")]
+        namespace: Vec<String>,
+        /// The refusal code to expect instead of a reading.
+        #[arg(long)]
+        expect: Option<String>,
+        /// The child's address space in MiB.
+        #[arg(long, default_value_t = qed_verify::delta::CHILD_MEMORY_BYTES >> 20)]
+        memory_mib: u64,
+    },
     /// Read one analysis request from standard input and write the answer to standard output:
     /// the child process that parses a pair's exports (internal).
     #[command(hide = true)]
@@ -198,6 +278,27 @@ enum Cmd {
         stats: PathBuf,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
+    },
+    /// A ready sandbox (ADR 0055): load the role's trusted state, then serve one framed request
+    /// from standard input and answer on standard output (what a slot pod runs; internal).
+    #[command(hide = true)]
+    Slot {
+        /// `kernel`, or `test`.
+        #[arg(long)]
+        role: String,
+        /// For a kernel slot: the kernel's name in the environment's profile.
+        #[arg(long)]
+        kernel: Option<String>,
+        /// For a kernel slot: the kernel's binary, which the slot reads before its lease.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// For a kernel slot: `one-shot` (the kernel's own binary on a self-contained export).
+        #[arg(long, default_value = "one-shot")]
+        mode: String,
+        /// The digest of the import closure the slot loaded before its lease, if any. A request
+        /// naming another closure, or none, is refused.
+        #[arg(long)]
+        closure: Option<String>,
     },
     /// Prepare the exact comparator export in the Job scratch, then exec lake (internal).
     #[command(hide = true)]
@@ -332,7 +433,6 @@ async fn run(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer,
         modules: None,
     };
@@ -360,8 +460,43 @@ fn main() -> anyhow::Result<()> {
         // Single-threaded, without the runtime: all its address space is for the parse.
         pipeline::analyze::child_main();
     }
+    if let Cmd::ExportCheck(command) = &cli.cmd {
+        let code = match export_check(command) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("export-check: {e:#}");
+                64
+            }
+        };
+        std::process::exit(code);
+    }
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
+    }
+    if let Cmd::Slot {
+        role,
+        kernel,
+        binary,
+        mode,
+        closure,
+    } = &cli.cmd
+    {
+        // Single-threaded but for its readers, without the runtime: one request, then exit.
+        let mode = match mode.as_str() {
+            "one-shot" => qed_verify::slot::KernelMode::OneShot,
+            "resident" => qed_verify::slot::KernelMode::Resident,
+            other => {
+                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot");
+                std::process::exit(qed_verify::slot::frame::FAULT_EXIT);
+            }
+        };
+        std::process::exit(qed_verify::slot::main(&qed_verify::slot::Args {
+            role: role.clone(),
+            kernel: kernel.clone(),
+            binary: binary.clone(),
+            mode,
+            closure: closure.clone(),
+        }));
     }
     if let Cmd::ComparatorDerive(args) = &cli.cmd {
         // An ordinary anyhow main error uses exit 1, which the comparator classifier can
@@ -374,9 +509,67 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
+/// `qed-verify export-check`: see [`Cmd::ExportCheck`].
+fn export_check(command: &qed_verify::kernel_export::CheckCommand) -> anyhow::Result<i32> {
+    use qed_verify::kernel_export as ke;
+    let env = command.environment()?;
+    if !ke::switched_on(std::env::var(ke::SWITCH).ok().as_deref(), &env.id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "code": "export_checks_off",
+                "message": format!(
+                    "checks of submitted exports are off for {}: {} does not name it",
+                    env.id,
+                    ke::SWITCH
+                ),
+            })
+        );
+        return Ok(3);
+    }
+    let spec = env
+        .kernels
+        .iter()
+        .find(|k| k.name == command.kernel && k.counts)
+        .ok_or_else(|| anyhow::anyhow!("{} has no counted kernel {}", env.id, command.kernel))?;
+    // A pod can read its inherited stdin even when its uid cannot reopen the runtime's pipe.
+    use std::io::Read;
+    let reader: Box<dyn Read> = if command.request == std::path::Path::new("/dev/stdin") {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(&command.request)?)
+    };
+    const MAX_REQUEST_BYTES: u64 = ke::MAX_REQUEST_BYTES as u64;
+    let mut bytes = Vec::new();
+    reader.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_REQUEST_BYTES,
+        "kernel request exceeds 64 MiB"
+    );
+    let request: ke::KernelRequest = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    command.check_imports(&request)?;
+    let pool = ke::Pool {
+        environment: env.id.clone(),
+        image_digest: command.image_digest.clone(),
+        name_table_sha256: command.name_table_sha256.clone(),
+    };
+    let limits = ke::Limits {
+        cpu_seconds: command.cpu_seconds,
+        wall_seconds: command.cpu_seconds.saturating_mul(4),
+    };
+    let outcome = ke::check_once(&env, spec, &request, &pool, limits)?;
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(outcome.verdict.command_exit())
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Analyze | Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+        Cmd::Analyze
+        | Cmd::Measure { .. }
+        | Cmd::ComparatorDerive(_)
+        | Cmd::ExportCheck(_)
+        | Cmd::Slot { .. } => {
             unreachable!("handled before the runtime starts")
         }
         Cmd::ToolchainManifest {
@@ -492,7 +685,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 comparator_derive_canary: false,
                 warm_placement_canary: false,
                 pair_readers_prestage_canary: false,
-                library_replay: None,
                 analyzer: &pipeline::IN_PROCESS,
                 modules: None,
             };
@@ -583,6 +775,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 stage_codec_canary: false,
                 warm_placement_canary: false,
                 strict_dependency_readback: false,
+                slot: None,
                 hide: vec![],
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
@@ -652,6 +845,189 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
         }
+        Cmd::NameTable {
+            image,
+            environment,
+            out,
+        } => {
+            let t = std::time::Instant::now();
+            let file = std::fs::File::create(&out)
+                .with_context(|| format!("creating {}", out.display()))?;
+            let built = qed_verify::name_table::build(
+                std::io::stdin().lock(),
+                &image,
+                &environment,
+                Limits::default(),
+                std::io::BufWriter::new(file),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "{} modules, {} constants ({} declarations), {} private display names; {} bytes, sha256 {}; built in {:.2}s",
+                built.modules,
+                built.constants,
+                built.declarations,
+                built.display,
+                built.bytes,
+                built.sha256,
+                t.elapsed().as_secs_f64()
+            );
+        }
+        Cmd::ExportBlock { export, name } => {
+            let x = Export::parse(std::fs::File::open(&export)?, Limits::default())?;
+            for line in x.describe_block(&name).context("no such constant")? {
+                println!("{line}");
+            }
+        }
+        Cmd::DeltaCheck {
+            table,
+            delta,
+            whole,
+        } => {
+            use qed_verify::name_table;
+            let t = std::time::Instant::now();
+            let table = name_table::Table::open(&table).map_err(|e| anyhow::anyhow!(e))?;
+            let mut d = Export::parse(std::fs::File::open(&delta)?, Limits::default())?;
+            let parsed = t.elapsed();
+            name_table::settle_from_table(&table, &mut d).map_err(|e| anyhow::anyhow!(e))?;
+            let header = d.meta.delta.clone().unwrap_or_else(|| unreachable!());
+            let own = d.consts.len() - d.externs().count();
+            println!(
+                "{}: {} declarations, {} extern lines settled against {} ({} modules); parsed in {:.3}s, settled in {:.3}s",
+                header.module,
+                own,
+                d.externs().count(),
+                table.header.image,
+                table.header.modules,
+                parsed.as_secs_f64(),
+                (t.elapsed() - parsed).as_secs_f64()
+            );
+            if let Some(whole) = whole {
+                let w = Export::parse(std::fs::File::open(&whole)?, Limits::default())?;
+                let c = name_table::compare_with_whole(&d, &w);
+                for x in c.differ.iter().take(20) {
+                    println!("    differs: {x}");
+                }
+                for x in c.missing.iter().take(20) {
+                    println!("    not in the whole export: {x}");
+                }
+                println!(
+                    "{} declarations compared with the whole export: {} differ, {} missing",
+                    c.declarations,
+                    c.differ.len(),
+                    c.missing.len()
+                );
+                if !c.differ.is_empty() {
+                    let lib = name_table::library_differences(&table, &w, 30)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    println!(
+                        "library constants whose table record differs from the whole export: {}",
+                        lib.len()
+                    );
+                    for x in lib {
+                        println!("    {x}");
+                    }
+                }
+                anyhow::ensure!(
+                    c.differ.is_empty() && c.missing.is_empty(),
+                    "the delta export does not hash as the whole export"
+                );
+            }
+        }
+        Cmd::ReadDelta {
+            table,
+            export,
+            environment,
+            registry_imports,
+            registry,
+            target,
+            expected,
+            disproof,
+            canonical_out,
+            entries_out,
+            name_table_sha256,
+            namespace,
+            expect,
+            memory_mib,
+        } => {
+            use qed_verify::delta;
+            let name_table_sha256 = match name_table_sha256 {
+                Some(sha) => sha,
+                None => {
+                    use sha2::Digest;
+                    hex::encode(sha2::Sha256::digest(std::fs::read(&table)?))
+                }
+            };
+            let header = qed_verify::name_table::Table::open(&table)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .header;
+            let registry: Vec<delta::RegistryModule> = match registry {
+                Some(p) => serde_json::from_slice(&std::fs::read(&p)?)?,
+                None => Vec::new(),
+            };
+            let registry_imports = registry_imports
+                .iter()
+                .map(|s| {
+                    s.split_once('=')
+                        .map(|(m, h)| (m.to_string(), h.to_string()))
+                        .context("--registry-import takes Module=hash")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let namespace = namespace
+                .iter()
+                .map(|s| {
+                    s.split_once('=')
+                        .map(|(n, h)| (n.to_string(), h.to_string()))
+                        .context("--namespace takes Name=entry_sha256")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let request = delta::DeltaRequest {
+                export: std::path::absolute(&export)?,
+                table: std::path::absolute(&table)?,
+                name_table_sha256,
+                image: header.image.clone(),
+                environment,
+                lean_version: header.lean.version.clone(),
+                lean_githash: header.lean.githash.clone(),
+                registry_imports,
+                registry,
+                statements: Vec::new(),
+                target: target.map(|name| delta::Target {
+                    name,
+                    expected: expected
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                    disproof,
+                    allow_disproof: false,
+                }),
+                namespace,
+                canonical_out: canonical_out.map(std::path::absolute).transpose()?,
+                entries_out: entries_out.map(std::path::absolute).transpose()?,
+            };
+            let analyzer = pipeline::Analyzer::child(std::env::current_exe()?, memory_mib << 20, 1)
+                .with_delta_memory(memory_mib << 20);
+            let (outcome, usage) = analyzer
+                .delta(&request, std::time::Duration::from_secs(60))
+                .await;
+            let outcome = outcome.map_err(|e| anyhow::anyhow!("the reading stopped: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            println!(
+                "read in {} ms wall, {} ms CPU, peak memory {} KiB (in a child)",
+                usage.wall_ms,
+                usage.cpu_ms,
+                usage.peak_memory_bytes >> 10,
+            );
+            match (&outcome, expect) {
+                (delta::Outcome::Read(_), None) => {}
+                (delta::Outcome::Refused(r), Some(code)) if r.code == code => {}
+                (_, expect) => anyhow::bail!(
+                    "the reading did not end as expected ({})",
+                    expect.map_or("a reading".into(), |c| format!("refused with {c}"))
+                ),
+            }
+        }
         Cmd::Witness(WitnessCmd::Keygen { out }) => {
             use base64::Engine;
             let key = qed_core::witness::generate_key();
@@ -689,4 +1065,27 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod export_check_tests {
+    use super::*;
+    use qed_verify::kernel_export::CheckCommand;
+
+    #[test]
+    fn export_check_accepts_the_workers_exact_argv() {
+        let command = CheckCommand {
+            env: "/opt/qed/environments/env-v4.33.1-core.json".into(),
+            library_id: Some("v4.33.1-fc-9097e2f9".into()),
+            kernel: "lean-4.33.1".into(),
+            request: "/dev/stdin".into(),
+            image_digest: format!("sha256:{}", "ab".repeat(32)),
+            name_table_sha256: "cd".repeat(32),
+            cpu_seconds: 1800,
+        };
+        let Cmd::ExportCheck(parsed) = Cli::try_parse_from(command.argv()).unwrap().cmd else {
+            panic!("different verifier command");
+        };
+        assert_eq!(parsed, command);
+    }
 }

@@ -4,13 +4,18 @@
 //! Queries are checked by the integration tests against a real Postgres (`DATABASE_URL`); see
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
+pub mod account_limits;
 pub mod accounts;
+#[cfg(test)]
+mod address_tests;
 pub mod avatars;
 pub mod backup;
 pub mod batch_publications;
+pub mod checks;
 pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
+pub mod export_checks;
 pub mod follows;
 pub mod indexnow;
 pub mod jobs;
@@ -30,11 +35,14 @@ pub mod profiles;
 pub mod record;
 pub mod refusals;
 pub mod registry;
+pub mod registry_entries;
 #[cfg(test)]
 mod roles;
 pub mod runs;
 pub mod settings;
 pub mod signin;
+pub mod slot_leases;
+pub mod toolchains;
 pub mod verification_batches;
 pub mod witness;
 
@@ -214,6 +222,29 @@ pub(crate) mod testdb {
         assert!(missing_versions(&[1, 2], &[2, 1, 3]).is_empty());
         let embedded = embedded_versions();
         assert!(embedded.contains(&1) && embedded.contains(&401));
+    }
+
+    /// Two branches that pick the same number each pass alone and collide once both are in `main`:
+    /// the database records one version per number, so the second file never applies.
+    #[test]
+    fn no_two_migrations_share_a_number() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut seen = std::collections::HashMap::<u64, String>::new();
+        for entry in std::fs::read_dir(&dir).expect("migrations/ is readable") {
+            let name = entry.expect("a directory entry").file_name();
+            let name = name.to_string_lossy().into_owned();
+            let Some(number) = name.split('_').next().filter(|n| {
+                name.ends_with(".sql") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            }) else {
+                continue;
+            };
+            // sqlx reads the prefix as a number, so 0441 and 441 are one version.
+            let number: u64 = number.parse().expect("a numeric prefix");
+            if let Some(other) = seen.insert(number, name.clone()) {
+                panic!("migrations {other} and {name} share the number {number}");
+            }
+        }
+        assert!(seen.len() > 50, "found {} migrations", seen.len());
     }
 
     /// A service waits for `qed-worker migrate` and, when the wait is over, names what is missing

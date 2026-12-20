@@ -286,7 +286,6 @@ fn attempt_with(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer,
         modules: None,
     };
@@ -1222,7 +1221,6 @@ fn attempt_project_at(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer: child_analysis(),
         modules: None,
     };
@@ -1909,7 +1907,6 @@ fn replay_library(
             comparator_derive_canary: false,
             warm_placement_canary: false,
             pair_readers_prestage_canary: false,
-            library_replay: None,
             analyzer: child_analysis(),
             modules: None,
         };

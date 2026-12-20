@@ -52,7 +52,9 @@ async fn open_statements_have_their_own_filter_and_label() {
     let none = a.get("/explore?status=open&q=zzqqxx").await;
     assert_eq!(none.body.matches("class=\"xp-card\"").count(), 0);
 
-    let page = a.get(&format!("/t/mathlib/{NAME}")).await;
+    let page = a
+        .get(&format!("/leanprover-community/mathlib4/{NAME}"))
+        .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("An open statement"));
     assert!(

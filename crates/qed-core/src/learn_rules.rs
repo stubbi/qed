@@ -1214,6 +1214,7 @@ mod tests {
                 own: true,
                 standard_axioms_only: false,
                 reader: "lean".into(),
+                parser: None,
             },
             CountedKernel {
                 name: "kernel:nanoda".into(),
@@ -1221,6 +1222,7 @@ mod tests {
                 own: false,
                 standard_axioms_only: false,
                 reader: "nanoda".into(),
+                parser: None,
             },
         ]
     }

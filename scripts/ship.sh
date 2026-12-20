@@ -12,9 +12,11 @@
 #   --no-wait             stop once the pull request carries `ship`
 #   --dry-run             print the commands that change something and run none
 #
-# A draft is refused: mark it ready first (gh pr ready <number>). When a check fails, the train
-# takes the label off and comments; this script then stops with that comment. Needs git, jq and
-# gh signed in.
+# A draft is refused: mark it ready first (gh pr ready <number>). So is a pull request that
+# conflicts with main: GitHub runs no pull_request workflow while it does, so neither CI nor the
+# Ship label workflow would start, and nothing would wake the merge train. When a check fails, the
+# train takes the label off and comments; this script then stops with that comment. Needs git, jq
+# and gh signed in.
 
 set -euo pipefail
 
@@ -87,11 +89,23 @@ number="$(jq -r .number <<<"$pr")"
 [[ "$(jq -r .isDraft <<<"$pr")" == false ]] ||
   fail "#$number is a draft; the merge train skips drafts. Mark it ready with: gh pr ready $number"
 
+# GitHub computes mergeability in the background; null means "not yet".
+mergeable=null
+for _ in 1 2 3 4 5 6; do
+  mergeable="$(gh api "repos/$repo/pulls/$number" --jq .mergeable)" || mergeable=null
+  [[ "$mergeable" == null ]] || break
+  sleep "${SHIP_MERGEABLE_WAIT:-5}"
+done
+[[ "$mergeable" != false ]] ||
+  fail "#$number conflicts with main, and GitHub runs no pull_request workflow on it while it does, so the merge train would not start. Merge main into $branch, resolve the conflicts, and ship again."
+[[ "$mergeable" == true ]] ||
+  echo "GitHub has not said yet whether #$number conflicts with main; labelling it anyway." >&2
+
 for label in "${labels[@]}"; do run gh pr edit "$number" -R "$repo" --add-label "$label"; done
 echo "#$number carries ship: $(jq -r .url <<<"$pr")"
 ((wait_for_merge && !dry_run)) || exit 0
 
-echo "Waiting for the merge train (it runs when checks finish and every ten minutes)."
+echo "Waiting for the merge train (it runs when the label's Ship label run or a check finishes, and every six hours)."
 deadline=$((SECONDS + ${SHIP_WAIT_SECONDS:-7200}))
 while ((SECONDS < deadline)); do
   view="$(gh pr view "$number" -R "$repo" --json state,mergeCommit,labels)"
@@ -111,4 +125,4 @@ while ((SECONDS < deadline)); do
   fi
   sleep 30
 done
-fail "#$number did not merge within ${SHIP_WAIT_SECONDS:-7200} seconds; see its checks"
+fail "#$number did not merge within ${SHIP_WAIT_SECONDS:-7200} seconds; see its checks and whether it conflicts with main"

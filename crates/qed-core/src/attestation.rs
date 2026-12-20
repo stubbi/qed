@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::{self, CanonicalError};
+pub use crate::library_basis::LibraryRecord;
 pub use crate::library_replay::LibraryReplayRef;
 use crate::run::{RunResult, StepRecord, StepVerdict};
 
@@ -76,6 +77,124 @@ pub struct SourceSubject {
     pub manifest_sha256: String,
 }
 
+/// A submitted export, checked without a build (ADR 0056; the run kind `export`). Only inputs: two
+/// checks of the same export with the same request have the same subject digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSubject {
+    /// The Lean module the export declares, as its header names it.
+    pub module: String,
+    /// The export as the client sent it (`sha256/<hex>` in the blob store).
+    pub submitted: crate::export_check::Stored,
+    /// QED's canonical form of the export's own declarations, which the counted kernels read.
+    pub canonical: CanonicalExport,
+    /// The source as the client sent it; shown to people, never read by a check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::export_check::Stored>,
+    /// The library modules the header imports, by name.
+    pub library_modules: Vec<String>,
+    /// The registry modules the header imports, by hash.
+    pub imports: Vec<crate::export_check::Import>,
+    /// The library the export is checked against, taken as given (ADR 0058).
+    pub library: ExportLibrary,
+    /// What the request asks of the export: a pair's target, a challenge's statements, or nothing
+    /// more than the module.
+    pub asks: crate::export_check::Subject,
+    /// The library constant's `closure_sha256` or the statement entry's `entry_sha256` that a pair's
+    /// target resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha256: Option<String>,
+    pub namespace: String,
+    pub visibility: crate::export_check::Visibility,
+}
+
+/// QED's canonical form of a submitted export (`qed.canonical-export/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalExport {
+    pub sha256: String,
+    pub bytes: u64,
+    pub form: String,
+}
+
+/// The library image a check of a submitted export rests on: its digest, the SHA-256 of its name
+/// table, and the basis `given`, never a replay (ADR 0056, decision 5; ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportLibrary {
+    pub image: String,
+    pub name_table_sha256: String,
+    pub basis: String,
+}
+
+/// The only basis of a check of a submitted export's library.
+pub const LIBRARY_GIVEN: &str = "given";
+
+/// How a check of a submitted export ran (ADR 0056, decisions 4, 10 and 12): what is not an input,
+/// so not in the subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportCheckRecord {
+    /// The check, as `export_checks.id`.
+    pub check: String,
+    /// Where the request came from: `rest`, `batch`, `mcp` or `cli`.
+    pub via: String,
+    /// The kernel time asked for: `check` (30 s of CPU per counted kernel) or `batch`.
+    pub kernel_time: String,
+    /// Every attempt of the counted kernels, in order; the last decided the run.
+    pub attempts: Vec<ExportAttempt>,
+    /// The advisory steps' mode: `full`, or `trimmed` while the backlog passed an hour.
+    pub advisory: String,
+    /// When the requester had the counted result: `at_seal` until the journal of ADR 0056
+    /// decision 5 is built.
+    pub counted_result: String,
+    /// For a known-declarations run: each entry it reused, with the run and kernel results that
+    /// accepted it. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reused: Vec<ReusedEntry>,
+}
+
+/// One attempt of a check's counted kernels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportAttempt {
+    pub number: u8,
+    /// `lane` (a warm slot) or `batch` (one-shot step pods).
+    pub path: String,
+    /// Why it ran on that path: `request`, `batch_item`, `no_slot`, `lane_fault` or
+    /// `lane_time_limit`.
+    pub why: String,
+    /// The CPU each counted kernel could use, in seconds.
+    pub cpu_limit_s: u64,
+    pub kernels: Vec<ExportKernel>,
+}
+
+/// How one counted kernel of an attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportKernel {
+    /// The step's name, `kernel:<name>`.
+    pub name: String,
+    /// `accepted`, `rejected`, `time_limit` or `fault`.
+    pub end: String,
+    pub cpu_ms: u64,
+    pub wall_ms: u64,
+    /// The slot pool it ran in, on the lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+/// An entry a known-declarations run reused, and the counted kernel results that accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusedEntry {
+    pub entry_sha256: String,
+    /// The verification whose counted kernels accepted it.
+    pub verification: String,
+    pub kernels: Vec<ReusedKernel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusedKernel {
+    pub kernel: String,
+    pub binary_sha256: String,
+    /// The `qed.kernel-build/v1` identity.
+    pub kernel_build_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub repo: String,
@@ -88,6 +207,7 @@ pub enum Subject {
     Pair(PairSubject),
     Project(ProjectSubject),
     Source(SourceSubject),
+    Export(ExportSubject),
 }
 
 impl Subject {
@@ -96,6 +216,7 @@ impl Subject {
             Subject::Pair(p) => &p.source,
             Subject::Project(p) => &p.source,
             Subject::Source(_) => "native",
+            Subject::Export(_) => "export",
         }
     }
 
@@ -104,6 +225,7 @@ impl Subject {
             Subject::Pair(p) => &p.external_id,
             Subject::Project(p) => &p.external_id,
             Subject::Source(s) => &s.revision_sha256,
+            Subject::Export(e) => &e.canonical.sha256,
         }
     }
 
@@ -142,6 +264,21 @@ pub struct EnvironmentRecord {
     pub verifier_sha256: String,
     /// The kernel configuration this toolchain gets, by name (see `docs/verification.md`).
     pub kernel_profile: String,
+    /// The library image QED takes as given, by digest, and the decision that does (ADR 0058).
+    /// Left out in every other environment, so that earlier attestations keep their digests.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_library"
+    )]
+    pub library: Option<LibraryRecord>,
+}
+
+fn deserialize_library<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LibraryRecord>, D::Error> {
+    // The absent field is the ordinary form; an explicit null records no basis and is refused.
+    LibraryRecord::deserialize(deserializer).map(Some)
 }
 
 /// An export file the run produced and checked.
@@ -306,6 +443,10 @@ pub struct Attestation {
     pub evidence: Evidence,
     pub claim: Claim,
     pub run: RunInfo,
+    /// How a check of a submitted export ran (the run kind `export`). Left out of every other
+    /// kind, so that earlier attestations keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_check: Option<ExportCheckRecord>,
     #[serde(default)]
     pub attestation_sha256: String,
 }
@@ -343,8 +484,28 @@ impl Attestation {
         if self.library_replay.as_ref().is_some_and(|r| !r.valid()) {
             return Err(SealError::LibraryReplay);
         }
+        if !self.export_library_holds() {
+            return Err(SealError::ExportLibrary);
+        }
+        if !self.library_well_formed() {
+            return Err(SealError::Library);
+        }
         self.attestation_sha256 = self.compute_digest()?;
         Ok(self)
+    }
+
+    /// For a check of a submitted export: its library is taken as given (ADR 0058), by an image
+    /// pinned by digest in `environment.images.environment`, with the SHA-256 of its name table.
+    /// The image comes from the mounted environment, never from the submission or the reader. True
+    /// for every other kind.
+    fn export_library_holds(&self) -> bool {
+        let Subject::Export(s) = &self.subject else {
+            return true;
+        };
+        s.library.basis == LIBRARY_GIVEN
+            && crate::library_replay::image_sha256(&s.library.image).is_some()
+            && crate::library_replay::is_sha256(&s.library.name_table_sha256)
+            && self.environment.images.get("environment") == Some(&s.library.image)
     }
 
     /// True when the record's digest is the one it carries.
@@ -356,7 +517,19 @@ impl Attestation {
                 .library_replay
                 .as_ref()
                 .is_none_or(LibraryReplayRef::valid)
+            && self.export_library_holds()
+            && self.library_well_formed()
             && matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
+    }
+
+    /// The library the record takes as given, if any, is well formed and is the image the run
+    /// mounted (`environment.images.environment`). Whether QED takes that image as given is the
+    /// listing rule's question (`listing::library_given`), not the seal's: a record stays sealed
+    /// when the table of given images changes.
+    fn library_well_formed(&self) -> bool {
+        self.environment.library.as_ref().is_none_or(|l| {
+            l.valid() && self.environment.images.get("environment") == Some(&l.image)
+        })
     }
 
     /// The canonical bytes of the sealed record, as stored and published.
@@ -378,6 +551,12 @@ pub enum SealError {
     ResearchDependency,
     #[error("the library replay the run names is not well formed")]
     LibraryReplay,
+    #[error(
+        "the export check needs its mounted library image, pinned by digest and taken as given, and the SHA-256 of its name table"
+    )]
+    ExportLibrary,
+    #[error("the library the run takes as given is not well formed, or not the image it mounted")]
+    Library,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -386,6 +565,104 @@ pub enum SealError {
 pub(crate) mod tests {
     use super::*;
     use crate::run::{StepKind, StepRecord};
+
+    /// [`sample`] as a check of a submitted export whose library is `image` and whose environment
+    /// holds `env_image`.
+    fn export_sample(image: &str, env_image: &str, basis: &str) -> Attestation {
+        let mut a = sample();
+        a.environment
+            .images
+            .insert("environment".into(), env_image.into());
+        a.subject = Subject::Export(ExportSubject {
+            module: "OMA.Solution".into(),
+            submitted: crate::export_check::Stored {
+                sha256: "a".repeat(64),
+                bytes: 10,
+            },
+            canonical: CanonicalExport {
+                sha256: "b".repeat(64),
+                bytes: 9,
+                form: "qed.canonical-export/v1".into(),
+            },
+            source: None,
+            library_modules: vec!["Init".into()],
+            imports: Vec::new(),
+            library: ExportLibrary {
+                image: image.into(),
+                name_table_sha256: "c".repeat(64),
+                basis: basis.into(),
+            },
+            asks: crate::export_check::Subject::Module,
+            target_sha256: None,
+            namespace: "n".into(),
+            visibility: crate::export_check::Visibility::Private,
+        });
+        a
+    }
+
+    #[test]
+    fn an_export_check_seals_only_on_its_environments_own_image_taken_as_given() {
+        let pinned = format!("ghcr.io/stubbi/qed-env@sha256:{}", "e".repeat(64));
+        let other = format!("ghcr.io/stubbi/qed-env@sha256:{}", "f".repeat(64));
+        let sealed = export_sample(&pinned, &pinned, LIBRARY_GIVEN)
+            .seal()
+            .unwrap();
+        assert!(sealed.check_seal());
+        // The reader's or the client's image, not the environment's.
+        assert!(matches!(
+            export_sample(&other, &pinned, LIBRARY_GIVEN).seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // A different role can hold another pinned image. It is not the library.
+        let mut wrong_role = export_sample(&other, &pinned, LIBRARY_GIVEN);
+        wrong_role
+            .environment
+            .images
+            .insert("kernel".into(), other.clone());
+        assert!(matches!(wrong_role.seal(), Err(SealError::ExportLibrary)));
+        // Not pinned by digest.
+        assert!(matches!(
+            export_sample(
+                "ghcr.io/stubbi/qed-env:latest",
+                "ghcr.io/stubbi/qed-env:latest",
+                LIBRARY_GIVEN
+            )
+            .seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // Any other basis.
+        assert!(matches!(
+            export_sample(&pinned, &pinned, "replayed").seal(),
+            Err(SealError::ExportLibrary)
+        ));
+        // A record whose digest was made again over another image does not check either.
+        let mut changed = sealed.clone();
+        if let Subject::Export(s) = &mut changed.subject {
+            s.library.image = other.clone();
+        }
+        changed.attestation_sha256 = changed.compute_digest().unwrap();
+        assert!(!changed.check_seal());
+    }
+
+    #[test]
+    fn an_export_check_needs_the_sha256_of_the_library_name_table() {
+        let pinned = format!("ghcr.io/stubbi/qed-env@sha256:{}", "e".repeat(64));
+        for digest in [
+            String::new(),
+            "a".repeat(63),
+            "g".repeat(64),
+            "A".repeat(64),
+        ] {
+            let mut a = export_sample(&pinned, &pinned, LIBRARY_GIVEN);
+            let Subject::Export(s) = &mut a.subject else {
+                unreachable!()
+            };
+            s.library.name_table_sha256 = digest;
+            assert!(matches!(a.clone().seal(), Err(SealError::ExportLibrary)));
+            a.attestation_sha256 = a.compute_digest().unwrap();
+            assert!(!a.check_seal());
+        }
+    }
 
     pub fn sample() -> Attestation {
         let step = StepRecord {
@@ -431,6 +708,7 @@ pub(crate) mod tests {
                 verifier: "qed-verify 0.1.0".into(),
                 verifier_sha256: "00".into(),
                 kernel_profile: "lean-4.36-six".into(),
+                library: None,
             },
             steps: vec![step],
             evidence: Evidence {
@@ -462,6 +740,7 @@ pub(crate) mod tests {
                 host: "local".into(),
                 limits: BTreeMap::new(),
             },
+            export_check: None,
             attestation_sha256: String::new(),
         }
     }
@@ -547,6 +826,63 @@ pub(crate) mod tests {
         let mut raw = serde_json::to_value(sample()).unwrap();
         raw["library_replay"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<Attestation>(raw).is_err());
+    }
+
+    /// A library taken as given (ADR 0058) is part of the seal, and leaves every other record as
+    /// it was.
+    #[test]
+    fn a_library_taken_as_given_is_sealed_without_changing_old_seals() {
+        let ordinary = sample().seal().unwrap();
+        let raw = serde_json::to_value(&ordinary).unwrap();
+        assert!(raw["environment"].get("library").is_none());
+        let image = crate::library_basis::tests::given_image();
+        let mut given = ordinary.clone();
+        given.environment.id = "v4.33.1-fc-9097e2f9".into();
+        given
+            .environment
+            .images
+            .insert("environment".into(), image.clone());
+        let unnamed = given.clone().seal().unwrap();
+        given.environment.library = LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        let given = given.seal().unwrap();
+        assert!(given.check_seal());
+        assert_ne!(given.attestation_sha256, unnamed.attestation_sha256);
+        let raw = serde_json::to_value(&given).unwrap();
+        assert_eq!(raw["environment"]["library"]["basis"], "given");
+        assert_eq!(raw["environment"]["library"]["image"], image.as_str());
+        let mut dropped = raw.clone();
+        dropped["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("library");
+        let dropped: Attestation = serde_json::from_value(dropped).unwrap();
+        assert!(
+            !dropped.check_seal(),
+            "removing the library breaks the seal"
+        );
+        let mut null = raw;
+        null["environment"]["library"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Attestation>(null).is_err());
+    }
+
+    /// The library a record takes as given must be the image the run mounted.
+    #[test]
+    fn a_library_taken_as_given_must_be_the_mounted_image() {
+        let image = crate::library_basis::tests::given_image();
+        let mut a = sample();
+        a.environment.id = "v4.33.1-fc-9097e2f9".into();
+        a.environment.library = LibraryRecord::of("v4.33.1-fc-9097e2f9", Some(&image));
+        assert!(matches!(a.clone().seal(), Err(SealError::Library)));
+        a.environment
+            .images
+            .insert("environment".into(), image.replace("ab24", "ab25"));
+        assert!(matches!(a.clone().seal(), Err(SealError::Library)));
+        a.environment.images.insert("environment".into(), image);
+        assert!(a.clone().seal().is_ok());
+        if let Some(l) = a.environment.library.as_mut() {
+            l.basis = crate::library_basis::Basis::Replayed;
+        }
+        assert!(matches!(a.seal(), Err(SealError::Library)));
     }
 
     #[test]

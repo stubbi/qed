@@ -26,6 +26,21 @@ to confirm": output frames encrypted to a per-lease key (decision 3), and `Event
 only through its own pull request (decision 3). The third is marked "owner decides the reserved
 room": how much room the lane keeps for itself (decision 1), which is 0 until then.
 
+Amended on 19 Dec 2026 by the owner's decisions for Work 4 (stubbi/qed#353):
+
+- QED verifies and does not compile. Slots for the kernel roles come first; build slots for
+  course files and source builds come later.
+- Work 3, the measurement on one Lean node, is skipped. The owner: "skip the measurement for which
+  you'd need the ssh key. go ahead bring it live to prod and verify from there e2e". Slots are
+  qualified in production behind their settings, on a canary share of runs
+  (`QED_SLOT_SHARE`), and their metrics take Work 3's place: ready slots per pool, refill time,
+  attach round trip, exit to watch and lease outcomes (operations.md, "Metrics"). CI runs a slot
+  pod's round trip under the pinned runsc on every pull request.
+- `EventedPLEG` stays off. The exit-to-watch metric shows what it would save.
+- ADR 0056 is accepted: its counted kernels run in these slots under gVisor (`runsc`), with 30 s of
+  kernel CPU per check (`QED_SLOT_CPU_SECS`) and an in-flight cap per account, 4 by default.
+- Output frames are sealed under a per-lease key (decision 3), as built in Work 4.
+
 ## Context
 
 **The target.** The owner set it on 19 Dec 2026: a proof sent to qedsquare.com, at any time and under
@@ -593,7 +608,8 @@ attestation. In addition:
   closed stream before the end frame, and stdin data after the request;
 - a step's output in the node's `/var/log/pods`: ciphertext only, gone once the pod is deleted;
 - a lease taken by a later attempt while the first still runs;
-- `EventedPLEG` off and on, with the exit-to-watch time per pod;
+- `EventedPLEG` off, with the exit-to-watch time per pod (`qed_slot_exit_to_watch_seconds`; amended
+  19 Dec 2026: it stays off);
 - the attack corpus's `n14_parts_written_during_build`, `n18_constants_swapped` and
   `n19_name_twice` through the tier, each with the existing path's verdict;
 - the slot mode of both counted kernels: `same-verdicts.sh` in slot mode, every case at the pinned
@@ -609,6 +625,11 @@ attestation. In addition:
 - the counted result: seen by the requester only, as `running` at `/v/{id}`, and with no step status
   on `/v/{id}/events`; a worker stopped after answering, with its journal intact, with a journaled
   identity that no longer matches, and with a blob missing; and a rerun whose result differs.
+
+Amended 19 Dec 2026: with Work 3 skipped, the start time, attach round trip, exit to watch and
+lease outcomes are measured in production, on a canary share of runs, by the slot metrics. A slot
+pod's round trip under the pinned runsc runs in CI on every pull request. The share grows while
+`qed_slot_faults_total` stays flat and the verdicts of slot-served steps match those of Jobs.
 
 ## Alternatives considered
 
@@ -644,8 +665,8 @@ attestation. In addition:
 
 Each step is one pull request. The owner accepted this record, so steps 1 and 3 can ship now; step
 1 ships with reserved room 0 until the owner decides it. Step 2 needs the second reviewer (decision
-7). Step 4 waits on per-role memory requests, a lower LimitRange default and the quota change in
-`stubbi/cloud` (decision 8), and on `EventedPLEG` through its own pull request (decision 3). Step 5
+7). Step 4 needs the access, admission and scrape changes in `stubbi/cloud` (stubbi/cloud#494). Its
+slots request their own memory (`QED_SLOT_MEMORY`), and `EventedPLEG` stays off (amendment above). Step 5
 needs the second reviewer for decision 5, steps 3 and 4. Step 6 waits on ADR 0053 covering tier runs
 and on the journal of decision 5, step 5.
 
@@ -654,14 +675,14 @@ and on the journal of decision 5, step 5.
    1).
 2. Reuse of sealed results under ADR 0025 decision 3, with the key and scopes of decision 7 and
    `reused_from`.
-3. Measure on one Lean node outside production scheduling: ready pod start, attach round trip,
-   exit-to-watch with and without `EventedPLEG`, CPU and memory of a ready sandbox per role, the CPU
-   of each phase against the runners', pods created per second, and the journal's writes to the
-   staging bucket.
+3. Skipped by the owner on 19 Dec 2026 (see the amendment above). The slot metrics measure in
+   production, on a canary share, what this step would have measured on one node.
 4. `qed-verify slot`, the allocator, the attach channel and encrypted output frames, for
    v4.36.0-core, behind a setting that is off (decisions 2 and 3). It needs the worker's access to
    `pods` and `pods/attach`, a step label for slot pods in `qed-verify-sandboxed`, and the scrape
-   changes of decision 8, all in `stubbi/cloud`. Qualification above.
+   changes of decision 8, all in `stubbi/cloud`. Qualification above. Built for the kernel roles
+   first (stubbi/qed#353, with stubbi/cloud#494): an export kernel of a run with one export runs
+   in a slot when one is ready. Its slot mode of decision 5 is step 5.
 5. Slot modes of the counted kernels, the delta export with its second-line check and the library
    name table for library pairs (decision 5), with the second reviewer.
 6. Images and pools per hot public challenge (decision 4), and the counted result before the advisory

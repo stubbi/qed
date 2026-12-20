@@ -290,6 +290,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
         family: None,
         own: false,
         reader: None,
+        export_input: None,
     }
 }
 
@@ -483,7 +484,6 @@ async fn run_with_options(
         comparator_derive_canary,
         warm_placement_canary: false,
         pair_readers_prestage_canary,
-        library_replay: None,
         analyzer: &IN_PROCESS,
         modules: None,
     };
@@ -1349,7 +1349,6 @@ async fn kernels_run_at_once_in_their_places() {
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer: &IN_PROCESS,
         modules: None,
     };
@@ -1498,7 +1497,6 @@ fn compare_step(root: &Path, counts: bool, verdict: &PairVerdict, solution: &str
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer: &IN_PROCESS,
         modules: None,
     };

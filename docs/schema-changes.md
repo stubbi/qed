@@ -3,6 +3,202 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0459_batch_jobs_in_flight.sql (engine, 20 Dec 2026)
+
+New partial index `jobs_verification_batch_in_flight` on `jobs (id)`, for jobs that are queued or
+running with `payload->>'via' = 'verification-batch'`: the batch jobs in flight, at most the
+in-flight limits of the granted accounts together. Before it accepts a batch, `submit` counts the
+account's batch items in flight from it (`verification_batches::ACTIVE`), looking up each job's
+item and batch by key. The statement it replaces joined every item the account had ever sent, so
+its read grew with the account's history. No column, row or verdict changes. A plain build in the
+migration's transaction, as in 0419 and 0448: it holds SHARE on `jobs` while it reads the table
+once, so job writes wait and reads go on. The migration sets `lock_timeout` to 5 s.
+
+## 0458_check_upload_limits.sql (engine, 20 Dec 2026)
+
+Limits of check uploads (ADR 0056, Work 7; #357, review round 2). Two new tables and one new
+column. Nothing is backfilled, and nothing is written while `QED_EXPORT_CHECKS` names no
+environment.
+
+- `check_sources`: each source of an account's checks once, by SHA-256, with its bytes. A new
+  source counts against the account's upload bytes of the last day; a resend counts nothing. The
+  site inserts, and its hourly sweep deletes rows older than 7 days; the bytes stay in the blob
+  store, since a sealed check's record names its source.
+- `check_upload_charges`: an upload that recorded no export, charged against the day's bytes: one
+  the site stopped reading (too slow, past its deadline, broken off) at its declared length or 16
+  MiB, one it read and refused at the bytes read (`upload_refused`). The site inserts; the sweep
+  deletes rows older than 7 days.
+- `limit_plans.export_uploads_at_once` (not null, default 1) and `account_limits.export_uploads_at_once`
+  (null takes the plan's), both 1 to 64: how many exports an account uploads at once to one site
+  process. Adding a column with a constant default rewrites nothing. The migration sets a
+  `lock_timeout` of 5 s, so it fails rather than queue reads of limits; run it again then.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these.
+
+## 0457_account_limits.sql (engine, 19 Dec 2026)
+
+Limits per account, which the owner raises by hand (docs/operations.md, "Limits per account").
+New table `limit_plans (name, api_requests_per_minute, mcp_requests_per_minute, drafts_per_hour,
+batch_items_per_hour, batch_bytes_per_hour, batch_items_in_flight, check_requests_per_minute,
+export_checks_in_flight, kernel_seconds_past_30s_per_month, upload_bytes_per_day, updated_at)`,
+every limit `bigint not null` with a check from 0 to its largest value, and one row `default`:
+600, 300, 20, 100, 104857600, 10, 600, 4, 0, 1073741824. New table `account_limits (account_id`
+primary key referencing `identities`, `plan` default `'default'` referencing `limit_plans`, one
+nullable override per limit with the same checks, `note`, `updated_at)`: a null override is the
+plan's value, and an account without a row is on `default`. New table `account_limit_changes (id,
+account_id, plan, changed_by, old_values, new_values, note, changed_at)` with the index
+`account_limit_changes_account`: every change to a plan or an account, exactly one of `account_id`
+and `plan` set. Writers: `qed-worker limits` and `issue-verification-token`, as the worker; the
+site reads them (`qed_core::db::account_limits::effective`, 30 s in each process) and writes none.
+
+Each row of `verification_clients` gave its `items_per_hour`, `bytes_per_hour` and `in_flight` to
+a new `account_limits` row as overrides, with a change by `migration 0457`, so no client's limit
+changed. Those three columns are read by nothing since; every change to an account's or a plan's
+limits copies the batch limits in force into them, for replicas on older code during a rollout.
+Their checks now allow 0 to 100,000,000 items an hour, 0 to 1,000,000 in flight and 0 to 1 TiB an
+hour, the bounds of `account_limits`, where 0315 capped items at 10,000. `enabled`, `environments`
+and the credentials are unchanged: a grant is access, and a limit is a separate step.
+
+New index `account_limits_native_drafts` on `candidates (owner_id, created_at)`, partial on
+`source_id = 'native'`: a draft push counts the account's new drafts of the last hour from it, so
+the limit holds across site replicas. A plain build in the migration's transaction, as in 0419 and
+0448, and the migration's first statement: every write to `candidates` (new drafts, batch items,
+workers recording states) waits for the build and reads do not. No other lock is taken before
+it, and the rest of the migration commits within milliseconds of it. The migration sets `lock_timeout` to 5 s. No verdict or attestation changes.
+
+## 0456_check_intake.sql (engine, 19 Dec 2026)
+
+The migration sets `lock_timeout` to 2 s for its foreign keys and indexes.
+
+Intake of checks of submitted exports (ADR 0056, Work 7; docs/verification.md, "Exports a client
+compiled"). Three new tables and two indexes. Nothing is backfilled, and nothing is written while
+`QED_EXPORT_CHECKS` names no environment.
+
+- `check_exports`: one row per export an account uploaded, as the intake scan found it (the bytes
+  are in the blob store). The site inserts, and its hourly sweep deletes rows no check used for 7
+  days; the bytes stay in the store. Index `check_exports_owner_uploaded` sums an account's bytes
+  of the last day.
+- `verification_batch_checks`: the check items of a verification batch with the check made for
+  each, or the refusal that made none. The site inserts, and updates `claimed_at` (a process's
+  claim, two minutes) and the settlement.
+- `check_requests`: the check an `Idempotency-Key` made. The site inserts, updates and deletes; the
+  sweep removes rows older than 7 days.
+- Index `export_checks_owner_created` on `export_checks (owner_id, created_at desc, id desc)`, for
+  an account's list and its batch checks in flight. `export_checks` is new and empty in 0453, so it
+  builds at once.
+
+No verdict, run, candidate or attestation changes. The previous binary reads none of these tables.
+
+## 0453_export_checks.sql (engine, 19 Dec 2026)
+
+Checks of submitted exports (ADR 0056, Work 6; docs/verification.md, "Checks of submitted
+exports"). Nothing writes a row here while `QED_EXPORT_CHECKS` names no environment, the default.
+The migration sets `lock_timeout` to 2 s. It rolls back if it cannot get a lock on the queue,
+runs or verifications in time. Retry after the competing transaction finishes.
+
+- New table `export_checks`: one row per request of the kind `export` that the intake accepted,
+  with the request as given (`export_check::Request`), its state (`queued`, `started`, `ended`),
+  its path (`lane` or `batch`), the deadline of a queued check, its job and run, its attempts, the
+  reservation it holds and what it was charged, when its counted kernels were done, and how it
+  ended (`outcome`, `code`, `reason`, `next_step`, `detail`, `verification_id`). Every request is
+  stored private until ADR 0056's Work 9. Partial indexes serve the cap
+  (`export_checks_in_flight`: started lane checks), the rank of batch items
+  (`export_checks_batch_started`), the queue (`export_checks_queued`, `export_checks_deadline`),
+  the started checks by job for the waits and the metrics (`export_checks_started`) and the
+  advisory backlog (`export_checks_counted`); each count reads its index, which a test checks with
+  the plan. Writers: the site inserts (`export_checks::create`); the worker updates. An account's
+  cap and budget are `export_checks_in_flight` and `kernel_seconds_past_30s_per_month` of
+  `account_limits` and `limit_plans` (0457).
+- New table `export_check_budgets`: per account and UTC month, the seconds reserved by attempts that
+  run and the seconds charged. Writer: worker.
+- New triggers `export_checks_notify` (channel `qed_export_check`, payload the check's id, on a
+  change of state, path or counted time) and `jobs_notify_export_check` (channel
+  `qed_export_check_job`, payload the job's id, when a check job is queued).
+- `runs.kind` and `verifications.kind` also allow `export`; the checks are added `not valid`, so
+  no table is scanned.
+
+No existing verdict, run, candidate or attestation changes. The previous binary reads none of
+the new tables and never claims a check job.
+
+## 0450_registry_entries.sql (engine, 19 Dec 2026)
+
+Registry entries and registry modules of ADR 0056, decision 6 (docs/verification.md, "Registry
+entries"). Twelve new tables: `registry_namespaces`, `registry_modules`, `registry_module_closure`,
+`registry_entries`, `registry_module_entries`, `registry_constants`, `registry_library_refs`,
+`registry_bindings`, `registry_checks`, `registry_check_kernels`, `registry_trusted_checks` and
+`registry_run_imports`. Nothing else changes, and nothing is backfilled.
+
+- Lock behaviour: the tables are new and empty, so their indexes build at once. The foreign keys
+  take a SHARE ROW EXCLUSIVE lock on `environments`, `identities` and `verifications` until the
+  migration commits, which is milliseconds. `set local lock_timeout = '2s'` makes the migration
+  fail and be retried rather than queue writes to those tables behind a long transaction.
+- Writer: the worker, which appends and never updates or deletes (both are revoked from
+  `qed_worker_access`). The site reads. The signer has no access.
+- No row is written while `QED_EXPORT_CHECKS` names no environment, and it names none until ADR
+  0056's qualification gate passes. The previous binary reads none of these tables.
+- A module and an entry are once per scope: `(module_sha256, scope_owner)` and
+  `(entry_sha256, scope_owner)` are unique, with `nulls not distinct` for the public scope. A
+  lookup probes each scope on its own key, so another owner's private row is never read.
+- An entry may be in many modules of its scope: `registry_module_entries` lists each module's
+  entries in order, and a run that repeats an entry its scope holds lists the stored row again.
+- A namespace binds each name, and each display name (a name without its private prefix), once
+  whatever the scope: `registry_bindings_key` and `registry_bindings_display` on
+  `(namespace_id, kind, name)` and `(display_name, namespace_id, kind)`, which leads with the
+  display name so that a lookup by name reads only the first.
+- A run is the check of one module: `registry_checks.verification_id` is unique, and a run's
+  module is found through its `made` check, so a later run of a module the scope holds is recorded
+  against it. The module, the environment, the image and the kernels' results are read from the
+  run's sealed attestation, which must be the one `log_entries` holds for the run.
+- `registry_trusted_checks` is keyed by module, verifier, environment and library image.
+- `registry_run_imports` holds the registry modules each run of the export kind imported, so a
+  defect record finds a run that made no module.
+- Whether a module counts is computed when asked, from `registry_checks`, its kernels' verdicts,
+  `registry_trusted_checks` and the active defect records. Nothing is updated when a record
+  arrives or is withdrawn.
+
+## 0448_web_project_pages.sql (site, 19 Dec 2026)
+
+New index `web_projects_repository` on `projects (split_part(repo_key, '//', 1))`, partial on
+`repo_key is not null`: a project page finds the other Lake projects of its repository with it.
+
+New table `web_project_runs (verification_id, project_id, finished_at)` with the index
+`web_project_runs_recent (project_id, finished_at desc, verification_id desc)`: each QED run under
+the project of its build, else of its candidate, so that a page of a project's runs reads one page
+of the index. Writer: the trigger `web_project_runs_add`, after each insert into `verifications`,
+with its `search_path` pinned to the schema.
+The backfill is one insert from `verifications`, `builds` and `candidates`. No verdict or
+attestation changes.
+
+## 0447_project_addresses.sql (engine, 18 Dec 2026)
+
+New column `projects.address` (text, not null, unique index `projects_address`): the path a
+project's pages live under. `owner/repo` for a GitHub repository, `owner/repo/dir` for a Lake
+project in one of its directories, `src/host/path` for other hosts, `handle/project` for a project
+of a QED account, `{o}/{r}` from `repo_url` for a registered project with a GitHub repository and
+no key, and `p/slug` for the rest, and for any address with a segment `-`. The function `project_address(repo_key, slug, owner_id,
+repo_url)` computes it, and the trigger `projects_address` sets it on every insert and on every
+update of those four columns; an address another project holds falls back to `p/slug`. Writer:
+the trigger, so every writer of `projects` gives the same address. The backfill is one statement with
+the trigger off. Of the projects that name one address, repositories come first, so that a GitHub
+owner keeps its address against a QED project of the same name (ADR 0013); then registered
+projects, then account projects, each oldest first. The others get `p/slug`. The index is built
+right after it. No verdict or attestation changes.
+
+## 0446_toolchain_stats.sql (site, 19 Dec 2026)
+
+New materialized view `web_toolchain_stats`: per Lean toolchain, the public verified and
+conditional theorems (`listed`) and the newest finished QED run (`last_run`). A verification
+belongs to the environment it names, else its build's. It reads no attestation. The site refreshes
+it with the other summaries (`read::stats::VIEWS`); `/toolchains`, `GET /api/v1/toolchains` and
+`list_toolchains` read it. No verdict changes.
+
+## 0445_toolchain_demand.sql (site, 19 Dec 2026)
+
+New table `toolchain_demand`: one row per toolchain string, account and entry point (`native`,
+`batch`, `learn`) for a request QED refused because no environment serves the toolchain (ADR 0052).
+Asking again moves `at`. Writer: site. Reader: `read::toolchains`. No verdict, run or candidate
+changes; nothing reads it into a verdict.
+
 ## 0441_interactive_lane.sql (engine, 19 Dec 2026)
 
 - New partial index `jobs_interactive_ready` on `jobs (priority, cost_class, run_after)` for queued

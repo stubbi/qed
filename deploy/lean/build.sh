@@ -25,9 +25,21 @@ cd "$out"
 printf '%s\n' "$toolchain" > lean-toolchain
 if [ "$minor" -ge 35 ]; then
   sed -e 's/@IMPORTS@/import LeanExport.Basic/' -e 's/@OPEN@/LeanExport/' "$here/qed-export/QedExport.lean.in" > QedExport.lean
+  # The delta export is built for v4.33.1 (docs/decisions/0056-check-submitted-declarations.md,
+  # Work 2); this toolchain's qed-export says so.
+  cat > QedDelta.lean <<'EOF'
+namespace QedDelta
+def main (_ : List String) : IO UInt32 := do
+  IO.eprintln "qed-export --delta and --library are built for toolchains before v4.36 only"
+  return 2
+end QedDelta
+EOF
   cat > lakefile.toml <<'EOF'
 name = "qedexport"
 defaultTargets = ["qed-export"]
+
+[[lean_lib]]
+name = "QedDelta"
 
 [[lean_exe]]
 name = "qed-export"
@@ -41,6 +53,7 @@ EOF
 else
   [ -n "$export_src" ] || { echo "toolchains before v4.35 need a lean4export checkout" >&2; exit 2; }
   sed -e 's/@IMPORTS@/import Export/' -e 's/@OPEN@//' "$here/qed-export/QedExport.lean.in" > QedExport.lean
+  cp "$here/qed-export/QedDelta.lean" QedDelta.lean
   mkdir -p Export
   cp "$export_src/Export.lean" .
   cp "$export_src/Export/"*.lean Export/
@@ -53,6 +66,9 @@ name = "Export"
 
 [[lean_lib]]
 name = "QedModules"
+
+[[lean_lib]]
+name = "QedDelta"
 
 [[lean_exe]]
 name = "qed-export"

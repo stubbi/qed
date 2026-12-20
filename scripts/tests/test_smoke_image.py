@@ -162,7 +162,9 @@ class SmokeVerify(unittest.TestCase):
                           "/opt/qed-export/v4.35.0/bin/qed-export", "/opt/qed-export/v4.36.0/bin/qed-export",
                           "/opt/qed-export/v4.37.1/bin/qed-export",
                           "/opt/qed-export/v4.33.1/bin/qed-leanchecker", "/opt/lean4lean/v4.33.1/bin/qed-lean4lean",
-                          "/opt/lean4lean/v4.35.0/bin/lean4lean", "/opt/qed-export/v4.35.0/bin/con-leche"])
+                          "/opt/lean4lean/v4.35.0/bin/lean4lean", "/opt/qed-export/v4.35.0/bin/con-leche",
+                          "/opt/qed-export/v4.33.1/bin/qed-leanchecker-export",
+                          "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export"])
 
     def test_the_kernels_qed_builds_have_the_hash_their_build_checks(self):
         # The build stops unless the binary has the pinned SHA-256, and the smoke test checks the
@@ -176,6 +178,14 @@ class SmokeVerify(unittest.TestCase):
             self.assertIsNotNone(value, pin)
             self.assertEqual(keyed[path], value.group(1), path)
             self.assertIn(f'echo "${{{pin}}}  ', dockerfile)
+
+    def test_checks_both_export_inputs_in_the_final_image(self):
+        for binary in ("/opt/qed-export/v4.33.1/bin/qed-leanchecker-export",
+                       "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-export"):
+            with self.subTest(binary=binary):
+                result = self.smoke(SMOKE_JOBS="4", WRONG_HASH=binary)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{binary} in qed-verify:smoke has SHA-256 {7:064d}", result.stderr)
 
     def test_a_missing_or_other_hash_or_another_bubblewrap_fails_the_smoke_test(self):
         result = self.smoke(SMOKE_JOBS="4", NO_HASH="/opt/lean4lean/v4.33.1/bin/qed-lean4lean")

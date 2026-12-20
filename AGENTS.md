@@ -34,10 +34,14 @@ have to be the best there is, at that size.
 
 When two of these pull in different directions, the earlier one wins.
 
-1. **Only what we verified.** An entry is public only after a QED verification passed: a sandboxed
-   build, an export of the compiled environment, a replay through every kernel QED runs, and an
-   axiom check. Anything else (queued, failed, imported claims) is labelled as such and is never
-   indexed by search engines.
+1. **Only what we verified.** An entry is public only after a QED verification passed: an export
+   of its declarations, made by a sandboxed build of the source or sent by the submitter and
+   resolved against the pinned library image and the registry; a replay through every kernel QED
+   runs; and an axiom check. A page says which of the two the export was, and says that QED
+   compiled a source only when QED built that exact source. Anything else (queued, failed, imported
+   claims) is labelled as such and is never indexed by search engines. Library constants rest on
+   QED's own build of the pinned sources, which Lean's kernel checked at build time; QED's counted
+   kernels do not check them again (ADR 0058).
 2. **The Lean statement is the claim.** QED shows exactly what Lean checked. Whether a formal
    statement means what its authors say in prose is never part of a verdict. Author descriptions are
    labelled as the author's. Model reviews of that question are opinions: shown apart from the

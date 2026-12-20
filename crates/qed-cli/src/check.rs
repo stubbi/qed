@@ -1,0 +1,548 @@
+//! `qed push --check FILE.lean`: check what you compiled (ADR 0056). The CLI builds the file's
+//! module in your Lake project, writes its delta export with `qed-export --delta`, uploads the
+//! export, and asks QED's kernels to check it. QED compiles nothing.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use qed_source::check::{
+    CheckFields, CheckRequest, KernelTime, MAX_EXPORT_BYTES, MAX_SOURCE_BYTES, Scanner, Style,
+    Target, Visibility,
+};
+use reqwest::{Client, Method, StatusCode, redirect::Policy};
+use serde_json::Value;
+
+use crate::hosted::{endpoint, token_with_prefix};
+
+/// How long `qed push --check` waits for a verdict before it prints the check and stops.
+const WAIT: Duration = Duration::from_secs(30 * 60);
+const POLL: Duration = Duration::from_secs(2);
+/// How often a request QED answered as busy is sent again, waiting 1, 2, 4, … s (or what QED's
+/// `Retry-After` says, at most 30 s) in between.
+const BUSY_TRIES: u32 = 7;
+/// The longest the CLI waits between two tries: as long as an upload may take on QED's side.
+const MAX_PAUSE: Duration = Duration::from_secs(120);
+
+/// How long to wait before the next try: the server's `Retry-After` or the CLI's own backoff,
+/// whichever is longer, at most [`MAX_PAUSE`].
+fn pause(retry_after: Option<Duration>, backoff: Duration) -> Duration {
+    retry_after.unwrap_or_default().max(backoff).min(MAX_PAUSE)
+}
+
+#[derive(Args, Debug, Default)]
+pub(crate) struct CheckArgs {
+    /// With --check: the QED environment, such as v4.33.1-fc-9097e2f9.
+    #[arg(long, requires = "check")]
+    environment: Option<String>,
+    /// With --check: where the submission's names bind, such as alice/pr-12.
+    #[arg(long, requires = "check")]
+    namespace: Option<String>,
+    /// With --check: the Lean module name. Default: the file's path in the project, such as
+    /// Submission.Main for Submission/Main.lean.
+    #[arg(long, requires = "check")]
+    module: Option<String>,
+    /// With --check: a pair's target, a constant of the environment's library.
+    #[arg(long, requires = "check", conflicts_with = "target_entry")]
+    target: Option<String>,
+    /// With --check: a pair's target, a statement entry by its entry_sha256.
+    #[arg(long, requires = "check")]
+    target_entry: Option<String>,
+    /// With --check: an expected name of a pair, in order (repeat for each).
+    #[arg(long = "expect", requires = "check")]
+    expect: Vec<String>,
+    /// With --check: compare a pair by name rather than by statement.
+    #[arg(long, requires = "check")]
+    same_name: bool,
+    /// With --check: a theorem proved by sorry that becomes a statement entry (repeat for each).
+    #[arg(long = "statement", requires = "check")]
+    statement: Vec<String>,
+    /// With --check: a registry module an import means, as NAME=HASH (repeat for each).
+    #[arg(long = "import", requires = "check")]
+    import: Vec<String>,
+    /// With --check: list the result publicly. Checks are private by default.
+    #[arg(long, requires = "check")]
+    public: bool,
+    /// With --check: give each counted kernel up to the step limit, charged to your budget.
+    #[arg(long, requires = "check")]
+    batch_kernel_time: bool,
+    /// With --check: check again even when QED answered the same request before.
+    #[arg(long, requires = "check")]
+    fresh: bool,
+    /// With --check: the qed-export program. Default: qed-export next to qed, else on PATH.
+    #[arg(long, requires = "check", conflicts_with = "export")]
+    exporter: Option<PathBuf>,
+    /// With --check: an export you wrote already; QED's CLI then builds nothing.
+    #[arg(long, requires = "check")]
+    export: Option<PathBuf>,
+    /// With --check: print the check once it is made instead of waiting for its verdict.
+    #[arg(long, requires = "check")]
+    no_wait: bool,
+}
+
+pub(crate) async fn push(
+    server: &str,
+    token_file: Option<&Path>,
+    file: &Path,
+    a: CheckArgs,
+    json: bool,
+) -> Result<()> {
+    let token = token_with_prefix(token_file, "qed_")
+        .or_else(|_| token_with_prefix(token_file, "qedv_"))
+        .context("give a QED access token (qed_…) or a verification client credential (qedv_…)")?;
+    let environment = a
+        .environment
+        .clone()
+        .context("--check needs --environment, such as v4.33.1-fc-9097e2f9")?;
+    let namespace = a
+        .namespace
+        .clone()
+        .context("--check needs --namespace, such as yourname/pr-12")?;
+    let module = match &a.module {
+        Some(m) => m.clone(),
+        None => module_of(file)?,
+    };
+    let source = read_source(file)?;
+    let export = match &a.export {
+        Some(path) => read_export(
+            std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?,
+        )?,
+        None => build_and_export(&module, a.exporter.as_deref())?,
+    };
+    let mut scanner = Scanner::new();
+    scanner
+        .feed(&export)
+        .map_err(|r| anyhow::anyhow!("{} {}", r.message, r.next))?;
+    let summary = scanner
+        .finish()
+        .map_err(|r| anyhow::anyhow!("{} {}", r.message, r.next))?;
+    ensure!(
+        summary.module == module,
+        "the export is of {}, not of {module}; pass --module {}",
+        summary.module,
+        summary.module
+    );
+
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .user_agent(concat!("qed-cli/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let export_url = endpoint(server, &["exports", &summary.sha256])?;
+    let known = client
+        .get(export_url.clone())
+        .bearer_auth(&token)
+        .send()
+        .await
+        .context("contact QED")?;
+    if known.status() == StatusCode::NOT_FOUND {
+        eprintln!("Uploading the export ({} bytes)", summary.bytes);
+        retry_busy(|| {
+            client
+                .put(export_url.clone())
+                .bearer_auth(&token)
+                .header("content-type", "application/x-ndjson")
+                .body(export.clone())
+        })
+        .await
+        .context("upload the export")?;
+    } else {
+        answer(known).await?;
+    }
+
+    let request = CheckRequest {
+        environment,
+        export_sha256: summary.sha256.clone(),
+        fields: fields(&a, module, namespace, source)?,
+    };
+    request
+        .validate()
+        .map_err(|r| anyhow::anyhow!("{} {}", r.message, r.next))?;
+    // One key for this check request: sent again, it answers the check it made and makes none.
+    let key = uuid::Uuid::new_v4().to_string();
+    let checks_url = endpoint(server, &["checks"])?;
+    let made = retry_busy(|| {
+        client
+            .request(Method::POST, checks_url.clone())
+            .bearer_auth(&token)
+            .header("idempotency-key", &key)
+            .json(&request)
+    })
+    .await?;
+    let id = made["id"]
+        .as_str()
+        .context("QED returned no check id")?
+        .to_string();
+    let mut check = made;
+    if !a.no_wait {
+        let started = Instant::now();
+        let mut last = String::new();
+        while check["state"] != "ended" && started.elapsed() < WAIT {
+            let state = check["state"].as_str().unwrap_or_default().to_string();
+            if state != last && !json {
+                eprintln!("Check {id}: {state}");
+                last = state;
+            }
+            tokio::time::sleep(POLL).await;
+            check = answer(
+                client
+                    .get(endpoint(server, &["checks", &id])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .context("contact QED")?,
+            )
+            .await?;
+        }
+    }
+    if json {
+        return crate::write_json(&check);
+    }
+    print(server, &check)
+}
+
+fn print(server: &str, check: &Value) -> Result<()> {
+    let id = check["id"].as_str().unwrap_or_default();
+    let state = check["state"].as_str().unwrap_or_default();
+    let outcome = check["outcome"].as_str();
+    println!(
+        "Check {id}: {state}{}",
+        outcome.map(|o| format!(", {o}")).unwrap_or_default()
+    );
+    println!(
+        "Status: {}/api/v1/checks/{id}",
+        server.trim_end_matches('/')
+    );
+    if let Some(module) = check["registry_module"]["module_sha256"].as_str() {
+        println!(
+            "Registered: module {module}, {} entries",
+            check["registry_module"]["entry_count"]
+        );
+    }
+    if let Some(reason) = check["reason"].as_str() {
+        println!(
+            "{reason} {}",
+            check["next_step"].as_str().unwrap_or_default()
+        );
+    }
+    match (state, outcome) {
+        ("ended", Some("pass" | "reused")) | ("queued" | "started", _) => Ok(()),
+        ("ended", Some(other)) => bail!(
+            "the check ended with {other}{}",
+            check["code"]
+                .as_str()
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The JSON of a successful answer, or QED's error with its next step.
+/// Send the request `build` makes, and again while QED answers that it is busy: `429` with
+/// `uploads_busy`, or `409` with `check_in_progress`. Returns the answer as [`answer`] reads it.
+async fn retry_busy(build: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> {
+    let mut wait = Duration::from_secs(1);
+    for tries in 1.. {
+        let response = build().send().await.context("contact QED")?;
+        let status = response.status();
+        if status.is_success() || tries >= BUSY_TRIES {
+            return answer(response).await;
+        }
+        let after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let error: Value = response.json().await.unwrap_or(Value::Null);
+        let code = error["error"]["code"].as_str().unwrap_or_default();
+        let busy = matches!(
+            (status, code),
+            (StatusCode::TOO_MANY_REQUESTS, "uploads_busy")
+                | (StatusCode::CONFLICT, "check_in_progress")
+        );
+        if !busy {
+            return refusal(status, &error);
+        }
+        let pause = pause(after, wait);
+        eprintln!(
+            "QED is busy ({code}); trying again in {} s",
+            pause.as_secs()
+        );
+        tokio::time::sleep(pause).await;
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+    unreachable!("the loop returns by its last try")
+}
+
+async fn answer(response: reqwest::Response) -> Result<Value> {
+    let status = response.status();
+    if status.is_success() {
+        return response.json().await.context("read QED response");
+    }
+    let error: Value = response.json().await.unwrap_or(Value::Null);
+    refusal(status, &error)
+}
+
+fn refusal(status: StatusCode, error: &Value) -> Result<Value> {
+    let message = error["error"]["message"]
+        .as_str()
+        .unwrap_or("QED refused the request.");
+    let next = error["error"]["next"].as_str().unwrap_or("");
+    bail!("{status}. {message} {next}");
+}
+
+fn fields(a: &CheckArgs, module: String, namespace: String, source: String) -> Result<CheckFields> {
+    let mut imports = BTreeMap::new();
+    for pair in &a.import {
+        let (name, hash) = pair
+            .split_once('=')
+            .with_context(|| format!("--import {pair}: give NAME=HASH"))?;
+        imports.insert(name.to_string(), hash.to_string());
+    }
+    let target = match (&a.target, &a.target_entry) {
+        (Some(name), None) => Some(Target::Constant(name.clone())),
+        (None, Some(hash)) => Some(Target::Entry(hash.clone())),
+        _ => None,
+    };
+    Ok(CheckFields {
+        module,
+        imports,
+        source,
+        style: (target.is_some() && a.same_name).then_some(Style::SameName),
+        target,
+        expected_names: a.expect.clone(),
+        statements: a.statement.clone(),
+        namespace,
+        visibility: if a.public {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        },
+        kernel_time: if a.batch_kernel_time {
+            KernelTime::Batch
+        } else {
+            KernelTime::Check
+        },
+        fresh: a.fresh,
+        unknown: BTreeMap::new(),
+    })
+}
+
+/// `Submission/Main.lean` in the project is the module `Submission.Main`.
+fn module_of(file: &Path) -> Result<String> {
+    let relative = if file.is_absolute() {
+        let here = std::env::current_dir()?;
+        file.strip_prefix(&here)
+            .with_context(|| {
+                format!(
+                    "{} is outside this directory; run qed from the Lake project, or pass --module",
+                    file.display()
+                )
+            })?
+            .to_path_buf()
+    } else {
+        file.to_path_buf()
+    };
+    ensure!(
+        relative.extension().is_some_and(|e| e == "lean"),
+        "{} is not a .lean file",
+        file.display()
+    );
+    let parts: Vec<String> = relative
+        .with_extension("")
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    ensure!(
+        !parts.is_empty() && parts.iter().all(|p| !p.is_empty() && p != "." && p != ".."),
+        "cannot name the module of {}; pass --module",
+        file.display()
+    );
+    Ok(parts.join("."))
+}
+
+fn read_source(file: &Path) -> Result<String> {
+    let f = std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_SOURCE_BYTES,
+        "{} is over {MAX_SOURCE_BYTES} bytes, the most QED shows",
+        file.display()
+    );
+    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", file.display()))
+}
+
+fn read_export(r: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    r.take(MAX_EXPORT_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_EXPORT_BYTES,
+        "the export is over {MAX_EXPORT_BYTES} bytes, the most QED takes; split the module"
+    );
+    Ok(bytes)
+}
+
+/// The exporter: `--exporter`, else `qed-export` next to this program, else on PATH.
+fn exporter(given: Option<&Path>) -> PathBuf {
+    if let Some(p) = given {
+        return p.to_path_buf();
+    }
+    let name = if cfg!(windows) {
+        "qed-export.exe"
+    } else {
+        "qed-export"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join(name)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn build_and_export(module: &str, given: Option<&Path>) -> Result<Vec<u8>> {
+    eprintln!("Building {module} with lake");
+    let status = Command::new("lake")
+        .args(["build", module])
+        .status()
+        .context("run lake; install elan and run qed from your Lake project")?;
+    ensure!(status.success(), "lake build {module} failed");
+    let program = exporter(given);
+    eprintln!("Exporting {module} with {}", program.display());
+    let mut child = Command::new("lake")
+        .arg("env")
+        .arg(&program)
+        .args(["--delta", module])
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run lake env {} --delta {module}", program.display()))?;
+    let out = child.stdout.take().context("read the exporter's output")?;
+    let bytes = read_export(out);
+    let status = child.wait()?;
+    let bytes = bytes?;
+    ensure!(
+        status.success(),
+        "{} --delta {module} failed; it is built for Lean v4.33.1 (docs/export-format.md)",
+        program.display()
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_names_its_module() {
+        assert_eq!(
+            module_of(Path::new("Submission.lean")).unwrap(),
+            "Submission"
+        );
+        assert_eq!(module_of(Path::new("OMA/P123.lean")).unwrap(), "OMA.P123");
+        assert!(module_of(Path::new("notes.txt")).is_err());
+        assert!(module_of(Path::new("../Outside.lean")).is_err());
+    }
+
+    #[test]
+    fn the_request_carries_what_was_asked() {
+        let a = CheckArgs {
+            target: Some("Erdos.erdos_1".into()),
+            expect: vec!["OMA.solution".into(), "OMA.disproof".into()],
+            import: vec![format!("Challenge={}", "c".repeat(64))],
+            ..CheckArgs::default()
+        };
+        let f = fields(
+            &a,
+            "OMA.P1".into(),
+            "alice/pr-1".into(),
+            "theorem x : True := trivial".into(),
+        )
+        .unwrap();
+        assert_eq!(f.target, Some(Target::Constant("Erdos.erdos_1".into())));
+        assert_eq!(f.imports["Challenge"], "c".repeat(64));
+        assert_eq!(f.visibility, Visibility::Private);
+        let r = CheckRequest {
+            environment: "v4.33.1-fc-9097e2f9".into(),
+            export_sha256: "a".repeat(64),
+            fields: f,
+        };
+        r.validate().unwrap();
+        let bad = CheckArgs {
+            import: vec!["NoHash".into()],
+            ..CheckArgs::default()
+        };
+        assert!(fields(&bad, "M".into(), "alice/x".into(), "s".into()).is_err());
+    }
+
+    /// A server that answers each request with the next of `answers`, and counts the requests.
+    async fn serve(
+        answers: Vec<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) = answer.split_once('|').unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nretry-after: 0\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn a_busy_answer_is_sent_again_and_a_refusal_is_not() {
+        let busy = r#"429 Too Many Requests|{"error":{"code":"uploads_busy","message":"busy","next":"later"}}"#;
+        let in_progress = r#"409 Conflict|{"error":{"code":"check_in_progress","message":"wait","next":"again"}}"#;
+        let ok = r#"200 OK|{"id":"x"}"#;
+        let (url, seen) = serve(vec![busy, in_progress, ok]).await;
+        let client = Client::new();
+        let made = retry_busy(|| client.get(&url)).await.unwrap();
+        assert_eq!(made["id"], "x");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Another limit is no reason to send again.
+        let limited = r#"429 Too Many Requests|{"error":{"code":"rate_limited","message":"slow down","next":"later"}}"#;
+        let (url, seen) = serve(vec![limited, ok]).await;
+        let err = retry_busy(|| client.get(&url)).await.unwrap_err();
+        assert!(err.to_string().contains("slow down"), "{err}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A short Retry-After never cuts the backoff short, and a long one is waited out, up to the
+    /// longest an upload may take.
+    #[test]
+    fn the_cli_waits_the_longer_of_retry_after_and_its_backoff() {
+        let s = Duration::from_secs;
+        assert_eq!(pause(Some(s(2)), s(8)), s(8));
+        assert_eq!(pause(Some(s(20)), s(1)), s(20));
+        assert_eq!(pause(None, s(4)), s(4));
+        assert_eq!(pause(Some(s(500)), s(1)), MAX_PAUSE);
+    }
+}

@@ -1459,15 +1459,17 @@ pub async fn submit(
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,
-        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain)) => {
+        Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain(_))) => {
             tracing::error!(toolchain = %c.toolchain, "learn: QED has no environment for the course's toolchain");
+            let (message, next) =
+                crate::native::unsupported_toolchain_copy(&c.toolchain, &st.cfg.origin);
             return fail(
                 &st,
                 &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                "QED cannot check this course's Lean version right now.",
-                "Try again later; the Lean playground works meanwhile.",
+                &message,
+                &next,
             );
         }
         Err(err) => {
@@ -2452,13 +2454,30 @@ struct Finding<'a> {
     subject: &'a str,
 }
 
-/// The slug of the entry a learner names: the address of its page (`…/t/{project}/{name}`), its
-/// slug (`{project}/{name}`), or its Lean name when one public entry has it. `Err` is the reply to send.
+/// The slug of the entry a learner names: the address of its page (`…/{owner}/{repo}/{name}`, or
+/// the old `…/t/{project}/{name}`), its slug (`{project}/{name}`), or its Lean name when one
+/// public entry has it. `Err` is the reply to send.
 async fn entry_slug(
     st: &AppState,
     headers: &HeaderMap,
     subject: &str,
 ) -> Result<Option<String>, Response> {
+    let subject = subject.trim();
+    // A page's address: a URL on QED's own host, with or without its scheme, or a path from the
+    // site's root. A URL on another host names no entry of QED.
+    let path = match util::own_page(st, subject) {
+        util::Page::Own(path) => Some(path),
+        util::Page::Elsewhere => return Ok(None),
+        util::Page::NotUrl => subject.starts_with('/').then_some(subject),
+    };
+    if let Some(path) = path {
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        if !path.starts_with("/t/") {
+            return page_slug(st, path.strip_suffix(".md").unwrap_or(path))
+                .await
+                .map_err(|err| db_error(st, headers, err));
+        }
+    }
     if let Some(i) = subject.find("/t/") {
         let path = &subject[i + 3..];
         let path = path.split(['?', '#']).next().unwrap_or("");
@@ -2497,13 +2516,46 @@ async fn entry_slug(
     Ok(slugs.into_iter().next())
 }
 
-/// The ID of the run a learner names: the address of its page (`…/v/{id}`) or the ID itself.
-fn run_id(v: &str) -> &str {
-    let v = v.trim();
-    match v.rfind("/v/") {
-        Some(i) => v[i + 3..].split(['/', '?', '#']).next().unwrap_or(""),
-        None => v,
+/// The slug of the public theorem whose page is at `path` (`/{address}/{name}`).
+async fn page_slug(st: &AppState, path: &str) -> Result<Option<String>, sqlx::Error> {
+    let Some(segments) = util::segments(path) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match qed_core::read::resolve::resolve(&st.db, &parts).await? {
+        Some(qed_core::read::resolve::Resolved::Theorem {
+            project_id, name, ..
+        }) => {
+            sqlx::query_scalar(
+                "select slug from theorems where project_id = $1 and name = $2 and visibility = 'public'",
+            )
+            .bind(project_id)
+            .bind(name)
+            .fetch_optional(&st.db)
+            .await
+        }
+        _ => Ok(None),
     }
+}
+
+/// The hex digits of the run a learner names: the address of its page (`…/runs/{id}`, or the
+/// old `…/v/{id}`) or its ID. `None` when it names no run.
+fn run_hex(v: &str) -> Option<String> {
+    let v = v.trim();
+    let at = v
+        .rfind("/runs/")
+        .map(|i| i + "/runs/".len())
+        .or_else(|| v.rfind("/v/").map(|i| i + "/v/".len()));
+    let id = match at {
+        Some(i) => v[i..].split(['/', '?', '#']).next().unwrap_or(""),
+        None => v,
+    };
+    qed_core::address::run_prefix(id)
+}
+
+/// Whether the address digits `hex` name the run `id`.
+fn names_run(hex: &str, id: Uuid) -> bool {
+    id.simple().to_string().starts_with(hex)
 }
 
 /// A status as a learner may write it: the word the entry page shows.
@@ -2525,19 +2577,23 @@ struct Record {
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// An earlier public run of the entry `t`, from the list its page shows, or `None` when `v` is
-/// not one of them.
+/// An earlier public run of the entry `t`, from the list its page shows, or `None` when the
+/// address digits `hex` name none of them, or more than one.
 async fn earlier_record(
     st: &AppState,
     t: &qed_core::read::theorems::TheoremDetail,
-    v: Uuid,
+    hex: &str,
 ) -> Result<Option<Record>, sqlx::Error> {
     use qed_core::read::theorems;
     let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
     let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
-    let Some(run) = runs.into_iter().find(|r| r.verification_id == v) else {
+    let mut named = runs
+        .into_iter()
+        .filter(|r| names_run(hex, r.verification_id));
+    let (Some(run), None) = (named.next(), named.next()) else {
         return Ok(None);
     };
+    let v = run.verification_id;
     let name = t.declaration_name.as_deref().unwrap_or(&t.name);
     let Some(r) = theorems::run_record(&st.db, v, name).await? else {
         return Ok(None);
@@ -2583,30 +2639,31 @@ async fn registry_finding(
             StatusCode::NOT_FOUND,
             "no_entry",
             &format!("QED has no verified entry {}.", f.subject),
-            "Paste the address of the entry's page, such as /t/mathlib/Nat.Prime.two_le, or its exact Lean name.",
+            "Paste the address of the entry's page, such as /leanprover-community/mathlib4/Nat.Prime.two_le, or its exact Lean name.",
         );
     };
     // The record the learner read: by default the latest public verification's axioms and
     // status, and the kernels its strip draws as accepted, as the entry's page shows them. A
     // form that names the run it showed (`verification`) is compared with that run, as the
     // entry's list of runs shows it, so a later run cannot change the answer under the learner.
-    let shown = match field(fields, "verification").map(run_id) {
+    let shown = match field(fields, "verification").map(str::trim) {
         None | Some("") => None,
-        Some(v) => match v.parse::<Uuid>() {
-            Ok(v) => Some(v),
-            Err(_) => {
+        Some(v) => match run_hex(v) {
+            Some(hex) => Some(hex),
+            None => {
                 return fail(
                     st,
                     headers,
                     StatusCode::BAD_REQUEST,
                     "bad_verification",
-                    "The run named with the trace is not a verification ID.",
+                    "The run named with the trace is not the address of a run.",
                     "Send the trace again from the entry's page.",
                 );
             }
         },
     };
-    let record = match shown.filter(|v| Some(*v) != t.verification_id) {
+    let latest = |hex: &String| t.verification_id.is_some_and(|v| names_run(hex, v));
+    let record = match shown.filter(|hex| !latest(hex)) {
         None => Some(Record {
             verification_id: t.verification_id,
             axioms: t.axioms.clone().unwrap_or_default(),
@@ -2614,7 +2671,7 @@ async fn registry_finding(
             kernels: t.kernels.clone().unwrap_or(serde_json::Value::Null),
             finished_at: t.finished_at,
         }),
-        Some(v) => match earlier_record(st, &t, v).await {
+        Some(hex) => match earlier_record(st, &t, &hex).await {
             Ok(r) => r,
             Err(err) => return db_error(st, headers, err),
         },

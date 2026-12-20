@@ -1,0 +1,30 @@
+{% extends "layout.html" %}
+{% block root %}qed-project{% endblock %}
+{% block main %}
+    <article class="th qa-gutter" aria-labelledby="h-name">
+    {%- let runs_tab = true %}
+{% include "parts/project_head.html" %}
+
+    <div class="th-grid">
+    <div class="th-main">
+      <h2 class="sr-only" id="h-runs">Runs</h2>
+      <div class="th-box">
+        <p class="th-run"><b>Runs, newest first</b></p>
+        {%- if runs.is_empty() %}
+        <p class="th-sub">No run yet.</p>
+        {%- else %}
+        <ol class="th-runs">
+        {%- for r in runs %}
+          <li><span class="rc-result {{ r.class }}"><i aria-hidden="true"></i></span><div><a href="{{ r.href }}">{{ r.title }}</a><p class="rc-muted">{{ r.result }}{% if !r.env.is_empty() %} · {{ r.env }}{% endif %} · {{ r.kernels }} {{ r.strip|safe }}{% if !r.commit.is_empty() %} · commit <code>{{ r.commit }}</code>{% endif %}</p></div><span class="rc-muted">{{ r.duration }}</span><time datetime="{{ r.date_iso }}" title="{{ r.date_title }}">{{ r.date }}</time><span></span></li>
+        {%- endfor %}
+        </ol>
+        {%- endif %}
+      </div>
+      {%- if let Some(h) = next %}
+      <p class="pf-next"><a href="{{ h }}" rel="next">Older runs <span aria-hidden="true">→</span></a></p>
+      {%- endif %}
+    </div>
+{% include "parts/project_side.html" %}
+    </div>
+    </article>
+{% endblock %}

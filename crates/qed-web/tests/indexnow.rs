@@ -64,7 +64,7 @@ async fn changed_public_pages_are_sent_and_private_ones_never() {
     assert!(got.lock().expect("lock").is_empty());
 
     // A status change sends that page alone, with this site's host and key.
-    let page = "https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes";
+    let page = "https://qedsquare.com/leanprover-community/mathlib4/Nat.exists_infinite_primes";
     sqlx::query(
         "update theorems set status = 'conditional'
           where slug = 'mathlib/Nat.exists_infinite_primes'",

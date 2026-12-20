@@ -7,8 +7,12 @@
 #
 # A run that a workflow's GITHUB_TOKEN started may start no workflow_run in turn, so the end of the
 # rerun might not start Images by itself. This script starts Images with workflow_dispatch, unless
-# an Images run on the commit began after the rerun ended. Whoever starts Images, it publishes only
-# what its gate accepts: a commit whose CI passed.
+# an Images run on the commit began after the rerun ended or is still queued or running: two runs
+# would publish the commit twice, under two tags. Whoever starts Images, it publishes only what its
+# gate accepts: a commit whose CI passed.
+#
+# A rerun joins CI's concurrency group on main, which cancels CI on a newer commit there. So it
+# reads the tip of main again just before it asks for the rerun, and asks for none when main moved.
 #
 #   GH_TOKEN=<token with actions: write> scripts/rerun-ci.sh <CI run id> <commit>
 #
@@ -59,6 +63,11 @@ jq -e --arg sha "$SHA" --arg base "$BASE" '.head_sha == $sha and .event == "push
 if [[ "$(field .run_attempt)" == 1 ]]; then
   [[ "$(field .status)/$(field .conclusion)" == completed/failure ]] ||
     fail "$url is $(field .status) with $(field .conclusion) on its first attempt; there is nothing to rerun"
+  tip="$(gh api "repos/$REPO/branches/$BASE" --jq .commit.sha)" || fail "unable to read the tip of $BASE"
+  if [[ "$tip" != "$SHA" ]]; then
+    say "$BASE moved on to ${tip:0:7}, so CI on ${SHA:0:7} is not rerun: the rerun would cancel CI on ${tip:0:7}, which starts the next release."
+    exit 0
+  fi
   if gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" >/dev/null; then
     say "The failed jobs of $url run once more."
   else
@@ -93,10 +102,13 @@ fi
   fail "CI on ${SHA:0:7} ended with $conclusion on attempt $attempt as well: $url. Nothing is published. The run says why; if it failed in set-up again, rerun its failed jobs once the runner or the registry works again: gh run rerun $id --failed -R $REPO"
 
 sleep "$grace"
+# Another Images run on the commit that began after the rerun ended, or that is still queued or
+# running, publishes it. The run's updated_at may be later than the start of the Images run its end
+# triggered, so a run that has not finished counts whenever it began.
 images="$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&per_page=100" --jq \
   "[.workflow_runs[] | select((.path | startswith(\".github/workflows/$RELEASE_WORKFLOW\"))
     and (.event == \"workflow_run\" or .event == \"workflow_dispatch\")
-    and .created_at >= \"$ended\" and .id != ${GITHUB_RUN_ID:-0}) | .html_url][0] // empty")" ||
+    and (.created_at >= \"$ended\" or .status != \"completed\") and .id != ${GITHUB_RUN_ID:-0}) | .html_url][0] // empty")" ||
   fail "unable to read the runs of ${SHA:0:7}. Start Images: $start_images"
 if [[ -n "$images" ]]; then
   say "CI passed on ${SHA:0:7} on attempt $attempt: $url. ${images%%$'\n'*} publishes it."

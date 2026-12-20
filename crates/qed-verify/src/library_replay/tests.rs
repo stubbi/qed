@@ -479,6 +479,7 @@ fn kernel(name: &str, input: KernelInput, binary: &Path, counts: bool) -> Kernel
         family: Some(name.into()),
         own: name == "lean",
         reader: None,
+        export_input: None,
     }
 }
 

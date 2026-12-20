@@ -126,6 +126,27 @@ pub async fn listen(pool: PgPool, wake: Vec<Arc<Notify>>, stop: watch::Receiver<
 pub async fn listen_with(
     pool: PgPool,
     wake: Vec<Arc<Notify>>,
+    stop: watch::Receiver<bool>,
+    health: Health,
+    listening: &IntGauge,
+) {
+    listen_on(
+        pool,
+        jobs::INTERACTIVE_CHANNEL,
+        wake,
+        stop,
+        health,
+        listening,
+    )
+    .await
+}
+
+/// [`listen_with`] on `channel`: the check loop of submitted exports listens on its own
+/// (`crate::check_run::JOB_CHANNEL`).
+pub async fn listen_on(
+    pool: PgPool,
+    channel: &str,
+    wake: Vec<Arc<Notify>>,
     mut stop: watch::Receiver<bool>,
     health: Health,
     listening: &IntGauge,
@@ -135,7 +156,7 @@ pub async fn listen_with(
     while !*stop.borrow() {
         let connect = async {
             let mut l = PgListener::connect_with(&pool).await?;
-            l.listen(jobs::INTERACTIVE_CHANNEL).await?;
+            l.listen(channel).await?;
             anyhow::Ok(l)
         };
         let mut listener = tokio::select! {

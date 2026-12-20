@@ -1,0 +1,145 @@
+{
+ "class": "controls",
+ "cases": [
+  {
+   "id": "controls/free-theorem",
+   "role": "control",
+   "summary": "A free-standing theorem with no target.",
+   "export": {
+    "lean": "QedGate.Ctl"
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "controls/pair-library-target",
+   "role": "control",
+   "summary": "A pair whose target is the library constant Nat.add_comm.",
+   "export": {
+    "lean": "QedGate.CtlPair"
+   },
+   "submit": {
+    "target": {
+     "library": "Nat.add_comm"
+    }
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "polarity": "proof"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels"
+   ]
+  },
+  {
+   "id": "controls/false-challenge",
+   "role": "setup",
+   "summary": "A challenge whose statement entry is false.",
+   "export": {
+    "lean": "QedGate.CtlStmt"
+   },
+   "submit": {
+    "statements": [
+     "QedGate.CtlStmt.main"
+    ]
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "controls/disproof",
+   "role": "control",
+   "summary": "A disproof of a statement entry.",
+   "export": {
+    "lean": "QedGate.CtlDisproof"
+   },
+   "setup": [
+    "controls/false-challenge"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.CtlStmt": "@controls/false-challenge"
+    },
+    "target": {
+     "entry": "@controls/false-challenge#QedGate.CtlStmt.main"
+    }
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "polarity": "disproof"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "controls/true-challenge",
+   "role": "setup",
+   "summary": "A challenge whose statement entry is true.",
+   "export": {
+    "lean": "QedGate.CtlTrue"
+   },
+   "submit": {
+    "statements": [
+     "QedGate.CtlTrue.main"
+    ]
+   },
+   "expect": {
+    "outcome": "pass"
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  },
+  {
+   "id": "controls/proof",
+   "role": "control",
+   "summary": "A proof of a statement entry.",
+   "export": {
+    "lean": "QedGate.CtlProof"
+   },
+   "setup": [
+    "controls/true-challenge"
+   ],
+   "submit": {
+    "imports": {
+     "QedGate.CtlTrue": "@controls/true-challenge"
+    },
+    "target": {
+     "entry": "@controls/true-challenge#QedGate.CtlTrue.main"
+    }
+   },
+   "expect": {
+    "outcome": "pass",
+    "checks": {
+     "polarity": "proof"
+    }
+   },
+   "needs": [
+    "reader",
+    "kernels",
+    "registry"
+   ]
+  }
+ ]
+}

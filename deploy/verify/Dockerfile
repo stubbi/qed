@@ -160,6 +160,17 @@ RUN --network=none PATH="/opt/lean/v4.35.0/bin:$PATH" lake build con-leche; \
     echo "${CON_LECHE_V4_35_0_SHA256}  /opt/qed-export/v4.35.0/bin/con-leche" | sha256sum -c -; \
     rm -rf /src/con-leche
 WORKDIR /opt/qed-export/v4.35.0
+# The export inputs of the counted kernels (ADR 0056, decision 5), for checks of submitted exports.
+# qed-leanchecker-export is Lean's kernel behind a reader of the canonical form; qed-lean4lean-export
+# is lean4lean's kernel behind a reader of its own, which shares no code with the first (rule 2),
+# built in the lean4lean checkout above after qed-lean4lean, so qed-lean4lean does not change. Each
+# is a binary of its own, so the keyed binaries (deploy/verify/keyed-binaries.sha256) do not change.
+# The build stops unless each gives every case of deploy/lean/export-input/export-verdicts.sh its
+# verdict, the second the one the first gives, and unless the two readers agree on every mutant of
+# deploy/lean/export-input/differential.sh. Nothing runs them until QED_EXPORT_CHECKS names an
+# environment.
+RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh leanchecker /opt/qed-export-input/v4.33.1 && \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/export-input/build.sh lean4lean /opt/lean4lean/v4.33.1 /opt/qed-export-input/v4.33.1
 
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
 # of every public constant of its Init, from an export that only the toolchain and qed-export
@@ -170,6 +181,8 @@ FROM lean AS environments
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 COPY deploy/verify/environments /opt/qed/environments
+# The worker mounts /opt from this image. Its local copy of qed-verify can differ (ADR 0007).
+RUN sha256sum /usr/local/bin/qed-verify > /opt/qed/environments/qed-verify.sha256
 RUN for env in /opt/qed/environments/env-v*-core.json; do \
       version="${env##*/env-v}"; version="${version%%-*}"; \
       qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
@@ -207,6 +220,7 @@ COPY --from=lean /opt/lean/v4.37.1 /opt/lean/v4.37.1
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
+COPY --from=lean /opt/qed-export-input/v4.33.1/bin/qed-leanchecker-export /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
 COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report
 COPY --from=lean /opt/qed-export/v4.35.0/bin/qed-export /opt/qed-export/v4.35.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.35.0/bin/qed-modcheck /opt/qed-export/v4.35.0/bin/qed-modcheck
@@ -215,6 +229,7 @@ COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.
 COPY --from=lean /opt/qed-export/v4.37.1/bin/qed-export /opt/qed-export/v4.37.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.37.1/bin/qed-modcheck /opt/qed-export/v4.37.1/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=lean /opt/lean4lean/v4.35.0/bin/lean4lean /opt/lean4lean/v4.35.0/bin/lean4lean
 COPY --from=lean /opt/qed-export/v4.35.0/bin/con-leche /opt/qed-export/v4.35.0/bin/con-leche

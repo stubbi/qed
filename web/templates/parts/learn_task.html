@@ -65,7 +65,7 @@
               <input id="lr-e{{ t.n }}" name="subject" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" data-keep>
               <label class="lr-fixed" for="lr-v{{ t.n }}">The run you read, if it is not the latest (optional)</label>
               <input id="lr-v{{ t.n }}" name="verification" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="lr-vn{{ t.n }}" data-keep>
-              <p class="lr-small" id="lr-vn{{ t.n }}">Paste the address of a run, <code>/v/…</code>, from the entry's list of runs. Left empty, QED compares with the latest run.</p>
+              <p class="lr-small" id="lr-vn{{ t.n }}">Paste the address of a run, <code>/runs/…</code>, from the entry's list of runs. Left empty, QED compares with the latest run.</p>
               {%- if t.asks.0 %}
               <fieldset><legend>Axioms the entry rests on</legend>
                 {%- for a in ["propext", "Classical.choice", "Quot.sound", "sorryAx"] %}

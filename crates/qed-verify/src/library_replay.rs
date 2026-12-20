@@ -8,6 +8,11 @@
 //! declares nothing (`=M`, from `qed-modcheck --report`), and the modules under it go to roots of
 //! their own. In the Mathlib image those are umbrella files such as `Mathlib` itself, which import
 //! every other module and declare nothing.
+//!
+//! QED no longer runs a replay (ADR 0058): the worker's loop that ran roots is gone. The plan and
+//! the runner of a root ([`crate::pipeline::run_library_root`]) stay, so that the records of the
+//! replay that ran stay readable against the rules they were made under, and the attack tests on a
+//! root (`tests/attacks.rs`) stay in the corpus, which only grows (AGENTS.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -400,8 +405,8 @@ pub fn module_parts(env: &Environment, module: &str) -> Result<bool, String> {
 /// cgroup driver. Under 3 root `FormalConjectures.ErdosProblems.«184»..` faulted so on each of
 /// its three attempts (15 Dec 2026).
 ///
-/// 5: a root's step runs again with the memory of its attempt (`QED_LIBRARY_REPLAY_MEMORY`, by
-/// default 10, 16 and 20 GiB), a kernel step in `shared` mode no longer falls back to one process
+/// 5: a root's step runs again with the memory of its attempt (the worker's
+/// `QED_LIBRARY_REPLAY_MEMORY` until ADR 0058, by default 10, 16 and 20 GiB), a kernel step in `shared` mode no longer falls back to one process
 /// per target, and a root of several targets that ran out of memory or time is split into its
 /// [`halves`]. Under 4 the same root ended with exit code 128 at 16 GiB on each attempt; natively
 /// its module `«231»` needs 13.2 GiB (19 Dec 2026).

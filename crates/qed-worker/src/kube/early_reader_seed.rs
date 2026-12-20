@@ -369,6 +369,7 @@ mod tests {
             family: None,
             own: false,
             reader: None,
+            export_input: None,
         };
         let env = Environment {
             id: "seed-fixture".into(),
@@ -449,7 +450,6 @@ mod tests {
             comparator_derive_canary: true,
             warm_placement_canary: false,
             pair_readers_prestage_canary: true,
-            library_replay: None,
             analyzer: &qed_verify::pipeline::IN_PROCESS,
             modules: None,
         };

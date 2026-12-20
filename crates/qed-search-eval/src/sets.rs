@@ -310,6 +310,10 @@ mod tests {
             type_text: ty.into(),
             docstring: None,
             uses: vec![],
+            type_refs: vec![],
+            proof_refs: vec![],
+            type_full: String::new(),
+            instance: false,
             written: written.map(String::from),
             deprecated_to: None,
         }

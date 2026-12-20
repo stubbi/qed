@@ -24,6 +24,18 @@ gh api --paginate "repos/$repo/actions/runs?head_sha=$head&per_page=100" |
     def nonempty_string: type == "string" and length > 0;
     def integer: type == "number" and floor == .;
     def incomplete: error("Workflow run history is invalid or incomplete");
+    # GitHub timestamps have second precision. The run number increases within
+    # one workflow and stays fixed on a rerun. API order can change between reads.
+    def newest:
+      (map(.created_at) | max) as $latest
+      | map(select(.created_at == $latest))
+      | if length == 1 then .[0]
+        elif any(.[]; (.workflow_id | integer | not) or .workflow_id <= 0
+                      or (.run_number | integer | not) or .run_number <= 0)
+          or (unique_by(.workflow_id) | length) != 1
+          or (unique_by(.run_number) | length) != length
+        then incomplete
+        else max_by(.run_number) end;
 
     if length == 0 or any(.[];
       type != "object" or (.total_count | integer | not)
@@ -52,4 +64,4 @@ gh api --paginate "repos/$repo/actions/runs?head_sha=$head&per_page=100" |
       and ($workflow == "" or .path == $workflow
         or ($branch != "" and (.path == ($workflow + "@" + $branch)
           or .path == ($workflow + "@refs/heads/" + $branch))))))
-    | group_by(.name) | map(max_by(.created_at))'
+    | group_by(.name) | map(newest)'

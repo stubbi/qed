@@ -10,6 +10,20 @@ from support import Scratch
 HANDED_OFF = "2026-12-02T10:00:00Z"
 HANDED_OFF_EPOCH = 1796205600
 
+# Public checkpoint at 2026-12-20T01:35:17Z, witnessed by Rekor 4500476602.
+HEAD = {
+    "seq": 4420,
+    "head": "1e1bb241932e0301f6cc2915fd62adfe850e247ed08323443463bffc951f14ca",
+    "signature": "sCIcVQLkS9WoX02O0yo4QHSzDxiSbUz5azSew5CJ6Hu7+JBp7ulH73taVgYYUwi3p4P919GpgJ5EMykcIvSjCA==",
+    "key_id": "ed25519:4a2395b2f07a7561",
+    "signature_valid": True,
+}
+ENTRY = {
+    "seq": 4420, "entry_sha256": HEAD["head"],
+    "attestation_sha256": "5a5ca4e1c2e6758ffd399a9d5eba8efd7a8592a9af1876ee21ea7f99a333a55a",
+    "prev": "7412769cb77d25ab9c7120dd36b6cd8a0cf9e8d3b991c4d71669c41b5cbd5c8b",
+}
+
 
 def iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -47,7 +61,7 @@ def healthy(now):
         "candidates": [],
         "last_verification_at": None,
         "verifications_last_day": 0,
-        "log_head": None,
+        "log_head": HEAD.copy(),
         "fixtures": False,
         "library_replays": [],
     }
@@ -63,6 +77,8 @@ class ProductionCheck(unittest.TestCase):
         self.s.state = {"deployments": [], "writer_runs": {}}
         self.body = self.s.dir / "version.json"
         self.status_body = self.s.dir / "status.json"
+        self.entry = self.s.dir / "entry.json"
+        self.entry.write_text(json.dumps(ENTRY))
         self.status = healthy
         self.serve(self.released)
 
@@ -100,6 +116,7 @@ class ProductionCheck(unittest.TestCase):
                 "NOW": str(now),
                 "FAKE_CURL_BODY": str(self.body),
                 "FAKE_CURL_STATUS_BODY": str(self.status_body),
+                "FAKE_CURL_ENTRY_BODY": str(self.entry),
                 **env,
             },
         )
@@ -128,6 +145,29 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1, FAKE_CURL_FAIL="1"), "version does not answer")
         self.body.write_text("<html>")
         self.assertFails(self.check(1), "names no commit")
+
+    def test_verifies_the_signed_head_independently_of_the_status_boolean(self):
+        self.with_status(lambda body, now: body["log_head"].update(signature_valid=False))
+        self.assertPasses(self.check(1), "verified log entry 4420")
+        for field, value in [("signature", "A" + HEAD["signature"][1:]), ("head", "0" * 64),
+                             ("signature", HEAD["signature"][:-3] + "B=="),
+                             ("seq", 4419), ("key_id", "ed25519:wrong")]:
+            with self.subTest(field=field):
+                self.with_status(lambda body, now: body["log_head"].update({field: value}))
+                self.assertFails(self.check(1), "signed log check failed")
+
+    def test_an_unavailable_head_does_not_hide_a_late_release(self):
+        self.record(self.later)
+        self.with_status(lambda body, now: body.update(log_head=None))
+        result = self.check(300)
+        self.assertFails(result, "signed log check failed")
+        self.assertIn("handed off 300 minutes ago", result.stdout)
+
+    def test_verifies_the_entry_committed_to_by_the_signed_head(self):
+        self.assertFails(self.check(1, FAKE_CURL_ENTRY_FAIL="1"), "signed log check failed")
+        for field in ("entry_sha256", "attestation_sha256", "prev", "seq"):
+            self.entry.write_text(json.dumps({**ENTRY, field: 1 if field == "seq" else "0" * 64}))
+            self.assertFails(self.check(1), "signed log check failed")
 
     def test_fails_database_health_with_or_without_a_handoff(self):
         result = self.check(1, FAKE_CURL_HEALTH_FAIL="1")
@@ -315,7 +355,7 @@ class ProductionCheck(unittest.TestCase):
             return change
 
         self.with_status(holding(6000))
-        self.assertFails(self.check(1), "6000 verify jobs are held for a library replay, which keeps up to")
+        self.assertFails(self.check(1), "6000 verify jobs are still held for a library replay, which QED no longer runs")
         self.with_status(holding(0))
         self.assertNotIn("held for a library replay", self.check(1).stdout)
 

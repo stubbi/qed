@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::db::account_limits::{self, Limit};
 use crate::db::jobs::{interactive_active, share_priority};
 use crate::witness::{DeclarationHashes, declarations_sha256};
 
@@ -17,9 +18,11 @@ pub enum Error {
     #[error("name must contain 2 to 39 lowercase letters, numbers or single hyphens")]
     InvalidName,
     #[error("QED has no environment for the pinned Lean release")]
-    UnsupportedToolchain,
+    UnsupportedToolchain(String),
     #[error("QED could not find that draft for this account")]
     DraftMissing,
+    #[error("this account has used its {limit} new drafts an hour")]
+    DraftLimit { limit: u32, reset: u64 },
     #[error("only the latest passing verification of this revision can be published")]
     VerificationChanged,
     #[error("this revision was already published with a different verification")]
@@ -142,19 +145,21 @@ pub const OWNER_ACTIVE: &str = concat!(
 
 /// Queue a draft of `revision` for `owner`, and say whether it is new. Someone waits for it at the
 /// screen, so its verify job is interactive: at `jobs::INTERACTIVE_PRIORITY` within the owner's
-/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`.
+/// share ([`OWNER_SHARE`]), past it at `jobs::OVERFLOW_PRIORITY`. `via` distinguishes a user's
+/// draft (`native`) from a course check (`learn`) and labels the toolchain demand of a refusal.
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,
     project: &str,
     revision: &Revision,
+    via: &str,
 ) -> Result<(Uuid, bool), Error> {
     let active: i64 = sqlx::query_scalar(OWNER_ACTIVE)
         .bind(owner.id)
         .fetch_one(pool)
         .await?;
     let priority = share_priority(active, OWNER_SHARE);
-    enqueue_at(pool, owner, project, revision, priority, &json!({})).await
+    enqueue_at(pool, owner, project, revision, priority, &json!({}), via).await
 }
 
 /// [`enqueue`] at the interactive `priority` the caller chose, with `extra` in the payload of the
@@ -172,6 +177,7 @@ pub async fn enqueue_at(
     revision: &Revision,
     priority: i32,
     extra: &Value,
+    via: &str,
 ) -> Result<(Uuid, bool), Error> {
     if !is_name(project) {
         return Err(Error::InvalidName);
@@ -234,7 +240,36 @@ pub async fn enqueue_at(
             .fetch_one(&mut *tx)
             .await?;
     if !supported {
-        return Err(Error::UnsupportedToolchain);
+        // Nothing of this attempt stays: roll the project and its name back, and keep only the
+        // ask, so the toolchains page can show what people want served (ADR 0052).
+        tx.rollback().await?;
+        // A lost ask must not turn the refusal into a server error.
+        if let Err(e) =
+            crate::db::toolchains::record_demand(pool, revision.toolchain(), Some(owner.id), via)
+                .await
+        {
+            tracing::warn!(error = %e, toolchain = %revision.toolchain().trim(), "recording toolchain demand failed");
+        }
+        return Err(Error::UnsupportedToolchain(
+            revision.toolchain().trim().to_string(),
+        ));
+    }
+
+    // Two replicas can each have room in their own upload window. Serialize new drafts of the
+    // same account across projects, then count in a separate statement so it sees the preceding
+    // commit. A resend above creates no draft. Course checks share a course account and have
+    // their own limits per learner.
+    if via != "learn" {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("qed:native-drafts:{}", owner.id))
+            .execute(&mut *tx)
+            .await?;
+        let limits = account_limits::effective_with(&mut *tx, owner.id).await?;
+        let limit = limits.per_window(Limit::DraftsPerHour);
+        let (made, reset) = account_limits::drafts_window(&mut *tx, owner.id).await?;
+        if made >= i64::from(limit) {
+            return Err(Error::DraftLimit { limit, reset });
+        }
     }
 
     let id: Uuid = sqlx::query_scalar(
@@ -626,6 +661,162 @@ pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> 
     .map_err(Error::from)
 }
 
+/// The address of the project a public release belongs to (`crate::address`).
+pub async fn release_address(pool: &PgPool, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select p.address from native_public_releases l
+         join native_releases r on r.id = l.id
+         join candidates c on c.id = r.candidate_id
+         join projects p on p.id = c.project_id
+         where l.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The public release the page of the QED project at `address` shows: `release` when it is one
+/// of the project's, or else nothing; without `release`, the latest.
+pub async fn release_at(
+    pool: &PgPool,
+    address: &str,
+    release: Option<Uuid>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select l.id from projects p
+         join candidates c on c.project_id = p.id
+         join native_releases r on r.candidate_id = c.id
+         join native_public_releases l on l.id = r.id
+         where p.address = $1 and p.source_id = 'native' and ($2::uuid is null or l.id = $2)
+         order by l.published_at desc, l.id desc limit 1",
+    )
+    .bind(address)
+    .bind(release)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A page of the sitemap of QED's own projects: the latest public release of a project, or a
+/// theorem in it. `ordinal` is 0 and `name` empty for the release's own page; a theorem's ordinal
+/// is its place in the release (`native_proof_search`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct SitemapPage {
+    pub address: String,
+    pub release: Uuid,
+    pub ordinal: i64,
+    pub name: String,
+    pub published_at: DateTime<Utc>,
+}
+
+/// The latest public release of each QED project whose address is in `[$1, $3]` (`$3` null: no
+/// end), the one its page shows (`release_at`), unless QED withdrew it. Older releases stay at
+/// their addresses but are not listed, so each theorem has one listed page. A project is read by
+/// its address index and its release by the candidates of the project, so a range costs the
+/// projects in it.
+const LATEST_LISTED: &str = "
+    select p.address, l.id, l.published_at
+    from projects p
+    cross join lateral (
+        select r.id, r.published_at
+        from candidates c
+        join native_releases r on r.candidate_id = c.id
+        join verifications v on v.id = r.verification_id and v.candidate_id = r.candidate_id
+        where c.project_id = p.id and v.result = 'pass'
+        order by r.published_at desc, r.id desc limit 1
+    ) l
+    join native_public_releases pub on pub.id = l.id
+    where p.source_id = 'native' and p.address >= $1 and ($3::text is null or p.address <= $3)
+      and not pub.withdrawn";
+
+/// Up to `limit` sitemap pages from `(address, ordinal)` `from` on, up to but not including `to`,
+/// in address and ordinal order. Theorems are read from `native_proof_search` by its
+/// `(release_id, ordinal)` index, so a shard costs about its own size.
+pub async fn sitemap_pages(
+    pool: &PgPool,
+    from: (&str, i64),
+    to: Option<(&str, i64)>,
+    limit: i64,
+) -> Result<Vec<SitemapPage>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "with latest as ({LATEST_LISTED})
+         select * from (
+             select address, id as release, 0::bigint as ordinal, '' as name, published_at
+             from latest
+             union all
+             select l.address, l.id, s.ordinal, s.name, l.published_at
+             from latest l join native_proof_search s on s.release_id = l.id
+             -- The ends' ordinals bound the index scan of a project split over shards.
+             where s.name <> ''
+               and s.ordinal >= case when l.address = $1 then $2 else 0 end
+               and ($3::text is null or l.address <> $3 or s.ordinal < $4)
+         ) pages
+         where (address, ordinal) >= ($1, $2)
+           and ($3::text is null or (address, ordinal) < ($3, $4))
+         order by address, ordinal limit $5"
+    ))
+    .bind(from.0)
+    .bind(from.1)
+    .bind(to.map(|t| t.0))
+    .bind(to.map(|t| t.1).unwrap_or(0))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The first page of each sitemap shard of at most `size` pages, for the sitemap index: one row
+/// per listed project with its release's last ordinal, cut by [`cut_sitemap`].
+pub async fn sitemap_bounds(pool: &PgPool, size: i64) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    let projects: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "with latest as ({LATEST_LISTED})
+         select l.address,
+                coalesce((select max(s.ordinal) from native_proof_search s
+                          where s.release_id = l.id), 0)
+         from latest l order by l.address"
+    ))
+    .bind("")
+    .bind(0_i64)
+    .bind(None::<&str>)
+    .fetch_all(pool)
+    .await?;
+    Ok(cut_sitemap(&projects, size))
+}
+
+/// Cut projects, each with pages at ordinals `0..=last` (gaps allowed), into shards of at most
+/// `size` pages: the `(address, ordinal)` each shard starts at, the first at the start.
+pub fn cut_sitemap(projects: &[(String, i64)], size: i64) -> Vec<(String, i64)> {
+    let size = size.max(1);
+    let mut bounds = Vec::new();
+    let mut room = 0;
+    for (address, last) in projects {
+        let mut at = 0;
+        while at <= *last {
+            if room == 0 {
+                bounds.push((address.clone(), at));
+                room = size;
+            }
+            let take = room.min(last - at + 1);
+            at += take;
+            room -= take;
+        }
+    }
+    if let Some(first) = bounds.first_mut() {
+        *first = (String::new(), 0);
+    }
+    bounds
+}
+
+/// Whether release `id` lists a theorem named `name`.
+pub async fn release_lists(pool: &PgPool, id: Uuid, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from native_proof_search
+                        where md5(name) = md5($2) and name = $2 and release_id = $1)",
+    )
+    .bind(id)
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn browser_account(
     pool: &PgPool,
     session_sha256: &str,
@@ -646,10 +837,72 @@ pub async fn browser_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sitemap_is_cut_into_shards_of_at_most_size_pages() {
+        let projects = [
+            ("a".to_string(), 2),
+            ("b".to_string(), 0),
+            ("c".to_string(), 4),
+        ];
+        // 3 + 1 + 5 pages in shards of 4: a0-a2 b0 | c0-c3 | c4.
+        assert_eq!(
+            cut_sitemap(&projects, 4),
+            [(String::new(), 0), ("c".into(), 0), ("c".into(), 4)]
+        );
+        // A project larger than a shard is split; the first shard opens at the start.
+        assert_eq!(
+            cut_sitemap(&projects[2..], 2),
+            [(String::new(), 0), ("c".into(), 2), ("c".into(), 4)]
+        );
+        assert!(cut_sitemap(&[], 4).is_empty());
+    }
     use crate::attestation::{InputFile, SourceSubject};
     use crate::db::native_graph;
     use crate::db::record::{self, DeclarationRow};
     use crate::run::StepVerdict;
+
+    #[tokio::test]
+    async fn a_refused_toolchain_is_counted_and_leaves_no_project() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native enqueue tests");
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('e','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await?;
+        let id: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','asker','asker') returning id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let owner = Account {
+            id,
+            name: "asker".into(),
+        };
+        let unserved = "leanprover/lean4:v4.99.0-rc1";
+        let revision = Revision::new(unserved.into(), "theorem t : True := trivial".into(), None)?;
+        for _ in 0..2 {
+            let refused = enqueue(&pool, &owner, "proj", &revision, "native").await;
+            assert!(matches!(refused, Err(Error::UnsupportedToolchain(t)) if t == unserved));
+        }
+        let rows: Vec<(String, Option<Uuid>, String)> =
+            sqlx::query_as("select toolchain, account_id, via from toolchain_demand")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, unserved);
+        assert_eq!((rows[0].1, rows[0].2.as_str()), (Some(id), "native"));
+        let kept: i64 = sqlx::query_scalar(
+            "select (select count(*) from projects) + (select count(*) from candidates)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kept, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pending_archives_skip_drafts_and_receipts_and_resume_after_unfinished_batches()
@@ -773,7 +1026,7 @@ mod tests {
             .bind(revision.toolchain())
             .execute(&pool)
             .await?;
-        let (candidate, _) = enqueue(&pool, &alice, "research", &revision).await?;
+        let (candidate, _) = enqueue(&pool, &alice, "research", &revision, "native").await?;
         assert!(matches!(
             publish(&pool, alice.id, candidate, Uuid::new_v4()).await,
             Err(Error::VerificationChanged)
@@ -895,8 +1148,41 @@ mod tests {
                 .is_empty()
         );
 
+        // A verified draft is not published, so the sitemap does not list its project.
+        let draft_address: String =
+            sqlx::query_scalar("select address from projects where id = $1")
+                .bind(project)
+                .fetch_one(&pool)
+                .await?;
+        assert!(
+            !sitemap_pages(&pool, ("", 0), None, 10_000)
+                .await?
+                .iter()
+                .any(|p| p.address == draft_address)
+        );
+
         let id = publish(&pool, alice.id, candidate, verification).await?;
         assert_eq!(publish(&pool, alice.id, candidate, verification).await?, id);
+        // The sitemap lists the release's page and each theorem in it, once.
+        let listed = |pages: Vec<SitemapPage>| -> Vec<String> {
+            pages
+                .into_iter()
+                .filter(|p| p.release == id)
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(
+            listed(sitemap_pages(&pool, ("", 0), None, 10_000).await?),
+            ["", "logic.dependent", "logic.proof"]
+        );
+        let address = release_address(&pool, id).await?.expect("its project");
+        let bounds = sitemap_bounds(&pool, 1).await?;
+        assert!(bounds.contains(&(address.clone(), 1)), "{bounds:?}");
+        assert!(bounds.contains(&(address.clone(), 2)), "{bounds:?}");
+        assert_eq!(
+            listed(sitemap_pages(&pool, (&address, 2), Some((&address, 3)), 10).await?),
+            ["logic.proof"]
+        );
         let exact = search(&pool, "logic.proof", None, None, 10).await?;
         assert_eq!(exact.proofs.len(), 1);
         assert_eq!(exact.proofs[0].release_id, id);
@@ -996,6 +1282,14 @@ mod tests {
                 .expect("original graph");
             assert_eq!(graph.withdrawn, withdrawn);
             assert_eq!(
+                sitemap_pages(&pool, ("", 0), None, 10_000)
+                    .await?
+                    .iter()
+                    .any(|p| p.release == id),
+                !withdrawn,
+                "a withdrawn release leaves the sitemap"
+            );
+            assert_eq!(
                 search(&pool, "logic", None, None, 10)
                     .await?
                     .proofs
@@ -1076,9 +1370,13 @@ mod tests {
         );
         let mut sent = Vec::new();
         for n in 0..5 {
-            sent.push(enqueue(&pool, &agent, "flood", &nth_draft(n)?).await?.0);
+            sent.push(
+                enqueue(&pool, &agent, "flood", &nth_draft(n)?, "native")
+                    .await?
+                    .0,
+            );
         }
-        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?).await?;
+        let (first, _) = enqueue(&pool, &person, "own", &nth_draft(0)?, "native").await?;
         let mut priorities = Vec::new();
         for &c in &sent {
             priorities.push(priority_of(&pool, c).await?);
@@ -1121,8 +1419,8 @@ mod tests {
             return Ok(());
         };
         let owner = sender(&pool, "client").await?;
-        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        let (failed, _) = enqueue(&pool, &owner, "drafts", &nth_draft(0)?, "native").await?;
+        let (faulted, _) = enqueue(&pool, &owner, "drafts", &nth_draft(1)?, "native").await?;
         sqlx::query("update jobs set state = 'done', finished_at = now() where kind = 'verify'")
             .execute(&pool)
             .await?;
@@ -1155,8 +1453,8 @@ mod tests {
                 .execute(&pool)
                 .await?;
         }
-        enqueue(&pool, &owner, "drafts", &nth_draft(0)?).await?;
-        enqueue(&pool, &owner, "drafts", &nth_draft(1)?).await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(0)?, "native").await?;
+        enqueue(&pool, &owner, "drafts", &nth_draft(1)?, "native").await?;
         let swept = |c: Uuid| {
             sqlx::query_scalar::<_, i32>("select priority from jobs where idempotency_key = $1")
                 .bind(format!("verify:{c}:sweep:0"))

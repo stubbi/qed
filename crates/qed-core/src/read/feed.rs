@@ -56,6 +56,8 @@ pub enum Event {
     Verified {
         owner: String,
         project: String,
+        /// The project's address, which its page is built from ([`crate::address`]).
+        address: String,
         repo_url: Option<String>,
         run_day: NaiveDate,
         count: i64,
@@ -63,7 +65,7 @@ pub enum Event {
         first: Vec<TheoremRow>,
         at: DateTime<Utc>,
     },
-    /// QED ran `project` again in the run `run_id` (the verification, `/v/{run_id}`), which
+    /// QED ran `project` again in the run `run_id` (the verification, `/runs/{run_id}`), which
     /// passed or did not.
     CheckedAgain {
         owner: String,
@@ -447,7 +449,7 @@ fn verified_sql(scope: Scope) -> String {
     format!(
         "with recursive {groups}
          select g.pid, g.slug, g.day, (g.day at time zone 'UTC')::date as run_day, g.at,
-                {OWNER} as owner, p.repo_url,
+                {OWNER} as owner, p.address, p.repo_url,
                 (select count(*) from (
                      select 1 from theorems t
                      where t.project_id = g.pid and {l} and t.first_verified_at >= g.day
@@ -483,6 +485,7 @@ struct VerifiedRow {
     run_day: NaiveDate,
     at: DateTime<Utc>,
     owner: String,
+    address: String,
     repo_url: Option<String>,
     count: i64,
 }
@@ -515,6 +518,7 @@ async fn verified(pool: &PgPool, scope: Scope, p: &Params<'_>) -> sqlx::Result<V
             Event::Verified {
                 owner: g.owner,
                 project: g.slug,
+                address: g.address,
                 repo_url: g.repo_url,
                 run_day: g.run_day,
                 count: g.count.min(MAX_COUNT),

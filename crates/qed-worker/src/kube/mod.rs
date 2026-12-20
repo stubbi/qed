@@ -51,6 +51,7 @@ use tokio::sync::mpsc::{Sender, channel};
 pub use adopt::{Adopted, Fence, Journal, MemoryJournal, PgJournal, Registered};
 pub use cluster::{Cluster, KeptJob, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
+
 pub use staging::{S3Staging, Staging};
 
 use crate::config::{Blobs, Config};
@@ -136,6 +137,8 @@ struct RunPolicy {
 }
 
 pub struct KubeExecutor {
+    /// Bare, single-use pods for checks of submitted exports. No volume or Job is made for them.
+    pub(crate) kernel_pods: Arc<dyn crate::check_run::steps::PodCluster>,
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
@@ -151,6 +154,30 @@ pub struct KubeExecutor {
     fences: Arc<Mutex<HashMap<String, Fence>>>,
     /// Runs taken up and not started yet, by directory.
     pending: Arc<Mutex<HashMap<PathBuf, adopt::Pending>>>,
+    /// Ready sandboxes for steps whose command carries a slot plan (ADR 0055); `None` while
+    /// `QED_SLOT_ENVIRONMENTS` or `QED_SLOT_SHARE` leave slots off.
+    slots: Option<Arc<crate::slots::Slots>>,
+    /// The claim each run's job is held under, by run id, for its slot leases.
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+}
+
+/// A run's claim registered for its slot leases ([`KubeExecutor::slot_claim`]); dropping it
+/// forgets the claim, and the run's later steps run as Jobs.
+#[must_use = "the claim is registered only while this lives"]
+pub struct SlotClaimRegistration {
+    claims: Arc<Mutex<HashMap<String, qed_core::db::slot_leases::Claim>>>,
+    run: Option<String>,
+}
+
+impl Drop for SlotClaimRegistration {
+    fn drop(&mut self) {
+        if let Some(run) = &self.run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(run);
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -224,8 +251,11 @@ impl KubeExecutor {
             );
         }
         let client = kube::Client::try_default().await?;
-        let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
-        KubeExecutor::with(cluster, staging, settings)
+        let cluster =
+            Arc::new(KubeCluster::new(client, &settings.namespace).with_verifier(&settings.image));
+        let mut executor = KubeExecutor::with(cluster.clone(), staging, settings)?;
+        executor.kernel_pods = cluster;
+        Ok(executor)
     }
 
     pub fn with(
@@ -283,6 +313,7 @@ impl KubeExecutor {
         }
         let step_ttl = settings.ttl_after_finished;
         Ok(KubeExecutor {
+            kernel_pods: Arc::new(crate::check_run::steps::NoPods),
             cluster,
             staging,
             settings,
@@ -292,7 +323,109 @@ impl KubeExecutor {
             step_ttl,
             fences: Arc::default(),
             pending: Arc::default(),
+            slots: None,
+            claims: Arc::default(),
         })
+    }
+
+    /// Serve steps whose command carries a slot plan in `slots`' ready sandboxes, for the runs
+    /// [`crate::slots::Settings::chosen`] picks.
+    pub fn with_slots(mut self, slots: Arc<crate::slots::Slots>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    pub(crate) fn verifier_paused(&self) -> bool {
+        self.cluster.verifier_paused()
+    }
+
+    /// The slots, when they are on.
+    pub fn slots(&self) -> Option<&Arc<crate::slots::Slots>> {
+        self.slots.as_ref()
+    }
+
+    /// Register the claim the run in `dir` is held under, for its steps' slot leases, while the
+    /// registration this returns lives. Without one, a run's steps run as Jobs.
+    pub fn slot_claim(
+        &self,
+        dir: &Path,
+        claim: qed_core::db::slot_leases::Claim,
+    ) -> SlotClaimRegistration {
+        let run = self.slots.as_ref().and(adopt::run_of(dir));
+        if let Some(id) = &run {
+            self.claims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), claim);
+        }
+        SlotClaimRegistration {
+            claims: self.claims.clone(),
+            run,
+        }
+    }
+
+    /// Run `cmd` in a slot when it carries a plan, its run is chosen, and a slot is ready. `None`
+    /// when nothing was tried; the reason when a slot was leased and could not serve. Either way
+    /// the step then runs as a Job.
+    async fn try_slot(
+        &self,
+        cmd: &Command,
+        log: &Sender<Vec<u8>>,
+    ) -> Option<Result<Outcome, String>> {
+        let slots = self.slots.as_ref()?;
+        let plan = cmd.slot.as_ref()?;
+        // Only a step that writes nothing: a slot has no volume. Nor one that asks for more
+        // memory than a slot has (an advisory kernel's export memory, ADR 0024).
+        if !cmd.rw.is_empty()
+            || cmd.stdout_to.is_some()
+            || cmd.network
+            || !slots.settings.holds_memory(cmd.memory)
+        {
+            return None;
+        }
+        let dir = spec::run_dir(&self.settings.work_root, cmd)?;
+        let run = adopt::run_of(&dir)?;
+        if !slots.settings.chosen(&plan.environment, &run) {
+            return None;
+        }
+        let claim = self
+            .claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned()?;
+        let fence = self
+            .fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .cloned();
+        let claim = crate::slots::SlotClaim { claim, fence };
+        match slots.run(&claim, plan).await {
+            Ok(served) => {
+                crate::slots::metrics::path("slot");
+                for chunk in served.log.chunks(64 << 10) {
+                    let _ = log.send(chunk.to_vec()).await;
+                }
+                Some(Ok(Outcome {
+                    exit_code: served.exit_code,
+                    signal: served.signal,
+                    wall_ms: served.wall_ms,
+                    cpu_ms: served.cpu_ms,
+                    log_incomplete: served.log_truncated,
+                    slot: Some(served.placement),
+                    ..Outcome::default()
+                }))
+            }
+            Err(crate::slots::Unserved::NotTried(_)) => {
+                crate::slots::metrics::path("job");
+                None
+            }
+            Err(crate::slots::Unserved::Fault(why)) => {
+                crate::slots::metrics::path("job");
+                Some(Err(why))
+            }
+        }
     }
 
     /// Used only after the worker selects trusted exact-pair policies.
@@ -1295,6 +1428,8 @@ impl KubeExecutor {
             }
             n += 1;
         }
+        // A bare kernel pod has no Job controller or TTL to clean it up after a worker crash.
+        n += self.kernel_pods.reap_kernels(&running).await?;
         Ok(n)
     }
 
@@ -2315,6 +2450,11 @@ impl KubeExecutor {
         log: Sender<Vec<u8>>,
         policy: &RunPolicy,
     ) -> anyhow::Result<Outcome> {
+        let slot_fault = match self.try_slot(&cmd, &log).await {
+            Some(Ok(outcome)) => return Ok(outcome),
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = self.settings.most_memory_of(&cmd)?;
         let mut timings = KubernetesStepTiming::default();
@@ -2324,6 +2464,7 @@ impl KubeExecutor {
         match result {
             Ok(mut outcome) => {
                 outcome.kubernetes_timing = Some(timings);
+                outcome.slot_fault = slot_fault;
                 Ok(outcome)
             }
             Err(error) => Err(KubernetesTimingError::new(error, timings).into()),
@@ -2343,7 +2484,47 @@ impl Executor for KubeExecutor {
         &self,
         batch: Vec<qed_verify::group::BatchCommand>,
     ) -> Vec<anyhow::Result<Outcome>> {
-        self.run_shared(batch).await
+        if self.slots.is_none() {
+            return self.run_shared(batch).await;
+        }
+        // A member with a slot plan tries a slot first; the rest share the batch pod as before.
+        let tried =
+            futures::future::join_all(batch.iter().map(|c| self.try_slot(&c.cmd, &c.log))).await;
+        let mut served = Vec::with_capacity(tried.len());
+        let mut faults = Vec::new();
+        let mut rest = Vec::new();
+        for (c, t) in batch.into_iter().zip(tried) {
+            match t {
+                Some(Ok(outcome)) => served.push(Some(outcome)),
+                t => {
+                    served.push(None);
+                    faults.push(t.and_then(Result::err));
+                    rest.push(c);
+                }
+            }
+        }
+        let mut ran = if rest.is_empty() {
+            Vec::new()
+        } else {
+            self.run_shared(rest).await
+        }
+        .into_iter()
+        .zip(faults);
+        served
+            .into_iter()
+            .map(|s| match s {
+                Some(outcome) => Ok(outcome),
+                None => match ran.next() {
+                    Some((result, fault)) => result.map(|mut o| {
+                        o.slot_fault = fault;
+                        o
+                    }),
+                    None => Err(anyhow::anyhow!(
+                        "the batch pod gave fewer outcomes than members"
+                    )),
+                },
+            })
+            .collect()
     }
 
     fn batches_share_a_sandbox(&self) -> bool {

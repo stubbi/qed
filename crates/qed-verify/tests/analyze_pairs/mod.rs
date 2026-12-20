@@ -151,6 +151,7 @@ fi"#
         family: Some(name.into()),
         own: false,
         reader: None,
+        export_input: None,
     };
     let env = Environment {
         id: "v4.33.1-fake".into(),
@@ -253,7 +254,6 @@ pub async fn run(
         comparator_derive_canary: false,
         warm_placement_canary: false,
         pair_readers_prestage_canary: false,
-        library_replay: None,
         analyzer,
         modules: None,
     };
