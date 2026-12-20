@@ -503,12 +503,15 @@ ratelimit-reset: 51
   its method: 600 API requests a minute, 300 MCP requests a minute and 20 new drafts an hour by
   default, the same for every account. QED's operator may raise an account's limits;
   `GET /api/v1/account/limits` (MCP: `get_account_limits`) shows yours and what you used. A
-  request of an account raised past the default counts against its own limits only; any other
-  also counts against its address, as without a credential. Rate-limited responses carry
+  request of an account raised above its plan counts against the account's limits and not
+  against its address's reads or MCP requests; any other also counts against its address, as
+  without a credential. Rate-limited responses carry
   `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, with the account's own limit when
   the request had a credential. A 429 adds `Retry-After`. Each server process counts the limits a
   minute on its own, so with two replicas a client can get up to twice one of those. New drafts and
   batch items are counted from what QED stored, so those hold across replicas. Authentications
-  count against the address, 600 a minute, except those of a raised account.
+  count against the address, 600 a minute: every failed one, and every successful one except a
+  raised account's. Past that, the address's authentications are refused for the rest of the
+  minute, a raised account's too.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 

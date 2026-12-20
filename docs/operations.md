@@ -129,9 +129,13 @@ value outside it before it writes anything. A request without a credential count
 address, as before: 600 reads a minute, 300 MCP requests a minute, sign-in attempts and witness
 runs. Those protect the site, not an account. A request with a credential counts against its
 account and, as before, against its address too, so that a few accounts on one address get no
-more from it than before. Only an account whose `api_requests_per_minute` (for the API) or
-`mcp_requests_per_minute` (for MCP) is above the default counts against its own limits alone: the
-way to let one client past an address's 600 reads a minute is to raise its account.
+more from it than before. An account whose `api_requests_per_minute` (for the API) or
+`mcp_requests_per_minute` (for MCP) is above its plan's counts against its account and not
+against its address's reads or MCP requests: the way to let one client past an address's 600
+reads a minute is to raise its account. Raising the plan raises no account above it. One
+per-address count stays for every account: authentications, 600 a minute, of which a raised
+account's successful ones do not count; past that, the address's authentications are refused for
+the rest of the minute, the raised account's too.
 
 **Batch access is a grant, and a limit is a separate step.** Only an account with an enabled
 verification client grant can send batches (`issue-verification-token`, `docs/api.md`). Granting
@@ -160,8 +164,8 @@ The first command grants access and leaves the limits alone; the second raises t
 items in flight and the bytes with the items: at 100,000 items an hour, 10 in flight or 100 MiB
 an hour would refuse the batches first. Raise the API requests too: every batch post, status poll
 and evidence read with the credential counts against `api_requests_per_minute`, and 100,000 items
-an hour read one by one is about 1,700 a minute. Above the default, the account's requests no
-longer count against its address. `limits set` prints each value before and after.
+an hour read one by one is about 1,700 a minute. Above its plan's value, the account's requests no
+longer count against its address's reads. `limits set` prints each value before and after.
 `limits reset verification-run --note "run over" --by "the owner"` takes the account back to its
 plan. The account reads its own limits and use at `GET /api/v1/account/limits`.
 
