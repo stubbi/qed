@@ -190,8 +190,8 @@ jobs:
   pipeline:
     name: pipeline
     runs-on: ubuntu-24.04
-    # The full mutation suite takes just over 20 minutes on hosted runners.
-    timeout-minutes: 30
+    # Allow for runner cleanup after the full suite, which can take 30 minutes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
