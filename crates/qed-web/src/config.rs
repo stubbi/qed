@@ -207,7 +207,10 @@ impl Config {
             export_checks: qed_core::export_check::Serving::parse(
                 var(qed_core::export_check::Serving::VAR).as_deref(),
             )?
-            .restrict_fc(var("QED_FC_QUALIFICATION_OWNERS").as_deref())?,
+            .fc_access(
+                var("QED_FC_QUALIFICATION_OWNERS").as_deref(),
+                var("QED_FC_ACCESS").as_deref(),
+            )?,
             export_uploads: match var("QED_EXPORT_UPLOADS") {
                 None => crate::checks::UPLOADS,
                 Some(v) => match v.trim().parse::<usize>() {

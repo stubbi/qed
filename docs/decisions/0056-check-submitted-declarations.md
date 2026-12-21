@@ -159,8 +159,19 @@ may run. Each still goes through both counted kernels and sealing. This exceptio
 qualify public listings, other accounts or other environments. Remove the export settings to
 end the trial. A trial measurement cannot satisfy the public rollout criteria in Work 10.
 
+**Account verification, 21 December 2026.** The owner authorized general
+access to standalone checks for all accounts. This is a separate service
+contract from admission to the public registry. It accepts Lean 4.33.1
+delta exports of modules importing only Init, with no supplied resolution
+or target. Web and worker both require the explicit accounts-init-v1 mode.
+The default remains closed. Both counted kernels must accept. Every check
+is fresh and its verdict is private to the account. There is no publication,
+registration, reuse, batch fallback or extension of kernel time for this
+mode. Busy pools give no verdict. The 1,000-pair gate below still applies
+to the wider registry path. This mode makes no latency guarantee.
+
 **General availability.** QED takes this kind only in the environments that the setting
-`QED_EXPORT_CHECKS` names. Outside the private trial it names none until the Qualification gate passes (Work 10). Any other
+`QED_EXPORT_CHECKS` names. Outside the private trial and standalone account checks it names none until the Qualification gate passes (Work 10). Any other
 submission of this kind is refused with the code `export_checks_off` and the compile path as its
 next step, and no run or entry is made.
 

@@ -1679,3 +1679,29 @@ async fn inconsistent_request_owner_faults_before_reading_private_data() {
     assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
     assert_eq!(count(&s.pool, "select count(*) from runs").await, 0);
 }
+
+#[tokio::test]
+async fn account_checks_never_fall_back_to_one_shot_pods() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-init-v1"))
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into()];
+        r.target_sha256 = None;
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    let id = s.check(&req).await;
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(s.slots.limits(), vec![Limit::Check]);
+    assert!(s.steps.limits().is_empty());
+}

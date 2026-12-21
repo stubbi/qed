@@ -81,7 +81,7 @@ pub(super) fn configured(
         "incompatible FC slot settings"
     );
     Ok(Arc::new(Lane {
-        trial: serving.private_trial(FC),
+        trial: serving.private_trial(FC) || serving.account_checks(),
         pair: Default::default(),
         slots,
         pods,

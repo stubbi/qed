@@ -2379,3 +2379,47 @@ async fn a_checks_source_counts_against_the_days_bytes_once() {
     assert_eq!(count(&db.pool, "export_checks").await, 2);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
+    let Some(db) = fresh_db().await else {
+        return;
+    };
+    let fc = "v4.33.1-fc-9097e2f9";
+    sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
+    let site = site_with(&db.pool, true, |c| {
+        c.serving = Serving::only([fc])
+            .fc_access(None, Some("accounts-init-v1"))
+            .unwrap();
+        assert!(c.advertised());
+    })
+    .await;
+    let (a, _) = token(&db.pool, "alice", "a").await;
+    let (b, _) = token(&db.pool, "bob", "b").await;
+    for (name, auth, other) in [("alice", &a, &b), ("bob", &b, &a)] {
+        let bytes = export(name).replace("Challenge", "Init").into_bytes();
+        let digest = sha(&bytes);
+        let upload = site
+            .app
+            .req_bytes(
+                "PUT",
+                &format!("/api/v1/exports/{digest}"),
+                &[
+                    ("authorization", auth),
+                    ("content-length", &bytes.len().to_string()),
+                ],
+                bytes,
+            )
+            .await;
+        assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.body);
+        let mut req = check(&digest, &format!("{name}/proof"));
+        req["environment"] = json!(fc);
+        assert!(!post(&site.app, other, &req).await.status.is_success());
+        let reply = post(&site.app, auth, &req).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(body(&reply)["visibility"], "private");
+        req["visibility"] = json!("public");
+        assert!(!post(&site.app, auth, &req).await.status.is_success());
+    }
+    assert_eq!(count(&db.pool, "export_checks").await, 2);
+}

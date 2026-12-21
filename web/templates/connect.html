@@ -69,8 +69,8 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }}</code></pre>
 qed status &lt;draft-id&gt; --token-file qed-token
 qed publish &lt;draft-id&gt; --verification &lt;verification-id&gt; --token-file qed-token</code></pre>
           {%- if checks_on %}
-          <p class="cn-caption">If you compiled it yourself, check the export instead. QED's kernels check what you compiled, and QED compiles nothing. Run it in your Lake project; the namespace starts with your account's name.</p>
-          <pre class="cn-cmd" tabindex="0"><code>qed push --check Proof.lean --environment &lt;environment&gt; --namespace &lt;you&gt;/proof-1 --token-file qed-token</code></pre>
+          <p class="cn-caption">If you compiled it yourself, check the export instead. QED's kernels check what you compiled, and QED compiles nothing. In a Lean 4.33.1 Lake project, use a standalone module importing only Init. Checks are private and fresh. Use 1 to 16 declarations, up to 128 KiB of export and 64 KiB of source. Start the namespace with your account name.</p>
+          <pre class="cn-cmd" tabindex="0"><code>qed push --check Proof.lean --environment v4.33.1-fc-9097e2f9 --namespace &lt;you&gt;/proof-1 --token-file qed-token</code></pre>
           {%- else %}
           <p class="cn-caption">Checking an export you compiled yourself is not on yet. Until it is, <code>check_export</code>, <code>get_check</code> and <code>get_check_verification</code> are not listed, <code>qed push --check</code> answers <code>export_checks_off</code>, and you send the source as above.</p>
           {%- endif %}
