@@ -1401,6 +1401,22 @@ class Client(unittest.TestCase):
         case = {"id": "controls/x", "expect": {"outcome": "pass"}}
         self.assertEqual(gate.judge_case(case, res, {}, {})[0], "pass")
 
+    def test_upload_and_server_intervals_stay_separate_from_the_latency_bar(self):
+        api = FakeIntake()
+        api.details.update(created_at="2026-12-20T00:00:00Z", started_at="2026-12-20T00:00:00.125Z",
+                           ended_at="2026-12-20T00:00:01.625Z")
+        with export_file() as f, patch.object(gate.time, "monotonic",
+                                               side_effect=[1, 1.25, 1.5, 1.5, 1.5, 2]):
+            api.record = sealed(export=corpus.sha256(Path(f).read_bytes()))
+            timing = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", lane_request(f))["timing"]
+        self.assertEqual(timing["upload_ms"], 250)
+        self.assertEqual(timing["queue_ms"], 125)
+        self.assertEqual(timing["start_to_end_ms"], 1500)
+        self.assertEqual(timing["counted_ms"], 500)
+        self.assertEqual(timing["upload_to_counted_ms"], 1000)
+        for start in (None, "", "2026-12-21T00:00:00Z", "2026-12-20T00:00:00"):
+            self.assertEqual(gate.server_intervals(dict(api.details, started_at=start)), {})
+
     def test_a_refused_upload_is_the_checks_refusal(self):
         with export_file() as f:
             api = FakeIntake(fail={"PUT": (413, {"error": {"code": "export_too_large"}})})

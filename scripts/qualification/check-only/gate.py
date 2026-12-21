@@ -787,6 +787,20 @@ def display_source(request):
     return source
 
 
+def server_intervals(status):
+    """Database clock only. The first worker claim sets started_at, even after a retry."""
+    from datetime import datetime, timedelta
+    try:
+        created, started, ended_at = (datetime.fromisoformat(status[k].replace("Z", "+00:00"))
+                                      for k in ("created_at", "started_at", "ended_at"))
+        if any(t.tzinfo is None for t in (created, started, ended_at)) or not created <= started <= ended_at:
+            return {}
+        return {"queue_ms": (started - created) // timedelta(milliseconds=1),
+                "start_to_end_ms": (ended_at - started) // timedelta(milliseconds=1)}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return {}
+
+
 class ApiBackend:
     """Checks through the public API as #357 (feat/check-intake) has it: the export uploaded with
     `PUT /api/v1/exports/{sha256}`, the check asked for with `POST /api/v1/checks`, followed to
@@ -848,13 +862,14 @@ class ApiBackend:
             if request.get("path") == "batch":
                 return self.batch(request, t0)
             sha, refused = self.upload(self.api, request["export"])
+            upload_ms = int((time.monotonic() - t0) * 1000)
             if refused:
                 return {**refused, "at": "upload",
                         "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
             body = {"environment": request["submit"].get("environment") or self.environment,
                     **self.fields(request, sha)}
             # Decision 10 times the check request. The client already uploaded the export.
-            t0 = time.monotonic()
+            before_upload, t0 = t0, time.monotonic()
             code, reply, _ = self.api.request("POST", "/api/v1/checks", body,
                                               headers={"Idempotency-Key": str(uuid.uuid4())})
             if code >= 400:
@@ -868,7 +883,11 @@ class ApiBackend:
                 path, path + "/events" if reply.get("events_url") else None, t0)
             if status.get("id") != reply["id"]:
                 raise ValueError("status is for another check")
-            return self.result(self.api, request, status, counted_ms, sealed_ms, how)
+            result = self.result(self.api, request, status, counted_ms, sealed_ms, how)
+            result["timing"].update(upload_ms=upload_ms, **server_intervals(status))
+            if counted_ms is not None:
+                result["timing"]["upload_to_counted_ms"] = int((t0 - before_upload) * 1000) + counted_ms
+            return result
 
     def unknown_reference(self, body, original):
         """Repeat the refused import with an unknown hash. Only the echoed hash may differ."""
