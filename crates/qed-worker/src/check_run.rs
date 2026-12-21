@@ -314,6 +314,20 @@ impl Checker {
                 )
                 .await;
         }
+        if req
+            .source
+            .as_ref()
+            .is_some_and(|s| s.bytes > req.source_limit() as u64)
+        {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    End::refused(&Refusal::off(&req.environment)),
+                )
+                .await;
+        }
         // The gates again: the setting or a defect record may have changed while it waited.
         let Some(environment) = self.environments.get(&req.environment) else {
             return self

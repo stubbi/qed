@@ -1617,6 +1617,18 @@ class Client(unittest.TestCase):
             self.assertEqual(s["target"], {"entry": "c" * 64})
             self.assertEqual(s["imports"], {red: "b" * 64})
 
+    def test_extra_source_space_is_only_for_fresh_private_fc_cohort_checks(self):
+        submit = {"environment": gate.ENVIRONMENT, "visibility": "private", "fresh": True}
+        text = "α" * (gate.FC_QUALIFICATION_BYTES // 2)
+        req = {"submit": submit, "case": "cohort/x", "source_text": text}
+        self.assertEqual(gate.display_source(req), text)
+        for override in ({"environment": "v4.36.0-core"}, {"visibility": "public"}, {"fresh": False}):
+            with self.assertRaisesRegex(ValueError, "source_too_large"):
+                gate.display_source(dict(req, submit={**submit, **override}))
+        for invalid in (dict(req, case="control"), dict(req, source_text=text + "x")):
+            with self.assertRaisesRegex(ValueError, "source_too_large"):
+                gate.display_source(invalid)
+
     def test_bad_prepared_inputs_never_reach_the_service(self):
         with tempfile.TemporaryDirectory() as d:
             pair = {"proof": "x", "baseline": {"target": "X.main"}, "challenge": []}
@@ -1625,7 +1637,7 @@ class Client(unittest.TestCase):
             api = FakeIntake()
             for problem in ("source_too_large", "source changed", "export changed", "prepare the cohort"):
                 with self.subTest(problem=problem):
-                    src = "∀" * (gate.MAX_SOURCE_BYTES // 3 + 1) if problem == "source_too_large" else "test"
+                    src = "∀" * (gate.FC_QUALIFICATION_BYTES // 3 + 1) if problem == "source_too_large" else "test"
                     item = prepared_module(d, b"{}\n", src)
                     if problem == "source changed":
                         (Path(d) / (item["source_sha256"] + ".lean")).write_text("swap")

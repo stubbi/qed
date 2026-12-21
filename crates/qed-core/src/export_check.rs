@@ -297,7 +297,7 @@ pub struct Request {
 /// Qualification only. Both intake and worker must independently enable
 /// the same private test identities. This never changes the public target rule.
 pub fn qualification_owner(owner: Uuid, environment: &str) -> bool {
-    environment == "v4.33.1-fc-9097e2f9"
+    environment == qed_source::check::FC_ENVIRONMENT
         && std::env::var("QED_FC_QUALIFICATION_OWNERS").is_ok_and(|list| permitted(&list, owner))
 }
 
@@ -355,6 +355,15 @@ fn qualification_identities_and_proposition_names_are_exact() {
 }
 
 impl Request {
+    pub fn source_limit(&self) -> usize {
+        qed_source::check::source_limit(
+            &self.environment,
+            self.visibility == Visibility::Private,
+            self.fresh,
+            qualification_owner(self.owner, &self.environment),
+        )
+    }
+
     /// Only an owner-scoped, fresh check can register a challenge. No statement
     /// is evidence for a theorem, including another statement in the same file.
     pub fn private_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {

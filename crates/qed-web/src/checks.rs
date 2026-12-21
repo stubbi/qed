@@ -1087,7 +1087,9 @@ pub async fn admissible(
     owner: &Owner,
     request: &CheckRequest,
 ) -> Result<ExportSummary, ApiError> {
-    request.validate().map_err(refused)?;
+    request
+        .validate_for_owner(kind::qualification_owner(owner.id, &request.environment))
+        .map_err(refused)?;
     gate(st, owner, &request.environment)?;
     owns(st, owner.id, &request.fields.namespace).await?;
     let export = db::export(&st.db, owner.id, &request.export_sha256)

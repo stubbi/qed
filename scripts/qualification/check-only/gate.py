@@ -58,6 +58,7 @@ COHORT_SALT = "adr-0056-qualification"
 COHORT_COMMIT = "44812125158ab5f428fa97e5b8f7c693a711495a"
 # qed_source::check::MAX_SOURCE_BYTES. An over-limit pair cannot qualify.
 MAX_SOURCE_BYTES = 256 << 10
+FC_QUALIFICATION_BYTES = 512 << 10
 OUTCOMES = ("pass", "fail", "refused", "fault")
 # The counted kernels of each environment's profile, by step name: "both counted kernels" of ADR
 # 0056, named as the run records them (crates/qed-core/src/db/record.rs on feat/check-run). The
@@ -782,8 +783,14 @@ def display_source(request):
         if request["case"].startswith(("cohort/", "cohort-module/")):
             raise ValueError("the prepared module has no Lean source")
         return "-- Synthetic qualification export without a Lean source.\n"
-    if len(source.encode()) > MAX_SOURCE_BYTES:
-        raise ValueError(f"source_too_large: at most {MAX_SOURCE_BYTES} bytes")
+    submit = request.get("submit") or {}
+    # Only the server can decide whether the authenticated owner is approved.
+    extended = (request["case"].startswith(("cohort/", "cohort-module/"))
+                and submit.get("environment") == ENVIRONMENT and submit.get("visibility") == "private"
+                and submit.get("fresh") is True)
+    limit = FC_QUALIFICATION_BYTES if extended else MAX_SOURCE_BYTES
+    if len(source.encode()) > limit:
+        raise ValueError(f"source_too_large: at most {limit} bytes")
     return source
 
 
@@ -1348,7 +1355,7 @@ def load_prepared(directory):
     return {"pairs": pairs}
 
 
-def prepared_source(directory, item):
+def prepared_source(directory, item, environment):
     """Verify the prepared files before using them. Bound reads even with a bad manifest."""
     sha, src = item.get("sha256"), item.get("source_sha256")
     if not digest(sha) or not digest(src) or item.get("file") != f"{sha}.ndjson":
@@ -1356,10 +1363,11 @@ def prepared_source(directory, item):
     path = Path(directory) / f"{src}.lean"
     if path.is_symlink() or not path.is_file():
         raise ValueError("the prepared source file is missing")
+    limit = FC_QUALIFICATION_BYTES if environment == ENVIRONMENT else MAX_SOURCE_BYTES
     with path.open("rb") as f:
-        source = f.read(MAX_SOURCE_BYTES + 1)
-    if len(source) > MAX_SOURCE_BYTES:
-        raise ValueError(f"source_too_large: {path.stat().st_size} bytes, limit {MAX_SOURCE_BYTES}")
+        source = f.read(limit + 1)
+    if len(source) > limit:
+        raise ValueError(f"source_too_large: {path.stat().st_size} bytes, limit {limit}")
     if len(source) != item.get("source_bytes") or corpus.sha256(source) != src:
         raise ValueError("prepared source changed since compilation")
     export = Path(directory) / item["file"]
@@ -1415,7 +1423,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
         if args.mode == "api":
             try:
                 for mod in [*pair["challenge"], "QedSubmission"]:
-                    sources[mod] = prepared_source(prepared_dir, rec["modules"][mod])
+                    sources[mod] = prepared_source(prepared_dir, rec["modules"][mod], args.environment)
             except (KeyError, OSError, ValueError) as err:
                 return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
                         "why_not": [f"{mod}: {err}"], "baseline": pair["baseline"]}
@@ -2140,7 +2148,7 @@ def check_cohort_record(row, meta, subject, modules, args, prepared):
     # A submitted source is display text. What QED checked is the separate declaration export.
     item = prepared.get((row.get("proof"), name))
     if (not item or subject["submitted"] != {"sha256": item["sha256"], "bytes": item["bytes"]}
-            or prepared_source(args.prepared, item) != source
+            or prepared_source(args.prepared, item, args.environment) != source
             or sorted(item.get("statements", [])) != sorted(subject["asks"].get("statements", []))):
         raise ValueError(f"{name}: no matching prepared export for this source")
     direct = {m for m in lean_header_imports(source) if m.split(".")[0] in OMA_LIBS}

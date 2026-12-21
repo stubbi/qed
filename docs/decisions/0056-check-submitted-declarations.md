@@ -163,7 +163,7 @@ cohort's delta exports sets them again:
 | --- | --- |
 | Export | 16 MiB, at most 1 MiB a line, at most 20,000 new declarations, at most 256 imports (chosen here) |
 | Registry closure | the export's caps for the export and every registry module of its transitive closure together: 16 MiB of canonical lines, 20,000 declarations, 256 registry modules, summed at intake from the sizes each registry module records (decision 6) |
-| Source | 256 KiB, ADR 0055's cap for a check's source |
+| Source | 256 KiB under ADR 0055. The owner approved up to 512 KiB on 21 December 2026 for fresh private qualification checks in `v4.33.1-fc-9097e2f9` only. Both intake and worker must list the authenticated account in `QED_FC_QUALIFICATION_OWNERS`. Upload quotas and body limits still apply. |
 | Reader | the analysis child of stubbi/qed#318: its address space, 1 GiB by default (`QED_ANALYSIS_MEMORY_MIB`), and 5 s of CPU (chosen here) |
 | Counted kernel, every run of this kind | 30 s of CPU per kernel, in the lane and on the batch path, ADR 0055's tier limit (decision 4) |
 | Counted kernel, with `kernel_time: "batch"` | the step limit, 1,800 s, on the batch path, charged past 30 s to the account's kernel-CPU budget (decisions 4 and 12) |
