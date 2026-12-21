@@ -2259,6 +2259,46 @@ def cmd_report(args):
     return 0 if report["gate"]["passed"] else (1 if args.strict else 0)
 
 
+def warm_placements(steps, kernels):
+    """Match both counted steps to distinct single-use slots serving identical kernel input."""
+    pools = {k["name"]: k["slot"] for k in kernels}
+    if len(set(pools.values())) != len(kernels):
+        return None
+    identities, inputs = set(), set()
+    for step in steps:
+        if step.get("kind") != "kernel" or step.get("counts") is not True:
+            continue
+        outputs = step.get("outputs")
+        if not isinstance(outputs, dict) or outputs.get("reused"):
+            return None
+        slot, digest = outputs.get("slot"), outputs.get("input_sha256")
+        pool = pools[step["name"]]
+        sandbox = step.get("sandbox")
+        if (not isinstance(slot, dict) or slot.get("role") != "kernel"
+                or not re.fullmatch(r"[a-f0-9]{16}", pool) or pool != slot.get("pool")
+                or not isinstance(sandbox, str) or not re.fullmatch(r"slot:\S+", sandbox)
+                or slot.get("sandbox") != sandbox or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            return None
+        inputs.add(digest)
+        lease, pod, generation = (slot.get(key) for key in ("lease", "pod", "generation"))
+        if (not isinstance(pod, str) or not pod.strip() or not isinstance(lease, str)
+                or type(generation) is not int or generation <= 0
+                or any(type(slot.get(k)) is not int or slot[k] < 0
+                       for k in ("ready_ms", "attach_ms", "exit_to_watch_ms"))):
+            return None
+        try:
+            parsed = uuid.UUID(lease)
+        except ValueError:
+            return None
+        if not parsed.int or str(parsed) != lease:
+            return None
+        identities.update({("lease", lease), ("pod", pod), ("generation", generation)})
+    if len(inputs) != 1 or len(identities) != 3 * len(kernels):
+        return None
+    return identities
+
+
 def lane_measurement(result, environment):
     """Keep the observed times for inspection. Only a fresh check in ready slots qualifies.
     A fallback's final steps omit the cost of the earlier attempt."""
@@ -2285,10 +2325,13 @@ def lane_measurement(result, environment):
         if (verdict, kernel.get("end"), code == 0) not in (
                 ("ok", "accepted", True), ("rejected", "rejected", False)):
             return {"why": "a counted kernel's attempt and step disagree"}
+    placements = warm_placements(att["steps"], kernels)
+    if placements is None or result.get("cache_hit") or ec.get("reused"):
+        return {"why": "missing, reused or inconsistent warm kernel placements"}
     timing = result.get("timing") or {}
     counted, sealed = timing.get("counted_ms"), timing.get("sealed_ms")
     how = timing.get("counted_seen_by")
-    sample = {}
+    sample = {"placements": placements}
     delivery = ec.get("counted_result")
     if (type(counted) is int and type(sealed) is int and 0 < counted <= sealed
             and how in ("events", "poll")
@@ -2411,7 +2454,7 @@ def judge_all(recs, metas, cases, classes, index, args):
     proofs = Counter(r["proof"] for r in lane)
     checks = Counter(r["result"].get("check_id") for r in lane)
     runs = Counter(r["result"].get("run_id") for r in lane)
-    samples, excluded = [], {}
+    samples, excluded, used = [], {}, set()
     for r in lane:
         proof, result = r["proof"], r["result"]
         check, run = result.get("check_id"), result.get("run_id")
@@ -2422,6 +2465,11 @@ def judge_all(recs, metas, cases, classes, index, args):
         if sample.get("why"):
             excluded[proof] = sample["why"]
             continue
+        identities = sample.pop("placements")
+        if used.intersection(identities):
+            excluded[proof] = "single-use slot evidence repeated across checks"
+            continue
+        used.update(identities)
         samples.append(sample)
         missing = [k for k in ("counted_ms", "cpu_ms") if sample.get(k) is None]
         if missing:

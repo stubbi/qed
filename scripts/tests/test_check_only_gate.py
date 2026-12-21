@@ -419,8 +419,18 @@ def cohort_records(co, path="lane", mode="api", **kw):
         r = sealed(path=path, check_id=f"{path}-check-{i}", run_id=f"{path}-run-{i}", **kw)
         att = r["attestation"]
         att["export_check"]["counted_result"] = "journaled"
+        if path == "lane":
+            for n, step in enumerate(s for s in att["steps"] if s["kind"] == "kernel"):
+                serial = i * len(KERNELS) + n + 1
+                step["sandbox"] = "slot:gvisor-qed"
+                step["outputs"] = {"input_sha256": "a" * 64, "slot": {
+                    "role": "kernel", "sandbox": step["sandbox"], "pool": f"{n + 1:016x}",
+                    "pod": f"qed-slot-{serial}", "generation": serial,
+                    "lease": str(gate.uuid.UUID(int=serial)), "ready_ms": 0,
+                    "attach_ms": 50, "exit_to_watch_ms": 1}}
         att["export_check"]["attempts"][0]["kernels"] = [
-            {"name": s["name"], "cpu_ms": s["cpu_ms"], "slot": "generic" if path == "lane" else None,
+            {"name": s["name"], "cpu_ms": s["cpu_ms"],
+             "slot": s["outputs"]["slot"]["pool"] if path == "lane" else None,
              "end": "accepted" if s["verdict"] == "ok" else "rejected"}
             for s in att["steps"] if s["kind"] == "kernel"]
         r["attestation_sha256"] = gate.attestation_digest(att)
@@ -884,11 +894,35 @@ class Bars(WithLogFixture):
             result = reseal(r, change)
             self.assertTrue(gate.lane_measurement(result, gate.ENVIRONMENT)["why"])
 
+    def test_warm_slots_need_matching_single_use_placements(self):
+        co = cohort_file(2)
+        lane = cohort_records(co)
+        r = lane[0]["result"]
+        def first(a):
+            return a["steps"][0]["outputs"]
+        other = r["attestation"]["steps"][1]["outputs"]["slot"]
+        for change in (
+            lambda a: first(a).pop("slot"),
+            lambda a: first(a).update(input_sha256="b" * 64),
+            lambda a: a["steps"][0].update(sandbox="pod:gvisor"),
+            lambda a: first(a)["slot"].update(pool="f" * 16),
+            lambda a: first(a)["slot"].update(lease=other["lease"]),
+            lambda a: first(a)["slot"].update(generation=other["generation"]),
+            lambda a: first(a)["slot"].update(pod=other["pod"]),
+            lambda a: first(a)["slot"].update(ready_ms=False),
+        ):
+            self.assertTrue(gate.lane_measurement(reseal(r, change), gate.ENVIRONMENT)["why"])
+        self.assertTrue(gate.lane_measurement(dict(r, cache_hit=True), gate.ENVIRONMENT)["why"])
+        lane[1]["result"] = reseal(lane[1]["result"], lambda a: first(a)["slot"].update(
+            lease=first(r["attestation"])["slot"]["lease"]))
+        rep = gate.judge_all(lane + cohort_records(co, path="batch"), PROD, [], [], {}, args(cohort_file=co))
+        self.assertEqual(rep["bars"]["checks_timed"], 1)
+        self.assertIn(lane[1]["proof"], rep["bars"]["incomplete"])
+
     def test_measurements_must_agree_with_the_record(self):
         r = cohort_records(cohort_file(1))[0]["result"]
         r["cpu"]["check_ms"] = 1
         # A slot is a pod even when its sandbox names a runtime class.
-        r = reseal(r, lambda a: a["steps"][0].update(sandbox="gvisor-qed"))
         self.assertEqual(gate.lane_measurement(r, gate.ENVIRONMENT)["cpu_ms"], 6100 + 2 * gate.POD_CPU_MS)
         for change in (
             lambda a: a["export_check"]["attempts"][0]["kernels"][0].update(cpu_ms=1),
