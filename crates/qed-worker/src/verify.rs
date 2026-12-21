@@ -510,6 +510,28 @@ async fn adopt_jobs(
     Ok(())
 }
 
+// A room wait overwrites jobs.last_error and refunds the attempt. The
+// previous finished run stays tied to this job across those waits.
+async fn previous_pair_fault(
+    pool: &sqlx::PgPool,
+    candidate: Uuid,
+    job: Uuid,
+    environment: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select v.reason from runs r join verifications v on v.id = r.verification_id
+         where r.candidate_id = $1 and r.job_id = $2 and r.environment_id = $3
+           and r.kind = 'pair' and r.state = 'finished' and r.result = 'fault'
+           and v.result = 'fault' and v.reason is not null
+         order by r.started_at desc, r.id desc limit 1",
+    )
+    .bind(candidate)
+    .bind(job)
+    .bind(environment)
+    .fetch_optional(pool)
+    .await
+}
+
 pub(crate) async fn run_created(
     app: &App,
     job: &jobs::Job,
@@ -622,11 +644,24 @@ pub(crate) async fn run_created(
         None => app.executor.as_ref(),
     };
     // A small source run's steps request what its environment measured (`crate::step_memory`).
-    let sized = crate::step_memory::Sized::new(
+    let mut sized = crate::step_memory::Sized::new(
         inner,
         &env.id,
         app.config.interactive.step_memory.for_run(&env.id, spec),
     );
+    // Only the queue's own previous outcome can select the larger tier.
+    if job.attempts > 1
+        && job.resume_run.is_none()
+        && !private_policy
+        && matches!(spec, Spec::Pair(_))
+        && env.id == "v4.33.1-fc-9097e2f9"
+        && let Some(kube) = &app.kube
+        && kube.settings.step_memory == "10Gi"
+        && kube.settings.run_memory == "20Gi"
+    {
+        let reason = previous_pair_fault(&app.pool, input.id, job.id, &env.id).await?;
+        sized.after_build_fault(reason.as_deref().unwrap_or_default());
+    }
     let executor = crate::room::Watched::new(&sized);
     let guarded = private_policy.then(|| crate::dependency_trial::GuardedExecutor {
         inner: &executor,
@@ -1513,6 +1548,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cand, "queued");
+    }
+
+    #[tokio::test]
+    async fn a_room_wait_does_not_forget_a_previous_solution_build_fault() {
+        let Some(pool) = crate::testing::pool().await else {
+            return;
+        };
+        let (candidate, job) = crate::testing::pair(&pool, "oom").await;
+        let env = "v4.33.1-fc-9097e2f9";
+        let reason = "build:solution: out of memory: the step used all of the 10240 MiB it may use";
+        sqlx::query("insert into environments (id, toolchain) values ($1, 'test')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "with v as (insert into verifications (verifier_version, started_at, finished_at, result, reason, attestation, attestation_sha256)
+             values ('test', now(), now(), 'fault', $4, '{}', repeat('e', 64)) returning id)
+             insert into runs (id,candidate_id,job_id,kind,environment_id,state,result,verification_id,finished_at)
+             select gen_random_uuid(),$1,$2,'pair',$3,'finished','fault',id,now() from v")
+            .bind(candidate).bind(job).bind(env).bind(reason).execute(&pool).await.unwrap();
+        sqlx::query("update jobs set attempts=1,last_error='waiting for room' where id=$1")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.attempts, 2);
+        assert_eq!(
+            previous_pair_fault(&pool, candidate, claimed.id, env)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(reason)
+        );
+        assert_eq!(
+            previous_pair_fault(&pool, candidate, Uuid::new_v4(), env)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// A run the cluster has no room for records no verdict and no fault: its job goes back to
