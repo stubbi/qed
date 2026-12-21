@@ -2,7 +2,9 @@
 //! the caller starts the second phase. No diagnostic ever uses the primary observer.
 use super::*;
 
-pub const STEP_SECS: u64 = 60;
+pub(super) fn step_secs(env: &Environment) -> u64 {
+    env.step_timeout_secs.min(60)
+}
 const FC: &str = "v4.33.1-fc-9097e2f9";
 
 fn eligible(env: &Environment, style: PairStyle) -> bool {
@@ -64,12 +66,12 @@ pub async fn diagnose(
         eligible(ctx.env, spec.style)
             && att.claim.result == RunResult::Pass
             && att.environment.id == ctx.env.id
-            && att.run.limits.get("post_seal_step_timeout_s") == Some(&STEP_SECS),
+            && att.run.limits.get("post_seal_step_timeout_s") == Some(&step_secs(ctx.env)),
         "expected a sealed FC statement pass"
     );
     let mut env = ctx.env.clone();
     env.kernels.retain(|k| !k.counts);
-    env.step_timeout_secs = env.step_timeout_secs.min(STEP_SECS);
+    env.step_timeout_secs = step_secs(&env);
     anyhow::ensure!(
         Duration::from_secs(env.step_timeout_secs) >= ctx.executor.minimum_step_timeout(),
         "executor cannot bound advisory steps"
@@ -154,6 +156,9 @@ mod tests {
         for k in &mut env.kernels[..2] {
             k.input = KernelInput::Module;
         }
+        assert_eq!(step_secs(&env), 60);
+        env.step_timeout_secs = 12;
+        assert_eq!(step_secs(&env), 12);
         let r = required(&env, PairStyle::Statement).unwrap();
         assert_eq!(r.kernels, env.kernels[..2]);
         assert!(r.comparator.is_none());

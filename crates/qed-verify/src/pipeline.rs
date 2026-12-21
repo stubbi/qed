@@ -3567,8 +3567,10 @@ async fn run_pair_inner(
         run: {
             let mut info = ctx.run_info(&started);
             if post_seal {
-                info.limits
-                    .insert("post_seal_step_timeout_s".into(), advisory::STEP_SECS);
+                info.limits.insert(
+                    "post_seal_step_timeout_s".into(),
+                    advisory::step_secs(ctx.env),
+                );
             }
             info
         },
