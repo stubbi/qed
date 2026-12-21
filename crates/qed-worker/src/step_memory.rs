@@ -243,6 +243,7 @@ pub struct Sized<'a> {
     inner: &'a dyn Executor,
     environment: String,
     sizes: Option<Sizes>,
+    fc_build_retry: bool,
 }
 
 impl<'a> Sized<'a> {
@@ -251,11 +252,34 @@ impl<'a> Sized<'a> {
             inner,
             environment: environment.to_string(),
             sizes,
+            fc_build_retry: false,
         }
+    }
+
+    /// A new job attempt gets its own work directory. Never rerun a writable
+    /// command in place. The two equal limits keep the executor to one try.
+    pub fn after_build_fault(&mut self, reason: &str) {
+        self.fc_build_retry = self.environment == "v4.33.1-fc-9097e2f9"
+            && matches!(
+                reason,
+                "build:solution: out of memory: the step used all of the 10240 MiB it may use"
+                    | "build:solution: out of memory: the step used all of the 16384 MiB it may use"
+            );
     }
 
     /// `cmd` with its role's memory, and the role, when the table sizes it.
     fn size(&self, mut cmd: Command) -> (Command, Option<Role>) {
+        if self.fc_build_retry
+            && Role::of(&cmd) == Some(Role::Build)
+            && cmd.memory.is_none()
+            && cmd.retry_memory.is_none()
+            && !cmd.replay_memory_canary
+            && cmd.replay_retry_deadline.is_none()
+        {
+            cmd.memory = Some(16 << 30);
+            cmd.retry_memory = cmd.memory;
+            return (cmd, None);
+        }
         let sized = self
             .sizes
             .as_ref()
@@ -431,6 +455,50 @@ mod tests {
         fn host(&self) -> String {
             "host".into()
         }
+    }
+
+    #[test]
+    fn only_a_fresh_fc_build_after_the_solution_hit_its_limit_gets_more_memory() {
+        let inner = Asked(Mutex::new(vec![]));
+        let build = Command {
+            stage: Stage::Build,
+            ..Default::default()
+        };
+        let reason = "build:solution: out of memory: the step used all of the 10240 MiB it may use";
+        let mut sized = Sized::new(&inner, "v4.33.1-fc-9097e2f9", None);
+        assert_eq!(sized.size(build.clone()).0.memory, None);
+        sized.after_build_fault("timeout");
+        assert_eq!(sized.size(build.clone()).0.memory, None);
+        sized.after_build_fault(reason);
+        let (cmd, role) = sized.size(build.clone());
+        assert_eq!(
+            (cmd.memory, cmd.retry_memory, role),
+            (Some(16 << 30), Some(16 << 30), None)
+        );
+        assert_eq!(sized.size(Command::default()).0.memory, None);
+        assert_eq!(
+            sized
+                .size(Command {
+                    network: true,
+                    ..build.clone()
+                })
+                .0
+                .memory,
+            None
+        );
+        assert_eq!(
+            sized
+                .size(Command {
+                    memory: Some(1 << 30),
+                    ..build.clone()
+                })
+                .0
+                .memory,
+            Some(1 << 30)
+        );
+        let mut core = Sized::new(&inner, "v4.33.1-core", None);
+        core.after_build_fault(reason);
+        assert_eq!(core.size(build).0.memory, None);
     }
 
     /// A step asks for its role's memory unless the pipeline set its own, or it is a library

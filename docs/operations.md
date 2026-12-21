@@ -753,6 +753,10 @@ limit, and starts with reason `killed`, mean the limit is too low.
   of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
   has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`).
+  In the 10Gi step and 20Gi run configuration, a new attempt of an ordinary
+  v4.33.1-fc-9097e2f9 pair after a solution build memory fault requests 16Gi
+  for its unsized builds. The run still shares 20Gi. Replay and export keep
+  their limits. No writable step runs twice in the same directory.
   Where that keeps happening, set
   `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at `QED_STEP_MEMORY` runs out, raise
   `QED_STEP_MEMORY` toward the namespace's LimitRange, and `QED_RUN_MEMORY` with it. A time limit
