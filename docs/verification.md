@@ -2498,7 +2498,12 @@ what is left holds it, and settles with what each counted kernel used past 30 s.
 that a stopped worker left is charged in full by the next claim.
 
 **Resident FC checks.** With the experimental worker setting `QED_FC_WARM_IMPORTS`, only
-a library-only check for exactly the configured public imports can request a resident pool.
+a check whose expanded public library imports match an operator-approved list in order
+can request a resident pool. Private registry modules are supplied only after the lease.
+For example, `[["Init","Mathlib"],["Init","Mathlib.Data.Nat.Prime.Basic"]]` allows two
+distinct lists. The worker creates pools on demand under the shared slot quota. Configuring
+a list does not reserve pods or guarantee a hit. Group checks by their actual export headers
+and confirm both slots were ready from the sealed steps before counting a measurement.
 Each pool's identity includes the name table, ordered imports, kernel and pinned images.
 One request can use the lane when both pools have a ready pod. A miss takes the ordinary
 one-shot path. A resident pod starts only the pinned profile's counted export binary. It

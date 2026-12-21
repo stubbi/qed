@@ -1,4 +1,4 @@
-//! Opt-in lane with a fixed library closure. The operator fixes an ordered list of public modules.
+//! Opt-in lane with a bounded operator allowlist of exact public library import lists.
 //! No request can cause an arbitrary module name to appear in a pod or create a new pool.
 use super::{
     Serving,
@@ -25,6 +25,36 @@ use std::{sync::Arc, time::Duration};
 const MAX_WIRE_BYTES: usize = 4 << 20;
 const FC: &str = "v4.33.1-fc-9097e2f9";
 
+type Closures = std::collections::BTreeSet<Vec<String>>;
+
+fn allowed_closures(value: &str) -> anyhow::Result<Closures> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Config {
+        Single(Vec<String>),
+        Several(Vec<Vec<String>>),
+    }
+    ensure!(
+        value.len() <= 96 * 1024,
+        "FC import configuration too large"
+    );
+    let lists = match serde_json::from_str(value)? {
+        Config::Single(one) => vec![one],
+        Config::Several(lists) => lists,
+    };
+    ensure!((1..=512).contains(&lists.len()), "invalid FC closure count");
+    let mut allowed = Closures::new();
+    for imports in lists {
+        ensure!(
+            ke::valid_resident_imports(&imports)
+                && serde_json::to_vec(&imports)?.len() <= 16384
+                && allowed.insert(imports),
+            "invalid or repeated FC import list"
+        );
+    }
+    Ok(allowed)
+}
+
 pub(super) fn configured(
     app: &crate::app::App,
     serving: &Serving,
@@ -37,13 +67,7 @@ pub(super) fn configured(
         serving.serves(FC),
         "resident FC checks require the mounted export profile"
     );
-    let imports: Vec<String> = serde_json::from_str(&value)?;
-    ensure!(
-        !imports.is_empty()
-            && value.len() <= 16384
-            && imports.len() <= qed_verify::delta::MAX_IMPORTS,
-        "invalid FC import set"
-    );
+    let imports = allowed_closures(&value)?;
     let slots = app
         .kube
         .as_ref()
@@ -65,11 +89,11 @@ pub(super) fn configured(
 }
 
 struct Lane {
-    // One operator-selected closure. Do not let two attempts split the final ready pair.
+    // Do not let two attempts split the final ready pair.
     pair: tokio::sync::Mutex<()>,
     slots: Arc<Slots>,
     pods: Arc<steps::OneShotPods>,
-    imports: Vec<String>,
+    imports: Closures,
 }
 
 impl Lane {
@@ -94,7 +118,12 @@ impl Lane {
                 && self.pods.images.get(FC) == Some(&read.image),
             "different resident images"
         );
-        spec.closure = self.imports.clone();
+        // Only configured names can enter a pod. A request may select an exact match.
+        spec.closure = self
+            .imports
+            .get(super::imports::libraries(read))
+            .context("unconfigured resident closure")?
+            .clone();
         spec.resident_table = Some(read.name_table_sha256.clone());
         Ok((plan, spec))
     }
@@ -124,7 +153,7 @@ impl Lane {
         ensure!(
             j.limit == Limit::Check
                 && j.request.environment == FC
-                && self.imports == super::imports::libraries(j.read)
+                && self.imports.contains(super::imports::libraries(j.read))
                 && j.fence.is_some(),
             "invalid resident lane"
         );
@@ -158,7 +187,7 @@ impl Lane {
             name_table_sha256: j.read.name_table_sha256.clone(),
         })?;
         ensure!(
-            verified_input.library_imports == self.imports,
+            verified_input.library_imports == spec.closure,
             "warm library closure differs"
         );
         let hash = verified_input.sha256;
@@ -232,7 +261,7 @@ impl Kernels for Lane {
         if self.pair.try_lock().is_err()
             || req.environment != FC
             || !super::imports::matches(req, read)
-            || super::imports::libraries(read) != self.imports
+            || !self.imports.contains(super::imports::libraries(read))
             || read.canonical_bytes > 1 << 20
             || read
                 .resolved
@@ -298,4 +327,30 @@ fn live_and_sealed_steps_agree() {
             assert_eq!(r.step.verdict, want);
         }
     }
+}
+
+#[test]
+fn only_complete_operator_lists_select_resident_pools() {
+    let single = allowed_closures(r#"["Init","Mathlib"]"#).unwrap();
+    let lists =
+        allowed_closures(r#"[["Init","Mathlib"],["Init","FormalConjectures.ErdosProblems.«1»"]]"#)
+            .unwrap();
+    assert!(single.is_subset(&lists));
+    assert_eq!(lists.len(), 2);
+    assert!(!lists.contains(&vec!["Mathlib".to_owned(), "Init".to_owned()]));
+    assert!(!lists.contains(&vec!["Init".to_owned()]));
+    for bad in [
+        r#"[]"#,
+        r#"[[]]"#,
+        r#"[["Init"],["Init"]]"#,
+        r#"[["Init","Init"]]"#,
+        r#"["Init",["Mathlib"]]"#,
+        r#"[["Init"],["--pool"]]"#,
+        r#"["../x"]"#,
+    ] {
+        assert!(allowed_closures(bad).is_err());
+    }
+    let many: Vec<_> = (0..513).map(|i| vec![format!("M{i}")]).collect();
+    assert!(allowed_closures(&serde_json::to_string(&many).unwrap()).is_err());
+    assert!(allowed_closures(&format!(r#"["{}"]"#, "M".repeat(16384))).is_err());
 }

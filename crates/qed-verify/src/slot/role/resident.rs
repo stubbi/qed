@@ -31,20 +31,9 @@ impl Spec {
                 && is_sha256(&self.name_table_sha256),
             "invalid library pins"
         );
-        ensure!(
-            !self.imports.is_empty() && self.imports.len() <= crate::delta::MAX_IMPORTS,
-            "invalid import count"
-        );
-        let mut roots = std::collections::BTreeSet::new();
+        ensure!(ke::valid_resident_imports(&self.imports), "invalid imports");
         let mut hash = Sha256::new();
         for m in &self.imports {
-            ensure!(
-                roots.insert(m)
-                    && !m.starts_with('-')
-                    && !m.contains(['\n', '\r', '\0'])
-                    && ke::library_components(m).is_ok(),
-                "invalid import"
-            );
             hash.update(m.as_bytes());
             hash.update(b"\n");
         }

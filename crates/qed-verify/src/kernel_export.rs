@@ -329,6 +329,19 @@ pub(crate) fn library_components(name: &str) -> Result<Vec<String>, RequestError
     module_components(name).map(|parts| parts.into_iter().map(str::to_owned).collect())
 }
 
+/// Validate both the operator's pool list and each resident's command before preloading.
+pub fn valid_resident_imports(imports: &[String]) -> bool {
+    let mut roots = std::collections::BTreeSet::new();
+    !imports.is_empty()
+        && imports.len() <= crate::delta::MAX_IMPORTS
+        && imports.iter().all(|m| {
+            roots.insert(m)
+                && !m.starts_with('-')
+                && !m.contains(['\n', '\r', '\0'])
+                && library_components(m).is_ok()
+        })
+}
+
 impl KernelRequest {
     /// The mounted agent may submit only bounded, non-copy registry units
     /// in FC. The worker resolves scope and counting. Both kernel transports
