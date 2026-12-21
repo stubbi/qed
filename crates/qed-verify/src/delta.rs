@@ -3176,7 +3176,7 @@ mod tests {
         let ty = w.pi("p", "default", prop, prop);
         let b = w.bvar(0);
         let value = w.lam("p", "default", prop, b);
-        w.def("helper", &[], ty, value);
+        w.def("fcPropIdentity", &[], ty, value);
         let mut req = s.request(&w.finish());
         let r = reading(read(&req, &InMemoryRegistry::default()));
         let rows = std::fs::read_to_string(req.entries_out.as_ref().unwrap()).unwrap();
@@ -3185,10 +3185,10 @@ mod tests {
         let key = &r.entries[0].entry_sha256;
         assert!(RegistryEntry::from_target(&entry, key, &req, None).is_err());
         let helper = RegistryEntry::from_stored(&entry, key, &req, None, true).unwrap();
-        assert_eq!(helper.name, "helper");
+        assert_eq!(helper.name, "fcPropIdentity");
         assert!(helper.statement_sha256.is_empty());
         req.target = Some(Target {
-            name: "helper".into(),
+            name: "fcPropIdentity".into(),
             expected: vec!["sol".into()],
             disproof: false,
             allow_disproof: true,
