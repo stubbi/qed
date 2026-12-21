@@ -257,6 +257,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_METRICS` | none (off) | `/metrics` and both worker probes, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
+| `QED_FC_POST_SEAL` | 0 | Set to 1 after migration 0476 and a full handover to compatible workers. Seal ordinary FC statement pairs before the optional readers. See ADR 0060. Set to 0 and drain diagnostic reservations before rolling back to older workers. |
 | `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
 | `QED_ANALYSES_AT_ONCE` | 1 | Analysis children at once. Raise it only when this many times `QED_ANALYSIS_MEMORY_MIB` fits in the container's memory limit beside the worker's own (see "Memory") |
 | `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |

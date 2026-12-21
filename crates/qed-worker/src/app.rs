@@ -434,6 +434,13 @@ pub(crate) async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<
             .fetch_all(pool)
             .await?,
     );
+    running.extend(
+        sqlx::query_scalar::<_, String>(
+            "select id::text from pair_diagnostics where active_until > statement_timestamp()",
+        )
+        .fetch_all(pool)
+        .await?,
+    );
     Ok(running)
 }
 

@@ -3,6 +3,16 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0476_pair_diagnostics.sql (engine, 21 Dec 2026)
+
+One new table for optional replay after a single FC statement pass. One row
+per selected verification. A separate UUID names its disposable workspace.
+The partial index covers reservations with an expiry, including expired
+ones left after a crash. Both schedulers and the reaper check absolute expiry.
+A nullable report digest names the unsigned blob. Missing reports have no
+bearing on the log or verdict. Access follows 0401. No backfill. Leave the
+flag off until old schedulers have drained.
+
 ## 0470_library_indexes.sql to 0474_library_index_uses.sql (engine, 20 Dec 2026)
 
 The library index of ADR 0057, Work 2 (docs/library-index.md). Six new tables:
