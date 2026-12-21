@@ -1670,7 +1670,16 @@ statement and ends in a fault, never in a rejection of the solution.
 ## Kernels per toolchain
 
 Each environment has a measured kernel profile. Only counted kernels decide the result. Advisory
-kernels run, and their verdicts are in the attestation, but they do not decide.
+kernels do not decide. Normally their verdicts appear in the attestation.
+
+For single Formal Conjectures statement pairs, [ADR 0060](decisions/0060-pair-seal.md)
+separates the five advisory export readers and advisory comparator. The CLI
+and an enabled worker seal the required result first. A sealed
+`run.limits.post_seal_step_timeout_s` marks this path. The CLI appends
+`.advisory.json` to the complete output filename for the separate report.
+Check its `attestation_sha256` before using it. It is unsigned and may be
+absent if interrupted. An external process deadline can still kill the CLI
+after publication. Validate the required attestation independently.
 
 ### Lean v4.36.0 and later: `v4.36-six`
 

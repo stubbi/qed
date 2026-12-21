@@ -278,8 +278,11 @@ const CLAIM_CHECKS: &str = claim_sql!("and priority < 0");
 /// pair group as one, and checks of submitted exports, whose step pods hold a run's volume and its
 /// share of the quotas (ADR 0056, decision 12). A job at a priority below 0 is a check of either
 /// kind; the rest is batch work.
-pub const RUNS_WITHIN: &str = "select count(distinct coalesce(run_group, id)) < $1,
-            count(distinct coalesce(run_group, id)) filter (where priority >= 0) < $2
+pub const RUNS_WITHIN: &str = "with held as (
+        select count(*) as n from pair_diagnostics where active_until > statement_timestamp()
+    )
+    select count(distinct coalesce(run_group, id)) + (select n from held) < $1,
+            count(distinct coalesce(run_group, id)) filter (where priority >= 0) + (select n from held) < $2
      from jobs where state = 'running' and kind in ('verify', 'export_check')";
 
 /// Claim a job of `kinds`, the checks of submitted exports (ADR 0056), within the same room as

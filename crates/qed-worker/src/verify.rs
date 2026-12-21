@@ -20,6 +20,8 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::modules::DbModules;
 
+mod diagnostics;
+
 /// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens, while the run's lease
 /// may not have run out.
 pub struct DbObserver {
@@ -736,6 +738,8 @@ pub(crate) async fn run_created(
                 .await
             } else if base_capture.is_some() {
                 Box::pin(pipeline::run_pair_capture_dependency_base(&ctx, p)).await
+            } else if app.config.fc_post_seal && job.resume_run.is_none() {
+                Box::pin(pipeline::run_pair_for_seal(&ctx, p)).await
             } else {
                 Box::pin(pipeline::run_pair(&ctx, p)).await
             }
@@ -784,6 +788,7 @@ pub(crate) async fn run_created(
             None => record::RecordIntent::Ordinary,
         },
     };
+    let before_commit = std::time::Instant::now();
     let (recorded, marker) =
         record_run(app, job, p, &out, record_intent, registry_source, started).await?;
     // The job is done, or queued again after a fault and maybe claimed anew: renew it no more.
@@ -830,6 +835,19 @@ pub(crate) async fn run_created(
             None => "public",
         };
         crate::metrics::modules_recorded(visibility, n);
+    }
+    if let Spec::Pair(spec) = spec
+        && diagnostics::selected(att)
+    {
+        diagnostics::after_commit(
+            app,
+            &ctx,
+            spec,
+            &out,
+            recorded.verification_id,
+            before_commit,
+        )
+        .await;
     }
     Ok(())
 }
@@ -966,6 +984,9 @@ pub(crate) async fn record_run(
         anyhow::bail!(
             "the job's lease was lost before the result was recorded; nothing was written"
         );
+    }
+    if diagnostics::selected(att) {
+        diagnostics::reserve(&mut tx, recorded.verification_id, job.id).await?;
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());

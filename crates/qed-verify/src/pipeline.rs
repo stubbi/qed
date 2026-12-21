@@ -37,6 +37,7 @@ use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
 
+pub mod advisory;
 pub mod analyze;
 pub use analyze::{Analyzer, IN_PROCESS};
 mod dependency_capture;
@@ -2573,6 +2574,42 @@ enum CompareStep {
     Fault(String),
 }
 
+async fn compare_record(r: &Recorder<'_>, idx: u32, counts: bool, step: CompareStep) -> StepRecord {
+    let name = "compare:comparator";
+    match step {
+        CompareStep::Unrun(why) => {
+            r.skipped_at(idx, name, StepKind::Compare, counts, &why)
+                .await
+        }
+        CompareStep::Fault(why) => {
+            r.unrun_at(
+                idx,
+                name,
+                StepKind::Compare,
+                counts,
+                StepVerdict::Fault,
+                &why,
+            )
+            .await
+        }
+        CompareStep::Run(c, outputs) => {
+            let ran = r
+                .run(
+                    idx,
+                    name,
+                    StepKind::Compare,
+                    *c,
+                    counts,
+                    classify_comparator,
+                    outputs,
+                )
+                .await;
+            r.announce(&ran.record).await;
+            ran.record
+        }
+    }
+}
+
 /// The comparator's command, with its inputs written: the solution's export with the candidate
 /// renamed to the target, and the comparator's configuration. `lake comparator` runs for a proof
 /// whose statement is the target's own.
@@ -2786,7 +2823,7 @@ fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
-    Box::pin(run_pair_inner(ctx, spec, false, None)).await
+    Box::pin(run_pair_inner(ctx, spec, false, None, false)).await
 }
 
 /// The worker's exact private base-capture selection. Never selected by a submitted spec.
@@ -2794,7 +2831,7 @@ pub async fn run_pair_capture_dependency_base(
     ctx: &Context<'_>,
     spec: &PairSpec,
 ) -> anyhow::Result<RunOutput> {
-    Box::pin(run_pair_inner(ctx, spec, true, None)).await
+    Box::pin(run_pair_inner(ctx, spec, true, None, false)).await
 }
 
 /// Run a selected, already authorized immutable-dependency trial. All existing proof checks
@@ -2805,7 +2842,20 @@ pub async fn run_pair_verified_dependencies(
     trial: &DependencyTrial<'_>,
 ) -> anyhow::Result<RunOutput> {
     trial.check_context(ctx, spec)?;
-    Box::pin(run_pair_inner(ctx, spec, false, Some(trial))).await
+    Box::pin(run_pair_inner(ctx, spec, false, Some(trial), false)).await
+}
+
+/// Ordinary single pairs only. The caller publishes this result before it runs diagnostics.
+pub async fn run_pair_for_seal(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
+    if let Some(env) = advisory::required(ctx.env, spec.style) {
+        let required = Context {
+            env: &env,
+            ..ctx.clone()
+        };
+        Box::pin(run_pair_inner(&required, spec, false, None, true)).await
+    } else {
+        run_pair(ctx, spec).await
+    }
 }
 
 async fn run_pair_inner(
@@ -2813,6 +2863,7 @@ async fn run_pair_inner(
     spec: &PairSpec,
     capture_dependency_base: bool,
     trial: Option<&DependencyTrial<'_>>,
+    post_seal: bool,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
@@ -3377,39 +3428,7 @@ async fn run_pair_inner(
                     },
                     async {
                         let (cmp, idx, step) = compare?;
-                        let name = "compare:comparator";
-                        Some(match step {
-                            CompareStep::Unrun(why) => {
-                                r.skipped_at(idx, name, StepKind::Compare, cmp.counts, &why)
-                                    .await
-                            }
-                            CompareStep::Fault(why) => {
-                                r.unrun_at(
-                                    idx,
-                                    name,
-                                    StepKind::Compare,
-                                    cmp.counts,
-                                    StepVerdict::Fault,
-                                    &why,
-                                )
-                                .await
-                            }
-                            CompareStep::Run(c, outputs) => {
-                                let ran = r
-                                    .run(
-                                        idx,
-                                        name,
-                                        StepKind::Compare,
-                                        *c,
-                                        cmp.counts,
-                                        classify_comparator,
-                                        outputs,
-                                    )
-                                    .await;
-                                r.announce(&ran.record).await;
-                                ran.record
-                            }
-                        })
+                        Some(compare_record(r, idx, cmp.counts, step).await)
                     }
                 );
                 anyhow::Ok((xs, analysis, kernels, comparator))
@@ -3545,7 +3564,16 @@ async fn run_pair_inner(
             comparisons: vec![],
         },
         steps,
-        run: ctx.run_info(&started),
+        run: {
+            let mut info = ctx.run_info(&started);
+            if post_seal {
+                info.limits.insert(
+                    "post_seal_step_timeout_s".into(),
+                    advisory::step_secs(ctx.env),
+                );
+            }
+            info
+        },
         export_check: None,
         attestation_sha256: String::new(),
     }

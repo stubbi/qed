@@ -106,6 +106,8 @@ pub struct Config {
     pub analysis_in_child: bool,
     /// The address space of each analysis child (`QED_ANALYSIS_MEMORY_MIB`).
     pub analysis_memory_bytes: u64,
+    /// Separate diagnostics on the reviewed FC single-pair profile.
+    pub fc_post_seal: bool,
     /// Analysis children at once (`QED_ANALYSES_AT_ONCE`).
     pub analyses_at_once: usize,
     /// Seconds a run may spend storing and recording its compiled modules once its verdict is
@@ -938,6 +940,11 @@ impl Config {
                     anyhow::bail!("QED_ANALYSIS must be child or in-process, not {other:?}")
                 }
             },
+            fc_post_seal: match var("QED_FC_POST_SEAL").as_deref() {
+                Some("1") => true,
+                None | Some("0") => false,
+                _ => anyhow::bail!("QED_FC_POST_SEAL must be 0 or 1"),
+            },
             analysis_memory_bytes: match var("QED_ANALYSIS_MEMORY_MIB") {
                 None => qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
                 Some(s) => {
@@ -1126,6 +1133,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(config.worker_id, "dedicated");
+        assert!(!config.fc_post_seal);
+    }
+
+    #[test]
+    fn post_seal_is_explicit() {
+        let config = |value: &str| {
+            Config::from_env_values(|key| match key {
+                "DATABASE_URL" => Some("postgresql://localhost/unused".into()),
+                "QED_FC_POST_SEAL" => Some(value.to_owned()),
+                _ => None,
+            })
+        };
+        assert!(config("1").unwrap().fc_post_seal);
+        assert!(!config("0").unwrap().fc_post_seal);
+        assert!(config("all").is_err());
     }
 
     /// The settings of the replay ADR 0058 removed change nothing: a worker with the production

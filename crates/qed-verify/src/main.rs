@@ -405,10 +405,56 @@ fn sandbox_of(s: &str) -> anyhow::Result<Sandbox> {
     }
 }
 
+// A reader must never see a partially written seal, even if an outer deadline
+// interrupts diagnostics. The temporary file lives on the destination filesystem.
+fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+// Both run modes publish before cleanup. Check the directory that will contain
+// the atomic rename, resolving symlinks and parent components.
+fn check_destination(out: &Path, work: &Path, keep: bool) -> anyhow::Result<()> {
+    if !keep {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        anyhow::ensure!(
+            !parent.canonicalize()?.starts_with(work.canonicalize()?),
+            "--out would be removed with --work; use a separate output directory or --keep"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn output_survives_work_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    for root in [&work, &alias] {
+        assert!(check_destination(&root.join("seal.json"), &work, false).is_err());
+        assert!(check_destination(&root.join("seal.json"), &work, true).is_ok());
+    }
+    let out = dir.path().join("record.json");
+    check_destination(&out, &work, false).unwrap();
+    publish(&out, b"sealed").unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+    assert_eq!(std::fs::read(out).unwrap(), b"sealed");
+}
+
 async fn run(
     args: &RunArgs,
     runner: &str,
     operated_by: &str,
+    write_seal: impl FnOnce(&pipeline::RunOutput) -> anyhow::Result<()>,
 ) -> anyhow::Result<pipeline::RunOutput> {
     let env = Environment::load(&args.env)?;
     let (reference, reference_sha256) = Reference::load(&env.reference)?;
@@ -432,6 +478,7 @@ async fn run(
         None => PathBuf::from("/var/tmp").join(format!("qed-run-{run_id}")),
     };
     std::fs::create_dir_all(&work)?;
+    check_destination(&args.out, &work, args.keep)?;
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let child;
     let analyzer = match args.analysis {
@@ -467,10 +514,40 @@ async fn run(
         modules: None,
     };
     let out = match &spec {
-        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
+        Spec::Pair(p) => pipeline::run_pair_for_seal(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
         Spec::Source(s) => pipeline::run_source(&ctx, s, false).await,
     };
+    let out = async {
+        let out = out?;
+        write_seal(&out)?;
+        if let Spec::Pair(spec) = &spec
+            && out.attestation.claim.result == qed_core::run::RunResult::Pass
+            && out
+                .attestation
+                .run
+                .limits
+                .contains_key("post_seal_step_timeout_s")
+        {
+            eprintln!(
+                "sealed {} before diagnostics",
+                out.attestation.attestation_sha256
+            );
+            let mut path = args.out.as_os_str().to_owned();
+            path.push(".advisory.json");
+            let report = pipeline::advisory::diagnose(&ctx, spec, &out)
+                .await
+                .and_then(|report| publish(Path::new(&path), &serde_json::to_vec_pretty(&report)?));
+            if let Err(e) = report {
+                eprintln!(
+                    "advisory report unavailable for {}: {e}",
+                    out.attestation.attestation_sha256
+                );
+            }
+        }
+        Ok(out)
+    }
+    .await;
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -743,13 +820,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Run(args) => {
-            let out = run(&args, "qed", "qed").await?;
+            let out = run(&args, "qed", "qed", |out| {
+                publish(
+                    &args.out.with_extension("declarations.json"),
+                    &serde_json::to_vec_pretty(&out.declarations)?,
+                )?;
+                publish(&args.out, &serde_json::to_vec_pretty(&out.attestation)?)
+            })
+            .await?;
             let a = &out.attestation;
-            std::fs::write(&args.out, serde_json::to_vec_pretty(a)?)?;
-            std::fs::write(
-                args.out.with_extension("declarations.json"),
-                serde_json::to_vec_pretty(&out.declarations)?,
-            )?;
             println!(
                 "{} {} {}",
                 a.claim.result.as_str(),
@@ -1126,22 +1205,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!("a witness key is 32 bytes"))?;
             let key = ed25519_dalek::SigningKey::from_bytes(&seed);
             let kid = qed_core::log::key_id(&key.verifying_key());
-            let out = run(&args, &kid, "witness").await?;
-            let payload = qed_core::witness::WitnessRun {
-                schema: qed_core::witness::SCHEMA.into(),
-                witness: kid,
-                subject_sha256: out.attestation.subject.digest()?,
-                declarations: out.declaration_hashes(),
-                attestation: out.attestation,
-                submitted_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            };
-            let signed = qed_core::witness::sign(&key, payload)?;
-            std::fs::write(&args.out, serde_json::to_vec_pretty(&signed)?)?;
-            println!(
-                "{} {}",
-                signed.payload.attestation.claim.result.as_str(),
-                signed.payload.attestation.attestation_sha256
-            );
+            run(&args, &kid, "witness", |out| {
+                let payload = qed_core::witness::WitnessRun {
+                    schema: qed_core::witness::SCHEMA.into(),
+                    witness: kid.clone(),
+                    subject_sha256: out.attestation.subject.digest()?,
+                    declarations: out.declaration_hashes(),
+                    attestation: out.attestation.clone(),
+                    submitted_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                };
+                let signed = qed_core::witness::sign(&key, payload)?;
+                publish(&args.out, &serde_json::to_vec_pretty(&signed)?)?;
+                println!(
+                    "{} {}",
+                    signed.payload.attestation.claim.result.as_str(),
+                    signed.payload.attestation.attestation_sha256
+                );
+                Ok(())
+            })
+            .await?;
         }
     }
     Ok(())

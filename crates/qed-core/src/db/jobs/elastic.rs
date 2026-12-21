@@ -113,7 +113,12 @@ const ELASTIC_CLAIM: &str = "
 const RUNNING_COUNTS: &str = "select cost_class, count(distinct coalesce(run_group, id)),
         count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check')),
         count(distinct coalesce(run_group, id)) filter (where kind in ('verify', 'export_check') and priority >= 0)
-     from jobs where state = 'running' group by cost_class";
+     from (
+        select cost_class, run_group, id, kind, priority from jobs where state = 'running'
+        union all
+        select cost_class, null::uuid, id, 'verify', 0 from pair_diagnostics
+        where active_until > statement_timestamp()
+     ) occupied group by cost_class";
 
 /// The priorities a take reads: interactive jobs, below zero ([`super::INTERACTIVE_PRIORITY`]), or
 /// batch work.
