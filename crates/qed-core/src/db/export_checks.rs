@@ -266,7 +266,7 @@ async fn create_private(
             "a check names its Lean module and its namespace".into(),
         ));
     }
-    if !serving.serves(&request.environment) {
+    if !serving.admits(request) {
         return Err(CreateError::Refused(Refusal::off(&request.environment)));
     }
     let request = &Request {

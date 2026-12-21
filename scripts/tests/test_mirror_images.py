@@ -99,9 +99,20 @@ class Pulls(unittest.TestCase):
                 match = re.match(r"^FROM\s+(\S+)(?:\s+AS\s+(\S+))?", line)
                 if match:
                     base, stage = match.groups()
-                    if base not in stages and base != "scratch" and not base.startswith("${"):
+                    if path == ROOT / "deploy/verify/Dockerfile" and stage == "fc_library":
+                        # This read-only first-party input is the FC image, not a third-party base.
+                        self.assertEqual(line, "FROM ghcr.io/stubbi/qed-env@sha256:"
+                                         "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef AS fc_library")
+                    elif base not in stages and base != "scratch" and not base.startswith("${"):
                         self.assertIn(base, copies(), f"{path}: {line}")
                     stages.add(stage)
+
+    def test_fc_table_requires_the_reproduced_digest_and_offline_library_mount(self):
+        text = (ROOT / "deploy/verify/Dockerfile").read_text()
+        self.assertIn("RUN --network=none --mount=type=bind,from=fc_library,", text)
+        self.assertIn("echo 'f9f1ddd2fb148c85488fd707b68a21b0a413949e97f6e988e08ea546847703fc  table'"
+                      " | sha256sum --check", text)
+        self.assertIn("COPY --from=fc_table /opt/qed/name-tables /opt/qed/name-tables", text)
 
     def test_buildkit_runs_from_its_copy(self):
         text = (ROOT / "scripts" / "install-ci-tools.sh").read_text()

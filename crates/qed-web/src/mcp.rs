@@ -281,7 +281,7 @@ pub struct NoArgs {}
 /// The tools to list: every tool, but the check tools only while QED takes checks somewhere
 /// (`QED_EXPORT_CHECKS`).
 pub fn tools_for(st: &AppState) -> Vec<Tool> {
-    let on = st.checks.any();
+    let on = st.checks.advertised();
     tools()
         .into_iter()
         .filter(|t| on || !CHECK_TOOLS.contains(&t.name.as_ref()))

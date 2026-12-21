@@ -339,7 +339,7 @@ impl Checker {
                 )
                 .await;
         };
-        if !self.serving.serves(&req.environment) {
+        if !self.serving.admits(req) {
             return self
                 .end(
                     claim,

@@ -151,8 +151,16 @@ as the client's build did, and writes the declarations the module adds. The `qed
 `qed-export` for each served toolchain. The exporter is untrusted, as the client is: QED reads its
 output as untrusted bytes in every case, as it reads the export of a sandboxed step today.
 
-**Off until its gate.** QED takes this kind only in the environments that the setting
-`QED_EXPORT_CHECKS` names. It names none until the Qualification gate passes (Work 10). Any other
+**Private trial, 21 December 2026.** The owner authorized a trial before the comparison
+cohort is complete. For this trial alone the worker and web service may name
+`v4.33.1-fc-9097e2f9` with one or two explicit `QED_FC_QUALIFICATION_OWNERS` account IDs.
+The runtime rejects missing or invalid IDs. Only fresh private submissions by these accounts
+may run. Each still goes through both counted kernels and sealing. This exception does not
+qualify public listings, other accounts or other environments. Remove the export settings to
+end the trial. A trial measurement cannot satisfy the public rollout criteria in Work 10.
+
+**General availability.** QED takes this kind only in the environments that the setting
+`QED_EXPORT_CHECKS` names. Outside the private trial it names none until the Qualification gate passes (Work 10). Any other
 submission of this kind is refused with the code `export_checks_off` and the compile path as its
 next step, and no run or entry is made.
 
