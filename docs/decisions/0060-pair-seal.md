@@ -31,6 +31,7 @@ claim are never used. The reaper sees both active kinds of work.
 
 Each advisory command has at most 60 seconds. Production stops dispatching
 after eight minutes including preparation and scheduling. The reservation
-expires after ten minutes even on a worker crash. The ordinary reaper handles
-leftover resources. The report is best effort. A worker interruption loses
+expires after ten minutes even on a worker crash. The ordinary reaper can remove any
+leftover Jobs and volumes for two minutes before a cancelled reservation
+releases its capacity. The report is best effort. A worker interruption loses
 only diagnostics. Retrying them must never resubmit a verdict.

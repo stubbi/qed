@@ -48,10 +48,12 @@ pub(super) async fn after_commit(
 ) {
     let result = run(app, ctx, spec, out, verification, since).await;
     let digest = match result {
-        Ok(digest) => Some(digest),
+        Ok(digest) => digest,
         Err(error) => {
             tracing::warn!(%verification,%error,"post-seal diagnostics incomplete");
-            None
+            // Cancellation can drop a submitted Job before normal cleanup. Let
+            // the reaper remove it in the final two minutes of this reservation.
+            return;
         }
     };
     if let Err(error)=sqlx::query("update pair_diagnostics set active_until=null, report_sha256=$2 where verification_id=$1 and active_until is not null")
@@ -162,6 +164,16 @@ mod tests {
                 .bind(1_i64)
                 .fetch_one(&pool)
         };
+        assert_eq!(room().await?, (false, false));
+        assert!(
+            jobs::claim_elastic(&pool, "w", &kinds, &classes, 60, Some(1))
+                .await?
+                .is_none()
+        );
+        // A cancelled diagnostic Job is reapable before another claim may
+        // take its capacity, even if the worker has disappeared.
+        sqlx::query("update pair_diagnostics set active_until=now()+interval '110 seconds' where verification_id=$1").bind(verification).execute(&pool).await?;
+        assert!(!crate::app::running_runs(&pool).await?.contains(&id));
         assert_eq!(room().await?, (false, false));
         assert!(
             jobs::claim_elastic(&pool, "w", &kinds, &classes, 60, Some(1))

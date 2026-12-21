@@ -416,6 +416,40 @@ fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Both run modes publish before cleanup. Check the directory that will contain
+// the atomic rename, resolving symlinks and parent components.
+fn check_destination(out: &Path, work: &Path, keep: bool) -> anyhow::Result<()> {
+    if !keep {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        anyhow::ensure!(
+            !parent.canonicalize()?.starts_with(work.canonicalize()?),
+            "--out would be removed with --work; use a separate output directory or --keep"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn output_survives_work_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    for root in [&work, &alias] {
+        assert!(check_destination(&root.join("seal.json"), &work, false).is_err());
+        assert!(check_destination(&root.join("seal.json"), &work, true).is_ok());
+    }
+    let out = dir.path().join("record.json");
+    check_destination(&out, &work, false).unwrap();
+    publish(&out, b"sealed").unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+    assert_eq!(std::fs::read(out).unwrap(), b"sealed");
+}
+
 async fn run(
     args: &RunArgs,
     runner: &str,
@@ -444,6 +478,7 @@ async fn run(
         None => PathBuf::from("/var/tmp").join(format!("qed-run-{run_id}")),
     };
     std::fs::create_dir_all(&work)?;
+    check_destination(&args.out, &work, args.keep)?;
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let child;
     let analyzer = match args.analysis {
