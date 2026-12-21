@@ -475,6 +475,44 @@ async fn limits_of(state: &AppState, owner: Uuid) -> AccountLimits {
     qed_core::db::account_limits::effective_or_default(&state.db, owner).await
 }
 
+fn account_checks_scope() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_export",
+        "Direct verification accepts standalone modules with only Init, up to 128 KiB of export and 64 KiB of source.",
+        "Use an export from Lean 4.33.1 with 1 to 16 declarations. Leave out targets, statements and registry imports. Use source submission for other modules.",
+    )
+}
+
+fn account_checks_export(bytes: u64, declarations: u64, imports: &[String]) -> bool {
+    bytes <= Serving::ACCOUNT_BYTES
+        && (1..=16).contains(&declarations)
+        && (1..=2).contains(&imports.len())
+        && imports.iter().all(|i| i == "Init")
+}
+
+#[test]
+fn account_checks_allows_native_duplicate_init_but_no_other_import() {
+    assert!(account_checks_export(
+        Serving::ACCOUNT_BYTES,
+        16,
+        &["Init".into(), "Init".into()]
+    ));
+    assert!(account_checks_export(10, 1, &["Init".into()]));
+    assert!(!account_checks_export(
+        10,
+        1,
+        &["Init".into(), "Mathlib".into()]
+    ));
+    assert!(!account_checks_export(10, 1, &[]));
+    assert!(!account_checks_export(10, 17, &["Init".into()]));
+    assert!(!account_checks_export(
+        Serving::ACCOUNT_BYTES + 1,
+        1,
+        &["Init".into()]
+    ));
+}
+
 /// Count one check request of `owner` against its check requests a minute. Reads and uploads count
 /// against the account's API requests a minute instead (`api::read_limits`), so polling a check
 /// never uses up the requests that make checks.
@@ -790,6 +828,20 @@ pub async fn put_export(
     if declared.is_some_and(|n| n > MAX_EXPORT_BYTES) {
         return Err(refused(rules::too_large()));
     }
+    if st.checks.serving.account_checks() {
+        if declared.is_none_or(|n| n > Serving::ACCOUNT_BYTES) {
+            return Err(account_checks_scope());
+        }
+        let decision = st
+            .limiter
+            .hit(per_minute("direct-uploads", 12), &owner.id.to_string());
+        if !decision.allowed {
+            return Err(ApiError::account_limited(
+                &decision,
+                "direct uploads a minute",
+            ));
+        }
+    }
     let left = budget(&st, owner.id, declared.unwrap_or(0)).await?;
     let slot = slot(&st, owner.id, declared).await?;
     // Every upload that records no export for the sender's doing is charged, so holding a slot is
@@ -847,6 +899,11 @@ async fn take(
             ));
         }
     };
+    if st.checks.serving.account_checks()
+        && !account_checks_export(summary.bytes, summary.declarations, &summary.imports)
+    {
+        return Err(Failed::Refused(account_checks_scope()));
+    }
     if summary.sha256 != sha256 {
         return Err(Failed::Refused(ApiError::bad_request(
             format!(
@@ -898,6 +955,20 @@ pub async fn upload_inline(
     export: &str,
 ) -> Result<ExportSummary, ApiError> {
     gate(st, owner, environment)?;
+    if st.checks.serving.account_checks() {
+        if export.len() as u64 > Serving::ACCOUNT_BYTES {
+            return Err(account_checks_scope());
+        }
+        let decision = st
+            .limiter
+            .hit(per_minute("direct-uploads", 12), &owner.id.to_string());
+        if !decision.allowed {
+            return Err(ApiError::account_limited(
+                &decision,
+                "direct uploads a minute",
+            ));
+        }
+    }
     if export.len() > MCP_EXPORT_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -919,6 +990,11 @@ pub async fn upload_inline(
     let mut scanner = Scanner::new();
     scanner.feed(export.as_bytes()).map_err(refused)?;
     let summary = scanner.finish().map_err(refused)?;
+    if st.checks.serving.account_checks()
+        && !account_checks_export(summary.bytes, summary.declarations, &summary.imports)
+    {
+        return Err(account_checks_scope());
+    }
     let Some(store) = st.checks.store.as_ref() else {
         return Err(off(None));
     };
@@ -1116,6 +1192,17 @@ pub async fn admissible(
     let export = db::export(&st.db, owner.id, &request.export_sha256)
         .await?
         .ok_or_else(|| not_uploaded(&request.export_sha256))?;
+    if st.checks.serving.account_checks()
+        && (!account_checks_export(export.bytes, export.declarations, &export.imports)
+            || request.fields.visibility != rules::Visibility::Private
+            || !request.fields.imports.is_empty()
+            || request.fields.target.is_some()
+            || !request.fields.statements.is_empty()
+            || request.fields.kernel_time != rules::KernelTime::Check
+            || request.fields.source.len() > Serving::ACCOUNT_SOURCE)
+    {
+        return Err(account_checks_scope());
+    }
     // The record and the reuse key name the module the export's header names, so the request may
     // not name another.
     if request.fields.module != export.module {
@@ -1151,6 +1238,9 @@ pub async fn admissible_batch(
         let qed_source::verification::Input::Export(spec) = &item.input else {
             continue;
         };
+        if st.checks.serving.account_checks() {
+            return Err(account_checks_scope());
+        }
         let request = spec.request(&item.environment);
         admissible(st, &owner, &request).await.map_err(|mut e| {
             e.message = format!("Item {}: {}", item.key, e.message);
@@ -1394,10 +1484,35 @@ async fn intake(
     via: Via,
 ) -> Result<(kind::Request, OwnedSemaphorePermit), ApiError> {
     check_request(st, owner.id).await?;
+    if st.checks.serving.account_checks() {
+        if via == Via::Batch {
+            return Err(account_checks_scope());
+        }
+        let account = st
+            .limiter
+            .hit(per_minute("direct-checks", 6), &owner.id.to_string());
+        if !account.allowed {
+            return Err(ApiError::account_limited(
+                &account,
+                "direct checks a minute",
+            ));
+        }
+        let site = st.limiter.hit(per_minute("direct-site", 12), "all");
+        if !site.allowed {
+            return Err(ApiError::unavailable(
+                "The verification service is busy.",
+                "Retry in one minute.",
+            ));
+        }
+    }
     let export = admissible(st, owner, request).await?;
     let source = source_of(&request.fields.source);
     let slot = st.checks.reserve_source().map_err(not_created)?;
-    Ok((db::request(owner.id, request, &export, source, via), slot))
+    let mut made = db::request(owner.id, request, &export, source, via);
+    if st.checks.serving.account_checks() {
+        made.fresh = true;
+    }
+    Ok((made, slot))
 }
 
 /// Make the checks of a batch's pending check items, after the batch was recorded or sent again.

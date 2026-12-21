@@ -497,7 +497,8 @@ impl Checker {
             read.target_sha256.as_deref(),
             &basis,
         )?;
-        if !challenge
+        if !self.serving.account_checks()
+            && !challenge
             && req.imports.is_empty()
             && reuse::may_take(req)
             && let Some(hit) = self
@@ -516,6 +517,54 @@ impl Checker {
                 verification_id: Some(hit.verification_id),
             };
             return self.end(claim, check, first, end).await;
+        }
+        // Account verification never creates a one-shot pod. Demand both resident
+        // pools before opening a run, so a busy pool cannot leave a partial run.
+        let account_checks = self.serving.account_checks();
+        if account_checks {
+            if read.library_modules != ["Init"]
+                || read.resolved.is_some()
+                || read.canonical_bytes > 1 << 20
+                || !(1..=16).contains(&read.declarations.len())
+            {
+                return self
+                    .end(
+                        claim,
+                        check,
+                        first,
+                        End::refused(&Refusal {
+                            code: Code::Refused,
+                            message: "Unsupported standalone module.".into(),
+                            next_step: "Submit a small standalone proof importing only Init."
+                                .into(),
+                            renews_at: None,
+                            defect: None,
+                        }),
+                    )
+                    .await;
+            }
+            if read.step.verdict != StepVerdict::Rejected {
+                let ready = tokio::time::timeout(Duration::from_secs(12), async {
+                    while !self.slots.ready_for(req, &read, check.id).await {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await;
+                if ready.is_err() {
+                    return self
+                        .end(
+                            claim,
+                            check,
+                            first,
+                            fault(
+                                Code::NoRoom,
+                                "The verification service has no ready checker pair. Retry in a minute."
+                                    .into(),
+                            ),
+                        )
+                        .await;
+                }
+            }
         }
         // The run.
         let subject = Subject::Export(export_subject(req, &read, &image));
@@ -549,7 +598,7 @@ impl Checker {
         } else {
             let ready =
                 req.first_path() == CheckPath::Lane && self.slots.ready_for(req, &read, run).await;
-            let mut attempt = rules::first(req, ready);
+            let mut attempt = rules::first(req, account_checks || ready);
             loop {
                 path = attempt.path;
                 let Some(ran) = self
@@ -579,6 +628,11 @@ impl Checker {
                 attempts.push(record);
                 match rules::after(req.kernel_time, &attempt, &ends) {
                     Next::Decided(Counted::Accepted | Counted::Rejected) => {
+                        kernels = done;
+                        break;
+                    }
+                    Next::Retry(_) if account_checks => {
+                        code = Some((Code::Fault,"The verification service could not finish in warm slots. Retry in a minute.".into()));
                         kernels = done;
                         break;
                     }
@@ -783,12 +837,14 @@ impl Checker {
             run_id: Some(run),
             verification_id: None,
         };
-        let registration =
-            (result == RunResult::Pass && !read.entries.is_empty()).then(|| db::Registration {
-                serving: &self.serving,
-                imports: entries::imports(&read),
-                entries: std::mem::take(&mut read.entries),
-            });
+        let registration = (!account_checks
+            && result == RunResult::Pass
+            && !read.entries.is_empty())
+        .then(|| db::Registration {
+            serving: &self.serving,
+            imports: entries::imports(&read),
+            entries: std::mem::take(&mut read.entries),
+        });
         let verification = match db::record_with_entries(
             &self.pool,
             claim,
@@ -810,7 +866,8 @@ impl Checker {
             }
         };
         // After the seal: entries and the table. Neither changes the verdict.
-        if !challenge
+        if !self.serving.account_checks()
+            && !challenge
             && req.imports.is_empty()
             && result == RunResult::Pass
             && let Err(error) = self
@@ -821,7 +878,8 @@ impl Checker {
             tracing::warn!(check = %check.id, error = %format!("{error:#}"),
                 "the run's registry entries could not be recorded; its verdict stands");
         }
-        if !challenge
+        if !self.serving.account_checks()
+            && !challenge
             && req.imports.is_empty()
             && reuse::may_answer(req)
             && reuse::may_record(result)

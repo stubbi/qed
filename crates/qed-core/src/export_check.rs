@@ -53,6 +53,7 @@ pub const DEFAULT_IN_FLIGHT_CAP: i32 = 4;
 pub struct Serving {
     environments: BTreeSet<String>,
     fc_trial: Option<BTreeSet<Uuid>>,
+    fc_accounts: bool,
 }
 
 impl Serving {
@@ -62,8 +63,10 @@ impl Serving {
     /// `QED_EXPORT_CHECKS`: a value that is not UTF-8 stops the process at start instead of
     /// turning the path off.
     pub fn from_env() -> anyhow::Result<Serving> {
-        Serving::from_var(std::env::var(Serving::VAR))?
-            .restrict_fc(std::env::var("QED_FC_QUALIFICATION_OWNERS").ok().as_deref())
+        Serving::from_var(std::env::var(Serving::VAR))?.fc_access(
+            std::env::var("QED_FC_QUALIFICATION_OWNERS").ok().as_deref(),
+            std::env::var("QED_FC_ACCESS").ok().as_deref(),
+        )
     }
 
     /// [`Serving::from_env`] of what `std::env::var` returned.
@@ -99,6 +102,7 @@ impl Serving {
         Ok(Serving {
             environments,
             fc_trial: None,
+            fc_accounts: false,
         })
     }
 
@@ -107,7 +111,32 @@ impl Serving {
         Serving {
             environments: environments.into_iter().map(Into::into).collect(),
             fc_trial: None,
+            fc_accounts: false,
         }
+    }
+
+    pub const ACCOUNT_BYTES: u64 = 128 * 1024;
+    pub const ACCOUNT_SOURCE: usize = 64 * 1024;
+
+    /// A separate, explicit opt-in. Removing an allowlist alone never opens access.
+    pub fn fc_access(mut self, owners: Option<&str>, mode: Option<&str>) -> anyhow::Result<Self> {
+        if let Some(mode) = mode {
+            anyhow::ensure!(
+                mode == "accounts-init-v1"
+                    && owners.is_none()
+                    && self.environments.len() == 1
+                    && self.serves(qed_source::check::FC_ENVIRONMENT)
+                    && self.fc_trial.is_none(),
+                "QED_FC_ACCESS requires accounts-init-v1, only the FC environment, and no qualification owners"
+            );
+            self.fc_accounts = true;
+            return Ok(self);
+        }
+        self.restrict_fc(owners)
+    }
+
+    pub fn account_checks(&self) -> bool {
+        self.fc_accounts
     }
 
     /// Production FC intake is private until the public rollout. A missing
@@ -134,6 +163,7 @@ impl Serving {
 
     pub fn admits_owner(&self, environment: &str, owner: Uuid) -> bool {
         self.serves(environment)
+            && (!self.fc_accounts || !owner.is_nil())
             && (!self.private_trial(environment)
                 || self
                     .fc_trial
@@ -142,8 +172,19 @@ impl Serving {
     }
 
     pub fn admits(&self, request: &Request) -> bool {
-        self.admits_owner(&request.environment, request.owner)
-            && (!self.private_trial(&request.environment)
+        (!self.account_checks()
+            || (matches!(request.via, Via::Rest | Via::Mcp | Via::Cli)
+                && matches!(request.subject, Subject::Module)
+                && request.imports.is_empty()
+                && request.candidate.is_none()
+                && request.kernel_time == KernelTime::Check
+                && request.export.bytes <= Self::ACCOUNT_BYTES
+                && request
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.bytes <= Self::ACCOUNT_SOURCE as u64)))
+            && self.admits_owner(&request.environment, request.owner)
+            && (!(self.fc_accounts || self.private_trial(&request.environment))
                 || (request.visibility == Visibility::Private && request.fresh))
     }
 
@@ -376,6 +417,70 @@ fn fc_runtime_is_private_and_needs_named_owners() {
     r.visibility = Visibility::Private;
     r.owner = b;
     assert!(!trial.admits(&r));
+}
+
+#[test]
+fn account_checks_requires_explicit_mode_and_only_fresh_private_rest_modules() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let mode = Some("accounts-init-v1");
+    assert!(Serving::only([fc]).fc_access(None, None).is_err());
+    assert!(Serving::only([fc]).fc_access(None, Some("on")).is_err());
+    assert!(Serving::only([fc]).fc_access(Some("*"), mode).is_err());
+    assert!(
+        Serving::only([fc, "v4.36.0-core"])
+            .fc_access(None, mode)
+            .is_err()
+    );
+    let serving = Serving::only([fc]).fc_access(None, mode).unwrap();
+    let mut r = tests::sample_request();
+    r.owner = Uuid::from_u128(42);
+    r.visibility = Visibility::Private;
+    r.via = Via::Rest;
+    r.kernel_time = KernelTime::Check;
+    r.fresh = true;
+    r.imports.clear();
+    assert!(!serving.admits(&r));
+    r.subject = Subject::Module;
+    assert!(serving.admits(&r));
+    r.owner = Uuid::from_u128(43);
+    assert!(serving.admits(&r));
+    for via in [Via::Mcp, Via::Cli] {
+        assert!(serving.admits(&Request { via, ..r.clone() }));
+    }
+    for denied in [
+        Request {
+            owner: Uuid::nil(),
+            ..r.clone()
+        },
+        Request {
+            fresh: false,
+            ..r.clone()
+        },
+        Request {
+            visibility: Visibility::Public,
+            ..r.clone()
+        },
+        Request {
+            via: Via::Batch,
+            ..r.clone()
+        },
+        Request {
+            kernel_time: KernelTime::Batch,
+            ..r.clone()
+        },
+        Request {
+            imports: tests::sample_request().imports,
+            ..r.clone()
+        },
+        Request {
+            source: None,
+            ..r.clone()
+        },
+    ] {
+        assert!(!serving.admits(&denied));
+    }
+    r.export.bytes = Serving::ACCOUNT_BYTES + 1;
+    assert!(!serving.admits(&r));
 }
 
 fn permitted(list: &str, owner: Uuid) -> bool {

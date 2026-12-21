@@ -55,12 +55,48 @@ fn allowed_closures(value: &str) -> anyhow::Result<Closures> {
     Ok(allowed)
 }
 
+fn account_pool(settings: &crate::slots::Settings, imports: &Closures) -> bool {
+    settings.on()
+        && settings.environments.contains(FC)
+        && settings.ready > 0
+        && settings.max >= 2
+        && imports.len() == 1
+        && imports.contains(&vec!["Init".to_string()])
+}
+
+#[test]
+fn standalone_checks_need_a_complete_init_pair() {
+    let init = allowed_closures(r#"["Init"]"#).unwrap();
+    let mut settings = crate::slots::Settings::default();
+    settings.environments.insert(FC.into());
+    settings.share = 10;
+    settings.ready = 1;
+    settings.max = 2;
+    assert!(account_pool(&settings, &init));
+    assert!(!account_pool(
+        &settings,
+        &allowed_closures(r#"["Mathlib"]"#).unwrap()
+    ));
+    settings.max = 1;
+    assert!(!account_pool(&settings, &init));
+    settings.max = 2;
+    settings.ready = 0;
+    assert!(!account_pool(&settings, &init));
+    settings.ready = 1;
+    settings.share = 0;
+    assert!(!account_pool(&settings, &init));
+}
+
 pub(super) fn configured(
     app: &crate::app::App,
     serving: &Serving,
     pods: Arc<steps::OneShotPods>,
 ) -> anyhow::Result<Arc<dyn Kernels>> {
     let Ok(value) = std::env::var("QED_FC_WARM_IMPORTS") else {
+        ensure!(
+            !serving.account_checks(),
+            "standalone checks require QED_FC_WARM_IMPORTS"
+        );
         return Ok(Arc::new(NoSlots));
     };
     ensure!(
@@ -80,8 +116,12 @@ pub(super) fn configured(
             && (30..=120).contains(&slots.settings.wall_secs),
         "incompatible FC slot settings"
     );
+    ensure!(
+        !serving.account_checks() || account_pool(&slots.settings, &imports),
+        "standalone checks need two enabled slots and only the Init pool"
+    );
     Ok(Arc::new(Lane {
-        trial: serving.private_trial(FC),
+        trial: serving.private_trial(FC) || serving.account_checks(),
         pair: Default::default(),
         slots,
         pods,
