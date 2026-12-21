@@ -127,7 +127,17 @@ def cargo_build(dockerfile):
 def copied(dockerfile):
     """The paths of the build context that a Dockerfile copies."""
     sources = []
-    for line in (ROOT / dockerfile).read_text().splitlines():
+    lines = (ROOT / dockerfile).read_text().splitlines()
+    for line in lines:
+        # The library comes entirely from a pinned image. Its pin and mount
+        # are both in the Dockerfile, already a tracked input of read_by.
+        if dockerfile == "deploy/verify/Dockerfile" and line == (
+                "RUN --network=none --mount=type=bind,from=fc_library,"
+                "source=/opt/env/v4.33.1-fc-9097e2f9/lib/lean,target=/input/lean <<'TABLE'"):
+            assert [stage for stage in lines if stage.lower().endswith(" as fc_library")] == [
+                "FROM ghcr.io/stubbi/qed-env@sha256:"
+                "ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef AS fc_library"]
+            continue
         assert "--mount=type=bind" not in line, f"{dockerfile}: {line}: teach this test what the mount reads"
         words = line.split()
         if words[:1] in (["COPY"], ["ADD"]):

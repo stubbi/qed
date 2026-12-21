@@ -607,6 +607,60 @@ async fn closure_members<'e, E: PgExecutor<'e>>(
         .collect()
 }
 
+/// A private worker must defer an import that needs a fresh trusted
+/// check. Only Ready contains bytes that may be passed to the reader.
+#[derive(Debug)]
+pub enum CurrentImports {
+    Ready(Vec<LoadedModule>),
+    Recheck(Vec<Due>),
+}
+
+/// Resolve only the authenticated owner's visible closure for the current
+/// environment and image. The caller supplies the mounted link, its verifier
+/// digest and active policy. A different release must run its own trusted
+/// checks before any stored lines are returned for dispatch.
+pub async fn current_imports(
+    pool: &PgPool,
+    owner: Uuid,
+    roots: &[crate::export_check::Import],
+    export: Sizes,
+    link: &Link<'_>,
+    defects: &[Defect],
+    verifier: &str,
+) -> Result<CurrentImports, IntakeError> {
+    let limits = Limits::INITIAL;
+    if roots.len() as u64 > limits.imports {
+        return Err(IntakeError::TooManyImports {
+            count: roots.len() as u64,
+            limit: limits.imports,
+        });
+    }
+    let hashes: Vec<_> = roots.iter().map(|r| r.hash.clone()).collect();
+    let c = closure(pool, Scope::Owner(owner), &hashes, export, &limits).await?;
+    limits.check(c.sizes())?;
+    let mut names = HashSet::new();
+    for root in roots {
+        if !names.insert(&root.module)
+            || !c
+                .imports()
+                .iter()
+                .any(|m| m.module_sha256 == root.hash && m.lean_module == root.module)
+        {
+            return Err(IntakeError::UnknownModule(root.hash.clone()));
+        }
+    }
+    for m in c.modules() {
+        if m.environment != link.environment || m.image_digest != link.image.digest() {
+            return Err(IntakeError::UnknownModule(m.module_sha256.clone()));
+        }
+    }
+    let due = counting(pool, &c, link, defects, verifier).await?;
+    if !due.is_empty() {
+        return Ok(CurrentImports::Recheck(due));
+    }
+    Ok(CurrentImports::Ready(load(pool, &c).await?))
+}
+
 /// Whether every module of `closure` counts in `link` under the active `defects`, as
 /// [`counting`](crate::registry_entries::counting) defines it. On success, the modules whose
 /// trusted checks under `verifier` in the link are due: the caller runs them from stored data and
@@ -1004,6 +1058,45 @@ async fn sealed_run(conn: &mut PgConnection, id: Uuid) -> Result<SealedRun, Reco
                 == Some("private")
                 && v_owner.is_none_or(|o| o == owner) =>
         {
+            Scope::Owner(owner)
+        }
+        ("private", None) if v_owner.is_some() => {
+            // A private check submitted through the export API can have no candidate.
+            // Verify ownership through the exact completed check, never owner_id alone.
+            let crate::attestation::Subject::Export(subject) = &a.subject else {
+                return Err(wrong("a candidate-less run must be an export"));
+            };
+            let check = a
+                .export_check
+                .as_ref()
+                .and_then(|r| Uuid::parse_str(&r.check).ok())
+                .ok_or_else(|| wrong("missing export check"))?;
+            let run = Uuid::parse_str(&a.run.run_id).map_err(|_| wrong("missing export run"))?;
+            let owner = v_owner.ok_or_else(|| wrong("missing owner"))?;
+            let linked: bool = sqlx::query_scalar(
+                "select exists(select 1 from verifications v
+                   join export_checks e on e.verification_id=v.id and e.run_id=v.run_id
+                   join runs r on r.id=e.run_id and r.verification_id=v.id
+                  where v.id=$1 and e.id=$2 and r.id=$3 and v.kind='export'
+                    and e.owner_id=$4 and v.owner_id=e.owner_id
+                    and v.candidate_id is null and e.candidate_id is null
+                    and e.visibility='private' and v.visibility=e.visibility
+                    and e.environment_id=v.environment_id and e.export_sha256=$5
+                    and e.state='ended' and e.outcome=v.result and r.state='finished'
+                    and e.request->>'namespace'=$6 and e.request->>'module'=$7)",
+            )
+            .bind(id)
+            .bind(check)
+            .bind(run)
+            .bind(owner)
+            .bind(&subject.submitted.sha256)
+            .bind(&subject.namespace)
+            .bind(&subject.module)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !linked || subject.visibility != crate::export_check::Visibility::Private {
+                return Err(wrong("private export does not match the sealed request"));
+            }
             Scope::Owner(owner)
         }
         ("private", _) => {
@@ -1557,7 +1650,7 @@ fn module_problem(m: &NewModule, limits: &Limits, environment: &str) -> Option<S
     let mut seen = HashSet::new();
     for i in &m.imports {
         let ok = match i {
-            Import::Library(name) => is_lean_module(name),
+            Import::Library(name) => crate::registry_entries::is_library_module(name),
             Import::Registry(sha) => is_sha256(sha),
         };
         if !ok || !seen.insert(i) {
@@ -1722,6 +1815,33 @@ async fn record_check_in(
             ));
         }
     }
+    Ok(())
+}
+
+/// Resolve the sealed roots in the verification owner's scope, even for
+/// rejected and faulted runs that did not create a registry module.
+pub(super) async fn record_sealed_imports(
+    tx: &mut Transaction<'_, Postgres>,
+    verification_id: Uuid,
+    owner: Uuid,
+    environment: &str,
+    roots: &[crate::export_check::Import],
+) -> anyhow::Result<()> {
+    let hashes: Vec<_> = roots.iter().map(|r| r.hash.clone()).collect();
+    let rows = probe_modules(&mut **tx, &hashes, Some(owner)).await?;
+    anyhow::ensure!(rows.len() == roots.len(), "missing registry root");
+    let mut ids = Vec::new();
+    for (row, root) in rows.iter().zip(roots) {
+        let module = module_ref(row);
+        anyhow::ensure!(
+            module.environment == environment
+                && module.module_sha256 == root.hash
+                && module.lean_module == root.module,
+            "registry root differs from sealed import"
+        );
+        ids.push(module.id);
+    }
+    record_run_imports(tx, verification_id, &ids).await?;
     Ok(())
 }
 

@@ -28,6 +28,17 @@ pub const MAX_CLOSURE_MODULES: u64 = 256;
 pub const MAX_CLOSURE_BYTES: u64 = 16 << 20;
 /// The source, shown and never compiled: at most 256 KiB, ADR 0055's cap for a check's source.
 pub const MAX_SOURCE_BYTES: usize = 256 << 10;
+pub const FC_QUALIFICATION_BYTES: usize = 512 << 10;
+pub const FC_ENVIRONMENT: &str = "v4.33.1-fc-9097e2f9";
+
+/// The caller supplies qualification status from the authenticated account, never the payload.
+pub fn source_limit(environment: &str, private: bool, fresh: bool, qualification: bool) -> usize {
+    if qualification && private && fresh && environment == FC_ENVIRONMENT {
+        FC_QUALIFICATION_BYTES
+    } else {
+        MAX_SOURCE_BYTES
+    }
+}
 /// How deep one line of an export may nest JSON arrays and objects. A line of the export format
 /// nests at most four deep; the bound keeps a crafted line from reaching a recursive parser.
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -266,12 +277,21 @@ fn namespace(s: &str) -> bool {
 
 impl CheckRequest {
     pub fn validate(&self) -> Result<(), Refusal> {
+        self.validate_for_owner(false)
+    }
+
+    pub fn validate_for_owner(&self, qualification: bool) -> Result<(), Refusal> {
         if !environment_id(&self.environment) {
             return Err(invalid(
                 "environment must be an environment id such as v4.33.1-fc-9097e2f9",
             ));
         }
-        CheckSpec::validate_parts(&self.export_sha256, &self.fields)
+        CheckSpec::validate_parts(
+            &self.export_sha256,
+            &self.fields,
+            &self.environment,
+            qualification,
+        )
     }
 
     /// The request as a batch item's check.
@@ -292,7 +312,7 @@ impl CheckRequest {
 
 impl CheckSpec {
     pub fn validate(&self) -> Result<(), Refusal> {
-        Self::validate_parts(&self.export_sha256, &self.fields)
+        Self::validate_parts(&self.export_sha256, &self.fields, "", false)
     }
 
     /// The request of this check in `environment`.
@@ -304,7 +324,12 @@ impl CheckSpec {
         }
     }
 
-    fn validate_parts(export: &str, f: &CheckFields) -> Result<(), Refusal> {
+    pub(crate) fn validate_parts(
+        export: &str,
+        f: &CheckFields,
+        environment: &str,
+        qualification: bool,
+    ) -> Result<(), Refusal> {
         if let Some(field) = f.unknown.keys().next() {
             return Err(invalid(format!(
                 "{field} is not a field of a check; olean and other compiled files are never accepted"
@@ -337,11 +362,17 @@ impl CheckSpec {
                 )));
             }
         }
-        if f.source.len() > MAX_SOURCE_BYTES {
+        let limit = source_limit(
+            environment,
+            f.visibility == Visibility::Private,
+            f.fresh,
+            qualification,
+        );
+        if f.source.len() > limit {
             return Err(refuse(
                 "source_too_large",
                 format!(
-                    "The source is {} bytes; at most {MAX_SOURCE_BYTES} are allowed.",
+                    "The source is {} bytes; at most {limit} are allowed.",
                     f.source.len()
                 ),
                 "Send the module's own source only. QED shows it and never compiles it.",
@@ -1145,6 +1176,29 @@ mod tests {
             "namespace": "lefttosolve/pr-1"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn larger_sources_require_fresh_private_fc_qualification() {
+        let mut r = request();
+        r.fields.source = "α".repeat(FC_QUALIFICATION_BYTES / 2);
+        r.fields.fresh = true;
+        r.validate_for_owner(true).unwrap();
+        assert_eq!(r.validate().unwrap_err().code, "source_too_large");
+        r.fields.source.push('x');
+        assert_eq!(
+            r.validate_for_owner(true).unwrap_err().code,
+            "source_too_large"
+        );
+        r.fields.source.pop();
+        r.fields.visibility = Visibility::Public;
+        assert!(r.validate_for_owner(true).is_err());
+        r.fields.visibility = Visibility::Private;
+        r.fields.fresh = false;
+        assert!(r.validate_for_owner(true).is_err());
+        r.fields.fresh = true;
+        r.environment = "v4.36.0-core".into();
+        assert!(r.validate_for_owner(true).is_err());
     }
 
     #[test]

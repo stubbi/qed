@@ -288,6 +288,7 @@ async fn no_child_or_missing_or_changed_table_gives_no_reading() {
     let (table, req, export) = sample(dir.path());
     let path = table.path.clone();
     let mut reader = Mounted {
+        resolver: None,
         analyzer: Arc::new(Analyzer::in_process()),
         tables: BTreeMap::new(),
     };
@@ -308,4 +309,49 @@ async fn no_child_or_missing_or_changed_table_gives_no_reading() {
     assert!(fault(reader.read(&req, &export, dir.path()).await).contains("SHA-256"));
     fs::remove_file(&path).unwrap();
     assert!(fault(reader.read(&req, &export, dir.path()).await).contains("table.bin"));
+}
+
+#[test]
+fn private_entries_match_the_reading_and_reject_substitutions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, req, export) = sample(dir.path());
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    let r = read(&ask);
+    let path = ask.entries_out.as_ref().unwrap();
+    let rows = fs::read_to_string(path).unwrap();
+    let verified = super::super::entries::verified(&ask, &r).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].key(), r.entries[0].entry_sha256);
+    for changed in [
+        String::new(),
+        rows.repeat(2),
+        rows.replace("solution", "elsewhere"),
+    ] {
+        fs::write(path, changed).unwrap();
+        assert!(super::super::entries::verified(&ask, &r).is_err());
+    }
+}
+
+#[test]
+fn challenge_requires_fresh_unique_named_statements_and_matching_entry_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, mut req, export) = sample(dir.path());
+    req.subject = Subject::Challenge {
+        statements: vec!["solution".into()],
+    };
+    req.fresh = true;
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    assert_eq!(ask.statements, ["solution"]);
+    for names in [vec![], vec![""], vec!["solution", "solution"]] {
+        req.subject = Subject::Challenge {
+            statements: names.into_iter().map(String::from).collect(),
+        };
+        assert!(request(&req, &table, &export, dir.path()).is_err());
+    }
+    req.subject = Subject::Module;
+    let ask = request(&req, &table, &export, dir.path()).unwrap();
+    let mut r = read(&ask);
+    assert!(listed(&r, &["solution".into()]).is_err());
+    r.declarations[0].statement_entry = true;
+    assert!(super::super::entries::verified(&ask, &r).is_err());
 }

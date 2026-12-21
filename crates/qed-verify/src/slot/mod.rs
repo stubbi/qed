@@ -102,6 +102,8 @@ pub struct Args {
     pub kernel: Option<String>,
     pub binary: Option<PathBuf>,
     pub mode: KernelMode,
+    /// Operator-selected library pins and ordered import roots, before any request.
+    pub resident: Option<String>,
     /// The digest of the import closure the slot loaded before its lease (`--closure`); `None`
     /// for a self-contained export. A request must name the same, or none when this is `None`.
     pub closure: Option<String>,

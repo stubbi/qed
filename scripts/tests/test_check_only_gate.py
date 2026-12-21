@@ -22,6 +22,7 @@ from support import ROOT
 sys.path.insert(0, str(ROOT / "scripts" / "qualification" / "check-only"))
 import corpus  # noqa: E402
 import gate  # noqa: E402
+import roundtrip  # noqa: E402
 
 ADR = ROOT / "docs" / "decisions" / "0056-check-submitted-declarations.md"
 DOC = ROOT / "docs" / "qualification" / "check-only.md"
@@ -418,8 +419,18 @@ def cohort_records(co, path="lane", mode="api", **kw):
         r = sealed(path=path, check_id=f"{path}-check-{i}", run_id=f"{path}-run-{i}", **kw)
         att = r["attestation"]
         att["export_check"]["counted_result"] = "journaled"
+        if path == "lane":
+            for n, step in enumerate(s for s in att["steps"] if s["kind"] == "kernel"):
+                serial = i * len(KERNELS) + n + 1
+                step["sandbox"] = "slot:gvisor-qed"
+                step["outputs"] = {"input_sha256": "a" * 64, "slot": {
+                    "role": "kernel", "sandbox": step["sandbox"], "pool": f"{n + 1:016x}",
+                    "pod": f"qed-slot-{serial}", "generation": serial,
+                    "lease": str(gate.uuid.UUID(int=serial)), "ready_ms": 0,
+                    "attach_ms": 50, "exit_to_watch_ms": 1}}
         att["export_check"]["attempts"][0]["kernels"] = [
-            {"name": s["name"], "cpu_ms": s["cpu_ms"], "slot": "generic" if path == "lane" else None,
+            {"name": s["name"], "cpu_ms": s["cpu_ms"],
+             "slot": s["outputs"]["slot"]["pool"] if path == "lane" else None,
              "end": "accepted" if s["verdict"] == "ok" else "rejected"}
             for s in att["steps"] if s["kind"] == "kernel"]
         r["attestation_sha256"] = gate.attestation_digest(att)
@@ -883,11 +894,35 @@ class Bars(WithLogFixture):
             result = reseal(r, change)
             self.assertTrue(gate.lane_measurement(result, gate.ENVIRONMENT)["why"])
 
+    def test_warm_slots_need_matching_single_use_placements(self):
+        co = cohort_file(2)
+        lane = cohort_records(co)
+        r = lane[0]["result"]
+        def first(a):
+            return a["steps"][0]["outputs"]
+        other = r["attestation"]["steps"][1]["outputs"]["slot"]
+        for change in (
+            lambda a: first(a).pop("slot"),
+            lambda a: first(a).update(input_sha256="b" * 64),
+            lambda a: a["steps"][0].update(sandbox="pod:gvisor"),
+            lambda a: first(a)["slot"].update(pool="f" * 16),
+            lambda a: first(a)["slot"].update(lease=other["lease"]),
+            lambda a: first(a)["slot"].update(generation=other["generation"]),
+            lambda a: first(a)["slot"].update(pod=other["pod"]),
+            lambda a: first(a)["slot"].update(ready_ms=False),
+        ):
+            self.assertTrue(gate.lane_measurement(reseal(r, change), gate.ENVIRONMENT)["why"])
+        self.assertTrue(gate.lane_measurement(dict(r, cache_hit=True), gate.ENVIRONMENT)["why"])
+        lane[1]["result"] = reseal(lane[1]["result"], lambda a: first(a)["slot"].update(
+            lease=first(r["attestation"])["slot"]["lease"]))
+        rep = gate.judge_all(lane + cohort_records(co, path="batch"), PROD, [], [], {}, args(cohort_file=co))
+        self.assertEqual(rep["bars"]["checks_timed"], 1)
+        self.assertIn(lane[1]["proof"], rep["bars"]["incomplete"])
+
     def test_measurements_must_agree_with_the_record(self):
         r = cohort_records(cohort_file(1))[0]["result"]
         r["cpu"]["check_ms"] = 1
         # A slot is a pod even when its sandbox names a runtime class.
-        r = reseal(r, lambda a: a["steps"][0].update(sandbox="gvisor-qed"))
         self.assertEqual(gate.lane_measurement(r, gate.ENVIRONMENT)["cpu_ms"], 6100 + 2 * gate.POD_CPU_MS)
         for change in (
             lambda a: a["export_check"]["attempts"][0]["kernels"][0].update(cpu_ms=1),
@@ -1366,6 +1401,22 @@ class Client(unittest.TestCase):
         case = {"id": "controls/x", "expect": {"outcome": "pass"}}
         self.assertEqual(gate.judge_case(case, res, {}, {})[0], "pass")
 
+    def test_upload_and_server_intervals_stay_separate_from_the_latency_bar(self):
+        api = FakeIntake()
+        api.details.update(created_at="2026-12-20T00:00:00Z", started_at="2026-12-20T00:00:00.125Z",
+                           ended_at="2026-12-20T00:00:01.625Z")
+        with export_file() as f, patch.object(gate.time, "monotonic",
+                                               side_effect=[1, 1.25, 1.5, 1.5, 1.5, 2]):
+            api.record = sealed(export=corpus.sha256(Path(f).read_bytes()))
+            timing = gate.ApiBackend(api, gate.ENVIRONMENT).run("check", lane_request(f))["timing"]
+        self.assertEqual(timing["upload_ms"], 250)
+        self.assertEqual(timing["queue_ms"], 125)
+        self.assertEqual(timing["start_to_end_ms"], 1500)
+        self.assertEqual(timing["counted_ms"], 500)
+        self.assertEqual(timing["upload_to_counted_ms"], 1000)
+        for start in (None, "", "2026-12-21T00:00:00Z", "2026-12-20T00:00:00"):
+            self.assertEqual(gate.server_intervals(dict(api.details, started_at=start)), {})
+
     def test_a_refused_upload_is_the_checks_refusal(self):
         with export_file() as f:
             api = FakeIntake(fail={"PUT": (413, {"error": {"code": "export_too_large"}})})
@@ -1481,6 +1532,42 @@ class Client(unittest.TestCase):
             self.assertTrue(other.sent("PUT"))
             self.assertFalse(primary.calls)
 
+    def test_named_reduction_hypothesis_needs_matching_prop_export_and_owner(self):
+        module, name = "OMAReductions.R_x", "OMA.R_x.H1"
+        baseline = {"target": name, "target_module": module}
+        reg = {"entries": {name: "c" * 64}, "definitions": [name], "statements": []}
+        with tempfile.TemporaryDirectory() as temp:
+            for prop in (True, False):
+                delta = corpus.Delta(tuple(module.split(".")), [("Init",)])
+                delta.add_def(name, delta.sort(0) if prop else delta.const("Nat"), delta.const("True"))
+                raw = delta.text().encode()
+                sha = corpus.sha256(raw)
+                item = {"sha256": sha, "bytes": len(raw), "file": sha + ".ndjson"}
+                path = Path(temp) / item["file"]
+                path.write_bytes(raw)
+                if prop:
+                    self.assertEqual(gate.cohort_target(baseline, {module: reg}, temp, item),
+                                     {"entry": "c" * 64})
+                else:
+                    with self.assertRaises(LookupError):
+                        gate.cohort_target(baseline, {module: reg}, temp, item)
+                for b, r in (({"target": name}, reg), (baseline, {**reg, "definitions": []})):
+                    with self.assertRaises(LookupError):
+                        gate.cohort_target(b, {module: r}, temp, item)
+                # A correctly addressed malformed export must leave just this pair incomplete.
+                malformed = b'{"bad":'
+                h = corpus.sha256(malformed)
+                bad = {"file": h + ".ndjson", "sha256": h, "bytes": len(malformed)}
+                (Path(temp) / bad["file"]).write_bytes(malformed)
+                with self.assertRaisesRegex(LookupError, "cannot resolve"):
+                    gate.cohort_target(baseline, {module: reg}, temp, bad)
+                if prop:
+                    self.assertEqual(gate.cohort_target(baseline, {module: reg}, temp, item),
+                                     {"entry": "c" * 64})
+                path.write_bytes(raw + b" ")
+                with self.assertRaises(LookupError):
+                    gate.cohort_target(baseline, {module: reg}, temp, item)
+
     def test_cohort_names_only_the_sorry_theorems_and_pins_the_entry(self):
         delta = corpus.Delta(("QedGate", "X"), [("Init",)])
         for name, value in (("main", "sorryAx"), ("other", "True.intro")):
@@ -1530,6 +1617,18 @@ class Client(unittest.TestCase):
             self.assertEqual(s["target"], {"entry": "c" * 64})
             self.assertEqual(s["imports"], {red: "b" * 64})
 
+    def test_extra_source_space_is_only_for_fresh_private_fc_cohort_checks(self):
+        submit = {"environment": gate.ENVIRONMENT, "visibility": "private", "fresh": True}
+        text = "α" * (gate.FC_QUALIFICATION_BYTES // 2)
+        req = {"submit": submit, "case": "cohort/x", "source_text": text}
+        self.assertEqual(gate.display_source(req), text)
+        for override in ({"environment": "v4.36.0-core"}, {"visibility": "public"}, {"fresh": False}):
+            with self.assertRaisesRegex(ValueError, "source_too_large"):
+                gate.display_source(dict(req, submit={**submit, **override}))
+        for invalid in (dict(req, case="control"), dict(req, source_text=text + "x")):
+            with self.assertRaisesRegex(ValueError, "source_too_large"):
+                gate.display_source(invalid)
+
     def test_bad_prepared_inputs_never_reach_the_service(self):
         with tempfile.TemporaryDirectory() as d:
             pair = {"proof": "x", "baseline": {"target": "X.main"}, "challenge": []}
@@ -1538,7 +1637,7 @@ class Client(unittest.TestCase):
             api = FakeIntake()
             for problem in ("source_too_large", "source changed", "export changed", "prepare the cohort"):
                 with self.subTest(problem=problem):
-                    src = "∀" * (gate.MAX_SOURCE_BYTES // 3 + 1) if problem == "source_too_large" else "test"
+                    src = "∀" * (gate.FC_QUALIFICATION_BYTES // 3 + 1) if problem == "source_too_large" else "test"
                     item = prepared_module(d, b"{}\n", src)
                     if problem == "source changed":
                         (Path(d) / (item["source_sha256"] + ".lean")).write_text("swap")
@@ -1872,6 +1971,53 @@ class LocalRun(unittest.TestCase):
             self.assertEqual(status["native-decide"], "incomplete")
             self.assertEqual(status["controls"], "incomplete")
             self.assertFalse(rep["gate"]["passed"])
+
+
+class ParserAdapter(unittest.TestCase):
+    def test_roundtrip_is_opt_in_and_requires_all_bases(self):
+        with patch.dict(os.environ, {"QED_GATE_TABLE": "/fixture/table"}):
+            steps = gate.load_steps()
+        cases = corpus.load_cases()
+        c = next(c for c in cases if c["id"] == "parser/differential-fuzz")
+        index = {"cases": {k: {"status": "made"} for k in c["fuzz"]["from"]}}
+        self.assertIsNone(gate.plan(cases, index, "local", steps)[c["id"]])
+        index["cases"].pop(c["fuzz"]["from"][0])
+        self.assertTrue(gate.plan(cases, index, "local", steps)[c["id"]])
+
+    def test_wrong_input_or_frame_cannot_count(self):
+        data = b"{}\n"
+        obj = {"canonical": {"form": "qed.canonical-export/v1", "lines": 1,
+                             "sha256": corpus.sha256(data)},
+               "export_sha256": corpus.sha256(b"input"), "export_bytes": 5,
+               "name_table_sha256": roundtrip.TABLE, "library_imports": ["Init"]}
+        self.assertTrue(roundtrip.frame(obj, data, b"input").endswith(data))
+        for raw, source in [(data, b"other"), (b"[1]\n", b"input")]:
+            with self.assertRaises(ValueError):
+                roundtrip.frame(obj, raw, source)
+
+    def test_failed_adapter_cannot_leave_success_evidence(self):
+        backend = gate.LocalBackend({"commands": {"roundtrip": {"argv": ["test"]}}}, 60)
+        with patch.object(gate.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=1, stderr=b"timeout",
+                                                       stdout=b'{"roundtrip":{"fake":1}}')):
+            result = backend.run("roundtrip", {})
+        self.assertNotIn("roundtrip", result)
+        self.assertIn("timeout", result["error"])
+
+    def test_respell_modifies_one_line_without_changing_json(self):
+        base = b'{}\n{}\n{}\n{"ie":1,"sort":2}\n'
+        changed = roundtrip.respell(base)
+        self.assertNotEqual(base, changed)
+        self.assertEqual(list(map(json.loads, base.splitlines())),
+                         list(map(json.loads, changed.splitlines())))
+
+    def test_timeout_removes_only_the_named_checker(self):
+        with patch.object(roundtrip.subprocess, "run",
+                          side_effect=[roundtrip.subprocess.TimeoutExpired("docker", 1), None]) as run:
+            with self.assertRaises(roundtrip.subprocess.TimeoutExpired):
+                roundtrip.run(roundtrip.READ, "in", "out", "table", roundtrip.time.monotonic()+1)
+            cmd = run.call_args_list[0].args[0]
+            self.assertEqual(run.call_args.args[0], ["docker", "rm", "-f", cmd[cmd.index("--name")+1]])
 
 
 class FCImage(unittest.TestCase):

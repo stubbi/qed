@@ -52,6 +52,7 @@ pub const DEFAULT_IN_FLIGHT_CAP: i32 = 4;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Serving {
     environments: BTreeSet<String>,
+    fc_trial: Option<BTreeSet<Uuid>>,
 }
 
 impl Serving {
@@ -61,7 +62,8 @@ impl Serving {
     /// `QED_EXPORT_CHECKS`: a value that is not UTF-8 stops the process at start instead of
     /// turning the path off.
     pub fn from_env() -> anyhow::Result<Serving> {
-        Serving::from_var(std::env::var(Serving::VAR))
+        Serving::from_var(std::env::var(Serving::VAR))?
+            .restrict_fc(std::env::var("QED_FC_QUALIFICATION_OWNERS").ok().as_deref())
     }
 
     /// [`Serving::from_env`] of what `std::env::var` returned.
@@ -94,14 +96,55 @@ impl Serving {
             );
             environments.insert(id.to_string());
         }
-        Ok(Serving { environments })
+        Ok(Serving {
+            environments,
+            fc_trial: None,
+        })
     }
 
     /// The setting for exactly these environments.
     pub fn only<I: IntoIterator<Item = S>, S: Into<String>>(environments: I) -> Serving {
         Serving {
             environments: environments.into_iter().map(Into::into).collect(),
+            fc_trial: None,
         }
+    }
+
+    /// Production FC intake is private until the public rollout. A missing
+    /// or malformed owner list must never enable unrestricted FC checking.
+    pub fn restrict_fc(mut self, owners: Option<&str>) -> anyhow::Result<Self> {
+        if self.serves(qed_source::check::FC_ENVIRONMENT) {
+            let ids = owners
+                .unwrap_or_default()
+                .split(',')
+                .map(Uuid::parse_str)
+                .collect::<Result<Vec<_>, _>>()?;
+            anyhow::ensure!(
+                (1..=2).contains(&ids.len()) && !ids.iter().any(Uuid::is_nil),
+                "FC trial needs one or two approved account IDs"
+            );
+            self.fc_trial = Some(ids.into_iter().collect());
+        }
+        Ok(self)
+    }
+
+    pub fn private_trial(&self, environment: &str) -> bool {
+        environment == qed_source::check::FC_ENVIRONMENT && self.fc_trial.is_some()
+    }
+
+    pub fn admits_owner(&self, environment: &str, owner: Uuid) -> bool {
+        self.serves(environment)
+            && (!self.private_trial(environment)
+                || self
+                    .fc_trial
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&owner)))
+    }
+
+    pub fn admits(&self, request: &Request) -> bool {
+        self.admits_owner(&request.environment, request.owner)
+            && (!self.private_trial(&request.environment)
+                || (request.visibility == Visibility::Private && request.fresh))
     }
 
     /// Whether this path serves `environment`.
@@ -294,7 +337,128 @@ pub struct Request {
     pub via: Via,
 }
 
+/// Qualification only. Both intake and worker must independently enable
+/// the same private test identities. This never changes the public target rule.
+pub fn qualification_owner(owner: Uuid, environment: &str) -> bool {
+    environment == qed_source::check::FC_ENVIRONMENT
+        && std::env::var("QED_FC_QUALIFICATION_OWNERS").is_ok_and(|list| permitted(&list, owner))
+}
+
+#[test]
+fn fc_runtime_is_private_and_needs_named_owners() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let serving = Serving::only([fc, "v4.36.0-core"]);
+    for bad in [
+        None,
+        Some(""),
+        Some("*"),
+        Some("00000000-0000-0000-0000-000000000000"),
+    ] {
+        assert!(serving.clone().restrict_fc(bad).is_err());
+    }
+    let trial = serving.restrict_fc(Some(&a.to_string())).unwrap();
+    assert!(trial.admits_owner(fc, a));
+    assert!(!trial.admits_owner(fc, b));
+    assert!(!trial.admits_owner("v4.33.1-core", a));
+    assert!(trial.admits_owner("v4.36.0-core", b));
+    let mut r = tests::sample_request();
+    r.owner = a;
+    r.fresh = true;
+    r.visibility = Visibility::Private;
+    assert!(trial.admits(&r));
+    r.fresh = false;
+    assert!(!trial.admits(&r));
+    r.fresh = true;
+    r.visibility = Visibility::Public;
+    assert!(!trial.admits(&r));
+    r.visibility = Visibility::Private;
+    r.owner = b;
+    assert!(!trial.admits(&r));
+}
+
+fn permitted(list: &str, owner: Uuid) -> bool {
+    let Some(owners) = list
+        .split(',')
+        .map(|s| Uuid::parse_str(s).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    owners.len() <= 2 && !owners.iter().any(Uuid::is_nil) && owners.contains(&owner)
+}
+
+/// Recognize a catalogue name only. The bounded reader must still verify
+/// canonical syntax, safety, Sort 0, the entry key and the sealed closure.
+pub fn reduction_name(module: &str, name: &str) -> bool {
+    let Some(id) = module.strip_prefix("OMAReductions.R_") else {
+        return false;
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    let Some(index) = name.strip_prefix(&format!("OMA.R_{id}.H")) else {
+        return false;
+    };
+    !index.is_empty() && !index.starts_with('0') && index.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[test]
+fn qualification_identities_and_proposition_names_are_exact() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    assert!(permitted(&format!("{a},{b}"), a));
+    for list in [
+        String::new(),
+        b.to_string(),
+        format!("{a},*"),
+        format!("{a},{b},{b}"),
+        format!("{a},{}", Uuid::nil()),
+    ] {
+        assert!(!permitted(&list, a));
+    }
+    let m = "OMAReductions.R_abc_R1";
+    assert!(reduction_name(m, "OMA.R_abc_R1.H23"));
+    for n in [
+        "OMA.R_abc_R1.H",
+        "OMA.R_abc_R1.H0",
+        "OMA.R_abc_R1.H01",
+        "OMA.R_abc_R1.H1.extra",
+        "OMA.R_other.H1",
+    ] {
+        assert!(!reduction_name(m, n));
+    }
+}
+
 impl Request {
+    pub fn source_limit(&self) -> usize {
+        qed_source::check::source_limit(
+            &self.environment,
+            self.visibility == Visibility::Private,
+            self.fresh,
+            qualification_owner(self.owner, &self.environment),
+        )
+    }
+
+    /// Only an owner-scoped, fresh check can register a challenge. No statement
+    /// is evidence for a theorem, including another statement in the same file.
+    pub fn private_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {
+        let Subject::Challenge { statements } = &self.subject else {
+            return None;
+        };
+        let names: std::collections::BTreeSet<_> = statements.iter().map(String::as_str).collect();
+        (self.environment == "v4.33.1-fc-9097e2f9"
+            && self.fresh
+            && self.candidate.is_none()
+            && self.visibility == Visibility::Private
+            && !self.namespace.is_empty()
+            && !names.is_empty()
+            && !names.contains("")
+            && names.len() == statements.len())
+        .then_some(names)
+    }
+
     /// The path a check of this request tries first: the batch path for a batch item, the lane
     /// otherwise (decision 1). The worker moves a check that a slot cannot take at once to the
     /// batch path ([`rules::first`]).

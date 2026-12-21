@@ -25,6 +25,10 @@ Lean v4.33.1; the qed-export of v4.36 and later exits 2 on `--delta`.
 It is Lean's NDJSON export format 3.1.0 (lean4export at v4.33.0), one JSON object a line, with
 these differences.
 
+Each submission must have at least one declaration left after removing compiler-only definitions
+and copies already in scope. An empty submission is refused with `export_malformed` before either
+counted kernel starts.
+
 **Line 1** names the module and its direct imports:
 
 ```json
@@ -334,6 +338,8 @@ The request (`DeltaRequest`, sent as `Ask::Delta`; `Analyzer::delta` in the work
 - `namespace`: what the submission's namespace binds, each name to the `entry_sha256` of its entry
   (decision 2);
 - where to write the canonical export (`canonical_out`) and the run's entries (`entries_out`).
+
+The reading returns `direct_imports` in header order, including repeated names. The worker needs this order to reconstruct interleaved library and registry imports. The registry closure alone does not distinguish a direct import from a transitive one.
 
 The worker looks the registry modules up before it starts the child. The reader takes them through
 the `Registry` trait of `crates/qed-verify/src/delta.rs`, which has one method, `module(hash)`; the

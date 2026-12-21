@@ -27,8 +27,13 @@
 //! Every write is fenced by the job's claim, and the job's lease is renewed while the check runs.
 //! Nothing here starts unless `QED_EXPORT_CHECKS` names an environment.
 
+mod builds;
+pub mod closure_input;
+mod entries;
+mod imports;
 mod input;
 mod reader;
+mod resident;
 pub mod seams;
 pub mod steps;
 #[cfg(test)]
@@ -160,6 +165,19 @@ impl Checker {
                     .map_err(|error| {
                         error.context(format!("register the mounted export profile for {id}"))
                     })?;
+                if id == entries::FC {
+                    for (name, binary) in &binaries {
+                        let command = env
+                            .kernels
+                            .iter()
+                            .find(|k| k.counts && k.name == *name)
+                            .and_then(|k| k.export_input.as_ref())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("missing counted export command for {name}")
+                            })?;
+                        builds::profile(name, binary, command, &record.lean_githash)?;
+                    }
+                }
                 counted.insert(id.clone(), binaries);
             }
             let these = steps::counted(&env.kernels);
@@ -169,7 +187,29 @@ impl Checker {
             environments.insert(id.clone(), record);
             kernels.insert(id.clone(), these);
         }
-        let reader = reader::Mounted::new(app.analyzer.clone(), &environments, &serving)?;
+        let reader = reader::Mounted::new(
+            app.analyzer.clone(),
+            &environments,
+            &serving,
+            app.pool.clone(),
+            &counted,
+        )?;
+        let pods = Arc::new(steps::OneShotPods {
+            cluster: app
+                .kube
+                .as_ref()
+                .map(|k| k.kernel_pods.clone())
+                .unwrap_or_else(|| Arc::new(steps::NoPods)),
+            settings: app
+                .kube
+                .as_ref()
+                .map(|k| steps::PodSettings::of(&k.settings))
+                .unwrap_or_default(),
+            kernels,
+            images,
+            input: Arc::new(input),
+        });
+        let slots = resident::configured(app, &serving, pods.clone())?;
         Ok(Checker {
             pool: app.pool.clone(),
             worker: app.config.worker_id.clone(),
@@ -184,22 +224,8 @@ impl Checker {
             reserved: app.config.interactive.reserved,
             defects: defects::RECORDS,
             reader: Arc::new(reader),
-            slots: Arc::new(seams::NoSlots),
-            steps: Arc::new(steps::OneShotPods {
-                cluster: app
-                    .kube
-                    .as_ref()
-                    .map(|k| k.kernel_pods.clone())
-                    .unwrap_or_else(|| Arc::new(steps::NoPods)),
-                settings: app
-                    .kube
-                    .as_ref()
-                    .map(|k| steps::PodSettings::of(&k.settings))
-                    .unwrap_or_default(),
-                kernels,
-                images,
-                input: Arc::new(input),
-            }),
+            slots,
+            steps: pods,
             registry: Arc::new(seams::NoRegistry),
             reuse: Arc::new(seams::NoReuse),
             advisory: Arc::new(seams::NoAdvisory),
@@ -278,6 +304,30 @@ impl Checker {
     ) -> anyhow::Result<Option<(CheckPath, Outcome)>> {
         let req = &check.request;
         let first = req.first_path();
+        if check.owner != req.owner {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    fault(Code::Fault, "stored owner differs from request".into()),
+                )
+                .await;
+        }
+        if req
+            .source
+            .as_ref()
+            .is_some_and(|s| s.bytes > req.source_limit() as u64)
+        {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    End::refused(&Refusal::off(&req.environment)),
+                )
+                .await;
+        }
         // The gates again: the setting or a defect record may have changed while it waited.
         let Some(environment) = self.environments.get(&req.environment) else {
             return self
@@ -289,7 +339,7 @@ impl Checker {
                 )
                 .await;
         };
-        if !self.serving.serves(&req.environment) {
+        if !self.serving.admits(req) {
             return self
                 .end(
                     claim,
@@ -299,10 +349,31 @@ impl Checker {
                 )
                 .await;
         }
-        let identities: Vec<&str> = std::iter::once(req.environment.as_str())
-            .chain(environment.images.values().map(String::as_str))
-            .collect();
-        if let Some(record) = defects::gate(self.defects, &identities) {
+        let blocking = builds::blocking_defect(
+            self.defects,
+            &req.environment,
+            environment,
+            self.counted
+                .get(&req.environment)
+                .map_or(&[], Vec::as_slice),
+        );
+        let blocking = match blocking {
+            Ok(record) => record,
+            Err(error) => {
+                return self
+                    .end(
+                        claim,
+                        check,
+                        first,
+                        fault(
+                            Code::Fault,
+                            format!("cannot check mounted profile: {error:#}"),
+                        ),
+                    )
+                    .await;
+            }
+        };
+        if let Some(record) = blocking {
             let refusal = defects::refusal(record, &req.environment);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
@@ -359,6 +430,19 @@ impl Checker {
         // The analysis is a counted step, whatever the reader says of it.
         read.step.counts = true;
         read.step.kind = StepKind::Analyze;
+        if !imports::matches(req, &read) {
+            return self
+                .end(
+                    claim,
+                    check,
+                    first,
+                    fault(
+                        Code::Fault,
+                        "registry resolution differs from request".into(),
+                    ),
+                )
+                .await;
+        }
         if read.image != image {
             let why = format!(
                 "the reader resolved names against {}, not the environment's image {image}",
@@ -373,9 +457,31 @@ impl Checker {
             .filter(|a| !ALLOWED_AXIOMS.contains(&a.as_str()))
             .cloned()
             .collect();
-        if read.claim.conditional || !beyond.is_empty() {
+        let challenge = matches!(
+            req.subject,
+            qed_core::export_check::Subject::Challenge { .. }
+        );
+        let invalid = if challenge {
+            !entries::statements_match(req, &read)
+        } else {
+            read.claim.conditional || !beyond.is_empty() || read.entries.iter().any(|e| e.statement)
+        };
+        if invalid {
             let refusal = Refusal::axiom_not_allowed(&beyond);
             return self.end(claim, check, first, End::refused(&refusal)).await;
+        }
+        if !read.entries.is_empty() {
+            use qed_core::registry_entries::{Limits, Sizes};
+            if let Err(limit) = Limits::INITIAL.check(Sizes::of_entries(&read.entries))
+                && let Some(end) = entries::refusal(&limit.into())
+            {
+                return self.end(claim, check, first, end).await;
+            }
+        }
+        if !read.entries.is_empty()
+            && let Some(end) = entries::preflight(&self.pool, req, &read).await?
+        {
+            return self.end(claim, check, first, end).await;
         }
         // A repeated private request.
         let basis = reuse::Basis {
@@ -391,7 +497,9 @@ impl Checker {
             read.target_sha256.as_deref(),
             &basis,
         )?;
-        if reuse::may_take(req)
+        if !challenge
+            && req.imports.is_empty()
+            && reuse::may_take(req)
             && let Some(hit) = self
                 .reuse
                 .lookup(check.owner, &spec, &read.name_table_sha256)
@@ -439,7 +547,9 @@ impl Checker {
         } else if let Some(entries) = self.known(req, &read, &expected).await? {
             reused = entries;
         } else {
-            let mut attempt = rules::first(req, self.slots.ready(req).await);
+            let ready =
+                req.first_path() == CheckPath::Lane && self.slots.ready_for(req, &read, run).await;
+            let mut attempt = rules::first(req, ready);
             loop {
                 path = attempt.path;
                 let Some(ran) = self
@@ -473,6 +583,14 @@ impl Checker {
                         break;
                     }
                     Next::Retry(next) => {
+                        // Only the final attempt supplies counted steps to the seal.
+                        for k in &done {
+                            for placement in crate::slots::leases_of(std::slice::from_ref(&k.step))?
+                            {
+                                qed_core::db::slot_leases::void(&self.pool, &placement.lease)
+                                    .await?;
+                            }
+                        }
                         if let Some(why) = next.why {
                             FALLBACKS.with_label_values(&[why.as_str()]).inc();
                         }
@@ -505,6 +623,7 @@ impl Checker {
         BACKLOG.set(backlog.map_or(0, |b| b.as_secs() as i64));
         let mode = rules::advisory_mode(backlog, self.trimmed_qualified);
         ADVISORY_TRIMMED.set(i64::from(mode == rules::AdvisoryMode::Trimmed));
+        entries::bind(req, &read, &mut kernels, &expected)?;
         let mut steps = vec![read.step.clone()];
         steps.extend(kernels.iter().map(|k| k.step.clone()));
         steps.extend(reused_steps(&reused));
@@ -664,12 +783,36 @@ impl Checker {
             run_id: Some(run),
             verification_id: None,
         };
-        let Some(verification) = db::record(&self.pool, claim, check.id, run, &att, &end).await?
-        else {
-            return Ok(None);
+        let registration =
+            (result == RunResult::Pass && !read.entries.is_empty()).then(|| db::Registration {
+                serving: &self.serving,
+                imports: entries::imports(&read),
+                entries: std::mem::take(&mut read.entries),
+            });
+        let verification = match db::record_with_entries(
+            &self.pool,
+            claim,
+            check.id,
+            run,
+            &att,
+            &end,
+            registration,
+        )
+        .await
+        {
+            Ok(Some(vid)) => vid,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if let Some(end) = error.downcast_ref().and_then(entries::refusal) {
+                    return self.end(claim, check, path, end).await;
+                }
+                return Err(error);
+            }
         };
         // After the seal: entries and the table. Neither changes the verdict.
-        if result == RunResult::Pass
+        if !challenge
+            && req.imports.is_empty()
+            && result == RunResult::Pass
             && let Err(error) = self
                 .registry
                 .record(req, &read, verification, &kernels)
@@ -678,7 +821,9 @@ impl Checker {
             tracing::warn!(check = %check.id, error = %format!("{error:#}"),
                 "the run's registry entries could not be recorded; its verdict stands");
         }
-        if reuse::may_answer(req)
+        if !challenge
+            && req.imports.is_empty()
+            && reuse::may_answer(req)
             && reuse::may_record(result)
             && let Err(error) = self
                 .reuse
@@ -771,6 +916,12 @@ impl Checker {
         let first_idx = 1 + 100 * u32::from(attempt.number - 1);
         let Attempted { runs, no_room } = kernels
             .run(KernelJob {
+                claim: Some(qed_core::db::slot_leases::Claim {
+                    job: claim.job,
+                    worker: claim.worker.to_owned(),
+                    locked_at: claim.locked_at,
+                    run,
+                }),
                 request: &check.request,
                 read,
                 limit: attempt.limit,
@@ -805,21 +956,7 @@ impl Checker {
         let ends: Vec<KernelEnd> = done
             .iter_mut()
             .map(|k| {
-                let end = rules::classify(k.ended, limit);
-                k.step.counts = true;
-                k.step.verdict = match end {
-                    KernelEnd::Accepted => StepVerdict::Ok,
-                    KernelEnd::Rejected => StepVerdict::Rejected,
-                    KernelEnd::TimeLimit | KernelEnd::Fault => StepVerdict::Fault,
-                };
-                if end == KernelEnd::TimeLimit {
-                    k.step.reason = format!("reached its limit of {} s of CPU", limit.as_secs());
-                } else if end == KernelEnd::Rejected && k.step.reason.is_empty() {
-                    k.step.reason = format!(
-                        "the kernel rejected the export (exit {})",
-                        k.ended.exit_code.unwrap_or_default()
-                    );
-                }
+                let end = classify_step(k, limit);
                 if let Some(f) = k.finalize {
                     FINALIZE_SECONDS.observe(f.as_secs_f64());
                 }
@@ -881,6 +1018,25 @@ enum Ran {
     Done(Vec<KernelRun>, Vec<KernelEnd>, ExportAttempt),
     /// The budget could not hold the reservation: the check ends with `kernel_budget`.
     Short(Refusal),
+}
+
+fn classify_step(k: &mut KernelRun, limit: Duration) -> KernelEnd {
+    let end = rules::classify(k.ended, limit);
+    k.step.counts = true;
+    k.step.verdict = match end {
+        KernelEnd::Accepted => StepVerdict::Ok,
+        KernelEnd::Rejected => StepVerdict::Rejected,
+        KernelEnd::TimeLimit | KernelEnd::Fault => StepVerdict::Fault,
+    };
+    if end == KernelEnd::TimeLimit {
+        k.step.reason = format!("reached its limit of {} s of CPU", limit.as_secs());
+    } else if end == KernelEnd::Rejected && k.step.reason.is_empty() {
+        k.step.reason = format!(
+            "the kernel rejected the export (exit {})",
+            k.ended.exit_code.unwrap_or_default()
+        );
+    }
+    end
 }
 
 fn end_str(e: KernelEnd) -> &'static str {

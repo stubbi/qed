@@ -531,7 +531,7 @@ pub(super) fn outputs(kernel: &KernelSpec) -> BTreeMap<String, serde_json::Value
     outputs
 }
 
-fn faulted(idx: u32, name: &str, started_at: &str, reason: String) -> KernelRun {
+pub(super) fn faulted(idx: u32, name: &str, started_at: &str, reason: String) -> KernelRun {
     KernelRun {
         step: StepRecord {
             idx,
@@ -740,6 +740,7 @@ mod tests {
 
     fn job<'a>(request: &'a Request, read: &'a Read, work: &'a std::path::Path) -> KernelJob<'a> {
         KernelJob {
+            claim: None,
             request,
             read,
             limit: Limit::Check,

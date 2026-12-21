@@ -2497,6 +2497,22 @@ account's `kernel_seconds_past_30s_per_month` (0 on the `default` plan) when it 
 what is left holds it, and settles with what each counted kernel used past 30 s. A reservation
 that a stopped worker left is charged in full by the next claim.
 
+**Resident FC checks.** With the experimental worker setting `QED_FC_WARM_IMPORTS`, only
+a check whose expanded public library imports match an operator-approved list in order
+can request a resident pool. Private registry modules are supplied only after the lease.
+For example, `[["Init","Mathlib"],["Init","Mathlib.Data.Nat.Prime.Basic"]]` allows two
+distinct lists. The worker creates pools on demand under the shared slot quota. Configuring
+a list does not reserve pods or guarantee a hit. Group checks by their actual export headers
+and confirm both slots were ready from the sealed steps before counting a measurement.
+Each pool's identity includes the name table, ordered imports, kernel and pinned images.
+One request can use the lane when both pools have a ready pod. A miss takes the ordinary
+one-shot path. A resident pod starts only the pinned profile's counted export binary. It
+imports before signalling readiness and consumes one sealed request. The worker checks the
+watched exit, parser, kernel, input digest and timing against the response. Recording the
+attestation requires the lease to have ended under the same job claim, run, pod and step.
+A new library profile, registry imports, statement entries and public listing require
+separate qualification. This setting does not enable export intake or change source jobs.
+
 **Kernel pods.** A kernel pod is a bare pod with no volume claim, so a check spends no Hetzner
 volume and none of the API calls one costs. It has one container that runs the kernel's export
 input (`qed-verify export-check --request /dev/stdin`) with:

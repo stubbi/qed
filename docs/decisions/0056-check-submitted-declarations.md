@@ -151,8 +151,16 @@ as the client's build did, and writes the declarations the module adds. The `qed
 `qed-export` for each served toolchain. The exporter is untrusted, as the client is: QED reads its
 output as untrusted bytes in every case, as it reads the export of a sandboxed step today.
 
-**Off until its gate.** QED takes this kind only in the environments that the setting
-`QED_EXPORT_CHECKS` names. It names none until the Qualification gate passes (Work 10). Any other
+**Private trial, 21 December 2026.** The owner authorized a trial before the comparison
+cohort is complete. For this trial alone the worker and web service may name
+`v4.33.1-fc-9097e2f9` with one or two explicit `QED_FC_QUALIFICATION_OWNERS` account IDs.
+The runtime rejects missing or invalid IDs. Only fresh private submissions by these accounts
+may run. Each still goes through both counted kernels and sealing. This exception does not
+qualify public listings, other accounts or other environments. Remove the export settings to
+end the trial. A trial measurement cannot satisfy the public rollout criteria in Work 10.
+
+**General availability.** QED takes this kind only in the environments that the setting
+`QED_EXPORT_CHECKS` names. Outside the private trial it names none until the Qualification gate passes (Work 10). Any other
 submission of this kind is refused with the code `export_checks_off` and the compile path as its
 next step, and no run or entry is made.
 
@@ -163,7 +171,7 @@ cohort's delta exports sets them again:
 | --- | --- |
 | Export | 16 MiB, at most 1 MiB a line, at most 20,000 new declarations, at most 256 imports (chosen here) |
 | Registry closure | the export's caps for the export and every registry module of its transitive closure together: 16 MiB of canonical lines, 20,000 declarations, 256 registry modules, summed at intake from the sizes each registry module records (decision 6) |
-| Source | 256 KiB, ADR 0055's cap for a check's source |
+| Source | 256 KiB under ADR 0055. The owner approved up to 512 KiB on 21 December 2026 for fresh private qualification checks in `v4.33.1-fc-9097e2f9` only. Both intake and worker must list the authenticated account in `QED_FC_QUALIFICATION_OWNERS`. Upload quotas and body limits still apply. |
 | Reader | the analysis child of stubbi/qed#318: its address space, 1 GiB by default (`QED_ANALYSIS_MEMORY_MIB`), and 5 s of CPU (chosen here) |
 | Counted kernel, every run of this kind | 30 s of CPU per kernel, in the lane and on the batch path, ADR 0055's tier limit (decision 4) |
 | Counted kernel, with `kernel_time: "batch"` | the step limit, 1,800 s, on the batch path, charged past 30 s to the account's kernel-CPU budget (decisions 4 and 12) |
@@ -327,6 +335,16 @@ A pair names its target. The target is one of:
   submission names in `statements`. The kernels check it like any theorem, so its type is a
   well-formed proposition. QED records it as a statement, with its type. It may be a target and is
   never a dependency: a declaration that refers to it rests on `sorryAx` (decision 4).
+
+**Private qualification exception, 20 December 2026.** A fresh private check in
+`v4.33.1-fc-9097e2f9` may also target a named reduction hypothesis such as
+`OMA.R_example.H1` from `OMAReductions.R_example`. The API and worker both require its owner
+in `QED_FC_QUALIFICATION_OWNERS`, a comma-separated list of up to two qualification account
+UUIDs. Leave it unset outside qualification. The name only identifies a candidate. The reader
+requires a sealed, safe definition of type `Prop` in the resolved imports. The proof must state
+that exact constant with the same universe parameters and dependency closure. Proving `Prop`,
+using an unfolded expression or changing the definition does not qualify. Both counted kernels
+must accept the entire input. This exception grants no public listing or proof reuse.
 
 A library constant that rests on `sorryAx` is likewise a target only. Formal Conjectures states open
 problems as theorems proved by `sorry`.

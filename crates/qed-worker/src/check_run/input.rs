@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use qed_core::attestation::EnvironmentRecord;
-use qed_core::export_check::{KERNEL_CPU_SECS, Request, STEP_LIMIT_SECS, Subject, Target};
+use qed_core::export_check::{KERNEL_CPU_SECS, Request, STEP_LIMIT_SECS};
 use qed_core::library_basis::{Basis, basis};
 use qed_core::library_replay::{image_sha256, is_sha256};
 use qed_core::listing::{CountedKernel, KernelCheck, enough};
@@ -127,15 +127,8 @@ impl Profile {
             "unexpected kernel CPU limit"
         );
         ensure!(
-            request.imports.is_empty()
-                && !matches!(
-                    &request.subject,
-                    Subject::Pair {
-                        target: Target::Statement { .. },
-                        ..
-                    }
-                ),
-            "registry imports and statement entries are unavailable in kernel pods"
+            super::imports::matches(request, read),
+            "registry inputs differ from owner-resolved closure"
         );
         ensure!(
             read.library_modules.len() <= qed_verify::delta::MAX_IMPORTS,
@@ -208,14 +201,27 @@ fn counted_profile(kernels: &[KernelSpec], record: &EnvironmentRecord) -> anyhow
 }
 
 /// Keep the file read, hashing and encoding of up to 16 MiB off the lease-renewal runtime.
-async fn encode(read: &Read, pool: ke::Pool) -> anyhow::Result<Vec<u8>> {
-    let len = read.canonical_bytes;
-    ensure!(
-        len <= ke::MAX_EXPORT_BYTES as u64,
-        "canonical export too long"
-    );
+pub(super) async fn encode(read: &Read, pool: ke::Pool) -> anyhow::Result<Vec<u8>> {
+    if let Some(resolved) = &read.resolved {
+        ensure!(
+            resolved.pool == pool && resolved.digest == read.canonical_sha256,
+            "bound request differs"
+        );
+        return Ok(resolved.wire.clone());
+    }
+    let template = template(read, &pool);
     let path = read.canonical.clone();
-    let mut request = ke::KernelRequest {
+    let len = read.canonical_bytes;
+    tokio::task::spawn_blocking(move || {
+        let request = fill(template, path, len)?;
+        request.kernel_input(&pool)?;
+        Ok(serde_json::to_vec(&request)?)
+    })
+    .await?
+}
+
+pub(super) fn template(read: &Read, pool: &ke::Pool) -> ke::KernelRequest {
+    ke::KernelRequest {
         schema: ke::REQUEST_SCHEMA.into(),
         environment: pool.environment.clone(),
         library: ke::Library {
@@ -236,27 +242,33 @@ async fn encode(read: &Read, pool: ke::Pool) -> anyhow::Result<Vec<u8>> {
             })
             .collect(),
         registry_modules: Vec::new(),
-    };
-    tokio::task::spawn_blocking(move || {
-        let mut bytes = String::new();
-        std::fs::File::open(path)?
-            .take(len + 1)
-            .read_to_string(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == len
-                && bytes.ends_with('\n')
-                && !bytes.contains('\r')
-                && !bytes.starts_with('\n')
-                && !bytes.contains("\n\n"),
-            "canonical export changed length or line endings"
-        );
-        request.export.lines = bytes.split_terminator('\n').map(str::to_owned).collect();
-        drop(bytes);
-        // Apply the same form, line, hash and module rules as the command before admission.
-        request.kernel_input(&pool)?;
-        Ok(serde_json::to_vec(&request)?)
-    })
-    .await?
+    }
+}
+
+pub(super) fn fill(
+    mut request: ke::KernelRequest,
+    path: PathBuf,
+    len: u64,
+) -> anyhow::Result<ke::KernelRequest> {
+    ensure!(
+        len <= ke::MAX_EXPORT_BYTES as u64,
+        "canonical export too long"
+    );
+    let mut bytes = String::new();
+    std::fs::File::open(path)?
+        .take(len + 1)
+        .read_to_string(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == len
+            && bytes.ends_with('\n')
+            && !bytes.contains('\r')
+            && !bytes.starts_with('\n')
+            && !bytes.contains("\n\n"),
+        "canonical export changed length or line endings"
+    );
+    request.export.lines = bytes.split_terminator('\n').map(str::to_owned).collect();
+    drop(bytes);
+    Ok(request)
 }
 
 #[async_trait::async_trait]
@@ -286,6 +298,7 @@ mod tests {
         environment_record,
         tests::{read_of, request_in},
     };
+    use qed_core::export_check::{Subject, Target};
     use qed_core::library_basis::GIVEN;
     use std::fs;
 

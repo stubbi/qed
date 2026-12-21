@@ -280,6 +280,15 @@ impl Checks {
         self.store.is_some() && self.serving.serves(environment)
     }
 
+    /// Only advertise environments open to ordinary accounts.
+    pub fn advertised(&self) -> bool {
+        self.any()
+            && self
+                .serving
+                .environments()
+                .any(|env| !self.serving.private_trial(env))
+    }
+
     /// Whether QED takes checks in any environment.
     pub fn any(&self) -> bool {
         self.store.is_some() && !self.serving.is_off()
@@ -745,6 +754,9 @@ pub async fn get_export(
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
     read(&st)?;
+    if owner.readable(&st).is_empty() {
+        return Err(off(None));
+    }
     sha_param(&sha256)?;
     match db::export(&st.db, owner.id, &sha256).await? {
         Some(e) => Ok(no_store(StatusCode::OK, export_reply(e))),
@@ -762,7 +774,7 @@ pub async fn put_export(
     Path(sha256): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if !st.checks.any() {
+    if !st.checks.any() || owner.readable(&st).is_empty() {
         return Err(off(None));
     }
     sha_param(&sha256)?;
@@ -929,7 +941,11 @@ pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<Check
     read(st)?;
     let check = db::get(&st.db, owner.id, id)
         .await?
-        .filter(|c| owner.granted(&c.environment) && st.checks.enabled(&c.environment))
+        .filter(|c| {
+            owner.granted(&c.environment)
+                && st.checks.serving.admits_owner(&c.environment, owner.id)
+                && st.checks.enabled(&c.environment)
+        })
         .ok_or_else(missing)?;
     Ok(reply(check))
 }
@@ -1087,8 +1103,15 @@ pub async fn admissible(
     owner: &Owner,
     request: &CheckRequest,
 ) -> Result<ExportSummary, ApiError> {
-    request.validate().map_err(refused)?;
+    request
+        .validate_for_owner(kind::qualification_owner(owner.id, &request.environment))
+        .map_err(refused)?;
     gate(st, owner, &request.environment)?;
+    if st.checks.serving.private_trial(&request.environment)
+        && (!request.fields.fresh || request.fields.visibility != rules::Visibility::Private)
+    {
+        return Err(off(Some(&request.environment)));
+    }
     owns(st, owner.id, &request.fields.namespace).await?;
     let export = db::export(&st.db, owner.id, &request.export_sha256)
         .await?
@@ -1161,7 +1184,7 @@ impl Owner {
         st.checks
             .serving
             .environments()
-            .filter(|env| self.granted(env))
+            .filter(|env| self.granted(env) && st.checks.serving.admits_owner(env, self.id))
             .map(str::to_owned)
             .collect()
     }
@@ -1174,7 +1197,10 @@ impl Owner {
 }
 
 fn gate(st: &AppState, owner: &Owner, environment: &str) -> Result<(), ApiError> {
-    if st.checks.enabled(environment) && owner.granted(environment) {
+    if st.checks.enabled(environment)
+        && owner.granted(environment)
+        && st.checks.serving.admits_owner(environment, owner.id)
+    {
         Ok(())
     } else {
         Err(off(Some(environment)))
@@ -1241,6 +1267,20 @@ async fn target_in_scope(
     let scope = Scope::of(Visibility::Private.as_str(), owner);
     match registry::find_entry(&st.db, scope, hash).await? {
         Some(entry) if entry.statement => Ok(()),
+        Some(entry)
+            if request.fields.visibility == rules::Visibility::Private
+                && request.fields.fresh
+                && request.fields.style.unwrap_or_default() == rules::Style::Statement
+                && !request.fields.imports.is_empty()
+                && entry.module.environment == request.environment
+                && !entry.copy
+                && entry.kind == closure_rules::EntryKind::Definition
+                && entry.constants.len() == 1
+                && kind::reduction_name(&entry.module.lean_module, &entry.constants[0].name)
+                && kind::qualification_owner(owner, &request.environment) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(refused(Refusal {
             code: "target_not_statement",
             message: format!("The entry {hash} is no statement entry."),
@@ -1660,6 +1700,7 @@ pub async fn events(
             if !owner_of(&st.db, &token)
                 .await?
                 .is_some_and(|o| o.id == owner_id && o.granted(&check.environment))
+                || !st.checks.serving.admits_owner(&check.environment, owner_id)
                 || !st.checks.enabled(&check.environment)
             {
                 return Ok(None);

@@ -136,6 +136,38 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
       --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
 
+# Recreate the FC name table from the pinned library on the build host. Only
+# the table reaches /opt/qed. The library stays a read-only input mount.
+FROM ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef AS fc_library
+FROM environments AS fc_table
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /tmp
+RUN --network=none --mount=type=bind,from=fc_library,source=/opt/env/v4.33.1-fc-9097e2f9/lib/lean,target=/input/lean <<'TABLE'
+set -euo pipefail
+export LC_ALL=C HOME=/tmp LEAN_PATH=/input/lean LEAN_SYSROOT=/opt/lean/v4.33.1 LEAN_ABORT_ON_PANIC=1
+export PATH=/opt/qed-export/v4.33.1/bin:/opt/lean/v4.33.1/bin:/usr/local/bin:/usr/bin:/bin
+# Same public module order and quoting as scripts/qualification/name-table/build.py.
+find /input/lean -type f -name '*.olean' -printf '%P\n' | awk -F/ '
+{
+  sub(/[.]olean$/, "", $NF)
+  for(i=1;i<=NF;i++){
+    if ($i !~ /^[A-Za-z0-9_\047.-]+$/) exit 1
+    printf "%s", (i==1 ? "" : ".")
+    printf "%s", ($i ~ /^[A-Za-z_][A-Za-z0-9_\047]*$/ ? $i : "«" $i "»")
+  }
+  print ""
+}' | sort -u > /tmp/roots
+mapfile -t roots < /tmp/roots
+test "${#roots[@]}" = 10877
+image=ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+env_id=v4.33.1-fc-9097e2f9
+mkdir -p /opt/qed/name-tables
+qed-export --library Init Std Lean Lake "${roots[@]}" |
+  qed-verify name-table --environment "$env_id" --image "$image" --out table
+echo 'f9f1ddd2fb148c85488fd707b68a21b0a413949e97f6e988e08ea546847703fc  table' | sha256sum --check
+install -m 0444 table "/opt/qed/name-tables/$env_id.bin"
+TABLE
+
 FROM debian
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts. bubblewrap
@@ -168,6 +200,7 @@ COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=environments /opt/qed/environments /opt/qed/environments
+COPY --from=fc_table /opt/qed/name-tables /opt/qed/name-tables
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify
 USER 65534:65534

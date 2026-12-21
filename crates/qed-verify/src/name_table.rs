@@ -711,6 +711,81 @@ pub struct Table {
     display: Section,
 }
 
+/// The registry's view of an immutable library mount. Open once when loading
+/// the profile. The table and every lookup use the exact descriptor hashed here.
+pub struct CountingTable(Table);
+
+impl CountingTable {
+    pub fn open(path: &Path, sha256: &str, environment: &str, image: &str) -> Result<Self, String> {
+        use sha2::Digest;
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let mut hash = sha2::Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        if hex::encode(hash.finalize()) != sha256 {
+            return Err("unrecognized registry name table".into());
+        }
+        let table = Table::from_file(file)?;
+        if table.header.image != image
+            || table.header.environment != environment
+            || qed_core::library_replay::image_sha256(image).is_none()
+        {
+            return Err("registry table differs from the mounted environment".into());
+        }
+        Ok(Self(table))
+    }
+
+    fn clash(
+        &self,
+        c: &qed_core::registry_entries::counting::ConstantFacts,
+    ) -> Result<Option<String>, String> {
+        if let Some(line) = self.0.lookup(&c.name)? {
+            let copy = c.copy
+                && c.kind == qed_core::registry_entries::ConstantKind::Theorem
+                && crate::delta::same_as_library(
+                    &line.decls,
+                    &c.levels,
+                    &c.type_sha256,
+                    c.value_sha256.as_deref(),
+                );
+            return Ok((!copy).then(|| c.name.clone()));
+        }
+        // A successor's new private helper may print just like an older declaration.
+        // Counting lacks the resolution evidence needed to exempt a re-realized helper.
+        // Require a fresh check instead of granting that exception from hashes alone.
+        let display = crate::pretty::display_name(&c.name);
+        if display != c.name && self.0.lookup(&display)?.is_some() {
+            return Ok(Some(display));
+        }
+        Ok(self
+            .0
+            .private_names_displayed_as(&display)?
+            .into_iter()
+            .next())
+    }
+}
+
+impl qed_core::registry_entries::counting::LibraryImage for CountingTable {
+    fn digest(&self) -> &str {
+        &self.0.header.image
+    }
+
+    fn closure_sha256(&self, module: &str, name: &str) -> Option<String> {
+        let id = self.0.module(module)?;
+        let line = self.0.lookup(name).ok()??;
+        let mut decls = line.decls.iter().filter(|d| d.module == id);
+        let first = decls.next()?;
+        decls.next().is_none().then(|| first.closure.clone())
+    }
+
+    fn name_conflict(
+        &self,
+        c: &qed_core::registry_entries::counting::ConstantFacts,
+    ) -> Option<String> {
+        // The trait uses None for no conflict. An unreadable section must block reuse.
+        self.clash(c).unwrap_or_else(|_| Some(c.name.clone()))
+    }
+}
+
 /// Where a section of sorted lines is in the file, and the key and place of every [`STRIDE`]th
 /// line of it, by byte offset in the file.
 struct Section {
@@ -778,6 +853,10 @@ impl Table {
     /// Open the table at `path` and read its header, modules and index.
     pub fn open(path: &Path) -> Result<Table, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_file(file)
+    }
+
+    fn from_file(file: File) -> Result<Table, String> {
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         let (first, head_len) = read_line_at(&file, 0, len)?;
         let header: Header =
@@ -1261,6 +1340,58 @@ mod tests {
         // A whole export is not a module of the stream.
         let err = build_table(&whole_b()).unwrap_err();
         assert!(err.contains("not a delta export"), "{err}");
+    }
+
+    #[test]
+    fn counting_uses_the_pinned_module_and_every_theorem_hash() {
+        use qed_core::registry_entries::{
+            ConstantKind,
+            counting::{ConstantFacts, LibraryImage},
+        };
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let image = format!("img@sha256:{}", "a".repeat(64));
+        let built = build(
+            module_a().as_bytes(),
+            &image,
+            "env-1",
+            Limits::default(),
+            &mut f,
+        )
+        .unwrap();
+        let open = |sha: &str, env: &str, img: &str| CountingTable::open(f.path(), sha, env, img);
+        assert!(open(&"a".repeat(64), "env-1", &image).is_err());
+        assert!(open(&built.sha256, "env-2", &image).is_err());
+        assert!(open(&built.sha256, "env-1", "other").is_err());
+        let table = open(&built.sha256, "env-1", &image).unwrap();
+        assert_eq!(table.digest(), image);
+        let d = table.0.lookup("t1").unwrap().unwrap().decls.remove(0);
+        assert_eq!(table.closure_sha256("A", "t1"), Some(d.closure));
+        assert_eq!(table.closure_sha256("Other", "t1"), None);
+        let mut c = ConstantFacts {
+            name: "t1".into(),
+            kind: ConstantKind::Theorem,
+            levels: d.level_params,
+            type_sha256: d.ty,
+            value_sha256: d.value,
+            copy: true,
+        };
+        assert_eq!(table.name_conflict(&c), None);
+        c.copy = false;
+        assert!(table.name_conflict(&c).is_some());
+        c.copy = true;
+        c.value_sha256 = Some("c".repeat(64));
+        assert!(table.name_conflict(&c).is_some());
+        c.copy = false;
+        c.name = "secret".into();
+        assert_eq!(
+            table.name_conflict(&c).as_deref(),
+            Some("_private.A.0.secret")
+        );
+        c.name = "free".into();
+        assert_eq!(table.name_conflict(&c), None);
+        f.as_file().set_len(0).unwrap();
+        assert!(table.name_conflict(&c).is_some());
+        assert!(table.closure_sha256("A", "t1").is_none());
     }
 
     #[test]

@@ -266,7 +266,7 @@ async fn create_private(
             "a check names its Lean module and its namespace".into(),
         ));
     }
-    if !serving.serves(&request.environment) {
+    if !serving.admits(request) {
         return Err(CreateError::Refused(Refusal::off(&request.environment)));
     }
     let request = &Request {
@@ -1152,6 +1152,25 @@ pub async fn record(
     a: &crate::attestation::Attestation,
     end: &End,
 ) -> anyhow::Result<Option<Uuid>> {
+    record_with_entries(pool, claim, id, run, a, end, None).await
+}
+pub struct Registration<'a> {
+    pub serving: &'a Serving,
+    pub imports: Vec<crate::registry_entries::Import>,
+    pub entries: Vec<crate::registry_entries::Entry>,
+}
+
+/// A passing private export and its new module commit together under the same job lock.
+/// Failed registration must not leave a successful check without the promised entries.
+pub async fn record_with_entries(
+    pool: &PgPool,
+    claim: Claim<'_>,
+    id: Uuid,
+    run: Uuid,
+    a: &crate::attestation::Attestation,
+    end: &End,
+    registration: Option<Registration<'_>>,
+) -> anyhow::Result<Option<Uuid>> {
     use crate::attestation::Subject;
     anyhow::ensure!(
         a.check_seal(),
@@ -1180,6 +1199,39 @@ pub async fn record(
     let Some((owner, candidate)) = row else {
         return Ok(None);
     };
+    // Bind every resident placement to this job and run before publishing the seal.
+    // These updates commit atomically with the verification and log append.
+    let mut leases = Vec::new();
+    for step in &a.steps {
+        if let Some(value) = step.outputs.get("slot") {
+            #[derive(serde::Deserialize)]
+            struct Placement {
+                lease: Uuid,
+                generation: i64,
+                pod: String,
+            }
+            let p: Placement = serde_json::from_value(value.clone())?;
+            leases.push(super::slot_leases::Named {
+                lease: super::slot_leases::Lease {
+                    id: p.lease,
+                    generation: p.generation,
+                },
+                step: step.name.clone(),
+                pod: p.pod,
+            });
+        }
+    }
+    super::slot_leases::record(
+        &mut tx,
+        &super::slot_leases::Claim {
+            job: claim.job,
+            worker: claim.worker.to_owned(),
+            locked_at: claim.locked_at,
+            run,
+        },
+        &leases,
+    )
+    .await?;
     let kernels: Vec<Value> = a
         .steps
         .iter()
@@ -1249,6 +1301,62 @@ pub async fn record(
     };
     if !end_claimed(&mut tx, claim, id, &end).await? {
         return Ok(None);
+    }
+    if !subject.imports.is_empty() {
+        anyhow::ensure!(
+            registration.is_some() || a.claim.result != crate::run::RunResult::Pass,
+            "passing imported pair requires registration"
+        );
+        super::registry_entries::record_sealed_imports(
+            &mut tx,
+            vid,
+            owner,
+            &a.environment.id,
+            &subject.imports,
+        )
+        .await?;
+    }
+    if let Some(Registration {
+        serving,
+        entries,
+        imports,
+    }) = registration
+    {
+        use crate::registry_entries::{ExportChecks, Import, Limits};
+        let mut library = Vec::new();
+        let mut roots = std::collections::BTreeSet::new();
+        for i in &imports {
+            match i {
+                Import::Library(name) => {
+                    if !library.contains(name) {
+                        library.push(name.clone())
+                    }
+                }
+                Import::Registry(hash) => {
+                    roots.insert(hash.as_str());
+                }
+            }
+        }
+        let expected: std::collections::BTreeSet<_> =
+            subject.imports.iter().map(|i| i.hash.as_str()).collect();
+        anyhow::ensure!(
+            serving.serves(&a.environment.id)
+                && library == subject.library_modules
+                && roots == expected
+                && expected.len() == subject.imports.len()
+                && a.claim.result == crate::run::RunResult::Pass
+                && !entries.is_empty(),
+            "private registration requires a passing, enabled export with matching imports"
+        );
+        let gate = ExportChecks::parse(&a.environment.id).map_err(anyhow::Error::msg)?;
+        let module = super::registry_entries::NewModule {
+            verification_id: vid,
+            lean_module: subject.module.clone(),
+            namespace: subject.namespace.clone(),
+            entries,
+            imports,
+        };
+        super::registry_entries::record_module(&mut tx, &gate, &Limits::INITIAL, &module).await?;
     }
     tx.commit().await?;
     Ok(Some(vid))

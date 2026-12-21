@@ -101,6 +101,8 @@ pub(crate) fn read_of(work: &Path) -> Read {
     let canonical = work.join("canonical");
     std::fs::write(&canonical, b"canonical lines\n").unwrap();
     Read {
+        resolved: None,
+        entries: Vec::new(),
         canonical,
         canonical_sha256: qed_core::sha256_hex(b"canonical lines\n"),
         canonical_bytes: 16,
@@ -225,6 +227,11 @@ impl Kernels for FakeKernels {
                     .map_or(["leanchecker", "lean4lean"][i % 2], |n| n[i]);
                 step.name = format!("kernel:{name}");
                 step.kind = StepKind::Kernel;
+                if !job.read.entries.is_empty() {
+                    step.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a1".repeat(32));
+                    step.outputs
+                        .insert("parser".into(), super::builds::fixture(name).1.into());
+                }
                 step.cpu_ms = ended.cpu_ms;
                 step.exit_code = ended.exit_code;
                 step.reason = String::new();
@@ -410,7 +417,18 @@ impl Setup {
             work_root: work,
             serving: self.serving.clone(),
             blobs: self.blobs.clone(),
-            environments: BTreeMap::from([(ENV.to_string(), environment())]),
+            environments: BTreeMap::from([(ENV.to_string(), {
+                let mut record = environment();
+                for (tool, (name, binary)) in record
+                    .tools
+                    .iter_mut()
+                    .zip(self.counted.lock().unwrap().iter())
+                {
+                    tool.name.clone_from(name);
+                    tool.sha256.clone_from(binary);
+                }
+                record
+            })]),
             counted: BTreeMap::from([(ENV.to_string(), self.counted.lock().unwrap().clone())]),
             given: self.given.clone(),
             room_wait_secs: 3600,
@@ -1479,4 +1497,185 @@ async fn a_worker_without_a_cluster_does_not_spin_waiting_for_room() {
     tokio::time::timeout(Duration::from_millis(200), room_read(&mut rooms))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
+    use qed_core::registry_entries::Scope;
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
+    );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        add_test_entry(r);
+    });
+    let r = s.request().await;
+    assert!(r.candidate.is_none());
+    let id = s.check(&r).await;
+    let (a, _) = s.attestation(id).await;
+    let facts = qed_core::registry_entries::RunFacts::of(&a).unwrap();
+    assert_eq!(facts.kernels.len(), 2);
+    for (scope, visible) in [
+        (Scope::Owner(s.owner), true),
+        (Scope::Owner(Uuid::new_v4()), false),
+        (Scope::Public, false),
+    ] {
+        let found =
+            qed_core::db::registry_entries::find_module(&s.pool, scope, &facts.module_sha256)
+                .await
+                .unwrap();
+        assert_eq!(found.is_some(), visible);
+    }
+
+    let conflict = s.check(&s.request().await).await;
+    let end = s.ended(conflict).await;
+    assert_eq!(end.outcome.as_deref(), Some("refused"));
+    assert_eq!(end.code.as_deref(), Some("name_taken"));
+    assert_eq!(s.steps.limits().len(), 1);
+    assert!(end.verification_id.is_none());
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        1
+    );
+    assert_eq!(
+        count(&s.pool, "select count(*) from registry_modules").await,
+        1
+    );
+}
+
+fn add_test_entry(r: &mut Read) {
+    use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind};
+    let c = &r.declarations[0];
+    let e = Entry {
+        environment: ENV.into(),
+        kind: EntryKind::Theorem,
+        levels: vec![],
+        constants: vec![Constant {
+            name: c.name.clone(),
+            kind: ConstantKind::Theorem,
+            type_sha256: "42".repeat(32),
+            value_sha256: Some("43".repeat(32)),
+            statement_sha256: Some(c.statement_sha256.clone()),
+        }],
+        lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
+        form: r.form.clone(),
+        library: vec![],
+        entries: vec![],
+        closure_sha256: c.closure_sha256.clone(),
+        axioms: c.axioms.clone(),
+        statement: r.claim.conditional,
+        copy: false,
+    };
+    r.declarations[0].entry_sha256 = e.key();
+    r.entries.push(e);
+}
+
+fn make_challenge(r: &mut Read) {
+    r.target_sha256 = None;
+    r.declarations[0].axioms = vec!["sorryAx".into()];
+    r.claim = ReadClaim {
+        axioms: r.declarations[0].axioms.clone(),
+        conditional: true,
+        ..Default::default()
+    };
+    add_test_entry(r);
+}
+
+#[test]
+fn statements_cannot_be_substituted_or_sealed_as_proofs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut read = read_of(dir.path());
+    make_challenge(&mut read);
+    let mut req = request_in(ENV);
+    req.fresh = true;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    assert!(super::entries::statements_match(&req, &read));
+    for change in [
+        (|r: &mut Read| r.claim.theorem = Some("OMA.solution".into())) as fn(&mut Read),
+        |r| r.claim.conditional = false,
+        |r| r.entries[0].statement = false,
+        |r| r.declarations[0].name = "another".into(),
+        |r| r.entries[0].copy = true,
+        |r| r.claim.axioms.push("another".into()),
+        |r| r.declarations[0].axioms.clear(),
+        |r| r.entries.clear(),
+    ] {
+        let mut bad = read.clone();
+        change(&mut bad);
+        assert!(!super::entries::statements_match(&req, &bad));
+    }
+}
+
+#[tokio::test]
+async fn private_challenge_keeps_its_placeholder_in_the_sealed_evidence() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]])
+    );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(make_challenge);
+    let mut req = s.request().await;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    req.fresh = true;
+    let id = s.check(&req).await;
+    let evidence = qed_core::db::checks::evidence::get(&s.pool, s.owner, id, &[ENV.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = &evidence.attestation["claim"];
+    assert_eq!(claim["result"], "pass");
+    assert_eq!(claim["conditional"], true);
+    assert_eq!(claim["axioms"][0], "sorryAx");
+    assert!(claim["theorem"].is_null());
+    assert_eq!(
+        count(
+            &s.pool,
+            "select count(*) from registry_entries where statement"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn inconsistent_request_owner_faults_before_reading_private_data() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![])
+    );
+    let req = s.request().await;
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &req).await.unwrap() else {
+        panic!("missing check")
+    };
+    sqlx::query("update export_checks set request=jsonb_set(request,'{owner}',to_jsonb($1::uuid)) where id=$2")
+        .bind(Uuid::new_v4()).bind(id).execute(&s.pool).await.unwrap();
+    let job = s.claim().await;
+    s.checker().run(&job).await.unwrap();
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(count(&s.pool, "select count(*) from runs").await, 0);
 }

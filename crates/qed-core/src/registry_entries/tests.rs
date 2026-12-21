@@ -432,3 +432,25 @@ fn run_facts_come_from_the_sealed_attestation() {
     advisory.steps[1].counts = false;
     assert_eq!(RunFacts::of(&advisory).unwrap().kernels.len(), 1);
 }
+
+#[test]
+fn only_library_names_allow_canonical_quoted_components() {
+    for name in [
+        "FormalConjectures.ErdosProblems.«1»",
+        "FormalConjectures.Arxiv.«0805.3777».TensorRank",
+        "FC.«a-b»",
+    ] {
+        assert!(is_library_module(name));
+        assert!(!is_lean_module(name));
+    }
+    for name in [
+        "X.«..»",
+        "X.«quoted»",
+        "X.«a/b»",
+        "X.«3",
+        "X.«4».",
+        "X.«1».««2»»",
+    ] {
+        assert!(!is_library_module(name));
+    }
+}
