@@ -2386,7 +2386,6 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
         return;
     };
     let fc = "v4.33.1-fc-9097e2f9";
-    sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
     let site = site_with(&db.pool, true, |c| {
         c.serving = Serving::only([fc])
             .fc_access(None, Some("accounts-init-v1"))
@@ -2394,6 +2393,7 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
         assert!(c.advertised());
     })
     .await;
+    sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
     let (a, _) = token(&db.pool, "alice", "a").await;
     let (b, _) = token(&db.pool, "bob", "b").await;
     for (name, auth, other) in [("alice", &a, &b), ("bob", &b, &a)] {
@@ -2417,9 +2417,16 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
         assert!(!post(&site.app, other, &req).await.status.is_success());
         let reply = post(&site.app, auth, &req).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
-        assert_eq!(body(&reply)["visibility"], "private");
+        assert_eq!(body(&reply)["module"], "Submission");
         req["visibility"] = json!("public");
         assert!(!post(&site.app, auth, &req).await.status.is_success());
     }
+    let private: i64 =
+        sqlx::query_scalar("select count(*) from export_checks where visibility = 'private'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(private, 2);
     assert_eq!(count(&db.pool, "export_checks").await, 2);
+    db.drop().await;
 }
