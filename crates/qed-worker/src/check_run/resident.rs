@@ -81,6 +81,7 @@ pub(super) fn configured(
         "incompatible FC slot settings"
     );
     Ok(Arc::new(Lane {
+        trial: serving.private_trial(FC),
         pair: Default::default(),
         slots,
         pods,
@@ -89,6 +90,7 @@ pub(super) fn configured(
 }
 
 struct Lane {
+    trial: bool,
     // Do not let two attempts split the final ready pair.
     pair: tokio::sync::Mutex<()>,
     slots: Arc<Slots>,
@@ -252,6 +254,32 @@ impl Lane {
     }
 }
 
+// The private lane already has an explicit owner list and exact pool list.
+// Exercise every eligible trial request without increasing the ordinary slot sample.
+fn selected(settings: &crate::slots::Settings, trial: bool, run: uuid::Uuid) -> bool {
+    if trial {
+        settings.on() && settings.environments.contains(FC)
+    } else {
+        settings.chosen(FC, &run.to_string())
+    }
+}
+
+#[test]
+fn trial_does_not_change_the_ordinary_sample_or_override_slots_off() {
+    let mut settings = crate::slots::Settings::default();
+    let run = uuid::Uuid::nil();
+    settings.environments.insert(FC.into());
+    assert!(!selected(&settings, true, run));
+    settings.share = 1;
+    let ordinary = settings.chosen(FC, &run.to_string());
+    assert!(!ordinary);
+    assert!(selected(&settings, true, run));
+    assert_eq!(selected(&settings, false, run), ordinary);
+    settings.environments.remove(FC);
+    settings.environments.insert("v4.36.0-core".into());
+    assert!(!selected(&settings, true, run));
+}
+
 #[async_trait]
 impl Kernels for Lane {
     async fn ready(&self, _: &Request) -> bool {
@@ -267,7 +295,7 @@ impl Kernels for Lane {
                 .resolved
                 .as_ref()
                 .is_some_and(|r| r.wire.len() > MAX_WIRE_BYTES)
-            || !self.slots.settings.chosen(FC, &run.to_string())
+            || !selected(&self.slots.settings, self.trial, run)
         {
             return false;
         }

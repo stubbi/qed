@@ -140,13 +140,14 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
 # the table reaches /opt/qed. The library stays a read-only input mount.
 FROM ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef AS fc_library
 FROM environments AS fc_table
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /tmp
 RUN --network=none --mount=type=bind,from=fc_library,source=/opt/env/v4.33.1-fc-9097e2f9/lib/lean,target=/input/lean <<'TABLE'
 set -euo pipefail
 export LC_ALL=C HOME=/tmp LEAN_PATH=/input/lean LEAN_SYSROOT=/opt/lean/v4.33.1 LEAN_ABORT_ON_PANIC=1
 export PATH=/opt/qed-export/v4.33.1/bin:/opt/lean/v4.33.1/bin:/usr/local/bin:/usr/bin:/bin
-cd /input/lean
 # Same public module order and quoting as scripts/qualification/name-table/build.py.
-find . -type f -name '*.olean' -printf '%P\n' | awk -F/ '
+find /input/lean -type f -name '*.olean' -printf '%P\n' | awk -F/ '
 {
   sub(/[.]olean$/, "", $NF)
   for(i=1;i<=NF;i++){
@@ -158,7 +159,6 @@ find . -type f -name '*.olean' -printf '%P\n' | awk -F/ '
 }' | sort -u > /tmp/roots
 mapfile -t roots < /tmp/roots
 test "${#roots[@]}" = 10877
-cd /tmp
 image=ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
 env_id=v4.33.1-fc-9097e2f9
 mkdir -p /opt/qed/name-tables
