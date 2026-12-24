@@ -21,7 +21,12 @@ use crate::hosted::{endpoint, token_with_prefix};
 
 /// How long `qed push --check` waits for a verdict before it prints the check and stops.
 const WAIT: Duration = Duration::from_secs(30 * 60);
+/// How often the CLI asks for the check when it cannot follow the check's events: soon at first,
+/// then twice as long each time up to [`POLL`]. A check in a warm slot ends within about a second.
+const FIRST_POLL: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_secs(2);
+/// The most one event of a check may weigh. More, and the CLI asks for the check instead.
+const MAX_EVENT_BYTES: usize = 8 << 20;
 /// How often a request QED answered as busy is sent again, waiting 1, 2, 4, … s (or what QED's
 /// `Retry-After` says, at most 30 s) in between.
 const BUSY_TRIES: u32 = 7;
@@ -182,13 +187,25 @@ pub(crate) async fn push(
     if !a.no_wait {
         let started = Instant::now();
         let mut last = String::new();
-        while check["state"] != "ended" && started.elapsed() < WAIT {
-            let state = check["state"].as_str().unwrap_or_default().to_string();
-            if state != last && !json {
+        let mut say = |check: &Value| {
+            let state = check["state"].as_str().unwrap_or_default();
+            if state != "ended" && state != last && !json {
                 eprintln!("Check {id}: {state}");
-                last = state;
+                last = state.to_string();
             }
-            tokio::time::sleep(POLL).await;
+        };
+        say(&check);
+        if check["state"] != "ended" {
+            let events = endpoint(server, &["checks", &id, "events"])?;
+            if let Some(ended) = follow(&client, events, &token, WAIT, &mut say).await {
+                check = ended;
+            }
+        }
+        // No stream, or one that ended early: ask.
+        let mut wait = FIRST_POLL;
+        while check["state"] != "ended" && started.elapsed() < WAIT {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(POLL);
             check = answer(
                 client
                     .get(endpoint(server, &["checks", &id])?)
@@ -198,12 +215,55 @@ pub(crate) async fn push(
                     .context("contact QED")?,
             )
             .await?;
+            say(&check);
         }
     }
     if json {
         return crate::write_json(&check);
     }
     print(server, &check)
+}
+
+/// Follow the check's server-sent events until it ended, and return it as its last event has it.
+/// `None` when QED opens no stream, or the stream stops first: the caller then asks for the check,
+/// which also reports a refusal in QED's words.
+async fn follow(
+    client: &Client,
+    events: reqwest::Url,
+    token: &str,
+    within: Duration,
+    say: &mut impl FnMut(&Value),
+) -> Option<Value> {
+    let mut response = client
+        .get(events)
+        .bearer_auth(token)
+        .header("accept", "text/event-stream")
+        // In place of the client's own limit, which would end a stream after 5 minutes.
+        .timeout(within)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())?;
+    let mut unread = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        unread.extend_from_slice(&chunk);
+        // An event's data is one line of JSON. A line is read once its end arrived.
+        while let Some(end) = unread.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = unread.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let check: Value = serde_json::from_slice(data).ok()?;
+            say(&check);
+            if check["state"] == "ended" {
+                return Some(check);
+            }
+        }
+        if unread.len() > MAX_EVENT_BYTES {
+            return None;
+        }
+    }
+    None
 }
 
 fn print(server: &str, check: &Value) -> Result<()> {
@@ -514,6 +574,71 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A server that sends `parts` of one event stream, `gap` apart, then closes it.
+    async fn stream(status: &'static str, parts: Vec<&'static str>, gap: Duration) -> reqwest::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for part in parts {
+                socket.write_all(part.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(gap).await;
+            }
+        });
+        url.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_followed_check_is_answered_when_it_ends_not_at_the_next_poll() {
+        let gap = Duration::from_millis(50);
+        let url = stream(
+            "200 OK",
+            vec![
+                ": keep-alive\n\nevent: check\ndata: {\"state\":\"star",
+                "ted\"}\n\n",
+                "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}\n\n",
+            ],
+            gap,
+        )
+        .await;
+        let mut states = Vec::new();
+        let started = Instant::now();
+        let check = follow(&Client::new(), url, "t", WAIT, &mut |c| {
+            states.push(c["state"].as_str().unwrap().to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(check["outcome"], "pass");
+        assert_eq!(states, ["started", "ended"]);
+        assert!(started.elapsed() < POLL / 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn no_verdict_is_read_from_a_stream_that_is_refused_or_stops_early() {
+        let started = "event: check\ndata: {\"state\":\"started\"}\n\n";
+        let ended = "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}\n\n";
+        // The last one's end never arrives.
+        let cut = "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}";
+        for (status, parts) in [
+            ("503 Service Unavailable", vec![ended]),
+            ("200 OK", vec![started]),
+            ("200 OK", vec![started, cut]),
+            ("200 OK", vec!["data: not json\n\n"]),
+        ] {
+            let url = stream(status, parts, Duration::ZERO).await;
+            let got = follow(&Client::new(), url, "t", WAIT, &mut |_| {}).await;
+            assert_eq!(got, None, "{status}");
+        }
     }
 
     #[tokio::test]
