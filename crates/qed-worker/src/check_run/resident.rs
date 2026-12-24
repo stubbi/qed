@@ -23,7 +23,7 @@ use qed_verify::{
 use std::{sync::Arc, time::Duration};
 
 const MAX_WIRE_BYTES: usize = 4 << 20;
-const FC: &str = "v4.33.1-fc-9097e2f9";
+pub(super) const FC: &str = "v4.33.1-fc-9097e2f9";
 
 type Closures = std::collections::BTreeSet<Vec<String>>;
 
@@ -91,6 +91,7 @@ pub(super) fn configured(
     app: &crate::app::App,
     serving: &Serving,
     pods: Arc<steps::OneShotPods>,
+    table: Option<&str>,
 ) -> anyhow::Result<Arc<dyn Kernels>> {
     let Ok(value) = std::env::var("QED_FC_WARM_IMPORTS") else {
         ensure!(
@@ -120,13 +121,21 @@ pub(super) fn configured(
         !serving.account_checks() || account_pool(&slots.settings, &imports),
         "standalone checks need two enabled slots and only the Init pool"
     );
-    Ok(Arc::new(Lane {
+    let lane = Lane {
         trial: serving.private_trial(FC) || serving.account_checks(),
         pair: Default::default(),
         slots,
         pods,
         imports,
-    }))
+    };
+    if serving.account_checks() {
+        // Someone waits for each of these checks, and no other path takes one: the pair is ready
+        // before the first and stays so.
+        for spec in lane.account_pair(table.context("missing FC table")?)? {
+            lane.slots.keep(&spec);
+        }
+    }
+    Ok(Arc::new(lane))
 }
 
 struct Lane {
@@ -139,7 +148,33 @@ struct Lane {
 }
 
 impl Lane {
+    /// The pools of the counted kernels that account checks take, as [`Lane::plan`] makes them.
+    fn account_pair(&self, table: &str) -> anyhow::Result<Vec<PoolSpec>> {
+        let image = self.pods.images.get(FC).context("missing FC image")?;
+        let kernels = self.pods.kernels.get(FC).context("missing FC kernels")?;
+        ensure!(kernels.len() == 2, "expected two counted kernels");
+        kernels
+            .iter()
+            .map(|k| Ok(self.pool(k, image, table, &["Init".to_string()])?.1))
+            .collect()
+    }
+
     fn plan(&self, k: &KernelSpec, read: &Read) -> anyhow::Result<(Plan, PoolSpec)> {
+        self.pool(
+            k,
+            &read.image,
+            &read.name_table_sha256,
+            super::imports::libraries(read),
+        )
+    }
+
+    fn pool(
+        &self,
+        k: &KernelSpec,
+        image: &String,
+        table: &str,
+        libraries: &[String],
+    ) -> anyhow::Result<(Plan, PoolSpec)> {
         let bin = ke::command_of(k)?
             .argv
             .first()
@@ -156,17 +191,17 @@ impl Lane {
         let mut spec = self.slots.pool_of(&plan);
         ensure!(
             spec.image == self.pods.settings.image
-                && spec.environment_image.as_ref() == Some(&read.image)
-                && self.pods.images.get(FC) == Some(&read.image),
+                && spec.environment_image.as_ref() == Some(image)
+                && self.pods.images.get(FC) == Some(image),
             "different resident images"
         );
         // Only configured names can enter a pod. A request may select an exact match.
         spec.closure = self
             .imports
-            .get(super::imports::libraries(read))
+            .get(libraries)
             .context("unconfigured resident closure")?
             .clone();
-        spec.resident_table = Some(read.name_table_sha256.clone());
+        spec.resident_table = Some(table.to_owned());
         Ok((plan, spec))
     }
 

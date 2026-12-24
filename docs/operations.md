@@ -885,3 +885,8 @@ Init as their sole library import are supported. Each request gets a fresh
 private verdict about the export. Registry entries and public listings are
 outside this operation. A worker waits up to twelve seconds for two warm
 slots. A miss or fault gives no pass. Retry later or submit source.
+
+In this mode the worker keeps the pair's two pools warm from its start: two
+ready slots each, whatever `QED_SLOT_IDLE_SECS` says, and a slot is replaced
+before `QED_SLOT_MAX_AGE_SECS` retires it. They take four of `QED_SLOT_MAX`
+slots, and up to six while slots are renewed, before any sampled pool gets one.

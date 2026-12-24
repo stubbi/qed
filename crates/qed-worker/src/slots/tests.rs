@@ -1402,3 +1402,64 @@ async fn resident_rechecks_and_take_do_not_inflate_demand() {
     assert!(slots.take(&spec).is_none());
     assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
 }
+
+/// Refill until `done`, as the refill loop does.
+async fn refill_until(slots: &Arc<Slots>, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        slots.refill_once().await.unwrap();
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the pool did not reach its target");
+}
+
+#[tokio::test]
+async fn a_kept_pool_is_ready_before_its_first_step_and_never_idles() {
+    let settings = Settings {
+        idle_secs: 0,
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
+    let spec = slots.pool_of(&plan("true"));
+    slots.keep(&spec);
+    refill_until(&slots, || slots.ready_in(&spec) == KEPT_READY).await;
+    slots.refill_once().await.unwrap();
+    assert_eq!(slots.ready_in(&spec), KEPT_READY, "no more than its target");
+    // The next step finds a slot while the first one's replacement starts.
+    assert!(slots.take(&spec).is_some());
+    assert!(slots.take(&spec).is_some());
+}
+
+#[tokio::test]
+async fn a_kept_pool_replaces_a_slot_before_its_age_retires_it() {
+    let cluster = Arc::new(FakeSlots::default());
+    let slots = slots(cluster.clone(), Arc::new(MemoryLeases::default()));
+    let spec = slots.pool_of(&plan("true"));
+    slots.keep(&spec);
+    refill_until(&slots, || slots.ready_in(&spec) == KEPT_READY).await;
+    let first: Vec<String> = {
+        let mut pools = slots.pools();
+        let pool = pools.get_mut(&spec.id()).unwrap();
+        // A second short of the age limit.
+        let age = Duration::from_secs(slots.settings.max_age_secs - 1);
+        let Some(then) = Instant::now().checked_sub(age) else {
+            return; // This machine has not been up for that long.
+        };
+        pool.ready.iter_mut().for_each(|r| r.ready_at = then);
+        pool.ready.iter().map(|r| r.pod.clone()).collect()
+    };
+    slots.refill_once().await.unwrap();
+    assert!(cluster.deleted().is_empty(), "the old ones still serve");
+    assert!(slots.ready_in(&spec) >= KEPT_READY);
+    refill_until(&slots, || cluster.deleted().len() == first.len()).await;
+    assert_eq!(slots.ready_in(&spec), KEPT_READY);
+    assert!(first.iter().all(|p| cluster.deleted().contains(p)));
+}

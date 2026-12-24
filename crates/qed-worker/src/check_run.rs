@@ -209,7 +209,12 @@ impl Checker {
             images,
             input: Arc::new(input),
         });
-        let slots = resident::configured(app, &serving, pods.clone())?;
+        let slots = resident::configured(
+            app,
+            &serving,
+            pods.clone(),
+            reader.table_sha256(resident::FC),
+        )?;
         Ok(Checker {
             pool: app.pool.clone(),
             worker: app.config.worker_id.clone(),

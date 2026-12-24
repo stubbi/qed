@@ -537,12 +537,34 @@ struct PoolState {
     asked: VecDeque<Instant>,
     /// The time from a pod's creation to its container running, averaged.
     refill: Option<Duration>,
+    /// Kept warm from the start and never idle ([`Slots::keep`]).
+    kept: bool,
 }
+
+/// The least ready slots of a kept pool: one check uses one, and the next may come before that
+/// one's replacement is ready.
+const KEPT_READY: usize = 2;
+
+/// How long before its age limit a ready slot no longer counts, so that its replacement is ready
+/// when it goes: at least this, or twice the pool's refill time, and at most half the age limit.
+const RENEW_AHEAD: Duration = Duration::from_secs(30);
 
 /// How far back the allocator counts steps that asked for a pool.
 const DEMAND_WINDOW: Duration = Duration::from_secs(300);
 
 impl PoolState {
+    fn new(spec: &PoolSpec) -> PoolState {
+        PoolState {
+            spec: spec.clone(),
+            ready: VecDeque::new(),
+            starting: 0,
+            busy: 0,
+            asked: VecDeque::new(),
+            refill: None,
+            kept: false,
+        }
+    }
+
     fn held(&self) -> usize {
         self.ready.len() + self.starting + self.busy
     }
@@ -556,13 +578,32 @@ impl PoolState {
     fn target(&self, settings: &Settings, now: Instant) -> usize {
         let idle = Duration::from_secs(settings.idle_secs);
         match self.last_asked() {
+            _ if self.kept => {}
             Some(t) if now.duration_since(t) <= idle => {}
             _ => return 0,
         }
         let rate = self.asked.len() as f64 / DEMAND_WINDOW.as_secs_f64();
         let refill = self.refill.unwrap_or(Duration::from_secs(10)).as_secs_f64();
         let wanted = (rate * refill).ceil() as usize;
-        wanted.max(settings.ready)
+        wanted
+            .max(settings.ready)
+            .max(if self.kept { KEPT_READY } else { 0 })
+    }
+
+    /// The ready slots of a kept pool that are not about to reach their age limit. In any other
+    /// pool each ready slot counts until it retires.
+    fn lasting(&self, settings: &Settings, now: Instant) -> usize {
+        if !self.kept {
+            return self.ready.len();
+        }
+        let max_age = Duration::from_secs(settings.max_age_secs);
+        let ahead = (self.refill.unwrap_or_default() * 2)
+            .max(RENEW_AHEAD)
+            .min(max_age / 2);
+        self.ready
+            .iter()
+            .filter(|r| now.duration_since(r.ready_at) < max_age - ahead)
+            .count()
     }
 }
 
@@ -711,6 +752,16 @@ impl Slots {
         spec.resident_table.is_some() && self.demand(spec, false, true).0
     }
 
+    /// Keep `spec`'s pool warm for as long as the worker runs: ready before its first step, never
+    /// idle, and each slot replaced before its age retires it. For pools the operator chose.
+    pub(crate) fn keep(&self, spec: &PoolSpec) {
+        self.pools()
+            .entry(spec.id())
+            .or_insert_with(|| PoolState::new(spec))
+            .kept = true;
+        self.wake.notify_one();
+    }
+
     /// Recheck both pools without counting the same request again.
     pub(crate) fn resident_ready(&self, spec: &PoolSpec) -> bool {
         spec.resident_table.is_some() && self.demand(spec, false, false).0
@@ -721,14 +772,9 @@ impl Slots {
         let max_age = Duration::from_secs(self.settings.max_age_secs);
         let now = Instant::now();
         let mut pools = self.pools();
-        let pool = pools.entry(id.clone()).or_insert_with(|| PoolState {
-            spec: spec.clone(),
-            ready: VecDeque::new(),
-            starting: 0,
-            busy: 0,
-            asked: VecDeque::new(),
-            refill: None,
-        });
+        let pool = pools
+            .entry(id.clone())
+            .or_insert_with(|| PoolState::new(spec));
         if count {
             pool.asked.push_back(now);
         }
@@ -1220,15 +1266,23 @@ impl Slots {
                     }
                 }
                 let target = pool.target(&self.settings, now);
-                while pool.ready.len() > target {
-                    if let Some(r) = pool.ready.pop_front() {
-                        retire.push(r.pod);
-                    }
+                // The oldest go first, and one about to retire stays until as many as the pool
+                // should have will outlast it.
+                while pool.lasting(&self.settings, now) > target
+                    || (pool.ready.len() > target && pool.lasting(&self.settings, now) >= target)
+                {
+                    let Some(r) = pool.ready.pop_front() else {
+                        break;
+                    };
+                    retire.push(r.pod);
                 }
-                let short = target.saturating_sub(pool.ready.len() + pool.starting);
-                plans.push((id.clone(), short));
+                let short =
+                    target.saturating_sub(pool.lasting(&self.settings, now) + pool.starting);
+                plans.push((!pool.kept, id.clone(), short));
                 metrics::ready(&pool.spec.role, id, pool.ready.len());
             }
+            // Kept pools first: the worker's own bound may leave no slot for the others.
+            plans.sort();
             (retire, plans)
         };
         // Room: what the quotas leave after this round's deletions is read again next round.
@@ -1263,7 +1317,7 @@ impl Slots {
         }
         let mut free = free;
         let mut held = held_now;
-        for (id, short) in plans {
+        for (_, id, short) in plans {
             for _ in 0..short {
                 // A new slot only where the quotas have room for it now, where the last reading
                 // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
