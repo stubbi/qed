@@ -700,7 +700,9 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `OOMKilled`); one job far ahead of the others may itself be what kills its worker.
 - **No run ends.** `GET /api/v1/status` counts runs of every visibility (`runs`), the queued verify
   jobs by readiness and cost class (`queue.verify`) and the worker starts (`worker_starts`). Jobs
-  ready for over two hours with no run ending in two hours fail the Production check. A run that
+  ready for over two hours with no run ending in two hours fail the Production check. While batch
+  work is parked on purpose (`PARKED_BATCH: 'on'` in `production-check.yaml`), it judges only the
+  verify jobs a person waits for (`queue.verify.interactive`), after one hour. A run that
   faults counts as ended, so a worker whose every run faults does not look stalled here;
   QedVerificationFaultsRising in stubbi/cloud covers that. Many `abandoned` runs with several
   worker starts mean the worker restarts before its runs end: each restart abandons the runs under
