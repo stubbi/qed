@@ -1802,3 +1802,35 @@ async fn an_account_check_runs_only_the_closures_its_mode_names() {
         assert!(s.steps.limits().is_empty());
     }
 }
+
+/// An account check registers nothing, so the registry's size limit does not refuse it: entries
+/// repeat what they share, and those of a small export can be over that limit.
+#[tokio::test]
+async fn an_account_check_is_not_held_to_the_registry_size() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-library-v1"))
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into(), "Mathlib".into()];
+        r.target_sha256 = None;
+        add_test_entry(r);
+        let line = r.entries[0].lines.clone();
+        r.entries[0].lines = line.repeat((17 << 20) / line.len() + 1);
+        r.declarations[0].entry_sha256 = r.entries[0].key();
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    let id = s.check(&req).await;
+    // Past every limit: it asked for its pair, and the scripted fault ended it.
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(s.slots.asked(), (1, 0));
+}

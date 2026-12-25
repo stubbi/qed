@@ -2439,6 +2439,8 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
         return;
     };
     let fc = "v4.33.1-fc-9097e2f9";
+    // The first site makes the tables.
+    let _ = site(&db.pool, true).await;
     sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
     let (alice, _) = token(&db.pool, "alice", "a").await;
     for (mode, import, taken) in [
@@ -2451,6 +2453,16 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
             c.serving = Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
         })
         .await;
+        let listed = mcp(
+            &site.app,
+            &alice,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .to_string();
+        let library = mode == "accounts-library-v1";
+        assert_eq!(listed.contains("import only Init"), !library);
+        assert_eq!(listed.contains("up to 8 MiB of export"), library);
         let bytes = export("t").replace("Challenge", import).into_bytes();
         let digest = sha(&bytes);
         let upload = site
@@ -2479,10 +2491,6 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
         req["environment"] = json!(fc);
         let reply = post(&site.app, &alice, &req).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
-        assert!(
-            site.checks().accepts().is_none(),
-            "no text without an account mode"
-        );
     }
     assert_eq!(count(&db.pool, "export_checks").await, 2);
     db.drop().await;

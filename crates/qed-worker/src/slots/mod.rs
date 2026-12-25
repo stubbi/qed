@@ -264,8 +264,8 @@ impl Settings {
         }
     }
 
-    /// The most one slot holds against the quotas. Every slot counts as the largest kind, so slots
-    /// never take room that runs need.
+    /// The most one slot holds against the quotas. A new slot of any kind needs room for the
+    /// largest kind. A change of kinds between two readings of the room is counted at the next.
     fn need(&self) -> BTreeMap<String, i64> {
         let memory =
             crate::kube::spec::memory_bytes(&self.library_memory).unwrap_or(1 << 30) as i64;
@@ -916,6 +916,7 @@ impl Slots {
         let mut expected = self.pool_of(plan);
         expected.resident_table = spec.resident_table.clone();
         expected.closure = spec.closure.clone();
+        expected.memory = self.settings.memory_for(&expected.closure).to_owned();
         if expected != spec || spec.resident_table.is_some() != !spec.closure.is_empty() {
             return Err(Unserved::NotTried("pool mismatch"));
         }

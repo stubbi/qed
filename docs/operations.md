@@ -889,6 +889,11 @@ Set `accounts-library-v1` only after QED's owner approved it (ADR 0056). A slot
 that imported Mathlib needs more memory than one with `Init`:
 `QED_SLOT_LIBRARY_MEMORY` sets it.
 
+Change to the wider mode on the worker first, and on web once no older worker
+runs. Change back on web first. A worker in the narrower mode refuses what a web
+process in the wider one accepted. The worker takes one check at a time, so a
+check that waits up to twelve seconds for its pair holds the checks behind it.
+
 Accept REST, CLI and MCP for every authenticated account under existing
 environment grants. One web process admits at most six new direct checks a
 minute per account, twelve in total, and twelve direct uploads per account.
@@ -908,7 +913,8 @@ at most, however often it looks. Slots are replaced before
 `QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
 leaves each pool at least one ready slot. That takes a `QED_SLOT_MAX` of four
 or more for each import list: with less, a pool is empty while its only slot is
-replaced. Slots of other pools that fail to start do not hold these back. When runs need the
+replaced. `accounts-library-v1` refuses to start below 8, and needs more than 8
+if other environments use slots. Slots of other pools that fail to start do not hold these back. When runs need the
 room, ready slots of other pools go first, then these.
 
 The four slots of one import list request 2 CPU and 4Gi at the defaults for as long as the worker

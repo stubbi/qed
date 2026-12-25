@@ -475,7 +475,9 @@ impl Checker {
             let refusal = Refusal::axiom_not_allowed(&beyond);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
-        if !read.entries.is_empty() {
+        // An account check registers nothing, and its own limits hold below. An entry repeats the
+        // terms it shares with others, so a small export can have large entries.
+        if !read.entries.is_empty() && !self.serving.account_checks() {
             use qed_core::registry_entries::{Limits, Sizes};
             if let Err(limit) = Limits::INITIAL.check(Sizes::of_entries(&read.entries))
                 && let Some(end) = entries::refusal(&limit.into())

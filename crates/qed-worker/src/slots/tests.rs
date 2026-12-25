@@ -1404,6 +1404,38 @@ async fn resident_rechecks_and_take_do_not_inflate_demand() {
     assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
 }
 
+/// A step reaches the pool of its closure at that closure's memory: with none ready it says so,
+/// and a pool at any other memory is another pool.
+#[tokio::test]
+async fn a_library_step_reaches_its_larger_pool() {
+    let settings = Settings {
+        library_memory: "2Gi".into(),
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
+    let p = plan("true");
+    for (closure, memory, other) in [
+        (vec!["Init"], "1Gi", "2Gi"),
+        (vec!["Init", "Mathlib"], "2Gi", "1Gi"),
+    ] {
+        let mut spec = slots.pool_of(&p);
+        spec.resident_table = Some("b".repeat(64));
+        spec.closure = closure.into_iter().map(String::from).collect();
+        spec.memory = memory.into();
+        let end = slots.run_in(&slot_claim(), &p, spec.clone()).await;
+        assert!(matches!(end, Err(Unserved::NotTried("none ready"))));
+        spec.memory = other.into();
+        let end = slots.run_in(&slot_claim(), &p, spec).await;
+        assert!(matches!(end, Err(Unserved::NotTried("pool mismatch"))));
+    }
+}
+
 /// Every slot prefers a node that holds slots, by the label all slots carry.
 #[test]
 fn slots_gather_on_one_node() {

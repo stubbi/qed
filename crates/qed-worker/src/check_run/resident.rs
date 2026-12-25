@@ -66,12 +66,32 @@ fn account_imports(accounts: Accounts) -> Closures {
         .collect()
 }
 
-/// Slots can hold a pair for each import list of `accounts`, and the operator named exactly those.
+/// The least slots that serve `accounts`. Two import lists need the full kept count, two ready
+/// slots for each of four pools: with less, the pools that are short take every slot that other
+/// environments need.
+fn least_slots(accounts: Accounts) -> usize {
+    match accounts {
+        Accounts::Init => 2,
+        Accounts::Library => 8,
+    }
+}
+
+/// The most bytes of one kernel's request in a mode. The private trial keeps the first limit.
+fn wire_bytes(accounts: Option<Accounts>) -> usize {
+    match accounts {
+        Some(Accounts::Library) => MAX_WIRE_BYTES,
+        Some(Accounts::Init) | None => 4 << 20,
+    }
+}
+
+/// Slots can hold the pairs of `accounts`, each with its largest request, and the operator named
+/// exactly its import lists.
 fn account_pool(settings: &crate::slots::Settings, imports: &Closures, accounts: Accounts) -> bool {
     settings.on()
         && settings.environments.contains(FC)
         && settings.ready > 0
-        && settings.max >= 2 * imports.len()
+        && settings.max >= least_slots(accounts)
+        && settings.input_bytes >= wire_bytes(Some(accounts)) as u64
         && *imports == account_imports(accounts)
 }
 
@@ -105,12 +125,15 @@ fn library_checks_need_a_pair_for_init_and_one_for_mathlib() {
     settings.environments.insert(FC.into());
     settings.share = 10;
     settings.ready = 1;
-    settings.max = 4;
+    settings.max = 8;
     assert!(account_pool(&settings, &both, Accounts::Library));
     assert!(!account_pool(&settings, &both, Accounts::Init));
-    settings.max = 3;
+    settings.max = 7;
     assert!(!account_pool(&settings, &both, Accounts::Library));
-    settings.max = 4;
+    settings.max = 8;
+    settings.input_bytes = 24 << 20;
+    assert!(!account_pool(&settings, &both, Accounts::Library));
+    settings.input_bytes = 64 << 20;
     for wrong in [
         r#"["Init"]"#,
         r#"["Init","Mathlib"]"#,
@@ -126,7 +149,7 @@ fn library_checks_need_a_pair_for_init_and_one_for_mathlib() {
 #[test]
 fn the_largest_account_request_fits_a_slot() {
     for a in [Accounts::Init, Accounts::Library] {
-        assert!(2 * a.canonical_bytes() < MAX_WIRE_BYTES as u64);
+        assert!(2 * a.canonical_bytes() < wire_bytes(Some(a)) as u64);
         assert!(a.export_bytes() <= a.canonical_bytes());
     }
     let share = (MAX_WIRE_BYTES + qed_verify::slot::frame::MAX_FRAME) as u64;
@@ -167,14 +190,16 @@ pub(super) fn configured(
         serving
             .accounts()
             .is_none_or(|a| account_pool(&slots.settings, &imports, a)),
-        "standalone checks need two enabled slots for each import list of QED_FC_ACCESS, and \
-         QED_FC_WARM_IMPORTS to name exactly those lists"
+        "standalone checks need QED_SLOT_MAX of at least 2 (accounts-init-v1) or 8 \
+         (accounts-library-v1), QED_SLOT_INPUT_MIB for the largest request, and \
+         QED_FC_WARM_IMPORTS to name exactly the mode's import lists"
     );
     let lane = Lane {
         trial: serving.private_trial(FC) || serving.account_checks(),
         canonical: serving
             .accounts()
             .map_or(1 << 20, Accounts::canonical_bytes),
+        wire: wire_bytes(serving.accounts()),
         pair: Default::default(),
         slots,
         pods,
@@ -194,6 +219,8 @@ struct Lane {
     trial: bool,
     /// The most bytes of a canonical form that it takes.
     canonical: u64,
+    /// The most bytes of one kernel's request ([`wire_bytes`]).
+    wire: usize,
     // Do not let two attempts split the final ready pair.
     pair: tokio::sync::Mutex<()>,
     slots: Arc<Slots>,
@@ -307,10 +334,7 @@ impl Lane {
             )
             .await
             .map_err(anyhow::Error::msg)?;
-        ensure!(
-            shot.stdin.len() <= MAX_WIRE_BYTES,
-            "resident request too large"
-        );
+        ensure!(shot.stdin.len() <= self.wire, "resident request too large");
         let req: ke::KernelRequest = serde_json::from_slice(&shot.stdin)?;
         let verified_input = req.kernel_input(&ke::Pool {
             environment: FC.into(),
@@ -465,7 +489,7 @@ impl Lane {
             || read
                 .resolved
                 .as_ref()
-                .is_some_and(|r| r.wire.len() > MAX_WIRE_BYTES)
+                .is_some_and(|r| r.wire.len() > self.wire)
             || !selected(&self.slots.settings, self.trial, run)
         {
             return false;
