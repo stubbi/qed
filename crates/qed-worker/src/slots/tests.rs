@@ -1428,6 +1428,7 @@ fn kept_pair(slots: &Arc<Slots>) -> [PoolSpec; 2] {
         let mut spec = slots.pool_of(&plan("true"));
         spec.resident_table = Some(table.repeat(64));
         spec.closure = vec!["Init".into()];
+        spec.environment_image = Some(format!("qed-env@sha256:{}", "a".repeat(64)));
         slots.keep(&spec);
         spec
     })
@@ -1437,13 +1438,20 @@ fn kept_pair(slots: &Arc<Slots>) -> [PoolSpec; 2] {
 /// check needs a slot of both pools, and one pool with all six would fail every check.
 #[tokio::test]
 async fn one_kept_pool_never_takes_the_others_slots() {
-    let slots = bounded(Arc::new(FakeSlots::default()), 6);
+    // Each pool wants all six.
+    let settings = Settings {
+        ready: 6,
+        max: 6,
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
     let pair = kept_pair(&slots);
-    for spec in &pair {
-        for _ in 0..600 {
-            slots.demand_resident(spec);
-        }
-    }
     let both = |n| pair.iter().all(|s| slots.ready_in(s) >= n);
     refill_until(&slots, || both(3)).await;
     // Every check frees one slot of each pool, and both get one back.
