@@ -16,8 +16,8 @@ use qed_core::db::export_checks::{self as db, Created};
 use qed_core::db::jobs;
 use qed_core::export_check::rules::{Ended, Limit};
 use qed_core::export_check::{
-    JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via, Visibility,
-    budget,
+    Accounts, JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via,
+    Visibility, budget,
 };
 use qed_core::run::{StepKind, StepRecord, StepVerdict};
 use serde_json::Value;
@@ -1884,5 +1884,48 @@ async fn an_account_check_at_a_limit_never_advises_the_batch_path() {
         let all = format!("{next} {}", ended.reason.unwrap_or_default());
         assert!(!all.contains("batch"), "{all}");
         assert!(s.steps.limits().is_empty());
+    }
+}
+
+/// Just over each size limit of its mode a check is refused before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_over_its_modes_sizes_is_refused() {
+    let over: [fn(&mut Read); 2] = [
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            r.canonical_bytes = Accounts::Library.canonical_bytes() + 1;
+        },
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            let one = r.declarations[0].clone();
+            r.declarations = vec![one; Accounts::Library.declarations() as usize + 1];
+        },
+    ];
+    for change in over {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(change);
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("refused"));
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some("Unsupported standalone module.")
+        );
+        assert_eq!(s.slots.asked(), (0, 0));
     }
 }

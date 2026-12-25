@@ -80,6 +80,11 @@ fn least_slots(accounts: Accounts) -> usize {
     }
 }
 
+/// The most bytes of a canonical form in a mode.
+fn canonical_bytes(accounts: Option<Accounts>) -> u64 {
+    accounts.map_or(1 << 20, Accounts::canonical_bytes)
+}
+
 /// The most bytes of one kernel's request in a mode. The private trial keeps the first limit.
 fn wire_bytes(accounts: Option<Accounts>) -> usize {
     match accounts {
@@ -186,7 +191,7 @@ async fn the_lane_keeps_a_pool_for_each_kernel_and_import_list() {
     };
     let lane = Lane {
         trial: true,
-        canonical: Accounts::Library.canonical_bytes(),
+        canonical: canonical_bytes(Some(Accounts::Library)),
         wire: wire_bytes(Some(Accounts::Library)),
         pair: Default::default(),
         slots,
@@ -219,8 +224,11 @@ async fn the_lane_keeps_a_pool_for_each_kernel_and_import_list() {
 /// One request of the largest form fits the wire, and both kernels' fit the slots' buffer.
 #[test]
 fn the_largest_account_request_fits_a_slot() {
+    assert_eq!(canonical_bytes(None), 1 << 20);
+    assert_eq!(wire_bytes(None), 4 << 20);
     for a in [Accounts::Init, Accounts::Library] {
-        assert!(2 * a.canonical_bytes() < wire_bytes(Some(a)) as u64);
+        assert_eq!(canonical_bytes(Some(a)), a.canonical_bytes());
+        assert!(2 * canonical_bytes(Some(a)) < wire_bytes(Some(a)) as u64);
         assert!(a.export_bytes() <= a.canonical_bytes());
     }
     let share = (MAX_WIRE_BYTES + qed_verify::slot::frame::MAX_FRAME) as u64;
@@ -268,9 +276,7 @@ pub(super) fn configured(
     );
     let lane = Lane {
         trial: serving.private_trial(FC) || serving.account_checks(),
-        canonical: serving
-            .accounts()
-            .map_or(1 << 20, Accounts::canonical_bytes),
+        canonical: canonical_bytes(serving.accounts()),
         wire: wire_bytes(serving.accounts()),
         pair: Default::default(),
         slots,
@@ -367,7 +373,12 @@ impl Lane {
         j.observer
             .step_started(idx, &name, StepKind::Kernel, &[])
             .await;
-        let mut run = steps::faulted(idx, &name, &start, "resident checker unavailable".into());
+        let mut run = steps::faulted(
+            idx,
+            &name,
+            &start,
+            "the warm checker did not finish, for lack of memory or for a fault of its own".into(),
+        );
         if let Err(e) = self.check(j, k, &mut run).await {
             tracing::warn!(error=%e,"resident export attempt failed");
         }

@@ -516,7 +516,7 @@ pub fn document(origin: &str) -> Value {
                                           "403": err("QED takes no checks of submitted exports (export_checks_off)"),
                                           "408": err("The upload took longer than 120 s (upload_timeout) or sent less than 256 KiB in 5 s (upload_too_slow); it counts against the account's bytes a day"),
                                           "413": err("Over a limit while it streamed (export_too_large, export_line_too_long)"),
-                                          "422": err("Not an export QED takes: export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
+                                          "422": err("Not an export QED takes: unsupported_export, export_malformed, export_too_deep, too_many_declarations, too_many_imports, compiled_file_refused"),
                                           "429": err("This account sends as many uploads as it may at once, or QED reads as many as it can, for 5 s (uploads_busy, with Retry-After the seconds until a slot likely frees); the account's API requests a minute or upload bytes a day are used (rate_limited, upload_budget)"),
                                           "503": err("QED could not store the upload")}))
             },
@@ -546,7 +546,7 @@ pub fn document(origin: &str) -> Value {
                                           "403": err("QED takes no checks of submitted exports in this environment (export_checks_off), or the namespace belongs to another account (namespace_not_owned)"),
                                           "409": err("A request with this Idempotency-Key is making its check now (check_in_progress)"),
                                           "413": err("The source is over 256 KiB (source_too_large)"),
-                                          "422": err("export_not_uploaded, module_mismatch, target_unknown, target_not_statement, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
+                                          "422": err("export_not_uploaded, unsupported_export, module_mismatch, target_unknown, target_not_statement, registry_module_unknown, closure_too_large, too_many_imports, too_many_declarations, idempotency_key_reused, or a refusal of the run kind"),
                                           "429": err("The account used its check requests for this window, a new source passes its upload bytes a day (upload_budget), or its kernel budget cannot hold kernel_time batch (kernel_budget)"),
                                           "503": err("An active defect record affects the environment (environment_defect), or QED could not store the source or reach the database. When Retry-After is present, retry with the same key.")}))
             },

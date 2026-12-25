@@ -300,6 +300,13 @@ impl Checks {
         })
     }
 
+    /// Whether accounts may send exports that the MCP tool does not take inline.
+    pub fn over_inline(&self) -> bool {
+        self.serving
+            .accounts()
+            .is_some_and(|a| a.export_bytes() > MCP_EXPORT_BYTES as u64)
+    }
+
     /// Whether QED takes checks in any environment.
     pub fn any(&self) -> bool {
         self.store.is_some() && !self.serving.is_off()

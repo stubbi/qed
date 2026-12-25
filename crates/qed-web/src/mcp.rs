@@ -290,7 +290,12 @@ pub fn tools_for(st: &AppState) -> Vec<Tool> {
                 && let Some(accepts) = st.checks.accepts()
                 && let Some(d) = t.description.take()
             {
-                t.description = Some(format!("{d} {accepts} This tool takes at most 1 MiB of export inline: upload a larger one with PUT /api/v1/exports/{{sha256}} and pass export_sha256.").into());
+                let inline = if st.checks.over_inline() {
+                    " This tool takes at most 1 MiB of export inline: upload a larger one with PUT /api/v1/exports/{sha256} and pass export_sha256."
+                } else {
+                    ""
+                };
+                t.description = Some(format!("{d} {accepts}{inline}").into());
             }
             t
         })

@@ -649,7 +649,10 @@ impl Checker {
                         break;
                     }
                     Next::Retry(_) if account_checks => {
-                        code = Some((Code::Fault,"The verification service could not finish in warm slots, for lack of memory or for a fault of its own.".into()));
+                        code = Some((
+                            Code::Fault,
+                            "The verification service could not finish in warm slots.".into(),
+                        ));
                         kernels = done;
                         break;
                     }
@@ -668,17 +671,7 @@ impl Checker {
                         self.slots.finish(dir.path()).await;
                         attempt = next;
                     }
-                    Next::Fault {
-                        code: c,
-                        mut reason,
-                    } => {
-                        if account_checks && c == Code::KernelTimeLimit {
-                            // The general reason names a kernel_time that this service refuses.
-                            reason = format!(
-                                "a counted kernel reached {} s of CPU",
-                                qed_core::export_check::KERNEL_CPU_SECS
-                            );
-                        }
+                    Next::Fault { code: c, reason } => {
                         code = Some((c, reason));
                         kernels = done;
                         break;

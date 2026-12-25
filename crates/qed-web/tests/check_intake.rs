@@ -2461,6 +2461,7 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
         let library = mode == "accounts-library-v1";
         assert_eq!(listed.contains("import only Init"), !library);
         assert_eq!(listed.contains("up to 8 MiB of export"), library);
+        assert_eq!(listed.contains("at most 1 MiB of export inline"), library);
         let bytes = export("t").replace("Challenge", import).into_bytes();
         let digest = sha(&bytes);
         let upload = site

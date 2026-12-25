@@ -668,7 +668,7 @@ impl Scanner {
             return Err(refuse(
                 "too_many_declarations",
                 format!("The export declares more than {MAX_DECLARATIONS} constants."),
-                "Split the module into several submissions; each may import the ones before it.",
+                "Split the module into several submissions. Where QED takes registry imports, each may import the ones before it.",
             ));
         }
         Ok(())
@@ -865,7 +865,7 @@ pub fn too_large() -> Refusal {
     refuse(
         "export_too_large",
         format!("The export is larger than {MAX_EXPORT_BYTES} bytes (16 MiB)."),
-        "Split the module into several submissions; each may import the ones before it.",
+        "Split the module into several submissions. Where QED takes registry imports, each may import the ones before it.",
     )
 }
 
