@@ -2435,24 +2435,22 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
 /// neither takes another module. The texts name what the mode takes.
 #[tokio::test]
 async fn library_mode_takes_mathlib_and_init_mode_does_not() {
-    let Some(db) = fresh_db().await else {
-        return;
-    };
     let fc = "v4.33.1-fc-9097e2f9";
-    // The first site makes the tables.
-    let _ = site(&db.pool, true).await;
-    sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
-    let (alice, _) = token(&db.pool, "alice", "a").await;
     for (mode, import, taken) in [
         ("accounts-init-v1", "Mathlib", false),
         ("accounts-library-v1", "Mathlib.Tactic", false),
         ("accounts-library-v1", "Mathlib", true),
         ("accounts-library-v1", "Init", true),
     ] {
+        let Some(db) = fresh_db().await else {
+            return;
+        };
         let site = site_with(&db.pool, true, |c| {
             c.serving = Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
         })
         .await;
+        sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
+        let (alice, _) = token(&db.pool, "alice", "a").await;
         let listed = mcp(
             &site.app,
             &alice,
@@ -2484,6 +2482,7 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
                 "{mode} {import}"
             );
             assert_eq!(code(&upload), "unsupported_export");
+            db.drop().await;
             continue;
         }
         assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.body);
@@ -2491,7 +2490,7 @@ async fn library_mode_takes_mathlib_and_init_mode_does_not() {
         req["environment"] = json!(fc);
         let reply = post(&site.app, &alice, &req).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(count(&db.pool, "export_checks").await, 1);
+        db.drop().await;
     }
-    assert_eq!(count(&db.pool, "export_checks").await, 2);
-    db.drop().await;
 }

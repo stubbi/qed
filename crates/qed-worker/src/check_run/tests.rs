@@ -1814,6 +1814,12 @@ async fn an_account_check_is_not_held_to_the_registry_size() {
     s.serving = Serving::only([ENV])
         .fc_access(None, Some("accounts-library-v1"))
         .unwrap();
+    // The account owns the namespace of the request.
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
     *s.reader.1.lock().unwrap() = Some(|r| {
         r.library_modules = vec!["Init".into(), "Mathlib".into()];
         r.target_sha256 = None;
@@ -1831,6 +1837,12 @@ async fn an_account_check_is_not_held_to_the_registry_size() {
     });
     let id = s.check(&req).await;
     // Past every limit: it asked for its pair, and the scripted fault ended it.
-    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    let ended = s.ended(id).await;
+    assert_eq!(
+        ended.outcome.as_deref(),
+        Some("fault"),
+        "{:?}",
+        ended.reason
+    );
     assert_eq!(s.slots.asked(), (1, 0));
 }
