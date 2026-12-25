@@ -1,0 +1,122 @@
+QED patch 4 for Lean v4.36.0, only for the build without threads: a task manager with no
+workers. Tasks are queued, and a thread that waits for one runs queued tasks until it has a value,
+the awaited task first, so a task that nobody waits for never runs. Without it `IO.Promise.new`
+panics when there are no threads.
+
+diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
+index fb7a5cc..6c7af12 100644
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -959,7 +959,47 @@ class task_manager {
+         return nullptr;
+     }
+ 
++#ifndef LEAN_MULTI_THREAD
++    /* Without threads nothing runs in the background: the thread that waits runs queued tasks
++       until the awaited one has a value, the awaited task itself first when it is queued. A task
++       that nobody waits for never runs. */
++    unsigned m_tasks_run{0};
++
++    void fix_max_prio() {
++        while (m_max_prio > 0 && m_queues[m_max_prio].empty())
++            --m_max_prio;
++    }
++
++    bool take_queued(lean_task_object * t) {
++        for (unsigned p = 0; p <= LEAN_MAX_PRIO; p++) {
++            std::deque<lean_task_object *> & q = m_queues[p];
++            for (auto it = q.begin(); it != q.end(); ++it) {
++                if (*it == t) {
++                    q.erase(it);
++                    m_queues_size--;
++                    fix_max_prio();
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    void run_one(unique_lock<mutex> & lock, lean_task_object * preferred) {
++        if (m_queues_size == 0)
++            lean_internal_panic("Task.get: no queued task can produce the awaited value");
++        lean_task_object * t = preferred && take_queued(preferred) ? preferred : dequeue();
++        m_tasks_run++;
++        run_task(lock, t);
++    }
++#endif
++
+ public:
++#ifndef LEAN_MULTI_THREAD
++    unsigned queued() const { return m_queues_size; }
++    unsigned tasks_run() const { return m_tasks_run; }
++#endif
++
+     task_manager(unsigned max_std_workers):
+         m_max_std_workers(max_std_workers) {
+     }
+@@ -1028,6 +1068,12 @@ public:
+         if (g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO) {
+             lean_panic("`Task.get` called from a `(sync := true)` task");
+         }
++#ifndef LEAN_MULTI_THREAD
++        (void)in_pool;
++        while (!t->m_value)
++            run_one(lock, t);
++        return;
++#endif
+         if (in_pool) {
+             m_max_std_workers++;
+             if (m_idle_std_workers == 0)
+@@ -1048,6 +1094,10 @@ public:
+         while (true) {
+             if (object * t = wait_any_check(task_list))
+                 return t;
++#ifndef LEAN_MULTI_THREAD
++            run_one(lock, lean_to_task(lean_ctor_get(task_list, 0)));
++            continue;
++#endif
+             m_task_finished_cv.wait(lock);
+         }
+     }
+@@ -1100,6 +1150,10 @@ extern "C" LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers) {
+     if (num_workers > 0) {
+         g_task_manager = new task_manager(num_workers);
+     }
++#else
++    // queues tasks and runs them when they are awaited, see `task_manager::run_one`
++    (void)num_workers;
++    g_task_manager = new task_manager(0);
+ #endif
+ }
+ 
+@@ -1134,6 +1188,10 @@ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
+     if (num_workers > 0) {
+         g_task_manager = new task_manager(num_workers);
+     }
++#else
++    // queues tasks and runs them when they are awaited, see `task_manager::run_one`
++    (void)num_workers;
++    g_task_manager = new task_manager(0);
+ #endif
+ }
+ 
+@@ -1144,6 +1202,18 @@ scoped_task_manager::~scoped_task_manager() {
+     }
+ }
+ 
++#ifndef LEAN_MULTI_THREAD
++// QED (deploy/lean-browser): the tasks still queued, and in `run` those run so far
++extern "C" LEAN_EXPORT unsigned lean_qed_task_stats(unsigned * run) {
++    if (!g_task_manager) {
++        *run = 0;
++        return 0;
++    }
++    *run = g_task_manager->tasks_run();
++    return g_task_manager->queued();
++}
++#endif
++
+ void deactivate_task(lean_task_object * t) {
+     if (g_task_manager) {
+         g_task_manager->deactivate_task(t);

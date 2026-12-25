@@ -282,6 +282,26 @@ exact images and commands.
 
 A first run takes about 40 minutes; a run again reuses every file QED verified.
 
+## Checking in the browser
+
+Proposed in [ADR 0060](decisions/0060-lean-in-the-browser.md) and not on the site yet. Lean v4.36.0,
+built for wasm32, will check a Lean task in the learner's browser after each pause in typing, and
+the learner submits the region to QED once it holds. Only QED's check counts, as above.
+
+The build lives in `deploy/lean-browser/`: `build.sh` patches Lean (`patches/`, each patch says
+why), adds QED's entry points (`QedBrowser.lean`, `qed_browser.c`) and writes a bundle of
+`qedlean.js`, `qedlean.wasm`, the `Init` library and `manifest.json`. It builds on Linux only.
+The workflow `lean-browser.yaml` builds it with threads and without, then checks every course
+file with each build under Node.js:
+
+```bash
+cargo run -p qed-web --example course_files > course-files.json
+node deploy/lean-browser/bench.mjs <bundle> course-files.json result.json
+```
+
+The bench prints one line per check and the four budgets of ADR 0060. It fails when a solution
+does not pass in the browser.
+
 ## Limits
 
 60 checks an hour per address, and 20 new guests; proofs up to 16 kB, and the region of a
