@@ -782,6 +782,20 @@ pub struct VerifyQueue {
     pub delayed: i64,
     /// The same counts for each cost class that has a queued verify job, by class.
     pub classes: Vec<VerifyClass>,
+    /// The part of `ready` that a person waits for.
+    pub interactive: InteractiveReady,
+}
+
+/// The verify jobs due now that a person waits for: course checks, and drafts sent from the
+/// workspace, the API or the MCP server. They have a priority below zero; the rest is batch work,
+/// which can be parked while these run. Checks of submitted exports are jobs of another kind and
+/// are not counted here; `queue.jobs` counts them as `export_check`.
+#[derive(Serialize, JsonSchema)]
+pub struct InteractiveReady {
+    pub ready: i64,
+    /// Since when the oldest of them has been due, in RFC 3339: the later of its time to run and
+    /// its creation. Null when none is ready.
+    pub oldest_ready_since: Option<String>,
 }
 
 /// The queued verify jobs of one cost class.

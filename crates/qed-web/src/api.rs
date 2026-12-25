@@ -2046,7 +2046,7 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
                 .collect(),
             oldest_queued: q.oldest_queued.as_ref().map(util::rfc3339),
             failed_last_day: q.failed_last_day,
-            verify: verify_queue_json(&q.verify),
+            verify: verify_queue_json(&q.verify, &q.interactive),
         },
         workers: q
             .workers
@@ -2097,7 +2097,10 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     Ok(resp)
 }
 
-fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
+fn verify_queue_json(
+    classes: &[registry::VerifyClass],
+    interactive: &registry::InteractiveReady,
+) -> r::VerifyQueue {
     let sum = |f: fn(&registry::VerifyClass) -> i64| classes.iter().map(f).sum();
     r::VerifyQueue {
         ready: sum(|c| c.ready),
@@ -2113,6 +2116,10 @@ fn verify_queue_json(classes: &[registry::VerifyClass]) -> r::VerifyQueue {
                 oldest_ready_since: c.oldest_ready_since.as_ref().map(util::rfc3339),
             })
             .collect(),
+        interactive: r::InteractiveReady {
+            ready: interactive.ready,
+            oldest_ready_since: interactive.oldest_ready_since.as_ref().map(util::rfc3339),
+        },
     }
 }
 

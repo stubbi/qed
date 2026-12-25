@@ -1040,6 +1040,7 @@ class ProductionCheck(unittest.TestCase):
         env = steps(workflow["jobs"]["check"])[1]["env"]
         self.assertIn(env["QED_PRODUCTION"], ("held", "live"))
         self.assertRegex(env["LAG_MINUTES"], r"^[0-9]+$")
+        self.assertIn(env["PARKED_BATCH"], ("on", "off"))
 
 
 class Helpers(unittest.TestCase):

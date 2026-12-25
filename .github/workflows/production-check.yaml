@@ -47,4 +47,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           QED_PRODUCTION: live
           LAG_MINUTES: '60'
+          PARKED_BATCH: 'on' # stubbi/cloud's "Checks only" mode parks batch work; 'off' again when batch work resumes
         run: scripts/check-production.sh

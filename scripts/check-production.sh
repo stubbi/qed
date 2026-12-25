@@ -8,9 +8,12 @@
 # replay (ADR 0058); a job an older release held is not ready until a worker starts and lets it go,
 # and the report names such jobs. Jobs of the cost classes in PARKED_CLASSES (comma-separated; XL
 # when unset, the class QED_CLASSES parks in stubbi/cloud) never run, so they do not count as
-# ready. A release whose status lacks these fields is reported and not judged. Worker restarts are
-# not judged here (docs/operations.md, "No run ends"). When verification work is active after the
-# release grace, a recent worker claim must name the revision advertised by /api/v1/version.
+# ready. With PARKED_BATCH=on (off when unset) all batch work is parked on purpose: only verify jobs
+# a person waits for (queue.verify.interactive) are judged, here and for the worker's claims below,
+# and one hour is the limit for both. A release whose status lacks these fields is reported and not
+# judged. Worker restarts are not judged here (docs/operations.md, "No run ends"). When
+# verification work is active after the release grace, a recent worker claim must name the revision
+# advertised by /api/v1/version.
 #
 # Then it compares production with main's latest release when a hand-off exists. It reads the
 # newest release the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment
@@ -34,9 +37,16 @@ SITE="${SITE:-https://qedsquare.com}"
 LAG_MINUTES="${LAG_MINUTES:-60}"
 QED_PRODUCTION="${QED_PRODUCTION:-held}"
 PARKED_CLASSES="${PARKED_CLASSES-XL}"
+PARKED_BATCH="${PARKED_BATCH:-off}"
+# How long an interactive verify job may be ready before PARKED_BATCH=on judges it.
+INTERACTIVE_SECS=3600
 now="${NOW:-$(date -u +%s)}"
 [[ "$QED_PRODUCTION" == held || "$QED_PRODUCTION" == live ]] || {
   echo "FAIL: QED_PRODUCTION is '$QED_PRODUCTION'; use held or live" >&2
+  exit 2
+}
+[[ "$PARKED_BATCH" == on || "$PARKED_BATCH" == off ]] || {
+  echo "FAIL: PARKED_BATCH is '$PARKED_BATCH'; use on or off" >&2
   exit 2
 }
 
@@ -78,19 +88,27 @@ curl -fsS --max-time 10 --retry 2 "$SITE/healthz" >/dev/null 2>&1 || {
 
 # A line when production has stopped working through its queue.
 stalls() {
-  jq -r --argjson now "$now" --arg site "$SITE" --arg parked_classes "$PARKED_CLASSES" '
+  jq -r --argjson now "$now" --arg site "$SITE" --arg parked_classes "$PARKED_CLASSES" \
+    --arg parked_batch "$PARKED_BATCH" --argjson interactive_secs "$INTERACTIVE_SECS" '
   def at: if . == null then null else fromdateiso8601 end;
   ($parked_classes | split(",") | map(select(. != ""))) as $parked
   | select(.queue.verify != null and .runs != null)
-  | [.queue.verify.classes[] | select(.cost_class | IN($parked[]) | not)] as $classes
-  | ([$classes[].ready] | add // 0) as $ready
-  | ([$classes[] | select(.ready > 0 and .oldest_ready_since != null) | .oldest_ready_since]
-     | min_by(at)) as $oldest
+  | (if $parked_batch == "on" then
+       .queue.verify.interactive | select(. != null)
+       | {ready, oldest: .oldest_ready_since, what: "interactive verify jobs",
+          limit: $interactive_secs, over: "1 hour"}
+     else
+       [.queue.verify.classes[] | select(.cost_class | IN($parked[]) | not)]
+       | {ready: ([.[].ready] | add // 0),
+          oldest: ([.[] | select(.ready > 0 and .oldest_ready_since != null) | .oldest_ready_since]
+                   | min_by(at)),
+          what: "verify jobs", limit: 7200, over: "2 hours"}
+     end) as {$ready, $oldest, $what, $limit, $over}
   | (.runs.last_finished_at | at) as $last
-  | select($ready > 0 and $oldest != null and $now - ($oldest | at) > 7200
-           and ($last == null or $now - $last > 7200))
-  | "\($ready) verify jobs are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
-    + (if $last == null then " yet." else " since \(.runs.last_finished_at), over 2 hours ago." end)
+  | select($ready > 0 and $oldest != null and $now - ($oldest | at) > $limit
+           and ($last == null or $now - $last > $limit))
+  | "\($ready) \($what) are ready, the oldest since \($oldest), and no run of any visibility has ended with a result"
+    + (if $last == null then " yet." else " since \(.runs.last_finished_at), over \($over) ago." end)
     + (if .queue.verify.held > 0 then
          " \(.queue.verify.held) verify jobs are still held for a library replay, which QED no longer runs (ADR 0058): a worker that starts lets them go, and each is due when its hold runs out at the latest."
        else "" end)
@@ -121,6 +139,10 @@ else
   else
     say "note: $SITE/api/v1/status has no run counts, verify jobs or worker starts in this release, so the check cannot tell whether runs have stalled."
   fi
+  [[ "$PARKED_BATCH" == off ]] || say "note: batch work is parked (PARKED_BATCH=on). $(jq -r '
+    .queue.verify.interactive
+    | if . == null then "This release does not count interactive verify jobs, so the check cannot judge them or the worker revision."
+      else "Only interactive verify jobs are judged: \(.ready) ready." end' <<<"$status")"
 fi
 
 # Whether production runs main's latest release.
@@ -159,7 +181,8 @@ freshness
 worker_revision() {
   local active image revision recent
   [[ -n "$status" ]] || return 0
-  active="$(jq -r --arg parked_classes "$PARKED_CLASSES" '
+  active="$(jq -r --argjson now "$now" --arg parked_classes "$PARKED_CLASSES" \
+    --arg parked_batch "$PARKED_BATCH" --argjson interactive_secs "$INTERACTIVE_SECS" '
     def count: type == "number" and . >= 0 and . == floor;
     ($parked_classes | split(",") | map(select(. != ""))) as $parked
     | if .queue.verify == null or .runs == null or .workers == null then "unknown"
@@ -168,10 +191,20 @@ worker_revision() {
         or any(.queue.verify.classes[];
           (.cost_class | type) != "string" or ((.ready | count) | not))
         then "malformed"
+      elif $parked_batch == "on" and .queue.verify.interactive == null then "unknown"
+      elif $parked_batch == "on" and (.queue.verify.interactive
+        | (.ready | count | not) or (.ready > 0) != (.oldest_ready_since != null))
+        then "malformed"
       else ([.queue.verify.classes[].ready] | add // 0) as $all_ready
-        | ([.queue.verify.classes[]
-            | select(.cost_class | IN($parked[]) | not)
-            | .ready] | add // 0) as $runnable_ready
+        | (if $parked_batch == "on" then
+             .queue.verify.interactive
+             | if .ready > 0 and $now - (.oldest_ready_since | fromdateiso8601) > $interactive_secs
+               then .ready else 0 end
+           else
+             [.queue.verify.classes[]
+              | select(.cost_class | IN($parked[]) | not)
+              | .ready] | add // 0
+           end) as $runnable_ready
         | if $all_ready != .queue.verify.ready then "malformed"
           elif $runnable_ready > 0 then "yes"
           elif .runs.running > 0 then "running"

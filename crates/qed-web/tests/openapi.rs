@@ -245,6 +245,10 @@ async fn answers_match_the_generated_schemas() {
     library_replays(&db.pool).await;
     let status: Value =
         serde_json::from_str(&a.get("/api/v1/status").await.body).expect("status json");
+    assert!(
+        status["queue"]["verify"]["interactive"]["ready"].is_i64(),
+        "{status}"
+    );
     assert!(status["indexnow"]["queued"].is_i64(), "{status}");
     assert!(status["indexnow"]["enabled"].is_boolean(), "{status}");
     assert!(
