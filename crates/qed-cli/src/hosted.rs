@@ -120,9 +120,10 @@ pub(crate) async fn push(
     token_file: Option<&Path>,
     project: &str,
     revision: &qed_source::Revision,
+    fresh: bool,
     json: bool,
 ) -> Result<()> {
-    let url = endpoint(server, &["native", "projects", project, "drafts"])?;
+    let url = push_url(server, project, fresh)?;
     let result = request(
         Method::POST,
         url,
@@ -131,6 +132,16 @@ pub(crate) async fn push(
     )
     .await?;
     print_draft(&result, json)
+}
+
+/// Where `qed push` uploads; `fresh` runs the revision even when an identical earlier
+/// verification could answer it.
+fn push_url(server: &str, project: &str, fresh: bool) -> Result<Url> {
+    let mut url = endpoint(server, &["native", "projects", project, "drafts"])?;
+    if fresh {
+        url.query_pairs_mut().append_pair("fresh", "true");
+    }
+    Ok(url)
 }
 
 pub(crate) async fn status(
@@ -215,18 +226,38 @@ fn print_draft(value: &Value, json: bool) -> Result<()> {
     if json {
         return write_json(value);
     }
-    println!(
-        "Draft {} is {}.",
-        string(value, "id")?,
-        string(value, "state")?
-    );
-    if let Some(verification) = value["verification_id"].as_str() {
-        println!("Verification {verification}");
+    for line in draft_lines(value)? {
+        println!("{line}");
     }
     if let Some(reason) = value["reason"].as_str() {
         eprintln!("{reason}");
     }
     Ok(())
+}
+
+/// What `qed push` and `qed status` say about a draft. A draft answered from an identical earlier
+/// verification names it, and says how to give the draft a run of its own, which publishing needs.
+fn draft_lines(value: &Value) -> Result<Vec<String>> {
+    let mut lines = vec![format!(
+        "Draft {} is {}.",
+        string(value, "id")?,
+        string(value, "state")?
+    )];
+    if let Some(reused) = value["reused_from"].as_object() {
+        lines.push(format!(
+            "Answered from verification {} of {} (attestation {}); nothing ran for this draft.",
+            reused["verification_id"].as_str().unwrap_or("-"),
+            reused["verified_at"].as_str().unwrap_or("-"),
+            reused["attestation_sha256"].as_str().unwrap_or("-"),
+        ));
+        lines.push(
+            "To publish it, give it a run of its own: qed push --fresh with the same file and project."
+                .into(),
+        );
+    } else if let Some(verification) = value["verification_id"].as_str() {
+        lines.push(format!("Verification {verification}"));
+    }
+    Ok(lines)
 }
 
 fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -379,6 +410,32 @@ mod tests {
             assert!(release_id(server, &page).is_err(), "{page}");
         }
         assert!(endpoint("http://127.0.0.1:8791", &["native"]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_push_asks_for_a_run_and_a_reused_draft_says_so() -> Result<()> {
+        assert_eq!(
+            push_url("https://qedsquare.com", "research", true)?.as_str(),
+            "https://qedsquare.com/api/v1/native/projects/research/drafts?fresh=true"
+        );
+        assert_eq!(
+            push_url("https://qedsquare.com", "research", false)?.as_str(),
+            "https://qedsquare.com/api/v1/native/projects/research/drafts"
+        );
+        let reused = serde_json::json!({"id": "d", "state": "verified", "verification_id": "v",
+            "reused_from": {"verification_id": "v", "attestation_sha256": "a",
+                            "verified_at": "2026-12-19T10:00:00Z"}});
+        let lines = draft_lines(&reused)?;
+        assert_eq!(lines[0], "Draft d is verified.");
+        assert!(lines[1].starts_with("Answered from verification v of 2026-12-19T10:00:00Z"));
+        assert!(lines[2].contains("qed push --fresh"));
+        assert!(!lines.iter().any(|l| l.starts_with("Verification ")));
+        let own = serde_json::json!({"id": "d", "state": "verified", "verification_id": "v"});
+        assert_eq!(
+            draft_lines(&own)?,
+            ["Draft d is verified.", "Verification v"]
+        );
         Ok(())
     }
 }

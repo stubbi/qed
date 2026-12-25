@@ -23,6 +23,13 @@ impl VerifierPin {
         }
     }
 
+    pub(super) fn ever_denied(&self) -> bool {
+        self.until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     pub(super) fn paused(&self, now: Instant) -> bool {
         self.until
             .lock()
@@ -172,6 +179,10 @@ mod tests {
         assert!(pin.pause_if_changed("step", "original", &job, &event, now));
         assert!(pin.paused(now));
         assert!(!pin.paused(now + PAUSE));
+        assert!(
+            pin.ever_denied(),
+            "a claim retry does not establish admission"
+        );
     }
 
     #[tokio::test]

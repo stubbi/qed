@@ -9,6 +9,7 @@ pub mod dependency_base_capture;
 pub mod dependency_trial;
 pub mod health;
 pub mod ingest;
+pub mod input_cache;
 pub mod kube;
 pub mod lane;
 pub mod metrics;

@@ -198,6 +198,9 @@ pub struct EntriesArgs {
 struct NativeDraftArgs {
     project: String,
     revision: qed_source::Revision,
+    /// Run the revision even when an identical earlier verification could answer it.
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -423,7 +426,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get log entries")),
         Tool::new(
             "push_native_draft",
-            "Queue a private verification of a QED source revision. Requires a QED access token in the HTTP Authorization header. Repeating the same upload returns its draft id.",
+            "Queue a private verification of a QED source revision. Requires a QED access token in the HTTP Authorization header. Repeating the same upload returns its draft id. A revision QED already verified under the current verifier, as yours or in public, is answered at once and names that verification in reused_from; set fresh to run it anyway.",
             input::<NativeDraftArgs>(),
         )
         .with_title("Upload a private Lean draft")
@@ -777,7 +780,8 @@ impl QedMcp {
                 let owner = native::authenticate_for(st, headers, ip, MCP).await?;
                 let args: NativeDraftArgs = read_args(name, args)?;
                 let (draft, _) =
-                    native::push_reply(st, &owner, &args.project, &args.revision).await?;
+                    native::push_reply(st, &owner, &args.project, &args.revision, args.fresh)
+                        .await?;
                 done(draft)
             }
             "get_native_draft" => {

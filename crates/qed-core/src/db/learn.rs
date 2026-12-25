@@ -316,9 +316,12 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
             native::enqueue_at(pool, &account, s.course, r, priority, &course, "learn").await?,
         );
     }
-    for &(c, _) in &drafts {
+    let revisions = std::iter::once(s.revision).chain(s.reference);
+    for (&(c, _), revision) in drafts.iter().zip(revisions) {
         retry_fault(pool, c, priority).await?;
         refresh_draft(pool, c, priority).await?;
+        // A verdict answers only under the verifier that made it (ADR 0055 decision 7).
+        super::input_cache::recheck_course_draft(pool, c, revision, &job_key(c), priority).await?;
     }
     let requirements =
         serde_json::to_value(s.requirements).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;

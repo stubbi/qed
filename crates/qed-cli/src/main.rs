@@ -103,9 +103,13 @@ enum Action {
         toolchain: Option<String>,
         #[command(flatten)]
         citation: Cite,
+        /// Run the revision even when an identical earlier verification could answer it, and give
+        /// a draft answered that way a run of its own, which publishing needs.
+        #[arg(long)]
+        fresh: bool,
         /// Check what you compiled: build the file's module with lake, write its export with
         /// qed-export --delta, and send the export to QED's kernels. QED compiles nothing.
-        #[arg(long, conflicts_with_all = ["project", "toolchain"])]
+        #[arg(long, conflicts_with_all = ["project", "toolchain", "fresh"])]
         check: bool,
         #[command(flatten)]
         check_args: Box<check::CheckArgs>,
@@ -205,6 +209,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             revision,
             toolchain,
             citation,
+            fresh,
             json,
             ..
         } => {
@@ -220,7 +225,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 );
                 read_revision(&revision)?
             };
-            hosted::push(server, token, &project, &revision, json).await
+            hosted::push(server, token, &project, &revision, fresh, json).await
         }
         Action::Submit { batch, json } => {
             let request = if batch.as_os_str() == "-" {
