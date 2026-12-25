@@ -888,12 +888,17 @@ slots. A miss or fault gives no pass. Retry later or submit source.
 
 In this mode the worker keeps the pair's two pools warm from its start: two
 ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to these two
-pools first, and to the one that has fewer. A waiting check counts as one
-request, however often it looks. Slots are replaced before
+pools first, and to the one that has fewer. A waiting check counts once
+at most, however often it looks. Slots are replaced before
 `QED_SLOT_MAX_AGE_SECS` retires them: beside the old ones while
 `QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
 leaves each pool at least one ready slot. That takes a `QED_SLOT_MAX` of four
 or more: with less, a pool is empty while its only slot is replaced. Slots of
 other pools that fail to start do not hold these two back. When runs need the
-room, ready slots of other pools go first, then these. The four slots request 2 CPU and 4Gi at the defaults for as long as
-the worker runs.
+room, ready slots of other pools go first, then these.
+
+The four slots request 2 CPU and 4Gi at the defaults for as long as the worker
+runs, and that room is gone for steps on their node. The cluster autoscaler
+removes no node that holds a slot, since a slot is a bare pod. So every slot
+prefers the node with the most slots: those elsewhere move there as they are
+replaced, and a node that a burst of work started can go again.

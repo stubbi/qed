@@ -83,6 +83,9 @@ pub const INPUT_BUFFER_BYTES: u64 = 64 << 20;
 /// How long a step waits for its share of [`INPUT_BUFFER_BYTES`].
 const INPUT_WAIT: Duration = Duration::from_secs(10);
 
+/// The `app.kubernetes.io/name` of every slot pod.
+const SLOT_NAME: &str = "qed-verify-slot";
+
 /// The longest the refill waits after slots that did not become ready.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -391,7 +394,7 @@ pub fn pod(
     }
     let (key, value) = &pods.pool;
     let labels = json!({
-        "app.kubernetes.io/name": "qed-verify-slot",
+        "app.kubernetes.io/name": SLOT_NAME,
         "app.kubernetes.io/part-of": "qed",
         "qed.so/step": "slot",
         "qed.so/slot-role": spec.role,
@@ -405,6 +408,15 @@ pub fn pod(
         "enableServiceLinks": false,
         "nodeSelector": {key: value},
         "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
+        // Beside other slots where there is room. The autoscaler removes no node that holds a bare
+        // pod, so slots spread over nodes would keep each of them for as long as a pool is kept.
+        "affinity": {"podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {"matchLabels": {"app.kubernetes.io/name": SLOT_NAME}},
+                "topologyKey": "kubernetes.io/hostname",
+            },
+        }]}},
         // A ready slot is replaced at its age limit; this is the backstop for a worker that is
         // gone. The admission policy allows 1 to 3600 s, which `Settings::from_vars` keeps.
         "activeDeadlineSeconds": settings.deadline_secs().min(MAX_DEADLINE_SECS),

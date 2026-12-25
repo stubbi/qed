@@ -1404,6 +1404,41 @@ async fn resident_rechecks_and_take_do_not_inflate_demand() {
     assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
 }
 
+/// Every slot prefers a node that holds slots, by the label all slots carry.
+#[test]
+fn slots_gather_on_one_node() {
+    let slots = slots(
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+    );
+    let spec = slots.pool_of(&plan("true"));
+    let made = pod(&settings(), &pod_settings(), &spec, "qed-slot-1", "o").unwrap();
+    let affinity = made.spec.unwrap().affinity.unwrap();
+    assert!(affinity.node_affinity.is_none() && affinity.pod_anti_affinity.is_none());
+    let beside = affinity.pod_affinity.unwrap();
+    // Only a preference: with no room beside the others a slot goes elsewhere.
+    assert!(
+        beside
+            .required_during_scheduling_ignored_during_execution
+            .is_none()
+    );
+    let [term] = &beside
+        .preferred_during_scheduling_ignored_during_execution
+        .unwrap()[..]
+    else {
+        panic!("one preference")
+    };
+    assert_eq!(term.weight, 100);
+    assert_eq!(
+        term.pod_affinity_term.topology_key,
+        "kubernetes.io/hostname"
+    );
+    let wanted = term.pod_affinity_term.label_selector.clone().unwrap();
+    let labels = made.metadata.labels.unwrap();
+    let wanted = wanted.match_labels.unwrap();
+    assert!(!wanted.is_empty() && wanted.iter().all(|(k, v)| labels.get(k) == Some(v)));
+}
+
 /// Slots with a short age limit and at most `max` of them.
 fn bounded(cluster: Arc<FakeSlots>, max: usize) -> Arc<Slots> {
     let settings = Settings {
