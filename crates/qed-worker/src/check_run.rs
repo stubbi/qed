@@ -649,7 +649,7 @@ impl Checker {
                         break;
                     }
                     Next::Retry(_) if account_checks => {
-                        code = Some((Code::Fault,"The verification service could not finish in warm slots. Retry in a minute.".into()));
+                        code = Some((Code::Fault,"The verification service could not finish in warm slots, for lack of memory or for a fault of its own.".into()));
                         kernels = done;
                         break;
                     }
@@ -668,7 +668,17 @@ impl Checker {
                         self.slots.finish(dir.path()).await;
                         attempt = next;
                     }
-                    Next::Fault { code: c, reason } => {
+                    Next::Fault {
+                        code: c,
+                        mut reason,
+                    } => {
+                        if account_checks && c == Code::KernelTimeLimit {
+                            // The general reason names a kernel_time that this service refuses.
+                            reason = format!(
+                                "a counted kernel reached {} s of CPU",
+                                qed_core::export_check::KERNEL_CPU_SECS
+                            );
+                        }
                         code = Some((c, reason));
                         kernels = done;
                         break;
@@ -836,8 +846,19 @@ impl Checker {
         };
         let (code, next_step) = match (&code, result) {
             (Some((Code::KernelTimeLimit, _)), RunResult::Fault) => {
-                (Some(Code::KernelTimeLimit), Some(time_limit_next_step(req)))
+                let next = if account_checks {
+                    ACCOUNT_LIMIT_NEXT_STEP.into()
+                } else {
+                    time_limit_next_step(req)
+                };
+                (Some(Code::KernelTimeLimit), Some(next))
             }
+            (_, RunResult::Fault) if account_checks => (
+                Some(Code::Fault),
+                Some(format!(
+                    "This is no verdict. Send it again in a minute. If it happens again: {ACCOUNT_LIMIT_NEXT_STEP}"
+                )),
+            ),
             (_, RunResult::Fault) => (
                 Some(Code::Fault),
                 Some("Send it again. A check that faults is no verdict.".to_string()),
@@ -1199,6 +1220,10 @@ fn fault(code: Code, reason: String) -> End {
         verification_id: None,
     }
 }
+
+/// What helps a direct account check that its warm slots could not finish.
+const ACCOUNT_LIMIT_NEXT_STEP: &str =
+    "Split the module into smaller ones, or submit the source instead of the export.";
 
 fn time_limit_next_step(req: &Request) -> String {
     match req.kernel_time {

@@ -1808,12 +1808,18 @@ async fn an_account_check_runs_only_the_closures_its_mode_names() {
 #[tokio::test]
 async fn an_account_check_is_not_held_to_the_registry_size() {
     let mut s = setup_or_skip!(
-        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
         FakeKernels::new(true, vec![])
     );
     s.serving = Serving::only([ENV])
         .fc_access(None, Some("accounts-library-v1"))
         .unwrap();
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.slots.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
     // The account owns the namespace of the request.
     sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
         .bind(s.owner)
@@ -1836,13 +1842,47 @@ async fn an_account_check_is_not_held_to_the_registry_size() {
         bytes: 6,
     });
     let id = s.check(&req).await;
-    // Past every limit: it asked for its pair, and the scripted fault ended it.
     let ended = s.ended(id).await;
-    assert_eq!(
-        ended.outcome.as_deref(),
-        Some("fault"),
-        "{:?}",
-        ended.reason
-    );
+    assert_eq!(ended.outcome.as_deref(), Some("pass"), "{:?}", ended.reason);
+    for table in ["registry_modules", "registry_entries"] {
+        assert_eq!(
+            count(&s.pool, &format!("select count(*) from {table}")).await,
+            0
+        );
+    }
     assert_eq!(s.slots.asked(), (1, 0));
+}
+
+/// What a direct account check says at a limit is something its service accepts.
+#[tokio::test]
+async fn an_account_check_at_a_limit_never_advises_the_batch_path() {
+    for (end, code) in [(timed_out(), "kernel_time_limit"), (faulted(), "fault")] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(900), end]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(|r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("fault"));
+        assert_eq!(ended.code.as_deref(), Some(code));
+        let next = ended.next_step.unwrap();
+        assert!(next.contains("Split the module"), "{next}");
+        let all = format!("{next} {}", ended.reason.unwrap_or_default());
+        assert!(!all.contains("batch"), "{all}");
+        assert!(s.steps.limits().is_empty());
+    }
 }

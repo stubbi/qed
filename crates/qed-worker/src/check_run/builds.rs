@@ -103,6 +103,16 @@ pub(super) fn fixture(kernel: &str) -> (String, String) {
     (p.binary_sha256, spec.parser.id())
 }
 
+/// The kernel as an environment names it, with its pinned export command.
+#[cfg(test)]
+pub(super) fn spec(kernel: &str) -> qed_verify::env::KernelSpec {
+    serde_json::from_value(serde_json::json!({
+        "name": kernel, "input": "export", "argv": ["k"], "from": "t", "version": "1",
+        "counts": true, "note": "", "export_input": pin(kernel).unwrap().build["export_input"],
+    }))
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

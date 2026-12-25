@@ -66,6 +66,10 @@ fn account_imports(accounts: Accounts) -> Closures {
         .collect()
 }
 
+/// The least memory limit of a slot that imports Mathlib: the first on a node is charged about
+/// 3.4 GiB of page cache while it reads the library (docs/operations.md).
+const LIBRARY_MEMORY: u64 = 4 << 30;
+
 /// The least slots that serve `accounts`. Two import lists need the full kept count, two ready
 /// slots for each of four pools: with less, the pools that are short take every slot that other
 /// environments need.
@@ -92,6 +96,9 @@ fn account_pool(settings: &crate::slots::Settings, imports: &Closures, accounts:
         && settings.ready > 0
         && settings.max >= least_slots(accounts)
         && settings.input_bytes >= wire_bytes(Some(accounts)) as u64
+        && (accounts == Accounts::Init
+            || crate::kube::spec::memory_bytes(&settings.library_memory)
+                .is_ok_and(|m| m >= LIBRARY_MEMORY))
         && *imports == account_imports(accounts)
 }
 
@@ -126,6 +133,8 @@ fn library_checks_need_a_pair_for_init_and_one_for_mathlib() {
     settings.share = 10;
     settings.ready = 1;
     settings.max = 8;
+    assert!(!account_pool(&settings, &both, Accounts::Library));
+    settings.library_memory = "4Gi".into();
     assert!(account_pool(&settings, &both, Accounts::Library));
     assert!(!account_pool(&settings, &both, Accounts::Init));
     settings.max = 7;
@@ -142,6 +151,68 @@ fn library_checks_need_a_pair_for_init_and_one_for_mathlib() {
     ] {
         let wrong = allowed_closures(wrong).unwrap();
         assert!(!account_pool(&settings, &wrong, Accounts::Library));
+    }
+}
+
+/// The lane keeps four pools for library checks, each kernel with each import list, and a slot
+/// step of any of them reaches its pool at the memory of its list.
+#[tokio::test]
+async fn the_lane_keeps_a_pool_for_each_kernel_and_import_list() {
+    use crate::slots::{Unserved, tests as fake};
+    let image = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+    let mut pod = fake::pod_settings();
+    pod.environment_images.insert(FC.into(), image.clone());
+    let mut settings = fake::settings();
+    settings.environments.insert(FC.into());
+    settings.library_memory = "4Gi".into();
+    let verifier = pod.image.clone();
+    let slots = fake::roomy(Slots::new(
+        settings,
+        pod,
+        Arc::new(fake::FakeSlots::default()),
+        Arc::new(fake::MemoryLeases::default()),
+        4,
+    ));
+    let kernels = ["lean-4.33.1", "lean4lean-4.33.1"].map(super::builds::spec);
+    let pods = steps::OneShotPods {
+        cluster: Arc::new(steps::NoPods),
+        settings: steps::PodSettings {
+            image: verifier,
+            ..Default::default()
+        },
+        kernels: [(FC.to_string(), kernels.to_vec())].into(),
+        images: [(FC.to_string(), image)].into(),
+        input: Arc::new(super::input::Mounted::default()),
+    };
+    let lane = Lane {
+        trial: true,
+        canonical: Accounts::Library.canonical_bytes(),
+        wire: wire_bytes(Some(Accounts::Library)),
+        pair: Default::default(),
+        slots,
+        pods: Arc::new(pods),
+        imports: account_imports(Accounts::Library),
+    };
+    let table = "b".repeat(64);
+    let specs = lane.account_pair(&table).unwrap();
+    let ids: std::collections::BTreeSet<_> = specs.iter().map(PoolSpec::id).collect();
+    assert_eq!((specs.len(), ids.len()), (4, 4));
+    let claim = crate::slots::SlotClaim {
+        claim: fake::claim(),
+        fence: None,
+    };
+    for spec in specs {
+        let mathlib = spec.closure == ["Init", "Mathlib"];
+        assert!(mathlib || spec.closure == ["Init"]);
+        assert_eq!(spec.memory, if mathlib { "4Gi" } else { "1Gi" });
+        let k = kernels
+            .iter()
+            .find(|k| Some(&k.name) == spec.kernel.as_ref());
+        let image = &lane.pods.images[FC];
+        let (plan, same) = lane.pool(k.unwrap(), image, &table, &spec.closure).unwrap();
+        assert_eq!(same, spec);
+        let end = lane.slots.run_in(&claim, &plan, spec).await;
+        assert!(matches!(end, Err(Unserved::NotTried("none ready"))));
     }
 }
 
@@ -191,7 +262,8 @@ pub(super) fn configured(
             .accounts()
             .is_none_or(|a| account_pool(&slots.settings, &imports, a)),
         "standalone checks need QED_SLOT_MAX of at least 2 (accounts-init-v1) or 8 \
-         (accounts-library-v1), QED_SLOT_INPUT_MIB for the largest request, and \
+         (accounts-library-v1), which also needs QED_SLOT_LIBRARY_MEMORY of at least 4Gi, \
+         QED_SLOT_INPUT_MIB for the largest request, and \
          QED_FC_WARM_IMPORTS to name exactly the mode's import lists"
     );
     let lane = Lane {
