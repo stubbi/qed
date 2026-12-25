@@ -1640,3 +1640,29 @@ async fn a_kept_pool_replaces_a_slot_before_its_age_retires_it() {
     assert_eq!(slots.ready_in(&spec), KEPT_READY);
     assert!(first.iter().all(|p| cluster.deleted().contains(p)));
 }
+
+/// A slot that imports Mathlib has memory of its own setting, and the room for runs counts every
+/// slot at the larger figure.
+#[test]
+fn a_library_slot_has_its_own_memory() {
+    let read = |library: Option<&'static str>| {
+        Settings::from_vars(&move |k: &str| match k {
+            "QED_SLOT_MEMORY" => Some("1Gi".to_string()),
+            "QED_SLOT_LIBRARY_MEMORY" => library.map(String::from),
+            _ => None,
+        })
+    };
+    let (init, mathlib) = (
+        vec!["Init".to_string()],
+        vec!["Init".into(), "Mathlib".into()],
+    );
+    let s = read(Some("2Gi")).unwrap();
+    assert_eq!((s.memory_for(&[]), s.memory_for(&init)), ("1Gi", "1Gi"));
+    assert_eq!(s.memory_for(&mathlib), "2Gi");
+    assert_eq!(s.need()["memory"], 2 << 30);
+    let s = read(None).unwrap();
+    assert_eq!(s.memory_for(&mathlib), "1Gi");
+    assert_eq!(s.need()["memory"], 1 << 30);
+    assert!(read(Some("512Mi")).is_err());
+    assert!(read(Some("lots")).is_err());
+}

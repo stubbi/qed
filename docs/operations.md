@@ -285,6 +285,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_SLOT_SHARE` | `0` | Percentage of runs, 0 to 100, picked by a hash of the run id, whose steps slots may serve. Raise it in steps while the slot metrics stay clean |
 | `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time). The account checks' pair keeps at least two in each pool ("Standalone verification for all accounts") |
 | `QED_SLOT_MAX` | `12` | Slot pods, ready and busy, the worker holds, up to 64. Each counts against the `qed-verify` quota as a pod with `QED_SLOT_CPU` and `QED_SLOT_MEMORY`; the room for runs counts them as taken |
+| `QED_SLOT_LIBRARY_MEMORY` | `QED_SLOT_MEMORY` | The memory of a slot that imports more of the library than `Init` before its request comes, at least `QED_SLOT_MEMORY`. The room for runs then counts every slot at this figure |
 | `QED_SLOT_MEMORY`, `QED_SLOT_CPU` | `1Gi`, `500m` | A slot pod's memory, requested at the limit, and CPU request (limit 2). A command that reaches the memory runs again as a Job; a step that asks for more (an advisory kernel's export memory) runs as a Job without trying a slot |
 | `QED_SLOT_INPUT_MIB` | `64` | The most a step's inputs may weigh in a slot, 1 to 256 MiB; a heavier step runs as a Job. The worker sends inputs one 1 MiB frame at a time and holds at most 64 MiB of slot inputs at once |
 | `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
@@ -885,8 +886,8 @@ both deployments disables the service. Remove them before reverting images.
 | `accounts-library-v1` | only `Init`, or `Init` and `Mathlib` | `[["Init"],["Init","Mathlib"]]` | 8 MiB | 1 to 2,048 | 256 KiB |
 
 Set `accounts-library-v1` only after QED's owner approved it (ADR 0056). A slot
-that imported Mathlib needs more memory than one with `Init`, and
-`QED_SLOT_MEMORY` is one value for all slots.
+that imported Mathlib needs more memory than one with `Init`:
+`QED_SLOT_LIBRARY_MEMORY` sets it.
 
 Accept REST, CLI and MCP for every authenticated account under existing
 environment grants. One web process admits at most six new direct checks a

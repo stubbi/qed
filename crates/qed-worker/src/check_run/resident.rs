@@ -257,6 +257,7 @@ impl Lane {
             .get(libraries)
             .context("unconfigured resident closure")?
             .clone();
+        spec.memory = self.slots.settings.memory_for(&spec.closure).to_owned();
         spec.resident_table = Some(table.to_owned());
         Ok((plan, spec))
     }
