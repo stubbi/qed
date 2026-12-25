@@ -1,0 +1,93 @@
+# One-off measurement, no gate: the two counted kernels with `Init` and all of `Mathlib` imported
+# before the request, on real standalone proofs, under gVisor (scripts/bench/warm-mathlib). It
+# reads production's signed images and the public repository of Left to Solve, and changes nothing.
+name: Bench warm Mathlib
+on:
+  push:
+    branches: [bench/warm-mathlib]
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # The deployed verifier, main-20261221143356-b3356f9.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:dd82466b8ce5b543c37db6761e357f6266b2a8c670a3b8437602c85aab76d56f
+  COMMIT: b3356f9b69e5daa40ec388363d363b7d4ddf98d0
+  ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+  ENVID: v4.33.1-fc-9097e2f9
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [shard 0, shard 1, shard 2, limits]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/free-runner-disk.sh
+      - run: bash scripts/bench/warm-mathlib/setup.sh "$RUNNER_TEMP/machine"
+      - run: scripts/install-ci-tools.sh cosign
+      - name: Verify the two signed images and pull by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          trap 'docker logout ghcr.io' EXIT
+          python3 scripts/qualification/name-table/build.py prepare "$VERIFY" "$COMMIT"
+      - name: Mount the library image read-only
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/env
+          docker info --format '{{.Driver}} {{.CgroupDriver}} {{.ServerVersion}}'
+          layers="$(docker image inspect "$ENVIMG" | jq -r '.[0].GraphDriver.Data // {} | [.UpperDir, .LowerDir] | map(select(.)) | join(":")')"
+          if [[ -n "$layers" && "$layers" == *:* ]]; then
+            sudo mount -t overlay overlay -o "ro,lowerdir=$layers" /mnt/env
+          elif [[ -n "$layers" ]]; then
+            sudo mount --bind -o ro "$layers" /mnt/env
+          else
+            sudo mkdir -p /mnt/env/opt/env
+            e="$(docker create "$ENVIMG" true)"
+            sudo docker cp "$e:/opt/env/$ENVID" "/mnt/env/opt/env/$ENVID"
+            docker rm "$e" >/dev/null
+          fi
+          cat "/mnt/env/opt/env/$ENVID/library.json"
+          df -h /
+      - name: Measure
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          # Keep the runner's own processes out of the kernel's OOM choice.
+          for pid in $(pgrep -f 'Runner\.(Listener|Worker)'); do sudo choom -n -1000 -p "$pid" || true; done
+          args=(limits)
+          [[ "$PART" == shard* ]] && args=(shard --shard "${PART#shard }" --shards 3)
+          sudo --preserve-env=VERIFY /usr/bin/python3 scripts/bench/warm-mathlib/bench.py "${args[@]}" \
+            --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out" --env-dir "/mnt/env/opt/env/$ENVID"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.part }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+  summary:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/data
+      - run: python3 scripts/bench/warm-mathlib/bench.py summary --data "$RUNNER_TEMP/data" | tee -a "$GITHUB_STEP_SUMMARY"

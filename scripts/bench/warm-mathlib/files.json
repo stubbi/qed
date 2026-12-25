@@ -1,0 +1,248 @@
+{
+ "commit": "44812125158ab5f428fa97e5b8f7c693a711495a",
+ "files": [
+  {
+   "id": "oma133",
+   "proof": "proofs/oeis-a303363.R1.H2.R1.H1.lean",
+   "challenge": [
+    "statements/oeis-a303363.lean",
+    "reductions/oeis-a303363.R1.lean",
+    "reductions/oeis-a303363.R1.H2.R1.lean"
+   ]
+  },
+  {
+   "id": "oma112",
+   "proof": "proofs/oeis-a067873.lean",
+   "challenge": [
+    "statements/oeis-a067873.lean"
+   ]
+  },
+  {
+   "id": "oma123",
+   "proof": "proofs/mo-238296.lean",
+   "challenge": [
+    "statements/mo-238296.lean"
+   ]
+  },
+  {
+   "id": "oma160",
+   "proof": "proofs/mo-63272.lean",
+   "challenge": [
+    "statements/mo-63272.lean"
+   ]
+  },
+  {
+   "id": "oma103",
+   "proof": "proofs/mo-179168.R1.H2.lean",
+   "challenge": [
+    "statements/mo-179168.lean",
+    "reductions/mo-179168.R1.lean"
+   ]
+  },
+  {
+   "id": "oma147",
+   "proof": "proofs/mo-487307.lean",
+   "challenge": [
+    "statements/mo-487307.lean"
+   ]
+  },
+  {
+   "id": "oma136",
+   "proof": "proofs/mo-46974.lean",
+   "challenge": [
+    "statements/mo-46974.lean"
+   ]
+  },
+  {
+   "id": "oma143",
+   "proof": "proofs/oeis-a206716.lean",
+   "challenge": [
+    "statements/oeis-a206716.lean"
+   ]
+  },
+  {
+   "id": "oma120",
+   "proof": "proofs/mo-76030.lean",
+   "challenge": [
+    "statements/mo-76030.lean"
+   ]
+  },
+  {
+   "id": "oma99",
+   "proof": "proofs/oeis-a307792.R1.H1.R1.H2.lean",
+   "challenge": [
+    "statements/oeis-a307792.lean",
+    "reductions/oeis-a307792.R1.lean",
+    "reductions/oeis-a307792.R1.H1.R1.lean"
+   ]
+  },
+  {
+   "id": "oma126",
+   "proof": "proofs/mo-78698.lean",
+   "challenge": [
+    "statements/mo-78698.lean"
+   ]
+  },
+  {
+   "id": "oma141",
+   "proof": "proofs/mo-61782.lean",
+   "challenge": [
+    "statements/mo-61782.lean"
+   ]
+  },
+  {
+   "id": "oma135",
+   "proof": "proofs/mo-54278.lean",
+   "challenge": [
+    "statements/mo-54278.lean"
+   ]
+  },
+  {
+   "id": "oma111",
+   "proof": "proofs/oeis-a085427.lean",
+   "challenge": [
+    "statements/oeis-a085427.lean"
+   ]
+  },
+  {
+   "id": "oma137",
+   "proof": "proofs/mo-220703.lean",
+   "challenge": [
+    "statements/mo-220703.lean"
+   ]
+  },
+  {
+   "id": "oma91",
+   "proof": "proofs/oeis-a077373.lean",
+   "challenge": [
+    "statements/oeis-a077373.lean"
+   ]
+  },
+  {
+   "id": "oma142",
+   "proof": "proofs/mo-225096.lean",
+   "challenge": [
+    "statements/mo-225096.lean"
+   ]
+  },
+  {
+   "id": "oma138",
+   "proof": "proofs/oeis-a146109.lean",
+   "challenge": [
+    "statements/oeis-a146109.lean"
+   ]
+  },
+  {
+   "id": "oma179",
+   "proof": "proofs/mo-327211.lean",
+   "challenge": [
+    "statements/mo-327211.lean"
+   ]
+  },
+  {
+   "id": "oma164",
+   "proof": "proofs/mo-94078.lean",
+   "challenge": [
+    "statements/mo-94078.lean"
+   ]
+  },
+  {
+   "id": "oma75",
+   "proof": "proofs/mo-293294.lean",
+   "challenge": [
+    "statements/mo-293294.lean"
+   ]
+  },
+  {
+   "id": "oma148",
+   "proof": "proofs/opg-refuting-random-3sat-instances-on-o-n-clauses-weak-form.R2.H1.R1.H3.lean",
+   "challenge": [
+    "statements/opg-refuting-random-3sat-instances-on-o-n-clauses-weak-form.lean",
+    "reductions/opg-refuting-random-3sat-instances-on-o-n-clauses-weak-form.R2.lean",
+    "reductions/opg-refuting-random-3sat-instances-on-o-n-clauses-weak-form.R2.H1.R1.lean"
+   ]
+  },
+  {
+   "id": "oma131",
+   "proof": "proofs/oeis-a123710.lean",
+   "challenge": [
+    "statements/oeis-a123710.lean"
+   ]
+  },
+  {
+   "id": "oma175",
+   "proof": "proofs/oeis-a328718.lean",
+   "challenge": [
+    "statements/oeis-a328718.lean"
+   ]
+  },
+  {
+   "id": "oma116",
+   "proof": "proofs/oeis-a026735.lean",
+   "challenge": [
+    "statements/oeis-a026735.lean"
+   ]
+  },
+  {
+   "id": "oma125",
+   "proof": "proofs/oeis-a270469.R1.H1.lean",
+   "challenge": [
+    "statements/oeis-a270469.lean",
+    "reductions/oeis-a270469.R1.lean"
+   ]
+  },
+  {
+   "id": "oma129",
+   "proof": "proofs/oeis-a279262.lean",
+   "challenge": [
+    "statements/oeis-a279262.lean"
+   ]
+  },
+  {
+   "id": "oma71",
+   "proof": "proofs/oeis-a211337.lean",
+   "challenge": [
+    "statements/oeis-a211337.lean"
+   ]
+  },
+  {
+   "id": "oma172",
+   "proof": "proofs/oeis-a261602.R1.H2.lean",
+   "challenge": [
+    "statements/oeis-a261602.lean",
+    "reductions/oeis-a261602.R1.lean"
+   ]
+  },
+  {
+   "id": "oma155",
+   "proof": "proofs/oeis-a278899.lean",
+   "challenge": [
+    "statements/oeis-a278899.lean"
+   ]
+  },
+  {
+   "id": "oma151",
+   "proof": "proofs/oeis-a240232.R1.H2.R1.H1.R1.H2.lean",
+   "challenge": [
+    "statements/oeis-a240232.lean",
+    "reductions/oeis-a240232.R1.lean",
+    "reductions/oeis-a240232.R1.H2.R1.lean",
+    "reductions/oeis-a240232.R1.H2.R1.H1.R1.lean"
+   ]
+  },
+  {
+   "id": "oma139",
+   "proof": "proofs/oeis-a223756.lean",
+   "challenge": [
+    "statements/oeis-a223756.lean"
+   ]
+  },
+  {
+   "id": "oma83",
+   "proof": "proofs/mo-122221.lean",
+   "challenge": [
+    "statements/mo-122221.lean"
+   ]
+  }
+ ]
+}
