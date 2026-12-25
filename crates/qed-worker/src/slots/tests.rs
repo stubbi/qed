@@ -1283,21 +1283,22 @@ fn the_refill_backs_off_after_slots_that_did_not_become_ready() {
         Arc::new(FakeSlots::default()),
         Arc::new(MemoryLeases::default()),
     );
+    let mut pool = PoolState::new(&slots.pool_of(&plan("true")));
     let now = std::time::Instant::now();
-    assert!(!slots.backing_off(now));
-    slots.refilled(false);
-    assert!(slots.backing_off(now));
-    assert!(!slots.backing_off(now + Duration::from_millis(1100)));
-    slots.refilled(false);
-    slots.refilled(false);
-    assert!(slots.backing_off(now + Duration::from_secs(3)));
+    assert!(!pool.backing_off(now));
+    pool.refilled(false);
+    assert!(pool.backing_off(now));
+    assert!(!pool.backing_off(now + Duration::from_millis(1100)));
+    pool.refilled(false);
+    pool.refilled(false);
+    assert!(pool.backing_off(now + Duration::from_secs(3)));
     for _ in 0..20 {
-        slots.refilled(false);
+        pool.refilled(false);
     }
-    assert!(slots.backing_off(now + Duration::from_secs(290)));
-    assert!(!slots.backing_off(now + Duration::from_secs(301)));
-    slots.refilled(true);
-    assert!(!slots.backing_off(std::time::Instant::now()));
+    assert!(pool.backing_off(now + Duration::from_secs(290)));
+    assert!(!pool.backing_off(now + Duration::from_secs(301)));
+    pool.refilled(true);
+    assert!(!pool.backing_off(std::time::Instant::now()));
 }
 
 #[tokio::test]
@@ -1336,7 +1337,7 @@ async fn failed_preparation_backs_off_and_leaves_the_job_path_available() {
     })
     .await
     .unwrap();
-    assert!(slots.backing_off(Instant::now()));
+    assert!(slots.pools()[&slots.pool_of(&p).id()].backing_off(Instant::now()));
     assert!(matches!(
         slots.run(&slot_claim(), &p).await,
         Err(Unserved::NotTried("none ready"))
@@ -1505,6 +1506,43 @@ async fn a_kept_pair_renews_within_the_bound_and_never_runs_dry() {
         })
         .await;
     }
+}
+
+/// A pool whose slots all fail waits alone, and the kept pair stays warm. While a kept pool waits,
+/// the others take none of its room.
+#[tokio::test]
+async fn another_pools_failures_do_not_hold_back_the_kept_pair() {
+    let slots = bounded(Arc::new(FakeSlots::default()), 6);
+    // A resident pool without an image makes no pod.
+    let mut broken = slots.pool_of(&plan("true"));
+    broken.resident_table = Some("c".repeat(64));
+    broken.closure = vec!["Init".into()];
+    slots.demand_resident(&broken);
+    let waits = |spec: &PoolSpec| slots.pools()[&spec.id()].backing_off(Instant::now());
+    refill_until(&slots, || waits(&broken)).await;
+    for _ in 0..8 {
+        slots.pools().get_mut(&broken.id()).unwrap().refilled(false);
+    }
+    let pair = kept_pair(&slots);
+    refill_until(&slots, || pair.iter().all(|s| slots.ready_in(s) == 2)).await;
+    assert!(waits(&broken), "the broken pool still waits");
+
+    let other = slots.pool_of(&plan("true"));
+    assert!(slots.take(&other).is_none());
+    for _ in 0..8 {
+        slots
+            .pools()
+            .get_mut(&pair[0].id())
+            .unwrap()
+            .refilled(false);
+    }
+    for _ in 0..20 {
+        slots.refill_once().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(slots.ready_in(&other), 0, "the room is the kept pool's");
+    slots.pools().get_mut(&pair[0].id()).unwrap().refilled(true);
+    refill_until(&slots, || slots.ready_in(&other) == 1).await;
 }
 
 /// Refill until `done`, as the refill loop does.

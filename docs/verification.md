@@ -1222,8 +1222,10 @@ is used, and the account checks' pair always, within the room the quotas leave f
 the room (`room::room`, slots counted as left behind) still holds `QED_MAX_RUNS` runs, each at its
 full need, running ones included, with the slot and those made since. The quotas alone could not
 say what a running run will still ask for, so slots need the cap. A ready slot goes each round
-while a reading holds fewer, and none is made before the first reading. After slots in a row that
-did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes. The worker waits for the role’s ready line in the first 64 KiB of the startup log. A pod that has not signalled readiness within `QED_SLOT_PENDING_SECS` (120 s) of
+while a reading holds fewer, and none is made before the first reading. After slots of a
+pool in a row that did not become ready the refill waits 1, 2, 4 s and so on, at most 5 minutes,
+before it makes another for that pool; while one of the account checks' pair waits, the other pools
+get none either. The worker waits for the role’s ready line in the first 64 KiB of the startup log. A pod that has not signalled readiness within `QED_SLOT_PENDING_SECS` (120 s) of
 its creation is deleted and made again: its `activeDeadlineSeconds` counts from its start, so it
 would never end a pod that is not scheduled. The slot container has no `restartPolicy` of its own:
 a restarted container would give a used slot a fresh standard input.

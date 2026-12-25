@@ -86,6 +86,9 @@ const INPUT_WAIT: Duration = Duration::from_secs(10);
 /// The longest the refill waits after slots that did not become ready.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// The refill looks at the pools at least this often.
+const REFILL_EVERY: Duration = Duration::from_secs(5);
+
 /// How slots run, from the worker's environment (docs/operations.md, "Slots").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -539,6 +542,9 @@ struct PoolState {
     refill: Option<Duration>,
     /// Kept warm from the start and never idle ([`Slots::keep`]).
     kept: bool,
+    /// Its slots in a row that did not become ready, and until when the refill makes none.
+    failed: u32,
+    retry_at: Option<Instant>,
 }
 
 /// The least ready slots of a kept pool: one check uses one, and the next may come before that
@@ -573,7 +579,28 @@ impl PoolState {
             asked: VecDeque::new(),
             refill: None,
             kept: false,
+            failed: 0,
+            retry_at: None,
         }
+    }
+
+    /// Whether the refill waits after slots of this pool that did not become ready.
+    fn backing_off(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now < at)
+    }
+
+    /// A slot became ready, or did not: after `n` in a row that did not, the refill waits
+    /// 2^(n-1) s, at most 5 minutes, before it makes another. Returns that wait.
+    fn refilled(&mut self, ready: bool) -> Option<Duration> {
+        self.failed = if ready {
+            0
+        } else {
+            self.failed.saturating_add(1)
+        };
+        let wait = (!ready)
+            .then(|| Duration::from_secs(1u64 << (self.failed - 1).min(9)).min(MAX_BACKOFF));
+        self.retry_at = wait.map(|w| Instant::now() + w);
+        wait
     }
 
     fn held(&self) -> usize {
@@ -641,8 +668,6 @@ pub struct Slots {
     /// [`INPUT_BUFFER_BYTES`], in KiB, and how long a step waits for its share.
     buffers: Arc<tokio::sync::Semaphore>,
     input_wait: Duration,
-    /// Slots in a row that did not become ready, and until when the refill makes none.
-    backoff: Mutex<(u32, Option<Instant>)>,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
 }
@@ -682,7 +707,6 @@ impl Slots {
                 (INPUT_BUFFER_BYTES >> 10) as usize,
             )),
             input_wait: INPUT_WAIT,
-            backoff: Mutex::new((0, None)),
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
@@ -1196,7 +1220,7 @@ impl Slots {
             }
             tokio::select! {
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = tokio::time::sleep(REFILL_EVERY) => {}
                 _ = stop.changed() => return,
             }
             if *stop.borrow() {
@@ -1263,6 +1287,9 @@ impl Slots {
             let mut pools = self.pools();
             let mut retire = Vec::new();
             let mut plans = Vec::new();
+            // Another pool's failures hold no pool back, but while a kept one waits to try again
+            // the others do not take its room.
+            let kept_waits = pools.values().any(|p| p.kept && p.backing_off(now));
             for (id, pool) in pools.iter_mut() {
                 // A ready slot that ended serves nothing.
                 let (dead, alive): (Vec<Ready>, Vec<Ready>) = pool
@@ -1292,11 +1319,16 @@ impl Slots {
                     retire.push(r.pod);
                 }
                 let have = pool.lasting(&self.settings, now) + pool.starting;
+                let waits = pool.backing_off(now) || (kept_waits && !pool.kept);
                 plans.push(Want {
                     id: id.clone(),
                     kept: pool.kept,
                     have,
-                    short: target.saturating_sub(have),
+                    short: if waits {
+                        0
+                    } else {
+                        target.saturating_sub(have)
+                    },
                 });
                 metrics::ready(&pool.spec.role, id, pool.ready.len());
             }
@@ -1311,9 +1343,13 @@ impl Slots {
         let kept = self.kept_runs;
         let pressed = self.kept_room(kept, held_now, 0).1;
         if pressed {
-            // Runs need the room: one ready slot goes each round, from the pool with the most.
+            // Runs need the room: one ready slot goes each round, from the pool with the most,
+            // and from a kept pool only when no other has one.
             let mut pools = self.pools();
-            if let Some(pool) = pools.values_mut().max_by_key(|p| p.ready.len())
+            if let Some(pool) = pools
+                .values_mut()
+                .filter(|p| !p.ready.is_empty())
+                .max_by_key(|p| (!p.kept, p.ready.len()))
                 && let Some(r) = pool.ready.pop_front()
             {
                 retire.push(r.pod);
@@ -1327,9 +1363,6 @@ impl Slots {
             self.delete(&pod.name, Some(&pod.version)).await;
         }
         if pressed {
-            return Ok(());
-        }
-        if self.backing_off(Instant::now()) {
             return Ok(());
         }
         let mut free = free;
@@ -1421,7 +1454,7 @@ impl Slots {
             }
             .await;
             let role = spec.role_kind().unwrap_or(RoleKind::Kernel);
-            let failed = {
+            let (failed, wait) = {
                 let mut pools = me.pools();
                 let pool = pools.get_mut(&id);
                 match (pool, ready) {
@@ -1438,17 +1471,19 @@ impl Slots {
                             ready_at: Instant::now(),
                         });
                         metrics::ready(&spec.role, &id, pool.ready.len());
-                        None
+                        pool.refilled(true);
+                        (None, None)
                     }
                     (pool, result) => {
-                        if let Some(pool) = pool {
+                        let wait = pool.and_then(|pool| {
                             pool.starting = pool.starting.saturating_sub(1);
-                        }
-                        Some(result.err().map(|e| format!("{e:#}")).unwrap_or_default())
+                            pool.refilled(false)
+                        });
+                        let why = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                        (Some(why), wait)
                     }
                 }
             };
-            me.refilled(failed.is_none());
             if failed.is_none() {
                 // A slot that waited for this one to be ready may retire now.
                 me.wake.notify_one();
@@ -1457,27 +1492,13 @@ impl Slots {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
                 me.delete(&name, None).await;
+                // Try again when the wait ends, not at the refill's next look.
+                if let Some(wait) = wait.filter(|w| *w < REFILL_EVERY) {
+                    tokio::time::sleep(wait).await;
+                    me.wake.notify_one();
+                }
             }
         });
-    }
-
-    /// Whether the refill waits after slots that did not become ready.
-    fn backing_off(&self, now: Instant) -> bool {
-        let backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
-        backoff.1.is_some_and(|until| now < until)
-    }
-
-    /// A slot became ready, or did not: after `n` in a row that did not, the refill waits
-    /// 2^(n-1) s, at most 5 minutes, before it makes another.
-    fn refilled(&self, ready: bool) {
-        let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
-        if ready {
-            *backoff = (0, None);
-        } else {
-            let n = backoff.0.saturating_add(1);
-            let wait = Duration::from_secs(1u64 << (n - 1).min(9)).min(MAX_BACKOFF);
-            *backoff = (n, Some(Instant::now() + wait));
-        }
     }
 
     /// Put back a slot taken for a step that then did not lease it: it was neither leased nor

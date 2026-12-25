@@ -892,6 +892,8 @@ pools first, and to the one that has fewer. A waiting check counts as one
 request, however often it looks. Slots are replaced before
 `QED_SLOT_MAX_AGE_SECS` retires them: beside the old ones while
 `QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
-leaves each pool at least one ready slot. Ready slots still go when runs need
-the room. The four slots request 2 CPU and 4Gi at the defaults for as long as
+leaves each pool at least one ready slot. That takes a `QED_SLOT_MAX` of four
+or more: with less, a pool is empty while its only slot is replaced. Slots of
+other pools that fail to start do not hold these two back. When runs need the
+room, ready slots of other pools go first, then these. The four slots request 2 CPU and 4Gi at the defaults for as long as
 the worker runs.
