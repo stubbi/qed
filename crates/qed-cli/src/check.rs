@@ -21,7 +21,28 @@ use crate::hosted::{endpoint, token_with_prefix};
 
 /// How long `qed push --check` waits for a verdict before it prints the check and stops.
 const WAIT: Duration = Duration::from_secs(30 * 60);
+/// How often the CLI asks for the check when it cannot follow the check's events: soon at first,
+/// then twice as long each time up to [`POLL`]. A check in a warm slot ends within about a second.
+const FIRST_POLL: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_secs(2);
+/// How long the CLI waits on a check's events before it asks for the check instead. A stream may
+/// open and then bring nothing, as behind a proxy that holds answers back.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// For the verdict, over everything.
+    total: Duration,
+    /// For the stream to open.
+    open: Duration,
+    /// For the next bytes of an open stream: three of the keep-alives QED sends every 15 s.
+    quiet: Duration,
+}
+const PATIENCE: Patience = Patience {
+    total: WAIT,
+    open: Duration::from_secs(10),
+    quiet: Duration::from_secs(45),
+};
+/// The most one event of a check may weigh. More, and the CLI asks for the check instead.
+const MAX_EVENT_BYTES: usize = 8 << 20;
 /// How often a request QED answered as busy is sent again, waiting 1, 2, 4, … s (or what QED's
 /// `Retry-After` says, at most 30 s) in between.
 const BUSY_TRIES: u32 = 7;
@@ -180,30 +201,103 @@ pub(crate) async fn push(
         .to_string();
     let mut check = made;
     if !a.no_wait {
-        let started = Instant::now();
         let mut last = String::new();
-        while check["state"] != "ended" && started.elapsed() < WAIT {
-            let state = check["state"].as_str().unwrap_or_default().to_string();
-            if state != last && !json {
+        let mut say = |check: &Value| {
+            let state = check["state"].as_str().unwrap_or_default();
+            if state != "ended" && state != last && !json {
                 eprintln!("Check {id}: {state}");
-                last = state;
+                last = state.to_string();
             }
-            tokio::time::sleep(POLL).await;
-            check = answer(
-                client
-                    .get(endpoint(server, &["checks", &id])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await
-                    .context("contact QED")?,
-            )
-            .await?;
+        };
+        say(&check);
+        if check["state"] != "ended" {
+            check = until_ended(&client, server, &id, &token, PATIENCE, &mut say).await?;
         }
     }
     if json {
         return crate::write_json(&check);
     }
     print(server, &check)
+}
+
+/// The check once it ended, or as QED has it when `patience` runs out: followed by its events, and
+/// asked for when they bring no end. QED is asked at least once then, so what is returned is
+/// never an older state than the last one it gave.
+async fn until_ended(
+    client: &Client,
+    server: &str,
+    id: &str,
+    token: &str,
+    patience: Patience,
+    say: &mut impl FnMut(&Value),
+) -> Result<Value> {
+    let started = Instant::now();
+    let events = endpoint(server, &["checks", id, "events"])?;
+    if let Some(ended) = follow(client, events, token, patience, say).await {
+        return Ok(ended);
+    }
+    let mut wait = FIRST_POLL;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(POLL);
+        let check = answer(
+            client
+                .get(endpoint(server, &["checks", id])?)
+                .bearer_auth(token)
+                .send()
+                .await
+                .context("contact QED")?,
+        )
+        .await?;
+        say(&check);
+        if check["state"] == "ended" || started.elapsed() >= patience.total {
+            return Ok(check);
+        }
+    }
+}
+
+/// Follow the check's server-sent events until it ended, and return it as its last event has it.
+/// `None` when QED opens no stream, or the stream stops or goes quiet first: the caller then asks
+/// for the check, which also reports a refusal in QED's words.
+async fn follow(
+    client: &Client,
+    events: reqwest::Url,
+    token: &str,
+    patience: Patience,
+    say: &mut impl FnMut(&Value),
+) -> Option<Value> {
+    let request = client
+        .get(events)
+        .bearer_auth(token)
+        .header("accept", "text/event-stream")
+        // In place of the client's own limit, which would end a stream after 5 minutes.
+        .timeout(patience.total)
+        .send();
+    let mut response = tokio::time::timeout(patience.open, request)
+        .await
+        .ok()?
+        .ok()
+        .filter(|r| r.status().is_success())?;
+    let mut unread = Vec::new();
+    while let Ok(Ok(Some(chunk))) = tokio::time::timeout(patience.quiet, response.chunk()).await {
+        unread.extend_from_slice(&chunk);
+        // An event's data is one line of JSON. A line is read once its end arrived.
+        while let Some(end) = unread.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = unread.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let check: Value = serde_json::from_slice(data).ok()?;
+            say(&check);
+            if check["state"] == "ended" {
+                return Some(check);
+            }
+        }
+        if unread.len() > MAX_EVENT_BYTES {
+            return None;
+        }
+    }
+    None
 }
 
 fn print(server: &str, check: &Value) -> Result<()> {
@@ -514,6 +608,150 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A server that sends `parts` of one event stream, `gap` apart, then closes it.
+    async fn stream(status: &'static str, parts: Vec<&'static str>, gap: Duration) -> reqwest::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for part in parts {
+                socket.write_all(part.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(gap).await;
+            }
+        });
+        url.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_followed_check_is_answered_when_it_ends_not_at_the_next_poll() {
+        let gap = Duration::from_millis(50);
+        let url = stream(
+            "200 OK",
+            vec![
+                ": keep-alive\n\nevent: check\ndata: {\"state\":\"star",
+                "ted\"}\n\n",
+                "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}\n\n",
+            ],
+            gap,
+        )
+        .await;
+        let mut states = Vec::new();
+        let started = Instant::now();
+        let check = follow(&Client::new(), url, "t", PATIENCE, &mut |c| {
+            states.push(c["state"].as_str().unwrap().to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(check["outcome"], "pass");
+        assert_eq!(states, ["started", "ended"]);
+        assert!(started.elapsed() < POLL / 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn no_verdict_is_read_from_a_stream_that_is_refused_or_stops_early() {
+        let started = "event: check\ndata: {\"state\":\"started\"}\n\n";
+        let ended = "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}\n\n";
+        // The last one's end never arrives.
+        let cut = "event: check\ndata: {\"state\":\"ended\",\"outcome\":\"pass\"}";
+        for (status, parts) in [
+            ("503 Service Unavailable", vec![ended]),
+            ("200 OK", vec![started]),
+            ("200 OK", vec![started, cut]),
+            ("200 OK", vec!["data: not json\n\n"]),
+        ] {
+            let url = stream(status, parts, Duration::ZERO).await;
+            let got = follow(&Client::new(), url, "t", PATIENCE, &mut |_| {}).await;
+            assert_eq!(got, None, "{status}");
+        }
+    }
+
+    /// A server whose event stream sends `opening` and then nothing, with the connection open,
+    /// and which answers every other request with `check`. Counts those requests.
+    async fn stalled(
+        opening: &'static str,
+        check: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the request was cut");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                if request.lines().next().unwrap().contains("/events ") {
+                    socket.write_all(opening.as_bytes()).await.unwrap();
+                    held.push(socket);
+                    continue;
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{check}",
+                    check.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+        (url, asked)
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_quiet_or_never_opens_is_given_up_and_the_check_asked_for() {
+        let quiet = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nevent: check\ndata: {\"state\":\"started\"}\n\n";
+        for opening in [quiet, ""] {
+            let (url, asked) = stalled(opening, r#"{"state":"ended","outcome":"fail"}"#).await;
+            let patience = Patience {
+                total: WAIT,
+                open: Duration::from_millis(200),
+                quiet: Duration::from_millis(200),
+            };
+            let client = Client::new();
+            let mut say = |_: &Value| {};
+            let got = until_ended(&client, &url, "c1", "t", patience, &mut say);
+            let check = tokio::time::timeout(Duration::from_secs(10), got)
+                .await
+                .expect("it gives the stream up")
+                .unwrap();
+            assert_eq!(check["outcome"], "fail");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Out of patience, the CLI prints what QED says now, not what it said when the check began.
+    #[tokio::test]
+    async fn the_check_is_asked_for_once_more_when_the_time_ran_out_on_its_events() {
+        let (url, asked) = stalled("", r#"{"state":"ended","outcome":"fail"}"#).await;
+        let soon = Duration::from_millis(100);
+        let patience = Patience {
+            total: soon,
+            open: soon * 2,
+            quiet: soon * 2,
+        };
+        let check = until_ended(&Client::new(), &url, "c1", "t", patience, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(check["outcome"], "fail");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
