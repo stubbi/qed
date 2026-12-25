@@ -6,9 +6,6 @@ on:
   push:
     branches: [bench/warm-mathlib]
 permissions: {}
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 env:
   # The deployed verifier, main-20261221143356-b3356f9.
   VERIFY: ghcr.io/stubbi/qed-verify@sha256:dd82466b8ce5b543c37db6761e357f6266b2a8c670a3b8437602c85aab76d56f
@@ -25,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [shard 0, shard 1, shard 2, limits]
+        part: ${{ fromJSON(contains(github.event.head_commit.message, '[more]') && '["heavy", "floor"]' || '["shard 0", "shard 1", "shard 2", "limits"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +64,8 @@ jobs:
           # Keep the runner's own processes out of the kernel's OOM choice.
           for pid in $(pgrep -f 'Runner\.(Listener|Worker)'); do sudo choom -n -1000 -p "$pid" || true; done
           args=(limits)
+          [[ "$PART" == heavy ]] && args=(limits --heavy)
+          [[ "$PART" == floor ]] && args=(floor)
           [[ "$PART" == shard* ]] && args=(shard --shard "${PART#shard }" --shards 3)
           sudo --preserve-env=VERIFY /usr/bin/python3 scripts/bench/warm-mathlib/bench.py "${args[@]}" \
             --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out" --env-dir "/mnt/env/opt/env/$ENVID"

@@ -5,6 +5,7 @@ before the request, for standalone proofs. Bench only, on a disposable GitHub-ho
 
   bench.py shard   --work DIR --out DIR --shard K --shards N    prepare and measure files
   bench.py limits  --work DIR --out DIR                         five files under memory limits
+  bench.py floor   --work DIR --out DIR                         where the time after ready goes
   bench.py summary --data DIR
 
 A check is what production runs (crates/qed-worker/src/slots/mod.rs): `qed-verify slot --mode
@@ -44,6 +45,9 @@ FORM = "qed.canonical-export/v1"
 CG = Path("/sys/fs/cgroup")
 LIMIT_FILES = ["tiny_prime", "oma142", "oma129", "oma155", "oma139"]
 LIMITS = ["768m", "1g", "1280m", "1536m", "2g"]
+# The files of run 51830744454 whose kernels passed 1 GB.
+HEAVY_FILES = ["oma91", "oma111", "oma125"]
+HEAVY_LIMITS = ["1g", "1280m", "1536m", "2g", "3g"]
 
 TINY = {
     "tiny_prime": "theorem QedTiny.prime : Nat.Prime 1000003 := by norm_num\n",
@@ -562,13 +566,14 @@ def shard(args):
 def limits(args):
     work, out, manifest = setup(args)
     box = Box(work, args.env_dir, "qedbox")
-    todo = prepared(LIMIT_FILES, manifest, box, work)
+    files, memories = (HEAVY_FILES, HEAVY_LIMITS) if args.heavy else (LIMIT_FILES, LIMITS)
+    todo = prepared(files, manifest, box, work)
     box.close()
     for rec, lines in todo:
         if not lines:
             emit(out, {**rec, "kind": "limit", "checks": []})
             continue
-        for memory in reversed(LIMITS):
+        for memory in reversed(memories):
             pairs = []
             for _ in range(2):
                 pairs.append(check_pair(lines, memory, args.env_dir))
@@ -578,12 +583,67 @@ def limits(args):
                        "memory": memory, "checks": pairs})
     # A node that has not read the library yet: the slot is charged for the page cache it fills.
     lines = next((x[1] for x in todo if x[1]), None)
-    for memory in ("1g", "2g"):
+    for memory in () if args.heavy else ("1g", "2g"):
         if lines:
             subprocess.run(["sync"], check=True)
             Path("/proc/sys/vm/drop_caches").write_text("3")
             emit(out, {"kind": "cold", "file": todo[0][0]["file"], "memory": memory,
                        "checks": [check_pair(lines, memory, args.env_dir)]})
+
+
+# --- where the time after `ready` goes -----------------------------------------------------------
+
+
+def floor(args):
+    """The kernels alone, without the slot, on inputs that end at three places after `ready`:
+    `malformed` (read the input, exit), `other closure` (also parse the proof and walk the import
+    closure of `Init` alone, then exit) and `proof` (also walk Mathlib's closure, and check)."""
+    work, out, manifest = setup(args)
+    box = Box(work, args.env_dir, "qedbox")
+    (rec, lines), = prepared(["tiny_primes"], manifest, box, work)
+    box.close()
+
+    def kernel_input(imports):
+        heads = [{"format": "qed.kernel-input/v1", "imports": [[m] for m in imports], "units": 1},
+                 {"copies": [], "form": FORM, "kind": "submission", "lines": len(lines)}]
+        return "".join(x + "\n" for x in [*map(dumps, heads), *lines]).encode()
+    inputs = {"malformed": b"x\n", "other closure": kernel_input(IMPORTS[:1]),
+              "proof": kernel_input(IMPORTS)}
+    extra = {"lean4lean-4.33.1": ["--config:whnf=1000000000", "--config:lazyDelta=1000000000"]}
+    n = 0
+    for rep in range(6):
+        for runtime in ("runsc", "runc"):
+            for kernel, binary in KERNELS.items():
+                for what, data in inputs.items():
+                    n += 1
+                    p = subprocess.Popen(
+                        ["docker", "run", "-i", "--rm", "--name", f"qedf{n}", "--pull=never",
+                         "--runtime", runtime, "--network", "none", "--ulimit",
+                         "nofile=1048576:1048576", "--user", "65534:65534", "--cap-drop", "ALL",
+                         "--security-opt", "no-new-privileges", "--read-only", "--cpus", "2",
+                         "--memory", "4g", "--memory-swap", "4g",
+                         "-e", f"LEAN_PATH=/opt/env/{ENV}/lib/lean:{TC}/lib/lean",
+                         "-e", f"LEAN_SYSROOT={TC}", "-v", f"{args.env_dir}:/opt/env/{ENV}:ro",
+                         "--entrypoint", binary, VERIFY, *extra.get(kernel, []), "--pool", *IMPORTS],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    ready = p.stdout.readline()
+                    time.sleep(1)
+                    t = time.monotonic()
+                    p.stdin.write(data)
+                    p.stdin.close()
+                    said, printed = p.stdout.readline(), time.monotonic()
+                    err = p.stderr.read()
+                    p.stdout.read()
+                    done = time.monotonic()
+                    # The first repetition warms the page cache.
+                    if rep:
+                        emit(out, {"kind": "floor", "runtime": runtime, "kernel": kernel,
+                                   "input": what, "ready": ready.decode().strip(),
+                                   "exit": p.wait(), "answer_s": round(printed - t, 3),
+                                   "end_s": round(done - t, 3),
+                                   "said": (said + err).decode(errors="replace")[:160]})
+                    else:
+                        p.wait()
 
 
 # --- summary ----------------------------------------------------------------------------------
@@ -650,6 +710,13 @@ def summary(args):
         if r["kind"] == "corrupt":
             log(r["file"], r["change"], [(x["kernel"], x["verdict"], x.get("kernel_exit_code"),
                                           (x.get("message") or "")[:200]) for x in r["checks"][0]])
+    log("\nwhere the time after ready goes: median s to the answer line, to the end of the process")
+    keys = sorted({(r["runtime"], r["kernel"], r["input"]) for r in recs if r["kind"] == "floor"})
+    for key in keys:
+        rs = [r for r in recs if r["kind"] == "floor"
+              and (r["runtime"], r["kernel"], r["input"]) == key]
+        log(*key, "|", med([r["answer_s"] for r in rs]), med([r["end_s"] for r in rs]),
+            "| exits", sorted({r["exit"] for r in rs}), "| n", len(rs))
     log("\nmemory limits")
     row(["file", "delta KB", "limit", "lean", "lean4lean", "peak MiB lean/lean4lean", "wall s",
          "ready s", "limit hits"])
@@ -668,15 +735,16 @@ def summary(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["shard", "limits", "summary"])
+    ap.add_argument("cmd", choices=["shard", "limits", "floor", "summary"])
     ap.add_argument("--work")
     ap.add_argument("--out")
     ap.add_argument("--data")
     ap.add_argument("--env-dir")
+    ap.add_argument("--heavy", action="store_true")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--shards", type=int, default=1)
     args = ap.parse_args()
-    {"shard": shard, "limits": limits, "summary": summary}[args.cmd](args)
+    {"shard": shard, "limits": limits, "floor": floor, "summary": summary}[args.cmd](args)
 
 
 if __name__ == "__main__":
