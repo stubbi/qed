@@ -158,6 +158,10 @@ pub trait Kernels: Send + Sync {
     async fn ready_for(&self, request: &Request, _: &Read, _: Uuid) -> bool {
         self.ready(request).await
     }
+    /// [`Kernels::ready_for`] asked again for a check that waits: it is not new demand.
+    async fn still_ready_for(&self, request: &Request, read: &Read, run: Uuid) -> bool {
+        self.ready_for(request, read, run).await
+    }
     /// Run each counted kernel once, each with `job.limit` of CPU.
     async fn run(&self, job: KernelJob<'_>) -> Attempted;
     /// Release what the path holds for the run in `work` once its attempts are over.

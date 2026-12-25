@@ -46,6 +46,11 @@ pub(super) struct Table {
 }
 
 impl Mounted {
+    /// The digest `QED_EXPORT_NAME_TABLES` pins for `environment`'s table.
+    pub(super) fn table_sha256(&self, environment: &str) -> Option<&str> {
+        self.tables.get(environment).map(|t| t.sha256.as_str())
+    }
+
     pub fn new(
         analyzer: Arc<Analyzer>,
         environments: &BTreeMap<String, EnvironmentRecord>,

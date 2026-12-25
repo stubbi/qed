@@ -83,8 +83,14 @@ pub const INPUT_BUFFER_BYTES: u64 = 64 << 20;
 /// How long a step waits for its share of [`INPUT_BUFFER_BYTES`].
 const INPUT_WAIT: Duration = Duration::from_secs(10);
 
+/// The `app.kubernetes.io/name` of every slot pod.
+const SLOT_NAME: &str = "qed-verify-slot";
+
 /// The longest the refill waits after slots that did not become ready.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+/// The refill looks at the pools at least this often.
+const REFILL_EVERY: Duration = Duration::from_secs(5);
 
 /// How slots run, from the worker's environment (docs/operations.md, "Slots").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,7 +394,7 @@ pub fn pod(
     }
     let (key, value) = &pods.pool;
     let labels = json!({
-        "app.kubernetes.io/name": "qed-verify-slot",
+        "app.kubernetes.io/name": SLOT_NAME,
         "app.kubernetes.io/part-of": "qed",
         "qed.so/step": "slot",
         "qed.so/slot-role": spec.role,
@@ -402,6 +408,15 @@ pub fn pod(
         "enableServiceLinks": false,
         "nodeSelector": {key: value},
         "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
+        // Beside other slots where there is room. The autoscaler removes no node that holds a bare
+        // pod, so slots spread over nodes would keep each of them for as long as a pool is kept.
+        "affinity": {"podAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {"matchLabels": {"app.kubernetes.io/name": SLOT_NAME}},
+                "topologyKey": "kubernetes.io/hostname",
+            },
+        }]}},
         // A ready slot is replaced at its age limit; this is the backstop for a worker that is
         // gone. The admission policy allows 1 to 3600 s, which `Settings::from_vars` keeps.
         "activeDeadlineSeconds": settings.deadline_secs().min(MAX_DEADLINE_SECS),
@@ -537,12 +552,69 @@ struct PoolState {
     asked: VecDeque<Instant>,
     /// The time from a pod's creation to its container running, averaged.
     refill: Option<Duration>,
+    /// Kept warm from the start and never idle ([`Slots::keep`]).
+    kept: bool,
+    /// Its slots in a row that did not become ready, and until when the refill makes none.
+    failed: u32,
+    retry_at: Option<Instant>,
+}
+
+/// The least ready slots of a kept pool: one check uses one, and the next may come before that
+/// one's replacement is ready.
+const KEPT_READY: usize = 2;
+
+/// How long before its age limit a ready slot no longer counts, so that its replacement is ready
+/// when it goes: at least this, or twice the pool's refill time, and at most half the age limit.
+const RENEW_AHEAD: Duration = Duration::from_secs(30);
+
+/// What one refill round wants for one pool.
+struct Want {
+    id: String,
+    /// Kept warm ([`Slots::keep`]).
+    kept: bool,
+    /// The slots it has or is making that will last.
+    have: usize,
+    /// How many more it should have.
+    short: usize,
 }
 
 /// How far back the allocator counts steps that asked for a pool.
 const DEMAND_WINDOW: Duration = Duration::from_secs(300);
 
 impl PoolState {
+    fn new(spec: &PoolSpec) -> PoolState {
+        PoolState {
+            spec: spec.clone(),
+            ready: VecDeque::new(),
+            starting: 0,
+            busy: 0,
+            asked: VecDeque::new(),
+            refill: None,
+            kept: false,
+            failed: 0,
+            retry_at: None,
+        }
+    }
+
+    /// Whether the refill waits after slots of this pool that did not become ready.
+    fn backing_off(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now < at)
+    }
+
+    /// A slot became ready, or did not: after `n` in a row that did not, the refill waits
+    /// 2^(n-1) s, at most 5 minutes, before it makes another. Returns that wait.
+    fn refilled(&mut self, ready: bool) -> Option<Duration> {
+        self.failed = if ready {
+            0
+        } else {
+            self.failed.saturating_add(1)
+        };
+        let wait = (!ready)
+            .then(|| Duration::from_secs(1u64 << (self.failed - 1).min(9)).min(MAX_BACKOFF));
+        self.retry_at = wait.map(|w| Instant::now() + w);
+        wait
+    }
+
     fn held(&self) -> usize {
         self.ready.len() + self.starting + self.busy
     }
@@ -556,13 +628,32 @@ impl PoolState {
     fn target(&self, settings: &Settings, now: Instant) -> usize {
         let idle = Duration::from_secs(settings.idle_secs);
         match self.last_asked() {
+            _ if self.kept => {}
             Some(t) if now.duration_since(t) <= idle => {}
             _ => return 0,
         }
         let rate = self.asked.len() as f64 / DEMAND_WINDOW.as_secs_f64();
         let refill = self.refill.unwrap_or(Duration::from_secs(10)).as_secs_f64();
         let wanted = (rate * refill).ceil() as usize;
-        wanted.max(settings.ready)
+        wanted
+            .max(settings.ready)
+            .max(if self.kept { KEPT_READY } else { 0 })
+    }
+
+    /// The ready slots of a kept pool that are not about to reach their age limit. In any other
+    /// pool each ready slot counts until it retires.
+    fn lasting(&self, settings: &Settings, now: Instant) -> usize {
+        if !self.kept {
+            return self.ready.len();
+        }
+        let max_age = Duration::from_secs(settings.max_age_secs);
+        let ahead = (self.refill.unwrap_or_default() * 2)
+            .max(RENEW_AHEAD)
+            .min(max_age / 2);
+        self.ready
+            .iter()
+            .filter(|r| now.duration_since(r.ready_at) < max_age - ahead)
+            .count()
     }
 }
 
@@ -589,8 +680,6 @@ pub struct Slots {
     /// [`INPUT_BUFFER_BYTES`], in KiB, and how long a step waits for its share.
     buffers: Arc<tokio::sync::Semaphore>,
     input_wait: Duration,
-    /// Slots in a row that did not become ready, and until when the refill makes none.
-    backoff: Mutex<(u32, Option<Instant>)>,
     pools: Mutex<HashMap<String, PoolState>>,
     wake: Notify,
 }
@@ -630,7 +719,6 @@ impl Slots {
                 (INPUT_BUFFER_BYTES >> 10) as usize,
             )),
             input_wait: INPUT_WAIT,
-            backoff: Mutex::new((0, None)),
             pools: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
@@ -711,7 +799,18 @@ impl Slots {
         spec.resident_table.is_some() && self.demand(spec, false, true).0
     }
 
-    /// Recheck both pools without counting the same request again.
+    /// Keep `spec`'s pool warm for as long as the worker runs: ready before its first step, never
+    /// idle, and each slot replaced before its age retires it. For pools the operator chose.
+    pub(crate) fn keep(&self, spec: &PoolSpec) {
+        self.pools()
+            .entry(spec.id())
+            .or_insert_with(|| PoolState::new(spec))
+            .kept = true;
+        self.wake.notify_one();
+    }
+
+    /// Recheck a pool without counting the same request again: a check that waits asks many times
+    /// and still needs one slot.
     pub(crate) fn resident_ready(&self, spec: &PoolSpec) -> bool {
         spec.resident_table.is_some() && self.demand(spec, false, false).0
     }
@@ -721,14 +820,9 @@ impl Slots {
         let max_age = Duration::from_secs(self.settings.max_age_secs);
         let now = Instant::now();
         let mut pools = self.pools();
-        let pool = pools.entry(id.clone()).or_insert_with(|| PoolState {
-            spec: spec.clone(),
-            ready: VecDeque::new(),
-            starting: 0,
-            busy: 0,
-            asked: VecDeque::new(),
-            refill: None,
-        });
+        let pool = pools
+            .entry(id.clone())
+            .or_insert_with(|| PoolState::new(spec));
         if count {
             pool.asked.push_back(now);
         }
@@ -758,7 +852,10 @@ impl Slots {
         }
         metrics::ready(&spec.role, &id, pool.ready.len());
         drop(pools);
-        self.wake.notify_one();
+        // Only a new request or a taken slot changes what the refill should make.
+        if count || taken.is_some() {
+            self.wake.notify_one();
+        }
         (available, taken)
     }
 
@@ -1135,7 +1232,7 @@ impl Slots {
             }
             tokio::select! {
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = tokio::time::sleep(REFILL_EVERY) => {}
                 _ = stop.changed() => return,
             }
             if *stop.borrow() {
@@ -1198,10 +1295,13 @@ impl Slots {
             }
         }
         // Ready slots past their age, and pools no step asked for lately.
-        let (mut retire, plans) = {
+        let (mut retire, mut plans) = {
             let mut pools = self.pools();
             let mut retire = Vec::new();
             let mut plans = Vec::new();
+            // Another pool's failures hold no pool back, but while a kept one waits to try again
+            // the others do not take its room.
+            let kept_waits = pools.values().any(|p| p.kept && p.backing_off(now));
             for (id, pool) in pools.iter_mut() {
                 // A ready slot that ended serves nothing.
                 let (dead, alive): (Vec<Ready>, Vec<Ready>) = pool
@@ -1220,13 +1320,28 @@ impl Slots {
                     }
                 }
                 let target = pool.target(&self.settings, now);
-                while pool.ready.len() > target {
-                    if let Some(r) = pool.ready.pop_front() {
-                        retire.push(r.pod);
-                    }
+                // The oldest go first, and one about to retire stays until as many as the pool
+                // should have will outlast it.
+                while pool.lasting(&self.settings, now) > target
+                    || (pool.ready.len() > target && pool.lasting(&self.settings, now) >= target)
+                {
+                    let Some(r) = pool.ready.pop_front() else {
+                        break;
+                    };
+                    retire.push(r.pod);
                 }
-                let short = target.saturating_sub(pool.ready.len() + pool.starting);
-                plans.push((id.clone(), short));
+                let have = pool.lasting(&self.settings, now) + pool.starting;
+                let waits = pool.backing_off(now) || (kept_waits && !pool.kept);
+                plans.push(Want {
+                    id: id.clone(),
+                    kept: pool.kept,
+                    have,
+                    short: if waits {
+                        0
+                    } else {
+                        target.saturating_sub(have)
+                    },
+                });
                 metrics::ready(&pool.spec.role, id, pool.ready.len());
             }
             (retire, plans)
@@ -1240,9 +1355,13 @@ impl Slots {
         let kept = self.kept_runs;
         let pressed = self.kept_room(kept, held_now, 0).1;
         if pressed {
-            // Runs need the room: one ready slot goes each round, from the pool with the most.
+            // Runs need the room: one ready slot goes each round, from the pool with the most,
+            // and from a kept pool only when no other has one.
             let mut pools = self.pools();
-            if let Some(pool) = pools.values_mut().max_by_key(|p| p.ready.len())
+            if let Some(pool) = pools
+                .values_mut()
+                .filter(|p| !p.ready.is_empty())
+                .max_by_key(|p| (!p.kept, p.ready.len()))
                 && let Some(r) = pool.ready.pop_front()
             {
                 retire.push(r.pod);
@@ -1258,33 +1377,66 @@ impl Slots {
         if pressed {
             return Ok(());
         }
-        if self.backing_off(Instant::now()) {
-            return Ok(());
-        }
         let mut free = free;
         let mut held = held_now;
-        for (id, short) in plans {
-            for _ in 0..short {
-                // A new slot only where the quotas have room for it now, where the last reading
-                // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
-                // need (ADR 0018, decision 4), and within the worker's own bound.
-                let room = slot
-                    .iter()
-                    .all(|(k, need)| free.get(k).is_none_or(|f| f >= need))
-                    && self.kept_room(kept, held_now, held - held_now + 1).0;
-                if !room || held >= self.settings.max {
-                    return Ok(());
-                }
-                for (k, need) in &slot {
-                    if let Some(f) = free.get_mut(k) {
-                        *f -= need;
-                    }
-                }
-                held += 1;
-                self.start(&id);
+        // Kept pools first, since the worker's own bound may leave no slot for the others. Then
+        // the pool with the fewest: a check needs a slot of each kernel's pool, so one pool must
+        // not take the room of the other.
+        while let Some(want) = plans
+            .iter_mut()
+            .filter(|w| w.short > 0)
+            .min_by(|a, b| (!a.kept, a.have, &a.id).cmp(&(!b.kept, b.have, &b.id)))
+        {
+            // A new slot only where the quotas have room for it now, where the last reading
+            // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
+            // need (ADR 0018, decision 4), and within the worker's own bound.
+            let room = slot
+                .iter()
+                .all(|(k, need)| free.get(k).is_none_or(|f| f >= need))
+                && self.kept_room(kept, held_now, held - held_now + 1).0;
+            if !room || held >= self.settings.max {
+                self.renew_in_place(&plans).await;
+                return Ok(());
             }
+            for (k, need) in &slot {
+                if let Some(f) = free.get_mut(k) {
+                    *f -= need;
+                }
+            }
+            held += 1;
+            want.have += 1;
+            want.short -= 1;
+            self.start(&want.id);
         }
         Ok(())
+    }
+
+    /// With no room for a replacement beside them, kept pools give up the oldest slot that is
+    /// about to reach its age limit, one a round and never their last ready one. The next round
+    /// makes its replacement, so the slots of a pool never all go at once.
+    async fn renew_in_place(&self, wants: &[Want]) {
+        let now = Instant::now();
+        let oldest: Vec<String> = {
+            let mut pools = self.pools();
+            wants
+                .iter()
+                .filter(|w| w.kept && w.short > 0)
+                .filter_map(|w| {
+                    let pool = pools.get_mut(&w.id)?;
+                    let old = pool.ready.len() > pool.lasting(&self.settings, now);
+                    let r = (old && pool.ready.len() > 1).then(|| pool.ready.pop_front())??;
+                    metrics::ready(&pool.spec.role, &w.id, pool.ready.len());
+                    Some(r.pod)
+                })
+                .collect()
+        };
+        if oldest.is_empty() {
+            return;
+        }
+        for pod in oldest {
+            self.delete(&pod, None).await;
+        }
+        self.wake.notify_one();
     }
 
     /// Make one slot of pool `id` and put it in the ready queue once its role has prepared.
@@ -1314,7 +1466,7 @@ impl Slots {
             }
             .await;
             let role = spec.role_kind().unwrap_or(RoleKind::Kernel);
-            let failed = {
+            let (failed, wait) = {
                 let mut pools = me.pools();
                 let pool = pools.get_mut(&id);
                 match (pool, ready) {
@@ -1331,42 +1483,34 @@ impl Slots {
                             ready_at: Instant::now(),
                         });
                         metrics::ready(&spec.role, &id, pool.ready.len());
-                        None
+                        pool.refilled(true);
+                        (None, None)
                     }
                     (pool, result) => {
-                        if let Some(pool) = pool {
+                        let wait = pool.and_then(|pool| {
                             pool.starting = pool.starting.saturating_sub(1);
-                        }
-                        Some(result.err().map(|e| format!("{e:#}")).unwrap_or_default())
+                            pool.refilled(false)
+                        });
+                        let why = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                        (Some(why), wait)
                     }
                 }
             };
-            me.refilled(failed.is_none());
+            if failed.is_none() {
+                // A slot that waited for this one to be ready may retire now.
+                me.wake.notify_one();
+            }
             if let Some(why) = failed {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
                 me.delete(&name, None).await;
+                // Try again when the wait ends, not at the refill's next look.
+                if let Some(wait) = wait.filter(|w| *w < REFILL_EVERY) {
+                    tokio::time::sleep(wait).await;
+                    me.wake.notify_one();
+                }
             }
         });
-    }
-
-    /// Whether the refill waits after slots that did not become ready.
-    fn backing_off(&self, now: Instant) -> bool {
-        let backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
-        backoff.1.is_some_and(|until| now < until)
-    }
-
-    /// A slot became ready, or did not: after `n` in a row that did not, the refill waits
-    /// 2^(n-1) s, at most 5 minutes, before it makes another.
-    fn refilled(&self, ready: bool) {
-        let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
-        if ready {
-            *backoff = (0, None);
-        } else {
-            let n = backoff.0.saturating_add(1);
-            let wait = Duration::from_secs(1u64 << (n - 1).min(9)).min(MAX_BACKOFF);
-            *backoff = (n, Some(Instant::now() + wait));
-        }
     }
 
     /// Put back a slot taken for a step that then did not lease it: it was neither leased nor

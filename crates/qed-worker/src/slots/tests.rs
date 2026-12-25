@@ -1283,21 +1283,22 @@ fn the_refill_backs_off_after_slots_that_did_not_become_ready() {
         Arc::new(FakeSlots::default()),
         Arc::new(MemoryLeases::default()),
     );
+    let mut pool = PoolState::new(&slots.pool_of(&plan("true")));
     let now = std::time::Instant::now();
-    assert!(!slots.backing_off(now));
-    slots.refilled(false);
-    assert!(slots.backing_off(now));
-    assert!(!slots.backing_off(now + Duration::from_millis(1100)));
-    slots.refilled(false);
-    slots.refilled(false);
-    assert!(slots.backing_off(now + Duration::from_secs(3)));
+    assert!(!pool.backing_off(now));
+    pool.refilled(false);
+    assert!(pool.backing_off(now));
+    assert!(!pool.backing_off(now + Duration::from_millis(1100)));
+    pool.refilled(false);
+    pool.refilled(false);
+    assert!(pool.backing_off(now + Duration::from_secs(3)));
     for _ in 0..20 {
-        slots.refilled(false);
+        pool.refilled(false);
     }
-    assert!(slots.backing_off(now + Duration::from_secs(290)));
-    assert!(!slots.backing_off(now + Duration::from_secs(301)));
-    slots.refilled(true);
-    assert!(!slots.backing_off(std::time::Instant::now()));
+    assert!(pool.backing_off(now + Duration::from_secs(290)));
+    assert!(!pool.backing_off(now + Duration::from_secs(301)));
+    pool.refilled(true);
+    assert!(!pool.backing_off(std::time::Instant::now()));
 }
 
 #[tokio::test]
@@ -1336,7 +1337,7 @@ async fn failed_preparation_backs_off_and_leaves_the_job_path_available() {
     })
     .await
     .unwrap();
-    assert!(slots.backing_off(Instant::now()));
+    assert!(slots.pools()[&slots.pool_of(&p).id()].backing_off(Instant::now()));
     assert!(matches!(
         slots.run(&slot_claim(), &p).await,
         Err(Unserved::NotTried("none ready"))
@@ -1401,4 +1402,241 @@ async fn resident_rechecks_and_take_do_not_inflate_demand() {
     assert!(!slots.resident_ready(&spec));
     assert!(slots.take(&spec).is_none());
     assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
+}
+
+/// Every slot prefers a node that holds slots, by the label all slots carry.
+#[test]
+fn slots_gather_on_one_node() {
+    let slots = slots(
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+    );
+    let spec = slots.pool_of(&plan("true"));
+    let made = pod(&settings(), &pod_settings(), &spec, "qed-slot-1", "o").unwrap();
+    let affinity = made.spec.unwrap().affinity.unwrap();
+    assert!(affinity.node_affinity.is_none() && affinity.pod_anti_affinity.is_none());
+    let beside = affinity.pod_affinity.unwrap();
+    // Only a preference: with no room beside the others a slot goes elsewhere.
+    assert!(
+        beside
+            .required_during_scheduling_ignored_during_execution
+            .is_none()
+    );
+    let [term] = &beside
+        .preferred_during_scheduling_ignored_during_execution
+        .unwrap()[..]
+    else {
+        panic!("one preference")
+    };
+    assert_eq!(term.weight, 100);
+    assert_eq!(
+        term.pod_affinity_term.topology_key,
+        "kubernetes.io/hostname"
+    );
+    let wanted = term.pod_affinity_term.label_selector.clone().unwrap();
+    let wanted = wanted.match_labels.unwrap();
+    // Another pool's slots and another worker's count too.
+    let mut other = spec.clone();
+    other.closure = vec!["Init".into()];
+    let theirs = pod(&settings(), &pod_settings(), &other, "qed-slot-2", "p").unwrap();
+    let labels = theirs.metadata.labels.unwrap();
+    assert_ne!(spec.id(), other.id());
+    assert!(!wanted.is_empty() && wanted.iter().all(|(k, v)| labels.get(k) == Some(v)));
+}
+
+/// Slots with a short age limit and at most `max` of them.
+fn bounded(cluster: Arc<FakeSlots>, max: usize) -> Arc<Slots> {
+    let settings = Settings {
+        max_age_secs: 60,
+        max,
+        ..settings()
+    };
+    let leases = Arc::new(MemoryLeases::default());
+    roomy(Slots::new(settings, pod_settings(), cluster, leases, 4))
+}
+
+/// Make every ready slot of `pool` `secs` old.
+fn age(pool: &mut PoolState, secs: u64) {
+    let then = Instant::now()
+        .checked_sub(Duration::from_secs(secs))
+        .expect("a machine up for a minute");
+    pool.ready.iter_mut().for_each(|r| r.ready_at = then);
+}
+
+/// The two pools a check needs, both kept.
+fn kept_pair(slots: &Arc<Slots>) -> [PoolSpec; 2] {
+    ["b", "d"].map(|table| {
+        let mut spec = slots.pool_of(&plan("true"));
+        spec.resident_table = Some(table.repeat(64));
+        spec.closure = vec!["Init".into()];
+        spec.environment_image = Some(format!("qed-env@sha256:{}", "a".repeat(64)));
+        slots.keep(&spec);
+        spec
+    })
+}
+
+/// Production's bound is six. Demand for more than that, as after a slow start, is shared: a
+/// check needs a slot of both pools, and one pool with all six would fail every check.
+#[tokio::test]
+async fn one_kept_pool_never_takes_the_others_slots() {
+    // Each pool wants all six.
+    let settings = Settings {
+        ready: 6,
+        max: 6,
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
+    let pair = kept_pair(&slots);
+    let both = |n| pair.iter().all(|s| slots.ready_in(s) >= n);
+    refill_until(&slots, || both(3)).await;
+    // Every check frees one slot of each pool, and both get one back.
+    for _ in 0..10 {
+        for spec in &pair {
+            let taken = slots.take(spec).expect("a ready slot");
+            slots.release(spec, taken.pod);
+        }
+        refill_until(&slots, || both(3)).await;
+    }
+}
+
+/// Other pools' slots leave no room beside the pair's own four, which all reach their age at once.
+#[tokio::test]
+async fn a_kept_pair_renews_within_the_bound_and_never_runs_dry() {
+    for others in [0, 1, 2] {
+        let cluster = Arc::new(FakeSlots::default());
+        let slots = bounded(cluster.clone(), 6);
+        let pair = kept_pair(&slots);
+        refill_until(&slots, || pair.iter().all(|s| slots.ready_in(s) == 2)).await;
+        let sampled: Vec<PoolSpec> = (0..others)
+            .map(|i| slots.pool_of(&plan(&format!("true {i}"))))
+            .enumerate()
+            .map(|(i, mut spec)| {
+                spec.closure = vec![format!("M{i}")];
+                spec
+            })
+            .collect();
+        for spec in &sampled {
+            assert!(slots.take(spec).is_none());
+        }
+        refill_until(&slots, || sampled.iter().all(|s| slots.ready_in(s) == 1)).await;
+        let old: Vec<String> = pair
+            .iter()
+            .flat_map(|spec| {
+                let mut pools = slots.pools();
+                let pool = pools.get_mut(&spec.id()).unwrap();
+                // Within the time in which a replacement is made, and short of the limit.
+                age(pool, 40);
+                pool.ready.iter().map(|r| r.pod.clone()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(old.len(), 4);
+        refill_until(&slots, || {
+            assert!(
+                pair.iter().all(|s| slots.ready_in(s) >= 1),
+                "a pool ran dry beside {others} other slots"
+            );
+            let gone = cluster.deleted();
+            old.iter().all(|p| gone.contains(p)) && pair.iter().all(|s| slots.ready_in(s) == 2)
+        })
+        .await;
+    }
+}
+
+/// A pool whose slots all fail waits alone, and the kept pair stays warm. While a kept pool waits,
+/// the others take none of its room.
+#[tokio::test]
+async fn another_pools_failures_do_not_hold_back_the_kept_pair() {
+    let slots = bounded(Arc::new(FakeSlots::default()), 6);
+    // A resident pool without an image makes no pod.
+    let mut broken = slots.pool_of(&plan("true"));
+    broken.resident_table = Some("c".repeat(64));
+    broken.closure = vec!["Init".into()];
+    slots.demand_resident(&broken);
+    let waits = |spec: &PoolSpec| slots.pools()[&spec.id()].backing_off(Instant::now());
+    refill_until(&slots, || waits(&broken)).await;
+    for _ in 0..8 {
+        slots.pools().get_mut(&broken.id()).unwrap().refilled(false);
+    }
+    let pair = kept_pair(&slots);
+    refill_until(&slots, || pair.iter().all(|s| slots.ready_in(s) == 2)).await;
+    assert!(waits(&broken), "the broken pool still waits");
+
+    let other = slots.pool_of(&plan("true"));
+    assert!(slots.take(&other).is_none());
+    for _ in 0..8 {
+        slots
+            .pools()
+            .get_mut(&pair[0].id())
+            .unwrap()
+            .refilled(false);
+    }
+    for _ in 0..20 {
+        slots.refill_once().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(slots.ready_in(&other), 0, "the room is the kept pool's");
+    slots.pools().get_mut(&pair[0].id()).unwrap().refilled(true);
+    refill_until(&slots, || slots.ready_in(&other) == 1).await;
+}
+
+/// Refill until `done`, as the refill loop does.
+async fn refill_until(slots: &Arc<Slots>, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        slots.refill_once().await.unwrap();
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the pool did not reach its target");
+}
+
+#[tokio::test]
+async fn a_kept_pool_is_ready_before_its_first_step_and_never_idles() {
+    let settings = Settings {
+        idle_secs: 0,
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
+    let spec = slots.pool_of(&plan("true"));
+    slots.keep(&spec);
+    refill_until(&slots, || slots.ready_in(&spec) == KEPT_READY).await;
+    slots.refill_once().await.unwrap();
+    assert_eq!(slots.ready_in(&spec), KEPT_READY, "no more than its target");
+    // The next step finds a slot while the first one's replacement starts.
+    assert!(slots.take(&spec).is_some());
+    assert!(slots.take(&spec).is_some());
+}
+
+#[tokio::test]
+async fn a_kept_pool_replaces_a_slot_before_its_age_retires_it() {
+    let cluster = Arc::new(FakeSlots::default());
+    let slots = bounded(cluster.clone(), 12);
+    let spec = slots.pool_of(&plan("true"));
+    slots.keep(&spec);
+    refill_until(&slots, || slots.ready_in(&spec) == KEPT_READY).await;
+    let first: Vec<String> = {
+        let mut pools = slots.pools();
+        let pool = pools.get_mut(&spec.id()).unwrap();
+        age(pool, slots.settings.max_age_secs - 1);
+        pool.ready.iter().map(|r| r.pod.clone()).collect()
+    };
+    slots.refill_once().await.unwrap();
+    assert!(cluster.deleted().is_empty(), "the old ones still serve");
+    assert!(slots.ready_in(&spec) >= KEPT_READY);
+    refill_until(&slots, || cluster.deleted().len() == first.len()).await;
+    assert_eq!(slots.ready_in(&spec), KEPT_READY);
+    assert!(first.iter().all(|p| cluster.deleted().contains(p)));
 }
