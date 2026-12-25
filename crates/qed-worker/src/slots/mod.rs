@@ -107,8 +107,11 @@ pub struct Settings {
     pub max: usize,
     /// `QED_SLOT_MEMORY`: a slot's memory request and limit. 1Gi by default.
     pub memory: String,
-    /// `QED_SLOT_LIBRARY_MEMORY`: the same for a slot that imports more of the library than `Init`
-    /// before its request comes. `QED_SLOT_MEMORY` by default, and never less.
+    /// `QED_SLOT_LIBRARY_MEMORY`: the memory limit of a slot that imports more of the library than
+    /// `Init` before its request comes. It still requests `QED_SLOT_MEMORY`: such a slot holds
+    /// about 0.65 GiB once ready, and needs the rest while a node reads the library for the first
+    /// time (the page cache is charged to it) and for a proof that takes much memory.
+    /// `QED_SLOT_MEMORY` by default, and never less.
     pub library_memory: String,
     /// `QED_SLOT_CPU`: a slot's CPU request; its limit is 2. 500m by default.
     pub cpu: String,
@@ -255,7 +258,7 @@ impl Settings {
         })
     }
 
-    /// The memory of a slot that imports `closure` before its request comes.
+    /// The memory limit of a slot that imports `closure` before its request comes.
     pub fn memory_for(&self, closure: &[String]) -> &str {
         if closure.iter().all(|m| m == "Init") {
             &self.memory
@@ -265,17 +268,17 @@ impl Settings {
     }
 
     /// The most one slot holds against the quotas. A new slot of any kind needs room for the
-    /// largest kind. A change of kinds between two readings of the room is counted at the next.
+    /// largest limit. A change of kinds between two readings of the room is counted at the next.
     fn need(&self) -> BTreeMap<String, i64> {
-        let memory =
-            crate::kube::spec::memory_bytes(&self.library_memory).unwrap_or(1 << 30) as i64;
+        let bytes = |m: &str| crate::kube::spec::memory_bytes(m).unwrap_or(1 << 30) as i64;
+        let memory = bytes(&self.memory);
         let cpu = crate::kube::cluster::amount("cpu", &self.cpu).unwrap_or(500);
         BTreeMap::from([
             ("pods".into(), 1),
             ("count/pods".into(), 1),
             ("requests.memory".into(), memory),
             ("memory".into(), memory),
-            ("limits.memory".into(), memory),
+            ("limits.memory".into(), bytes(&self.library_memory)),
             ("requests.cpu".into(), cpu),
             ("cpu".into(), cpu),
         ])
@@ -460,7 +463,7 @@ pub fn pod(
             "stdin": true,
             "stdinOnce": true,
             "tty": false,
-            "resources": {"requests": {"cpu": spec.cpu, "memory": spec.memory},
+            "resources": {"requests": {"cpu": spec.cpu, "memory": settings.memory},
                           "limits": {"cpu": "2", "memory": spec.memory}},
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
                 "privileged": false, "runAsNonRoot": true, "capabilities": {"drop": ["ALL"]},
