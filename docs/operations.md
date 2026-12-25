@@ -898,7 +898,8 @@ other pools that fail to start do not hold these two back. When runs need the
 room, ready slots of other pools go first, then these.
 
 The four slots request 2 CPU and 4Gi at the defaults for as long as the worker
-runs, and that room is gone for steps on their node. The cluster autoscaler
+runs. On a node of 22 GiB one 10 GiB step fits beside them, not two. The cluster autoscaler
 removes no node that holds a slot, since a slot is a bare pod. So every slot
-prefers the node with the most slots: those elsewhere move there as they are
-replaced, and a node that a burst of work started can go again.
+prefers the node with the most slots. While that node has room, those elsewhere
+move there as they are replaced, and a node that a burst of work started can go
+again.

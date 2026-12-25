@@ -1434,8 +1434,13 @@ fn slots_gather_on_one_node() {
         "kubernetes.io/hostname"
     );
     let wanted = term.pod_affinity_term.label_selector.clone().unwrap();
-    let labels = made.metadata.labels.unwrap();
     let wanted = wanted.match_labels.unwrap();
+    // Another pool's slots and another worker's count too.
+    let mut other = spec.clone();
+    other.closure = vec!["Init".into()];
+    let theirs = pod(&settings(), &pod_settings(), &other, "qed-slot-2", "p").unwrap();
+    let labels = theirs.metadata.labels.unwrap();
+    assert_ne!(spec.id(), other.id());
     assert!(!wanted.is_empty() && wanted.iter().all(|(k, v)| labels.get(k) == Some(v)));
 }
 
