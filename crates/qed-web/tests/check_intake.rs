@@ -2430,3 +2430,60 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
     assert_eq!(count(&db.pool, "export_checks").await, 2);
     db.drop().await;
 }
+
+/// `accounts-library-v1` takes `import Mathlib` beside `Init`; `accounts-init-v1` does not, and
+/// neither takes another module. The texts name what the mode takes.
+#[tokio::test]
+async fn library_mode_takes_mathlib_and_init_mode_does_not() {
+    let Some(db) = fresh_db().await else {
+        return;
+    };
+    let fc = "v4.33.1-fc-9097e2f9";
+    sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
+    let (alice, _) = token(&db.pool, "alice", "a").await;
+    for (mode, import, taken) in [
+        ("accounts-init-v1", "Mathlib", false),
+        ("accounts-library-v1", "Mathlib.Tactic", false),
+        ("accounts-library-v1", "Mathlib", true),
+        ("accounts-library-v1", "Init", true),
+    ] {
+        let site = site_with(&db.pool, true, |c| {
+            c.serving = Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
+        })
+        .await;
+        let bytes = export("t").replace("Challenge", import).into_bytes();
+        let digest = sha(&bytes);
+        let upload = site
+            .app
+            .req_bytes(
+                "PUT",
+                &format!("/api/v1/exports/{digest}"),
+                &[
+                    ("authorization", &alice),
+                    ("content-length", &bytes.len().to_string()),
+                ],
+                bytes,
+            )
+            .await;
+        if !taken {
+            assert_eq!(
+                upload.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{mode} {import}"
+            );
+            assert_eq!(code(&upload), "unsupported_export");
+            continue;
+        }
+        assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.body);
+        let mut req = check(&digest, "alice/proof");
+        req["environment"] = json!(fc);
+        let reply = post(&site.app, &alice, &req).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert!(
+            site.checks().accepts().is_none(),
+            "no text without an account mode"
+        );
+    }
+    assert_eq!(count(&db.pool, "export_checks").await, 2);
+    db.drop().await;
+}

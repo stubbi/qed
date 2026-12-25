@@ -2513,7 +2513,7 @@ a check whose expanded public library imports match an operator-approved list in
 can request a resident pool. Private registry modules are supplied only after the lease.
 For example, `[["Init","Mathlib"],["Init","Mathlib.Data.Nat.Prime.Basic"]]` allows two
 distinct lists. The worker creates pools on demand under the shared slot quota, except that with
-`QED_FC_ACCESS=accounts-init-v1` it keeps the `Init` pair warm from its start (operations.md).
+`QED_FC_ACCESS` set it keeps a pair warm from its start for each list of that mode (operations.md).
 Configuring a list does not reserve pods or guarantee a hit. Group checks by their actual export headers
 and confirm both slots were ready from the sealed steps before counting a measurement.
 Each pool's identity includes the name table, ordered imports, kernel and pinned images.

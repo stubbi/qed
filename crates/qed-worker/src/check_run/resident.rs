@@ -10,7 +10,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use qed_core::{
     export_check::{
-        Request,
+        Accounts, Request,
         rules::{Ended, Limit},
     },
     run::StepKind,
@@ -22,7 +22,9 @@ use qed_verify::{
 };
 use std::{sync::Arc, time::Duration};
 
-const MAX_WIRE_BYTES: usize = 4 << 20;
+/// The most bytes of one kernel's request. JSON at most doubles a canonical line, so it holds the
+/// largest form an account may send ([`Accounts::canonical_bytes`]).
+const MAX_WIRE_BYTES: usize = 25 << 20;
 pub(super) const FC: &str = "v4.33.1-fc-9097e2f9";
 
 type Closures = std::collections::BTreeSet<Vec<String>>;
@@ -55,13 +57,22 @@ fn allowed_closures(value: &str) -> anyhow::Result<Closures> {
     Ok(allowed)
 }
 
-fn account_pool(settings: &crate::slots::Settings, imports: &Closures) -> bool {
+/// The import lists that `accounts` may send, as the configuration names them.
+fn account_imports(accounts: Accounts) -> Closures {
+    accounts
+        .import_sets()
+        .iter()
+        .map(|set| set.iter().map(|m| m.to_string()).collect())
+        .collect()
+}
+
+/// Slots can hold a pair for each import list of `accounts`, and the operator named exactly those.
+fn account_pool(settings: &crate::slots::Settings, imports: &Closures, accounts: Accounts) -> bool {
     settings.on()
         && settings.environments.contains(FC)
         && settings.ready > 0
-        && settings.max >= 2
-        && imports.len() == 1
-        && imports.contains(&vec!["Init".to_string()])
+        && settings.max >= 2 * imports.len()
+        && *imports == account_imports(accounts)
 }
 
 #[test]
@@ -72,19 +83,54 @@ fn standalone_checks_need_a_complete_init_pair() {
     settings.share = 10;
     settings.ready = 1;
     settings.max = 2;
-    assert!(account_pool(&settings, &init));
-    assert!(!account_pool(
-        &settings,
-        &allowed_closures(r#"["Mathlib"]"#).unwrap()
-    ));
+    let ok = |s: &crate::slots::Settings, i: &Closures| account_pool(s, i, Accounts::Init);
+    assert!(ok(&settings, &init));
+    assert!(!ok(&settings, &allowed_closures(r#"["Mathlib"]"#).unwrap()));
     settings.max = 1;
-    assert!(!account_pool(&settings, &init));
+    assert!(!ok(&settings, &init));
     settings.max = 2;
     settings.ready = 0;
-    assert!(!account_pool(&settings, &init));
+    assert!(!ok(&settings, &init));
     settings.ready = 1;
     settings.share = 0;
-    assert!(!account_pool(&settings, &init));
+    assert!(!ok(&settings, &init));
+}
+
+/// Library checks need both pairs, and the setting names the same lists as the access mode.
+#[test]
+fn library_checks_need_a_pair_for_init_and_one_for_mathlib() {
+    let both = allowed_closures(r#"[["Init"],["Init","Mathlib"]]"#).unwrap();
+    assert_eq!(both, account_imports(Accounts::Library));
+    let mut settings = crate::slots::Settings::default();
+    settings.environments.insert(FC.into());
+    settings.share = 10;
+    settings.ready = 1;
+    settings.max = 4;
+    assert!(account_pool(&settings, &both, Accounts::Library));
+    assert!(!account_pool(&settings, &both, Accounts::Init));
+    settings.max = 3;
+    assert!(!account_pool(&settings, &both, Accounts::Library));
+    settings.max = 4;
+    for wrong in [
+        r#"["Init"]"#,
+        r#"["Init","Mathlib"]"#,
+        r#"[["Init"],["Mathlib","Init"]]"#,
+        r#"[["Init"],["Init","Mathlib"],["Init","Mathlib.Tactic"]]"#,
+    ] {
+        let wrong = allowed_closures(wrong).unwrap();
+        assert!(!account_pool(&settings, &wrong, Accounts::Library));
+    }
+}
+
+/// One request of the largest form fits the wire, and both kernels' fit the slots' buffer.
+#[test]
+fn the_largest_account_request_fits_a_slot() {
+    for a in [Accounts::Init, Accounts::Library] {
+        assert!(2 * a.canonical_bytes() < MAX_WIRE_BYTES as u64);
+        assert!(a.export_bytes() <= a.canonical_bytes());
+    }
+    let share = (MAX_WIRE_BYTES + qed_verify::slot::frame::MAX_FRAME) as u64;
+    assert!(2 * share <= crate::slots::INPUT_BUFFER_BYTES);
 }
 
 pub(super) fn configured(
@@ -118,11 +164,17 @@ pub(super) fn configured(
         "incompatible FC slot settings"
     );
     ensure!(
-        !serving.account_checks() || account_pool(&slots.settings, &imports),
-        "standalone checks need two enabled slots and only the Init pool"
+        serving
+            .accounts()
+            .is_none_or(|a| account_pool(&slots.settings, &imports, a)),
+        "standalone checks need two enabled slots for each import list of QED_FC_ACCESS, and \
+         QED_FC_WARM_IMPORTS to name exactly those lists"
     );
     let lane = Lane {
         trial: serving.private_trial(FC) || serving.account_checks(),
+        canonical: serving
+            .accounts()
+            .map_or(1 << 20, Accounts::canonical_bytes),
         pair: Default::default(),
         slots,
         pods,
@@ -140,6 +192,8 @@ pub(super) fn configured(
 
 struct Lane {
     trial: bool,
+    /// The most bytes of a canonical form that it takes.
+    canonical: u64,
     // Do not let two attempts split the final ready pair.
     pair: tokio::sync::Mutex<()>,
     slots: Arc<Slots>,
@@ -148,14 +202,16 @@ struct Lane {
 }
 
 impl Lane {
-    /// The pools of the counted kernels that account checks take, as [`Lane::plan`] makes them.
+    /// The pools that account checks take, both counted kernels for each import list, as
+    /// [`Lane::plan`] makes them.
     fn account_pair(&self, table: &str) -> anyhow::Result<Vec<PoolSpec>> {
         let image = self.pods.images.get(FC).context("missing FC image")?;
         let kernels = self.pods.kernels.get(FC).context("missing FC kernels")?;
         ensure!(kernels.len() == 2, "expected two counted kernels");
-        kernels
+        self.imports
             .iter()
-            .map(|k| Ok(self.pool(k, image, table, &["Init".to_string()])?.1))
+            .flat_map(|imports| kernels.iter().map(move |k| (imports, k)))
+            .map(|(imports, k)| Ok(self.pool(k, image, table, imports)?.1))
             .collect()
     }
 
@@ -404,7 +460,7 @@ impl Lane {
             || req.environment != FC
             || !super::imports::matches(req, read)
             || !self.imports.contains(super::imports::libraries(read))
-            || read.canonical_bytes > 1 << 20
+            || read.canonical_bytes > self.canonical
             || read
                 .resolved
                 .as_ref()

@@ -872,36 +872,45 @@ and the OCI seccomp profile remain outside this test.
 
 ## Standalone verification for all accounts
 
-Set QED_FC_ACCESS to `accounts-init-v1` on web and worker with QED_EXPORT_CHECKS
+Set QED_FC_ACCESS to one of the two modes below on web and worker with QED_EXPORT_CHECKS
 set only to `v4.33.1-fc-9097e2f9`. Unset QED_FC_QUALIFICATION_OWNERS on both.
 Pin the reproduced name table and the reviewed verifier. The worker needs
-the FC slot environment, QED_FC_WARM_IMPORTS set to `["Init"]`, and one
-check at a time (QED_EXPORT_CHECK_RUNS=1). Removing the settings from both
-deployments disables the service. Remove them before reverting images.
+the FC slot environment, QED_FC_WARM_IMPORTS set to exactly the mode's lists,
+and one check at a time (QED_EXPORT_CHECK_RUNS=1). Removing the settings from
+both deployments disables the service. Remove them before reverting images.
+
+| Mode | Imports | `QED_FC_WARM_IMPORTS` | Export | New declarations | Source |
+|---|---|---|---|---|---|
+| `accounts-init-v1` | only `Init` | `["Init"]` | 128 KiB | 1 to 16 | 64 KiB |
+| `accounts-library-v1` | only `Init`, or `Init` and `Mathlib` | `[["Init"],["Init","Mathlib"]]` | 8 MiB | 1 to 2,048 | 256 KiB |
+
+Set `accounts-library-v1` only after QED's owner approved it (ADR 0056). A slot
+that imported Mathlib needs more memory than one with `Init`, and
+`QED_SLOT_MEMORY` is one value for all slots.
 
 Accept REST, CLI and MCP for every authenticated account under existing
 environment grants. One web process admits at most six new direct checks a
 minute per account, twelve in total, and twelve direct uploads per account.
 HTTP uploads need Content-Length. Each request must name a namespace of
-its own account. The export can be at most 128 KiB and contain 1 to 16 new
-declarations. Source can be at most 64 KiB. Only standalone modules with
-Init as their sole library import are supported. Each request gets a fresh
+its own account. The table gives the largest export and source. Only
+standalone modules with exactly the mode's library imports are supported: a
+narrower import such as `Mathlib.Tactic` is refused. Each request gets a fresh
 private verdict about the export. Registry entries and public listings are
 outside this operation. A worker waits up to twelve seconds for two warm
 slots. A miss or fault gives no pass. Retry later or submit source.
 
-In this mode the worker keeps the pair's two pools warm from its start: two
-ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to these two
-pools first, and to the one that has fewer. A waiting check counts once
+In these modes the worker keeps the two pools of each import list warm from its
+start: two ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to
+these pools first, and to the one that has fewest. A waiting check counts once
 at most, however often it looks. Slots are replaced before
 `QED_SLOT_MAX_AGE_SECS` retires them: beside the old ones while
 `QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
 leaves each pool at least one ready slot. That takes a `QED_SLOT_MAX` of four
-or more: with less, a pool is empty while its only slot is replaced. Slots of
-other pools that fail to start do not hold these two back. When runs need the
+or more for each import list: with less, a pool is empty while its only slot is
+replaced. Slots of other pools that fail to start do not hold these back. When runs need the
 room, ready slots of other pools go first, then these.
 
-The four slots request 2 CPU and 4Gi at the defaults for as long as the worker
+The four slots of one import list request 2 CPU and 4Gi at the defaults for as long as the worker
 runs. On a node of 22 GiB one 10 GiB step fits beside them, not two. The cluster autoscaler
 removes no node that holds a slot, since a slot is a bare pod. So every slot
 prefers the node with the most slots. While that node has room, those elsewhere

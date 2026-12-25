@@ -1755,3 +1755,50 @@ async fn an_account_check_that_waits_asks_for_its_pair_once() {
     assert_eq!(s.slots.asked(), (1, 3));
     assert_eq!(s.slots.limits(), vec![Limit::Check]);
 }
+
+/// Each mode runs the closures it names and refuses every other before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_runs_only_the_closures_its_mode_names() {
+    for (mode, imports, runs) in [
+        ("accounts-init-v1", &["Init", "Mathlib"][..], false),
+        ("accounts-library-v1", &["Init", "Mathlib.Tactic"], false),
+        ("accounts-library-v1", &["Mathlib"], false),
+        ("accounts-library-v1", &["Init", "Mathlib"], true),
+    ] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV]).fc_access(None, Some(mode)).unwrap();
+        *s.reader.1.lock().unwrap() = Some(match (mode, imports) {
+            (_, ["Init", "Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            (_, ["Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            _ => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib.Tactic".into()];
+                r.target_sha256 = None;
+            },
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let outcome = s.ended(id).await.outcome;
+        if runs {
+            assert_eq!(outcome.as_deref(), Some("pass"), "{mode} {imports:?}");
+        } else {
+            assert_eq!(outcome.as_deref(), Some("refused"), "{mode} {imports:?}");
+            assert_eq!(s.slots.asked(), (0, 0), "{mode} {imports:?}");
+        }
+        assert!(s.steps.limits().is_empty());
+    }
+}

@@ -525,12 +525,13 @@ impl Checker {
         }
         // Account verification never creates a one-shot pod. Demand both resident
         // pools before opening a run, so a busy pool cannot leave a partial run.
-        let account_checks = self.serving.account_checks();
-        if account_checks {
-            if read.library_modules != ["Init"]
+        let accounts = self.serving.accounts();
+        let account_checks = accounts.is_some();
+        if let Some(accounts) = accounts {
+            if !accounts.takes_imports(&read.library_modules)
                 || read.resolved.is_some()
-                || read.canonical_bytes > 1 << 20
-                || !(1..=16).contains(&read.declarations.len())
+                || read.canonical_bytes > accounts.canonical_bytes()
+                || !(1..=accounts.declarations()).contains(&(read.declarations.len() as u64))
             {
                 return self
                     .end(
@@ -540,8 +541,11 @@ impl Checker {
                         End::refused(&Refusal {
                             code: Code::Refused,
                             message: "Unsupported standalone module.".into(),
-                            next_step: "Submit a small standalone proof importing only Init."
-                                .into(),
+                            next_step: format!(
+                                "Submit standalone modules that {}, with {}.",
+                                accounts.imports_text(),
+                                accounts.sizes_text()
+                            ),
                             renews_at: None,
                             defect: None,
                         }),

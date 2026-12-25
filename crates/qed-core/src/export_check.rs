@@ -53,7 +53,105 @@ pub const DEFAULT_IN_FLIGHT_CAP: i32 = 4;
 pub struct Serving {
     environments: BTreeSet<String>,
     fc_trial: Option<BTreeSet<Uuid>>,
-    fc_accounts: bool,
+    fc_accounts: Option<Accounts>,
+}
+
+/// What every account may send for a direct check, as `QED_FC_ACCESS` says: which imports, and how
+/// large. The site, the worker and the texts all read it here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accounts {
+    /// `accounts-init-v1`: small modules that import only `Init`.
+    Init,
+    /// `accounts-library-v1`: also modules whose one import is `Mathlib`.
+    Library,
+}
+
+impl Accounts {
+    fn parse(mode: &str) -> Option<Accounts> {
+        match mode {
+            "accounts-init-v1" => Some(Accounts::Init),
+            "accounts-library-v1" => Some(Accounts::Library),
+            _ => None,
+        }
+    }
+
+    /// The library imports it takes, in the order Lean writes them. Each has a warm pair of
+    /// kernels of its own that imported exactly these before the check came.
+    pub fn import_sets(self) -> &'static [&'static [&'static str]] {
+        match self {
+            Accounts::Init => &[&["Init"]],
+            Accounts::Library => &[&["Init"], &["Init", "Mathlib"]],
+        }
+    }
+
+    /// Whether a module with these imports is taken. Lean can write a module twice (`Init` for a
+    /// file that names it), which adds nothing.
+    pub fn takes_imports<S: AsRef<str>>(self, imports: &[S]) -> bool {
+        let mut once: Vec<&str> = Vec::new();
+        for m in imports.iter().map(AsRef::as_ref) {
+            if !once.contains(&m) {
+                once.push(m);
+            }
+        }
+        imports.len() <= 2 * once.len() && self.import_sets().contains(&once.as_slice())
+    }
+
+    /// The most bytes of an export.
+    pub fn export_bytes(self) -> u64 {
+        match self {
+            Accounts::Init => 128 << 10,
+            Accounts::Library => 8 << 20,
+        }
+    }
+
+    /// The most bytes of the canonical form that QED's reader makes of it.
+    pub fn canonical_bytes(self) -> u64 {
+        match self {
+            Accounts::Init => 1 << 20,
+            Accounts::Library => 12 << 20,
+        }
+    }
+
+    /// The most new declarations.
+    pub fn declarations(self) -> u64 {
+        match self {
+            Accounts::Init => 16,
+            Accounts::Library => 2048,
+        }
+    }
+
+    /// The most bytes of source.
+    pub fn source_bytes(self) -> usize {
+        match self {
+            Accounts::Init => 64 << 10,
+            Accounts::Library => 256 << 10,
+        }
+    }
+
+    /// Whether an export of this size with these imports is taken.
+    pub fn takes_export<S: AsRef<str>>(self, bytes: u64, declarations: u64, imports: &[S]) -> bool {
+        bytes <= self.export_bytes()
+            && (1..=self.declarations()).contains(&declarations)
+            && self.takes_imports(imports)
+    }
+
+    /// The modules it takes, in words, after "standalone Lean 4.33.1 modules that".
+    pub fn imports_text(self) -> &'static str {
+        match self {
+            Accounts::Init => "import only Init",
+            Accounts::Library => "import nothing or only Mathlib, by the one line import Mathlib",
+        }
+    }
+
+    /// The sizes it takes, in words.
+    pub fn sizes_text(self) -> &'static str {
+        match self {
+            Accounts::Init => "1 to 16 declarations, up to 128 KiB of export and 64 KiB of source",
+            Accounts::Library => {
+                "1 to 2,048 declarations, up to 8 MiB of export and 256 KiB of source"
+            }
+        }
+    }
 }
 
 impl Serving {
@@ -102,7 +200,7 @@ impl Serving {
         Ok(Serving {
             environments,
             fc_trial: None,
-            fc_accounts: false,
+            fc_accounts: None,
         })
     }
 
@@ -111,31 +209,34 @@ impl Serving {
         Serving {
             environments: environments.into_iter().map(Into::into).collect(),
             fc_trial: None,
-            fc_accounts: false,
+            fc_accounts: None,
         }
     }
-
-    pub const ACCOUNT_BYTES: u64 = 128 * 1024;
-    pub const ACCOUNT_SOURCE: usize = 64 * 1024;
 
     /// A separate, explicit opt-in. Removing an allowlist alone never opens access.
     pub fn fc_access(mut self, owners: Option<&str>, mode: Option<&str>) -> anyhow::Result<Self> {
         if let Some(mode) = mode {
+            let accounts = Accounts::parse(mode);
             anyhow::ensure!(
-                mode == "accounts-init-v1"
+                accounts.is_some()
                     && owners.is_none()
                     && self.environments.len() == 1
                     && self.serves(qed_source::check::FC_ENVIRONMENT)
                     && self.fc_trial.is_none(),
-                "QED_FC_ACCESS requires accounts-init-v1, only the FC environment, and no qualification owners"
+                "QED_FC_ACCESS requires accounts-init-v1 or accounts-library-v1, only the FC environment, and no qualification owners"
             );
-            self.fc_accounts = true;
+            self.fc_accounts = accounts;
             return Ok(self);
         }
         self.restrict_fc(owners)
     }
 
     pub fn account_checks(&self) -> bool {
+        self.fc_accounts.is_some()
+    }
+
+    /// What accounts may send, when every account may send direct checks.
+    pub fn accounts(&self) -> Option<Accounts> {
         self.fc_accounts
     }
 
@@ -163,7 +264,7 @@ impl Serving {
 
     pub fn admits_owner(&self, environment: &str, owner: Uuid) -> bool {
         self.serves(environment)
-            && (!self.fc_accounts || !owner.is_nil())
+            && (!self.account_checks() || !owner.is_nil())
             && (!self.private_trial(environment)
                 || self
                     .fc_trial
@@ -172,19 +273,19 @@ impl Serving {
     }
 
     pub fn admits(&self, request: &Request) -> bool {
-        (!self.account_checks()
-            || (matches!(request.via, Via::Rest | Via::Mcp | Via::Cli)
+        self.fc_accounts.is_none_or(|accounts| {
+            matches!(request.via, Via::Rest | Via::Mcp | Via::Cli)
                 && matches!(request.subject, Subject::Module)
                 && request.imports.is_empty()
                 && request.candidate.is_none()
                 && request.kernel_time == KernelTime::Check
-                && request.export.bytes <= Self::ACCOUNT_BYTES
+                && request.export.bytes <= accounts.export_bytes()
                 && request
                     .source
                     .as_ref()
-                    .is_some_and(|s| s.bytes <= Self::ACCOUNT_SOURCE as u64)))
-            && self.admits_owner(&request.environment, request.owner)
-            && (!(self.fc_accounts || self.private_trial(&request.environment))
+                    .is_some_and(|s| s.bytes <= accounts.source_bytes() as u64)
+        }) && self.admits_owner(&request.environment, request.owner)
+            && (!(self.account_checks() || self.private_trial(&request.environment))
                 || (request.visibility == Visibility::Private && request.fresh))
     }
 
@@ -479,8 +580,56 @@ fn account_checks_requires_explicit_mode_and_only_fresh_private_rest_modules() {
     ] {
         assert!(!serving.admits(&denied));
     }
-    r.export.bytes = Serving::ACCOUNT_BYTES + 1;
+    r.export.bytes = Accounts::Init.export_bytes() + 1;
     assert!(!serving.admits(&r));
+}
+
+#[test]
+fn library_mode_adds_only_the_whole_of_mathlib_and_larger_modules() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let on = |mode| Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
+    let (init, library) = (on("accounts-init-v1"), on("accounts-library-v1"));
+    assert_eq!(init.accounts(), Some(Accounts::Init));
+    assert_eq!(library.accounts(), Some(Accounts::Library));
+    let taken = |a: Accounts, imports: &[&str]| a.takes_imports(imports);
+    for imports in [&["Init"][..], &["Init", "Init"]] {
+        assert!(taken(Accounts::Init, imports) && taken(Accounts::Library, imports));
+    }
+    assert!(taken(Accounts::Library, &["Init", "Mathlib"]));
+    assert!(!taken(Accounts::Init, &["Init", "Mathlib"]));
+    // The order and the exact list are the closure's: no other list stands in for one.
+    for imports in [
+        &[][..],
+        &["Mathlib"],
+        &["Mathlib", "Init"],
+        &["Init", "Mathlib.Tactic"],
+        &["Init", "Mathlib", "Mathlib.Tactic"],
+        &["Init", "Init", "Init"],
+    ] {
+        assert!(!taken(Accounts::Library, imports), "{imports:?}");
+    }
+    for a in [Accounts::Init, Accounts::Library] {
+        assert!(a.takes_export(a.export_bytes(), a.declarations(), &["Init"]));
+        assert!(!a.takes_export(a.export_bytes() + 1, 1, &["Init"]));
+        assert!(!a.takes_export(1, a.declarations() + 1, &["Init"]));
+        assert!(!a.takes_export(1, 0, &["Init"]));
+    }
+    // Everything else about a request is the same rule in both modes.
+    let mut r = tests::sample_request();
+    r.owner = Uuid::from_u128(42);
+    r.visibility = Visibility::Private;
+    r.via = Via::Rest;
+    r.kernel_time = KernelTime::Check;
+    r.fresh = true;
+    r.imports.clear();
+    r.subject = Subject::Module;
+    r.export.bytes = Accounts::Library.export_bytes();
+    assert!(library.admits(&r) && !init.admits(&r));
+    r.export.bytes += 1;
+    assert!(!library.admits(&r));
+    r.export.bytes = 1;
+    r.visibility = Visibility::Public;
+    assert!(!library.admits(&r));
 }
 
 fn permitted(list: &str, owner: Uuid) -> bool {
