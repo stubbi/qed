@@ -1218,7 +1218,7 @@ command that ends there with any other exit or a signal may have needed what a s
 (a writable scratch, an environment beyond the plan's, a working directory but `/`), so its step
 runs as a Job, whose verdict counts. Pools are keyed by role, environment,
 kernel, binary, import closure, images, RuntimeClass and size; each keeps a few ready slots while it
-is used, within the room the quotas leave for runs. A slot is made only where the last reading of
+is used, and the account checks' pair always, within the room the quotas leave for runs. A slot is made only where the last reading of
 the room (`room::room`, slots counted as left behind) still holds `QED_MAX_RUNS` runs, each at its
 full need, running ones included, with the slot and those made since. The quotas alone could not
 say what a running run will still ask for, so slots need the cap. A ready slot goes each round
@@ -2510,8 +2510,9 @@ that a stopped worker left is charged in full by the next claim.
 a check whose expanded public library imports match an operator-approved list in order
 can request a resident pool. Private registry modules are supplied only after the lease.
 For example, `[["Init","Mathlib"],["Init","Mathlib.Data.Nat.Prime.Basic"]]` allows two
-distinct lists. The worker creates pools on demand under the shared slot quota. Configuring
-a list does not reserve pods or guarantee a hit. Group checks by their actual export headers
+distinct lists. The worker creates pools on demand under the shared slot quota, except that with
+`QED_FC_ACCESS=accounts-init-v1` it keeps the `Init` pair warm from its start (operations.md).
+Configuring a list does not reserve pods or guarantee a hit. Group checks by their actual export headers
 and confirm both slots were ready from the sealed steps before counting a measurement.
 Each pool's identity includes the name table, ordered imports, kernel and pinned images.
 One request can use the lane when both pools have a ready pod. A miss takes the ordinary

@@ -549,9 +549,13 @@ impl Checker {
                     .await;
             }
             if read.step.verdict != StepVerdict::Rejected {
+                // The first look counts as the check's demand for a pair, the others do not: 120
+                // looks counted each would have the refill make slots for 120 checks.
                 let ready = tokio::time::timeout(Duration::from_secs(12), async {
-                    while !self.slots.ready_for(req, &read, check.id).await {
+                    let mut ready = self.slots.ready_for(req, &read, check.id).await;
+                    while !ready {
                         tokio::time::sleep(Duration::from_millis(100)).await;
+                        ready = self.slots.still_ready_for(req, &read, check.id).await;
                     }
                 })
                 .await;
@@ -601,9 +605,11 @@ impl Checker {
         } else if let Some(entries) = self.known(req, &read, &expected).await? {
             reused = entries;
         } else {
-            let ready =
-                req.first_path() == CheckPath::Lane && self.slots.ready_for(req, &read, run).await;
-            let mut attempt = rules::first(req, account_checks || ready);
+            // An account check waited for its pair above, and asked for it there.
+            let ready = account_checks
+                || (req.first_path() == CheckPath::Lane
+                    && self.slots.ready_for(req, &read, run).await);
+            let mut attempt = rules::first(req, ready);
             loop {
                 path = attempt.path;
                 let Some(ran) = self

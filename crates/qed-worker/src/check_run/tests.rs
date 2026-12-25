@@ -179,6 +179,10 @@ struct FakeKernels {
     names: Mutex<Option<Vec<&'static str>>>,
     /// The next run finds no room in the cluster.
     no_room: Mutex<Option<crate::room::NoRoom>>,
+    /// How many more looks find it not ready.
+    waits: Mutex<usize>,
+    /// How often a check asked for it, and looked again.
+    asked: Mutex<(usize, usize)>,
 }
 
 impl FakeKernels {
@@ -190,7 +194,16 @@ impl FakeKernels {
             during: Mutex::new(None),
             names: Mutex::new(None),
             no_room: Mutex::new(None),
+            waits: Mutex::new(0),
+            asked: Mutex::new((0, 0)),
         })
+    }
+    fn ready_after(self: Arc<Self>, looks: usize) -> Arc<Self> {
+        *self.waits.lock().unwrap() = looks;
+        self
+    }
+    fn asked(&self) -> (usize, usize) {
+        *self.asked.lock().unwrap()
     }
     fn limits(&self) -> Vec<Limit> {
         self.calls.lock().unwrap().clone()
@@ -201,6 +214,16 @@ impl FakeKernels {
 impl Kernels for FakeKernels {
     async fn ready(&self, _: &Request) -> bool {
         self.ready
+    }
+    async fn ready_for(&self, _: &Request, _: &Read, _: Uuid) -> bool {
+        self.asked.lock().unwrap().0 += 1;
+        self.ready && *self.waits.lock().unwrap() == 0
+    }
+    async fn still_ready_for(&self, _: &Request, _: &Read, _: Uuid) -> bool {
+        self.asked.lock().unwrap().1 += 1;
+        let mut waits = self.waits.lock().unwrap();
+        *waits = waits.saturating_sub(1);
+        self.ready && *waits == 0
     }
     async fn run(&self, job: KernelJob<'_>) -> Attempted {
         assert!(
@@ -1704,4 +1727,31 @@ async fn account_checks_never_fall_back_to_one_shot_pods() {
     assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
     assert_eq!(s.slots.limits(), vec![Limit::Check]);
     assert!(s.steps.limits().is_empty());
+    assert_eq!(s.slots.asked(), (1, 0), "one check is one demand");
+}
+
+/// A check that waits for its pair looks many times, and is one demand all the same.
+#[tokio::test]
+async fn an_account_check_that_waits_asks_for_its_pair_once() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]).ready_after(3),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-init-v1"))
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into()];
+        r.target_sha256 = None;
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    s.check(&req).await;
+    assert_eq!(s.slots.asked(), (1, 3));
+    assert_eq!(s.slots.limits(), vec![Limit::Check]);
 }

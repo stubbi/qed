@@ -283,13 +283,13 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_PAIR_GROUP_STEP_SECS` | `600` | A member command's limit in a batch pod, 60 to 1800; a member's limit is the lesser of this and its own. A member that reaches it before its own runs its pair again alone with the full limits. A batch pod may take the sum of its members' limits, 15 s each beyond them and 300 s for its start |
 | `QED_SLOT_ENVIRONMENTS` | empty (off) | Comma-separated environment ids whose kernel steps ready slots may serve (ADR 0055, Work 4; verification.md, "Slots"). Empty, or `QED_SLOT_SHARE` at 0, makes no slot pod: every step runs as a Job, as before. With slots on, `QED_MAX_RUNS` must be set. An empty `QED_SLOT_*` setting counts as unset. Kubernetes only |
 | `QED_SLOT_SHARE` | `0` | Percentage of runs, 0 to 100, picked by a hash of the run id, whose steps slots may serve. Raise it in steps while the slot metrics stay clean |
-| `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time) |
+| `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time). The account checks' pair keeps at least two in each pool ("Standalone verification for all accounts") |
 | `QED_SLOT_MAX` | `12` | Slot pods, ready and busy, the worker holds, up to 64. Each counts against the `qed-verify` quota as a pod with `QED_SLOT_CPU` and `QED_SLOT_MEMORY`; the room for runs counts them as taken |
 | `QED_SLOT_MEMORY`, `QED_SLOT_CPU` | `1Gi`, `500m` | A slot pod's memory, requested at the limit, and CPU request (limit 2). A command that reaches the memory runs again as a Job; a step that asks for more (an advisory kernel's export memory) runs as a Job without trying a slot |
 | `QED_SLOT_INPUT_MIB` | `64` | The most a step's inputs may weigh in a slot, 1 to 256 MiB; a heavier step runs as a Job. The worker sends inputs one 1 MiB frame at a time and holds at most 64 MiB of slot inputs at once |
 | `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
 | `QED_SLOT_MAX_AGE_SECS` | `600` | A ready slot older than this, at least 60, is deleted and replaced |
-| `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot |
+| `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot, except the account checks' pair, which never idles |
 | `QED_SLOT_PENDING_SECS` | `120` | Seconds the worker waits for its own slot pod to finish preparation, 10 to 600. It deletes the pod on timeout and makes another. A different worker waits the full 600 s before deleting a pending pod, since the pod's `activeDeadlineSeconds` only counts from its start |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
 | `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY`, `QED_LIBRARY_REPLAY_RUNS` | unset | Retired with the library replay (ADR 0058): QED no longer replays library images, so they change nothing. A worker that finds one set to anything but empty or `off` logs a warning naming it and starts as usual. Remove them from the deployment. |
@@ -887,6 +887,11 @@ outside this operation. A worker waits up to twelve seconds for two warm
 slots. A miss or fault gives no pass. Retry later or submit source.
 
 In this mode the worker keeps the pair's two pools warm from its start: two
-ready slots each, whatever `QED_SLOT_IDLE_SECS` says, and a slot is replaced
-before `QED_SLOT_MAX_AGE_SECS` retires it. They take four of `QED_SLOT_MAX`
-slots, and up to six while slots are renewed, before any sampled pool gets one.
+ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to these two
+pools first, and to the one that has fewer. A waiting check counts as one
+request, however often it looks. Slots are replaced before
+`QED_SLOT_MAX_AGE_SECS` retires them: beside the old ones while
+`QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
+leaves each pool at least one ready slot. Ready slots still go when runs need
+the room. The four slots request 2 CPU and 4Gi at the defaults for as long as
+the worker runs.

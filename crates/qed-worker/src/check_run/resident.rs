@@ -361,30 +361,11 @@ impl Kernels for Lane {
         false
     }
     async fn ready_for(&self, req: &Request, read: &Read, run: uuid::Uuid) -> bool {
-        if self.pair.try_lock().is_err()
-            || req.environment != FC
-            || !super::imports::matches(req, read)
-            || !self.imports.contains(super::imports::libraries(read))
-            || read.canonical_bytes > 1 << 20
-            || read
-                .resolved
-                .as_ref()
-                .is_some_and(|r| r.wire.len() > MAX_WIRE_BYTES)
-            || !selected(&self.slots.settings, self.trial, run)
-        {
-            return false;
-        }
-        let Some(kernels) = self.pods.kernels.get(FC) else {
-            return false;
-        };
-        let mut ready = kernels.len() == 2;
-        for k in kernels {
-            let Ok((_, spec)) = self.plan(k, read) else {
-                return false;
-            };
-            ready &= self.slots.demand_resident(&spec);
-        }
-        ready
+        self.pair_ready(req, read, run, Slots::demand_resident)
+    }
+
+    async fn still_ready_for(&self, req: &Request, read: &Read, run: uuid::Uuid) -> bool {
+        self.pair_ready(req, read, run, Slots::resident_ready)
     }
 
     async fn run(&self, j: KernelJob<'_>) -> Attempted {
@@ -407,6 +388,42 @@ impl Kernels for Lane {
             .enumerate()
             .map(|(i, k)| self.one(&j, k, j.first_idx + i as u32));
         futures::future::join_all(runs).await.into()
+    }
+}
+
+impl Lane {
+    /// Whether both kernels' pools have a slot for `read`, each asked with `ask`.
+    fn pair_ready(
+        &self,
+        req: &Request,
+        read: &Read,
+        run: uuid::Uuid,
+        ask: impl Fn(&Slots, &PoolSpec) -> bool,
+    ) -> bool {
+        if self.pair.try_lock().is_err()
+            || req.environment != FC
+            || !super::imports::matches(req, read)
+            || !self.imports.contains(super::imports::libraries(read))
+            || read.canonical_bytes > 1 << 20
+            || read
+                .resolved
+                .as_ref()
+                .is_some_and(|r| r.wire.len() > MAX_WIRE_BYTES)
+            || !selected(&self.slots.settings, self.trial, run)
+        {
+            return false;
+        }
+        let Some(kernels) = self.pods.kernels.get(FC) else {
+            return false;
+        };
+        let mut ready = kernels.len() == 2;
+        for k in kernels {
+            let Ok((_, spec)) = self.plan(k, read) else {
+                return false;
+            };
+            ready &= ask(&self.slots, &spec);
+        }
+        ready
     }
 }
 

@@ -549,6 +549,17 @@ const KEPT_READY: usize = 2;
 /// when it goes: at least this, or twice the pool's refill time, and at most half the age limit.
 const RENEW_AHEAD: Duration = Duration::from_secs(30);
 
+/// What one refill round wants for one pool.
+struct Want {
+    id: String,
+    /// Kept warm ([`Slots::keep`]).
+    kept: bool,
+    /// The slots it has or is making that will last.
+    have: usize,
+    /// How many more it should have.
+    short: usize,
+}
+
 /// How far back the allocator counts steps that asked for a pool.
 const DEMAND_WINDOW: Duration = Duration::from_secs(300);
 
@@ -762,7 +773,8 @@ impl Slots {
         self.wake.notify_one();
     }
 
-    /// Recheck both pools without counting the same request again.
+    /// Recheck a pool without counting the same request again: a check that waits asks many times
+    /// and still needs one slot.
     pub(crate) fn resident_ready(&self, spec: &PoolSpec) -> bool {
         spec.resident_table.is_some() && self.demand(spec, false, false).0
     }
@@ -804,7 +816,10 @@ impl Slots {
         }
         metrics::ready(&spec.role, &id, pool.ready.len());
         drop(pools);
-        self.wake.notify_one();
+        // Only a new request or a taken slot changes what the refill should make.
+        if count || taken.is_some() {
+            self.wake.notify_one();
+        }
         (available, taken)
     }
 
@@ -1244,7 +1259,7 @@ impl Slots {
             }
         }
         // Ready slots past their age, and pools no step asked for lately.
-        let (mut retire, plans) = {
+        let (mut retire, mut plans) = {
             let mut pools = self.pools();
             let mut retire = Vec::new();
             let mut plans = Vec::new();
@@ -1276,13 +1291,15 @@ impl Slots {
                     };
                     retire.push(r.pod);
                 }
-                let short =
-                    target.saturating_sub(pool.lasting(&self.settings, now) + pool.starting);
-                plans.push((!pool.kept, id.clone(), short));
+                let have = pool.lasting(&self.settings, now) + pool.starting;
+                plans.push(Want {
+                    id: id.clone(),
+                    kept: pool.kept,
+                    have,
+                    short: target.saturating_sub(have),
+                });
                 metrics::ready(&pool.spec.role, id, pool.ready.len());
             }
-            // Kept pools first: the worker's own bound may leave no slot for the others.
-            plans.sort();
             (retire, plans)
         };
         // Room: what the quotas leave after this round's deletions is read again next round.
@@ -1317,28 +1334,64 @@ impl Slots {
         }
         let mut free = free;
         let mut held = held_now;
-        for (_, id, short) in plans {
-            for _ in 0..short {
-                // A new slot only where the quotas have room for it now, where the last reading
-                // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
-                // need (ADR 0018, decision 4), and within the worker's own bound.
-                let room = slot
-                    .iter()
-                    .all(|(k, need)| free.get(k).is_none_or(|f| f >= need))
-                    && self.kept_room(kept, held_now, held - held_now + 1).0;
-                if !room || held >= self.settings.max {
-                    return Ok(());
-                }
-                for (k, need) in &slot {
-                    if let Some(f) = free.get_mut(k) {
-                        *f -= need;
-                    }
-                }
-                held += 1;
-                self.start(&id);
+        // Kept pools first, since the worker's own bound may leave no slot for the others. Then
+        // the pool with the fewest: a check needs a slot of each kernel's pool, so one pool must
+        // not take the room of the other.
+        while let Some(want) = plans
+            .iter_mut()
+            .filter(|w| w.short > 0)
+            .min_by(|a, b| (!a.kept, a.have, &a.id).cmp(&(!b.kept, b.have, &b.id)))
+        {
+            // A new slot only where the quotas have room for it now, where the last reading
+            // of the room still holds `QED_MAX_RUNS` runs with it, running ones at their full
+            // need (ADR 0018, decision 4), and within the worker's own bound.
+            let room = slot
+                .iter()
+                .all(|(k, need)| free.get(k).is_none_or(|f| f >= need))
+                && self.kept_room(kept, held_now, held - held_now + 1).0;
+            if !room || held >= self.settings.max {
+                self.renew_in_place(&plans).await;
+                return Ok(());
             }
+            for (k, need) in &slot {
+                if let Some(f) = free.get_mut(k) {
+                    *f -= need;
+                }
+            }
+            held += 1;
+            want.have += 1;
+            want.short -= 1;
+            self.start(&want.id);
         }
         Ok(())
+    }
+
+    /// With no room for a replacement beside them, kept pools give up the oldest slot that is
+    /// about to reach its age limit, one a round and never their last ready one. The next round
+    /// makes its replacement, so the slots of a pool never all go at once.
+    async fn renew_in_place(&self, wants: &[Want]) {
+        let now = Instant::now();
+        let oldest: Vec<String> = {
+            let mut pools = self.pools();
+            wants
+                .iter()
+                .filter(|w| w.kept && w.short > 0)
+                .filter_map(|w| {
+                    let pool = pools.get_mut(&w.id)?;
+                    let old = pool.ready.len() > pool.lasting(&self.settings, now);
+                    let r = (old && pool.ready.len() > 1).then(|| pool.ready.pop_front())??;
+                    metrics::ready(&pool.spec.role, &w.id, pool.ready.len());
+                    Some(r.pod)
+                })
+                .collect()
+        };
+        if oldest.is_empty() {
+            return;
+        }
+        for pod in oldest {
+            self.delete(&pod, None).await;
+        }
+        self.wake.notify_one();
     }
 
     /// Make one slot of pool `id` and put it in the ready queue once its role has prepared.
@@ -1396,6 +1449,10 @@ impl Slots {
                 }
             };
             me.refilled(failed.is_none());
+            if failed.is_none() {
+                // A slot that waited for this one to be ready may retire now.
+                me.wake.notify_one();
+            }
             if let Some(why) = failed {
                 metrics::fault(role, "refill");
                 tracing::warn!(pod = %name, error = %why, "a slot did not become ready");
