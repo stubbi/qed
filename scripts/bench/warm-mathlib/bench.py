@@ -232,9 +232,10 @@ def read_one(rec, box, work):
     rec["declarations"] = len(res["declarations"])
     canon = path.read_bytes()
     rec["canonical_bytes"] = len(canon)
-    rec["library_imports"] = res["library_imports"]
+    # Lean records `Init` twice in the header; the kernel input keeps each import once.
+    rec["library_imports"] = list(dict.fromkeys(res["library_imports"]))
     if (hashlib.sha256(canon).hexdigest() != res["canonical"]["sha256"]
-            or res["library_imports"] != IMPORTS):
+            or rec["library_imports"] != IMPORTS):
         return {**rec, "status": "unexpected reading"}, None
     rec["status"] = "read"
     return rec, canon.decode().split("\n")[:-1]
@@ -521,6 +522,8 @@ def prepared(names, manifest, box, work):
 
 
 def emit(out, rec):
+    rec["machine"] = next(x.split(":")[1].strip() for x in
+                          Path("/proc/cpuinfo").read_text().splitlines() if "model name" in x)
     with (out / "records.jsonl").open("a") as f:
         f.write(dumps(rec) + "\n")
     log("RECORD " + dumps(rec))
