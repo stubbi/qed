@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(contains(github.event.head_commit.message, '[more]') && '["heavy", "floor"]' || '["shard 0", "shard 1", "shard 2", "limits"]') }}
+        part: ${{ fromJSON(contains(github.event.head_commit.message, '[cold]') && '["cold"]' || contains(github.event.head_commit.message, '[more]') && '["heavy", "floor"]' || '["shard 0", "shard 1", "shard 2", "limits"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,7 +65,7 @@ jobs:
           for pid in $(pgrep -f 'Runner\.(Listener|Worker)'); do sudo choom -n -1000 -p "$pid" || true; done
           args=(limits)
           [[ "$PART" == heavy ]] && args=(limits --heavy)
-          [[ "$PART" == floor ]] && args=(floor)
+          [[ "$PART" == floor || "$PART" == cold ]] && args=("$PART")
           [[ "$PART" == shard* ]] && args=(shard --shard "${PART#shard }" --shards 3)
           sudo --preserve-env=VERIFY /usr/bin/python3 scripts/bench/warm-mathlib/bench.py "${args[@]}" \
             --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out" --env-dir "/mnt/env/opt/env/$ENVID"

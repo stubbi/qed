@@ -6,6 +6,7 @@ before the request, for standalone proofs. Bench only, on a disposable GitHub-ho
   bench.py shard   --work DIR --out DIR --shard K --shards N    prepare and measure files
   bench.py limits  --work DIR --out DIR                         five files under memory limits
   bench.py floor   --work DIR --out DIR                         where the time after ready goes
+  bench.py cold    --work DIR --out DIR                         a node without the library in memory
   bench.py summary --data DIR
 
 A check is what production runs (crates/qed-worker/src/slots/mod.rs): `qed-verify slot --mode
@@ -364,6 +365,9 @@ class Slot:
         rec = {"kernel": self.kernel, "memory": self.memory}
         self.rec = rec
         if self.ready_at is None:
+            rec["gave_up_s"] = round(time.monotonic() - self.started, 3)
+            rec["gave_up_cpu_s"] = round(self.usage() / 1e6, 3)
+            rec["gave_up_mib"] = {k: mib(v) for k, v in self.snapshot().items()}
             return False
         rec["ready_s"] = round(self.ready_at - self.started, 3)
         m = re.search(rb"after (\d+) ms", self.err)
@@ -591,6 +595,27 @@ def limits(args):
                        "checks": [check_pair(lines, memory, args.env_dir)]})
 
 
+# --- a node that has not read the library -------------------------------------------------------
+
+
+def cold(args):
+    """Drop the page cache, then start pairs one after another until one gets ready: a slot is
+    charged for the library pages it is the first to read."""
+    work, out, manifest = setup(args)
+    box = Box(work, args.env_dir, "qedbox")
+    (rec, lines), = prepared(["tiny_prime"], manifest, box, work)
+    box.close()
+    for memory in ("12g", "4g", "2g", "1g"):
+        subprocess.run(["sync"], check=True)
+        Path("/proc/sys/vm/drop_caches").write_text("3")
+        for attempt in range(1, 5):
+            pair = check_pair(lines, memory, args.env_dir)
+            emit(out, {"kind": "cold", "file": f"tiny_prime attempt {attempt}", "memory": memory,
+                       "checks": [pair]})
+            if all(x["verdict"] == "accepted" for x in pair):
+                break
+
+
 # --- where the time after `ready` goes -----------------------------------------------------------
 
 
@@ -735,7 +760,7 @@ def summary(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["shard", "limits", "floor", "summary"])
+    ap.add_argument("cmd", choices=["shard", "limits", "floor", "cold", "summary"])
     ap.add_argument("--work")
     ap.add_argument("--out")
     ap.add_argument("--data")
@@ -744,7 +769,8 @@ def main():
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--shards", type=int, default=1)
     args = ap.parse_args()
-    {"shard": shard, "limits": limits, "floor": floor, "summary": summary}[args.cmd](args)
+    {"shard": shard, "limits": limits, "floor": floor, "cold": cold,
+     "summary": summary}[args.cmd](args)
 
 
 if __name__ == "__main__":
