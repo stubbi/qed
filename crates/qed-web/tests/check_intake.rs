@@ -1885,6 +1885,7 @@ async fn an_accounts_checks_are_read_by_an_index() {
         plan.join("\n").contains("export_checks_owner_created"),
         "{plan:?}"
     );
+    drop(conn);
     db.drop().await;
 }
 
