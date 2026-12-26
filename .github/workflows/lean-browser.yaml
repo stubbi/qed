@@ -1,0 +1,128 @@
+# Build Lean for the browser and check the course with it (docs/decisions/0060-lean-in-the-browser.md).
+# Two builds: `threads` (pthreads; a page needs cross-origin isolation) and `single` (no threads).
+# Each is benched under Node.js on every Lean task of the course without `needs`, and the
+# numbers go to the run's summary. Nothing is published from here.
+name: Lean in the browser
+
+on:
+  pull_request:
+    paths:
+      - deploy/lean-browser/**
+      - .github/workflows/lean-browser.yaml
+      - crates/qed-web/examples/course_files.rs
+      - web/courses/lean-4-from-scratch.json
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: lean-browser-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.100.1
+
+jobs:
+  course-files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Compose the course files as QED does
+        run: cargo run --locked -q -p qed-web --example course_files > course-files.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: course-files
+          path: course-files.json
+          retention-days: 14
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [threads, single]
+    env:
+      VARIANT: ${{ matrix.variant }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      LEAN_BROWSER_WORK: ${{ github.workspace }}/lean-browser-work
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make room for Lean's build
+        run: scripts/free-runner-disk.sh
+      - name: Install the 32-bit libraries of stage0
+        run: scripts/install-ci-tools.sh browser-stage0
+      - name: Install Emscripten
+        run: |
+          . deploy/lean-browser/versions.sh
+          git clone --quiet --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          test "$(git -C "$RUNNER_TEMP/emsdk" rev-parse HEAD)" = 35659964bc2762fffec0d257997fb61475f765b7
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+      - name: Build
+        run: |
+          . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          deploy/lean-browser/build.sh "$VARIANT" "$RUNNER_TEMP/bundle"
+      - name: Show the link log
+        if: failure()
+        run: tail -n 200 "$LEAN_BROWSER_WORK/$VARIANT/qedlean-link.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.variant }}
+          path: ${{ runner.temp }}/bundle
+          retention-days: 14
+
+  bench:
+    needs: [course-files, build]
+    if: ${{ !cancelled() && needs.course-files.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [threads, single]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node.js
+        run: scripts/install-ci-tools.sh node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: course-files
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-${{ matrix.variant }}
+          path: ${{ runner.temp }}/bundle
+      - name: Check the course in Lean for the browser
+        run: |
+          timeout 3600 node deploy/lean-browser/bench.mjs "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/course-files.json" "$RUNNER_TEMP/bench-$VARIANT.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.variant }}
+          path: ${{ runner.temp }}/bench-${{ matrix.variant }}.json
+          retention-days: 30
+          if-no-files-found: ignore

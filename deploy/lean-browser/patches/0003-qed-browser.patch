@@ -1,0 +1,77 @@
+QED patch 3 for Lean v4.36.0: QED's module for the browser. Builds `LeanExport` and QED's
+library `QedBrowser` with the core libraries, adds `make qedlean`, which links them with
+`qed_browser.c` into `qedlean.js` without a `main`, and leaves out `-pthread` when the build has
+`MULTI_THREAD=OFF`.
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 95b3ee7..e26155f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -163,11 +163,16 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+   # - -Oz produces quite slow code
+ 
+   # `-s` settings only take effect when linking; emcc warns when they are passed to a compilation
+-  set(EMSCRIPTEN_FLAGS "-fwasm-exceptions -pthread -flto")
++  if(MULTI_THREAD)
++    set(EMSCRIPTEN_FLAGS "-fwasm-exceptions -pthread -flto")
++    string(APPEND LEANC_EXTRA_CC_FLAGS " -pthread")
++  else()
++    # without threads the module's memory is not shared, so a page needs no cross-origin isolation
++    set(EMSCRIPTEN_FLAGS "-fwasm-exceptions -flto")
++  endif()
+   # the interpreter's symbol table (`lib/temp/lean_symbols.c`, see `stdlib.make.in`) is about 30 MB of static
+   # data, more than Emscripten's default initial memory of 16 MB
+   set(EMSCRIPTEN_LINK_SETTINGS "-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=64MB")
+-  string(APPEND LEANC_EXTRA_CC_FLAGS " -pthread")
+   string(APPEND LEAN_EXTRA_CXX_FLAGS " -D LEAN_EMSCRIPTEN ${EMSCRIPTEN_FLAGS}")
+   string(APPEND LEAN_EXTRA_LINKER_FLAGS " ${EMSCRIPTEN_FLAGS} ${EMSCRIPTEN_LINK_SETTINGS}")
+ endif()
+diff --git a/src/lakefile.toml.in b/src/lakefile.toml.in
+index 9cd09ef..c8a41d6 100644
+--- a/src/lakefile.toml.in
++++ b/src/lakefile.toml.in
+@@ -114,3 +114,8 @@ defaultFacets = ["static"]
+ [[lean_lib]]
+ name = "LeanChecker"
+ defaultFacets = ["static"]
++
++# QED's entry points for Lean in the browser (`qed_browser.c`, `make qedlean`)
++[[lean_lib]]
++name = "QedBrowser"
++defaultFacets = ["static"]
+diff --git a/src/stdlib.make.in b/src/stdlib.make.in
+index ed17b3c..2208868 100644
+--- a/src/stdlib.make.in
++++ b/src/stdlib.make.in
+@@ -60,7 +60,7 @@ ifeq "${USE_LAKE}" "ON"
+ 
+ ifeq "${CMAKE_SYSTEM_NAME}" "Emscripten"
+   # only what `lean.js` links; Lake and the other tools are not built for Emscripten
+-  LAKE_TARGETS ?= Init Std Lean
++  LAKE_TARGETS ?= Init Std Lean LeanExport QedBrowser
+ endif
+ 
+ # build in parallel
+@@ -229,6 +229,22 @@ $(OUTBIN)/lean$(EXE): ${LIB}/temp/libleanmain.a
+ 
+ lean: $(OUTBIN)/lean$(EXE)
+ 
++ifeq "${CMAKE_SYSTEM_NAME}" "Emscripten"
++# QED's module for the browser: the archives of `lean.js` without its `main`, so that the runtime
++# stays up between calls from JavaScript, and QED's entry points. `QED_LINK_FLAGS` comes from the
++# caller and holds what differs between QED's builds.
++QED_ARCHIVES := ${LIB}/lean/libQedBrowser.a ${LIB}/lean/libLeanExport.a
++${LIB}/temp/qed_browser.o: ${LEAN_SOURCE_DIR}/qed_browser.c
++	$(LEANC_SH) -c ${LEANC_OPTS} $< -o $@
++${LIB}/temp/qedlean_exports.json: ${LIB}/temp/lean_exports.json
++	python3 -c 'import json, sys; e = set(json.load(open(sys.argv[1]))) - {"_main"}; e |= {"_qed_init", "_qed_check", "_qed_tasks", "_qed_free"}; json.dump(sorted(e), open(sys.argv[2], "w"), indent=1)' $< $@
++$(OUTBIN)/qedlean.js: ${LIB}/temp/qed_browser.o $(QED_ARCHIVES) $(WASM_LEAN_ARCHIVES) $(WASM_RUNTIME_ARCHIVES) $(WASM_LINK_INPUTS) ${LIB}/temp/qedlean_exports.json
++	$(link-preamble)
++	$(LEANC_SH) ${LIB}/temp/qed_browser.o $(WASM_LINK_INPUTS) $(QED_ARCHIVES) ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEANC_OPTS} $(QED_LINK_FLAGS) -sEXPORTED_FUNCTIONS=@${LIB}/temp/qedlean_exports.json -o $@
++
++qedlean: $(OUTBIN)/qedlean.js
++endif
++
+ $(OUTBIN)/leanc$(EXE): $(OUTARC)/libLeanc.a
+ 	$(link-preamble)
+ 	$(LEANC_SH) $< ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${CMAKE_DYN_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEANC_OPTS} -o $@

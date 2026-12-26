@@ -16,7 +16,7 @@ name: Merge train
 
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
-    workflows: [CI, CLI archives, Mirror images, Ship label]
+    workflows: [CI, CLI archives, Lean in the browser, Mirror images, Ship label]
     types: [completed]
   push:
     branches: [main]

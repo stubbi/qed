@@ -5,7 +5,7 @@
 #
 #   scripts/install-ci-tools.sh <tool>...
 #
-# Tools: actionlint, bubblewrap, buildx, cargo-deny, cargo-nextest, cosign, hadolint, shellcheck, syft, and python: a virtual
+# Tools: actionlint, bubblewrap, buildx, cargo-deny, cargo-nextest, cosign, hadolint, node, shellcheck, syft, and python: a virtual
 # environment with the hash-pinned packages of scripts/ci/requirements.txt (PyYAML for the pipeline
 # tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image, from
 # its copy in ghcr.io/stubbi/qed-mirror (scripts/ci/mirrored-images.txt); log in to ghcr.io first.
@@ -35,6 +35,9 @@ COSIGN=3.1.5
 COSIGN_SHA256=912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6
 HADOLINT=2.14.0
 HADOLINT_SHA256=6bf226944684f56c84dd014e8b979d27425c0148f61b3bd99bcc6f39e9dc5a47
+# Node.js for deploy/lean-browser/bench.mjs; the SHA-256 is the one SHASUMS256.txt of the release gives
+NODE=24.24.0
+NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 SHELLCHECK=0.11.0
 SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
 SYFT=1.57.2
@@ -68,6 +71,16 @@ for tool in "$@"; do
       "$ACTIONLINT_SHA256"
     tar -xzf "$work/actionlint.tar.gz" -C "$bin" actionlint
     ;;
+  browser-stage0)
+    # Native stage0 links 32-bit libraries before Emscripten builds the browser bundle.
+    [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]] || exit 1
+    sudo dpkg --add-architecture i386
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends \
+      gcc-multilib=4:13.2.0-7ubuntu1 g++-multilib=4:13.2.0-7ubuntu1 \
+      ccache=4.9.1-1 libuv1-dev:i386=1.48.0-1.1build1 \
+      libssl-dev:i386=3.0.13-0ubuntu3.18 pkgconf:i386=1.8.1-2build1 brotli=1.1.0-2ubuntu0.1
+    ;;
   buildx)
     fetch docker-buildx "https://github.com/docker/buildx/releases/download/v$BUILDX/buildx-v$BUILDX.linux-amd64" \
       "$BUILDX_SHA256"
@@ -97,6 +110,12 @@ for tool in "$@"; do
     fetch hadolint "https://github.com/hadolint/hadolint/releases/download/v$HADOLINT/hadolint-linux-x86_64" \
       "$HADOLINT_SHA256"
     install -m 0755 "$work/hadolint" "$bin/hadolint"
+    ;;
+  node)
+    fetch node.tar.xz "https://nodejs.org/dist/v$NODE/node-v$NODE-linux-x64.tar.xz" "$NODE_SHA256"
+    mkdir -p "$tools/node"
+    tar -xJf "$work/node.tar.xz" -C "$tools/node" --strip-components=1
+    ln -sf "$tools/node/bin/node" "$bin/node"
     ;;
   shellcheck)
     fetch shellcheck.tar.xz \
