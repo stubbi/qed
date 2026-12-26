@@ -170,14 +170,15 @@ registration, reuse, batch fallback or extension of kernel time for this
 mode. Busy pools give no verdict. The 1,000-pair gate below still applies
 to the wider registry path. This mode makes no latency guarantee.
 
-**Account verification with Mathlib, proposed 25 December 2026, not approved.**
-A second mode, accounts-library-v1, takes the same checks for modules whose
+**Account verification with Mathlib, 26 December 2026.** QED's owner approved
+it after three independent reviews of stubbi/qed#412 and measurements of the
+deployed images on real proofs. A second mode, accounts-library-v1, takes the same checks for modules whose
 only import is Mathlib as well, with larger exports (operations.md has the
 figures). Everything else in the paragraph above holds. A warm slot has then
 imported all of Mathlib before the request comes, and it still equals the
 submission's closure exactly: a module with any other import is refused, not
-checked against a larger environment. The code accepts the mode, and it stays
-unset until QED's owner approves it here.
+checked against a larger environment. The default remains closed: web and
+worker both have to name the mode.
 
 **General availability.** QED takes this kind only in the environments that the setting
 `QED_EXPORT_CHECKS` names. Outside the private trial and standalone account checks it names none until the Qualification gate passes (Work 10). Any other
