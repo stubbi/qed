@@ -903,7 +903,7 @@ module whose declarations share so much that its entries pass 64 MiB together.
 Change to the wider mode on the worker first, and on web once no older worker
 runs. Change back on web first. A worker in the narrower mode refuses what a web
 process in the wider one accepted. The worker takes one check at a time, so a
-check that waits up to twelve seconds for its pair holds the checks behind it.
+check that waits up to 45 seconds for its pair holds the checks behind it.
 
 Accept REST, CLI and MCP for every authenticated account under existing
 environment grants. One web process admits at most six new direct checks a
@@ -913,8 +913,10 @@ its own account. The table gives the largest export and source. Only
 standalone modules with exactly the mode's library imports are supported: a
 narrower import such as `Mathlib.Tactic` is refused. Each request gets a fresh
 private verdict about the export. Registry entries and public listings are
-outside this operation. A worker waits up to twelve seconds for two warm
-slots. A miss or fault gives no pass. Retry later or submit source.
+outside this operation. A worker waits up to 45 seconds for two warm
+slots: on 26 December 2026 a slot with Mathlib took about 28 seconds to replace
+in production, so of several checks sent at once the later ones wait for theirs.
+A miss or fault gives no pass. Retry later or submit source.
 
 In these modes the worker keeps the two pools of each import list warm from its
 start: two ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to

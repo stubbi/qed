@@ -91,6 +91,10 @@ const POLL: Duration = Duration::from_secs(2);
 const HOUSEKEEPING: Duration = Duration::from_millis(500);
 /// The channel of `jobs_notify_export_check` (migration 0453).
 pub const JOB_CHANNEL: &str = "qed_export_check_job";
+/// How long an account check waits for a ready slot of both kernels. It covers a slot's
+/// replacement, about 28 s with Mathlib in production, so a check that finds the pools empty waits
+/// for the next pair instead of ending without a verdict.
+const PAIR_WAIT: Duration = Duration::from_secs(45);
 /// Checks one worker runs at once unless `QED_EXPORT_CHECK_RUNS` says otherwise.
 const DEFAULT_RUNS: usize = 4;
 const MOST_RUNS: usize = 64;
@@ -555,9 +559,9 @@ impl Checker {
                     .await;
             }
             if read.step.verdict != StepVerdict::Rejected {
-                // The first look counts as the check's demand for a pair, the others do not: 120
-                // looks counted each would have the refill make slots for 120 checks.
-                let ready = tokio::time::timeout(Duration::from_secs(12), async {
+                // The first look counts as the check's demand for a pair, the others do not: 450
+                // looks counted each would have the refill make slots for 450 checks.
+                let ready = tokio::time::timeout(PAIR_WAIT, async {
                     let mut ready = self.slots.ready_for(req, &read, check.id).await;
                     while !ready {
                         tokio::time::sleep(Duration::from_millis(100)).await;
