@@ -37,11 +37,6 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Home and profiles | Approved | Signed-in Home with three columns; profiles at `/{handle}` with an identity column and tabs; see [Following and Home](#following-and-home) and [Profiles](#profiles) |
-| Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
-| Learn course page | Changed 2026-12-18 | Title, one line, one button and a sample certificate, then the episodes with one Up next row; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-course-page-design.md) |
-| Learn episode page | Changed 2026-12-18 | Title and facts, the video, then one folding row per task with the first unsolved one open, and the next episode; each task also on its own page; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md) |
-| Learn episode layouts | Changed 2026-12-18 | Side by side at 1200 px and wider, chosen with a switch and remembered; a playing video keeps playing in the lower right corner while the stacked page scrolls; see [Learn](#learn) and the [spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md) |
-| Learn hints | Changed 2026-12-18 | Up to three hints that open in order, from a direction to the answer, replacing the one folded hint; see [Learn](#learn) |
 
 ## Character
 
@@ -250,13 +245,12 @@ use the hashed asset URLs. A public contact address can be set with `QED_PRESS_E
 | Header, signed in | New proof | `/workspace` |
 | Header, interior pages | The search field | `/explore`; below 600 px a search icon |
 | Footer | About | `/about` |
-| Footer | Learn | `/learn`, which leads to the course |
 | Footer | Lean versions | `/toolchains`, the Lean releases QED checks and their kernels |
 | Footer | GitHub | The configured QED repository URL |
 
 Use plain text links. Keep the header quiet and aligned with the mark. The link of the current
 section, in the header or the footer, is underlined in ink and carries `aria-current="page"`.
-The home footer contains About, Learn and GitHub; the document footer adds Press and Lean versions. Keep it within the same viewport as the hero, aligned
+The home footer contains About and GitHub; the document footer adds Press and Lean versions. Keep it within the same viewport as the hero, aligned
 to the side gutter. The lower corner pause action is an accessibility control, separate from
 footer navigation.
 
@@ -367,8 +361,8 @@ The browser chrome takes the page colour `--qa-paper` on every page, the copper 
 | 50 % | Avatars and the cells of the activity grid |
 
 No other radius, and no fully rounded pill or counter. Separation comes from 1 px rules and
-borders. Shadows mark only what floats above the page: the light search fields, every suggestion
-list, and Learn's corner player.
+borders. Shadows mark only what floats above the page: the light search fields and every suggestion
+list.
 
 ### Controls
 
@@ -385,8 +379,7 @@ button is outlined: transparent, a 1 px `--control` border, ink text, weight 600
 `--qa-surface`. A page has at most one primary action in view. A toggled control such as
 **Following** keeps its outline and takes an ink border. Fields are `--qa-surface` with a
 `--control` border and 16 px text, so phones do not zoom. Fields for Lean source are the
-exception: 14 px JetBrains Mono, as code reads elsewhere, and Learn's proof fields keep their
-border inside the ring. On focus the border clears and the 2 px
+exception: 14 px JetBrains Mono, as code reads elsewhere. On focus the border clears and the 2 px
 accent ring shows. No target is smaller than 24 px; a control standing on its own is 44 px.
 
 ### Focus and hover
@@ -403,7 +396,6 @@ inside the tab for tabs. Hover underlines text links, fills outlined controls wi
 | Interior page | Workspace, statement search, Lean versions, errors, sign-in, settings, discussion | Label 12 px above the title, title `clamp(32px, 4vw, 48px)`, lead 17 px in body ink 14 px below it; 28 px above, 16 px below 640 px |
 | Record | Theorem, run, published proof, proof graph | Owner and repository as the label, the name in JetBrains Mono `clamp(22px, 3vw, 34px)`, the evidence line |
 | Identity column | Profiles, their lists, the signed-in home | No page title; the name in the side column at 26 px |
-| Course | Learn | As [Learn](#learn) records |
 
 The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
 
@@ -418,7 +410,7 @@ The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
   accent underline, on a 1 px rule. Each tab has its own address.
 - Filter tags and chips are compact controls: 32 px, 13 px text, a `--control-line` border, 2 px
   radius; a chosen tag is light.
-- Labels that only state a fact (**Claimed**, **Not claimed yet**, a course's facts) are 12 to
+- Labels that only state a fact (**Claimed**, **Not claimed yet**) are 12 to
   13 px text in a 2 px box with a `--control-line` border; **Claimed** is light. A fixture's label
   takes the warning colour for its border and words.
 - Notices: an error or a step that needs attention is a 3 px box with a 1 px accent border; a
@@ -431,8 +423,7 @@ The label is 12 px muted text with 0.04 em tracking. A page has one `h1`.
 The square follows [AGENTS.md](AGENTS.md#brand). The mark's square is 11 px after the 28 px
 wordmark. Status in a list is one 8 px square with the status word. The kernel strip appears only
 on run pages, the run detail of a theorem and the releases of `/toolchains`, where each square is a
-kernel of the release. Learn's progress squares and the certificate badge
-are the only other uses.
+kernel of the release.
 
 ## Explore
 
@@ -576,14 +567,12 @@ At 1280 px the side column holds the identity: avatar, name, handle, biography, 
 for the owner or **Follow** for everyone else, follower and following counts as links, then the
 facts that are set (affiliation, location, website, GitHub, ORCID iD, joined date), then **Cite
 these results**, the Atom feed and the JSON form. The main column has tabs with their own
-addresses: Overview, **Results**, **Projects**, **Certificates**, and the lists **Followers** and
-**Following**. The overview shows four numbers (verified, conditional, uses by other results, date
+addresses: Overview, **Results**, **Projects**, and the lists **Followers** and **Following**. The overview shows four numbers (verified, conditional, uses by other results, date
 of the last check), **Pinned** results, the activity grid and **Recent activity**. The grid uses
 round cells, never the square. At 390 px the avatar is 96 px beside the name, two numbers show,
 and the grid is hidden.
 
-The Certificates tab shows only when the account holds a certificate; otherwise its address
-returns 404. Counts are exact up to 10,000 and then read **more than 10,000**. **Last checked by
+Counts are exact up to 10,000 and then read **more than 10,000**. **Last checked by
 QED** is the latest finished run of any outcome. Without a picture the avatar is the person's
 initials on one of five coloured discs, chosen from the login, the same on the profile, in lists,
 in the feed and in Settings. A picture someone removed stays removed; signing in with GitHub does
@@ -639,143 +628,6 @@ QED's verdict, lists the comments, and ends with **Reply**. Discussion pages are
 **Fork to prove it yourself**, beside the Lean statement, opens the workspace with a new draft that
 restates the statement with `sorry` and names its source. A verified proof of the same statement
 joins the result's other proofs.
-
-## Learn
-
-`/learn/lean-4-from-scratch` is the free video course, in the document shell. The header keeps
-Explore, Connect your agent and Sign in; the course is linked from the footer as **Learn**.
-The videos live on YouTube; each episode's page plays its video and holds its tasks, and the
-manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.md).
-
-- **Course page.** Changed on 2026-12-18 ([spec](docs/superpowers/specs/2026-12-18-course-page-design.md)).
-  It answers what this is, what you get and where to start, and nothing else. A hero in two
-  columns (one below 900 px): the title (IBM Plex Sans 600, up to 60 px, 1.08, −0.045 em), one
-  line **A free video course in {n} episodes** (14 px, tabular digits) and one solid button
-  **Start episode 0.1**. Beside it, 400 px wide, a sample certificate in the certificate's own
-  styles: the mark, **Your name** muted, the course with the square, and one foot line with the
-  tasks of the certificate's path and an address whose ID can never be issued; an outlined
-  **Sample** tag in its corner. No label, pills, sign-in line, teaser, how it works, certificate
-  section or questions. With progress (drawn by `learn.js`, since the page is cached for
-  everyone): **{done} of {n} tasks done**, **Continue with {code}** to the first episode not done,
-  the learner's name when signed in, **{done} of {n} tasks solved** and a thin bar with one
-  segment per required module. The Sample tag goes once the certificate is claimed. Every number
-  comes from the course file or the learner's progress.
-- **Episode list.** Under the hero after one rule, without heading, legend or intro. One group per
-  module: number and name in a 260 px column on the line of the first episode, the episodes
-  beside it (stacked below 700 px). Each row: code (JetBrains Mono 13 px, muted), title, status;
-  40 px tall, 44 px on touch screens, hover surface `#191917`, 2 px radius. Status: a play mark
-  and the length once the video is out, **Video soon** when only the tasks are, **Not out yet**
-  otherwise, without a link. The one **Up next** row has the hover surface, a 2 px inset bar in
-  ink, a muted **Up next** after the title and a small solid **Play, {n} min** or **Start** in
-  place of the status: episode 0.1 on a first visit, the Continue target with progress. The
-  optional modules follow under **Optional modules**, listed the same way.
-- **Progress squares.** The square marks a learner's progress in the code column: filled when an
-  episode is done (every task solved, or watched when it has none), an inner square when
-  started. Rows show none until there is progress, and an episode not started shows none.
-- **Episode page.** Changed on 2026-12-18 ([spec](docs/superpowers/specs/2026-12-18-episode-and-certificate-design.md),
-  section 1). Stacked by default, up to 1000 px wide (Side by side, below, is the other layout). One line: the course name on the
-  left, the previous and next codes (`← 1.1`, `1.3 →`) on the right. The title (IBM Plex Sans
-  600, up to 36 px), one line of facts `{code} · {n} min · {k} tasks`, then the video, or a
-  placeholder of the same size that says it is not out yet. Under it **Chapters**, folded, and
-  the text action **Mark as watched** on the right. Then one row per task between rules, then
-  the episode's Lean file as a small link, the module's quiz when it closes a module, and one
-  surface (`#191917`, 3 px radius) with **Next episode**, its code and title and **Go to
-  {code}**. On the last episode it leads to the course page, or to the certificate claim once
-  the course is done. No breadcrumb, outcome line, rail of episodes, Tasks heading or progress
-  line.
-- **Each task.** A row is a `details`: the progress square, **Task {i}.** and the title in 17 px
-  600, and on the right the stars, or **Solved** once solved, a chevron and **Open on its own**, which follows the summary in focus order whether the row is
-  open or folded.
-  Rows are 56 px tall. When the page loads only the first unsolved task is open, or the task the
-  address names (`#task-2`); a solve opens the next unsolved one. The body: the requirements as
-  short tags (13 px, 1 px rule, 2 px radius; "No sorry", "Standard axioms only", "Without
-  `Nat.add_assoc`"), with the full sentences read to screen readers; then the input, the result
-  under the button, the hints and the prompt.
-  - *Lean*: the fixed Lean before the region joined to the field below it, the region as a
-    native textarea (16 px, no wrapping, Tab leaves it), the fixed Lean after it labelled **QED
-    adds this after your code**, **Check with QED** as the only button and **Lean playground**
-    as a text link. Labels and how to fill the field are for screen readers. The fixed Lean is
-    in the body colour at 15 px; a line that runs past the right edge fades there until it is
-    scrolled to its end. The field starts at the starter's lines and four more, at least eight,
-    and grows with the code up to 40 lines. A project task adds **Download the file** and **Load
-    a file**. A task that needs Mathlib shows its Lean, one sentence that QED checks it once it
-    has Mathlib, and the playground link, without a button.
-  - *Questions*: a fieldset per question, **Check answers**; feedback under each question and a
-    summary above that links to the questions to look at again and takes focus.
-  - *Registry trace*: the entry, the run read (optional), axioms and kernels as checkboxes, the
-    status as radios, **Check with QED**. *Pull request*: the address, **Check on GitHub**.
-  - *Prompt*: the question, an optional note kept in the browser, and the video's answer folded.
-- **Task page.** `/learn/{course}/{code}/{i}`, section 3 of the spec, up to 820 px wide. One line:
-  `← {code} {episode title}` and **Task {i} of {k}**. The task's title as the h1 with its
-  square, the stars and **Shown in the video at m:ss**, which opens the episode at the video;
-  the player starts at that moment when pressed, and YouTube loads only then. Then the same body as in the list, with a field of at least 14 lines.
-  After a solve: the result, then **Next: task {i+1}** or **Next episode**. It works without a
-  script, has its own canonical address and is indexed when its episode is. Any other number is
-  a 404 that names the episode's task count and links to it. Drafts, hint rungs and solved
-  tasks are kept under the same keys on both pages.
-- **Hints.** Up to three, each folded inside the one before so they open in order: a direction,
-  the shape of the next goal, then the video's proof. Changed on 2026-12-18 from one folded hint:
-  a first hint that gave the whole proof taught copying, and graded hints on demand are what the
-  research supports (docs/research/learn-ux.md).
-- **Results.** In place with the script, on the check page without it (which reloads every 15
-  seconds while the check runs, with **Stop refreshing**, a link that works without a script).
-  While checking: named steps and the seconds so far; the learner can keep editing. A check the
-  server lost, or one still running after 400 polls, ends with "QED lost track of this check.
-  Your code is still in the field. Check again." and the button works again; server errors are
-  tried again, more slowly each time. Solved, on the surface with a 2 px green inset bar and no
-  praise: **Solved.**, the task's requirements in full as small text, the Lean version and the
-  theorems it built, the strip with one square per kernel of the run and **{a} of {k} counted
-  kernels accepted**, with **; {n} advisory kernels also ran** when they did, as on a theorem
-  page (the strip's text alternative names every kernel and its verdict, an advisory kernel's
-  square short), the axioms, the log entry, and one small line that QED checked the Lean
-  statement as written. Not solved: the requirements in full under the result line, then the learner's lines
-  with bare numbers in a right-aligned gutter, the error's line marked and named "Error on line
-  N" for screen readers, one plain sentence from a fixed table of Lean's messages, Lean's first
-  message in full, and the goal left. A proof that stops early is reported by Lean at the `by`
-  before the learner's code; the page says "Your proof ends before the goal is proved." and shows
-  the end of their code, as it does for code left open that breaks the first line after it. No praise, no
-  points, no streaks. One status message per task and change of state, never per poll.
-- **Code.** Blocks and fields scroll inside themselves and never wrap; no ligatures.
-- **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
-  an HttpOnly cookie. After a guest's first solved task in this browser, once, the line **Saved in
-  this browser. Sign in to keep it on every device.** follows that task's result. Never for a
-  signed-in learner, and not before `/progress` has answered that this is a guest.
-  Signing in from a course page returns to it, and the progress moves to the account.
-- **Video.** The page shows QED's own poster with a centred play button, 72 by 52 px (60 by 44
-  under 520 px), solid `#f3f0e8` with a `#201d18` mark, as the approved episode page has it
-  (changed on 2026-12-18). The poster holds only the mark, **{COURSE} · EPISODE {code}** and
-  the address: the h1 above it names the episode, so the poster does not repeat the title or
-  the outcome. The social card keeps the title. YouTube loads from
-  `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
-- **Side by side.** Spec section 2, changed on 2026-12-18. At 1200 px and wider, on an episode
-  with tasks, the top line ends with a two-option switch **Stacked | Side by side** (13 px, 1 px
-  rule, 2 px radius, the chosen option in ink). Side by side, the page grows to 1360 px: the
-  title and facts line run across the full width, then the video, its Chapters and Mark as
-  watched in a column of 54 %, held at the top while the tasks scroll beside it, 40 px apart. The
-  first task row has no rule above and no top padding, so its title starts level with the
-  video's top edge. The choice is kept in `localStorage` (`qed-learn:layout`) for every episode.
-  Stacked is the default; below 1200 px, on an episode without tasks, and without a script the
-  switch is not shown and the page is stacked.
-- **Corner player.** Spec section 4, changed on 2026-12-18. Stacked layout only. While the video
-  plays and its box has scrolled fully out of view, the same player is fixed in the lower right
-  corner, 300 px wide (200 px up to 600 px), 16 px from the edges and above the safe area, with
-  a shadow and a 44 px bar under it on the surface: **{code} at m:ss**, **Back to video** and a
-  close button named **Close player**. The iframe stays where it is in the document and only
-  its box changes to fixed position, so the video does not reload or lose its place; its place
-  keeps its height. Playing is the player's own state from YouTube's iframe messages (playing
-  or buffering); a paused or ended video does not float. Back to video scrolls up and gives the
-  player focus; Close player and Escape pause it and return it. It slides in over 0.2 s, and
-  appears without motion when motion is reduced. Its bar comes after the page content in
-  focus order. Above an open on-screen keyboard it rises with the visual viewport, and when it
-  would cover the Check button of the task the learner is in, it moves up above the button, or
-  goes back into its place if there is no room.
-- **Certificate.** A4 on its side (297 by 210 mm), light paper: the mark and the ID, a rule, the holder's name in
-  STIX, the course with the square, its scope, then tasks solved, Lean version, date and where to
-  check it. No signature and no seal: the evidence is the list of checks under it, each with its
-  log entry. The holder's statement about AI tools is shown as theirs. **Add to LinkedIn**,
-  **Share on LinkedIn**, **Copy link**, **Print or save as PDF**. Certificate pages are not indexed.
-- **Badge.** On the Certificates tab of the holder's profile: a 68 px square tile with **L4** and the
-  square, a strip of one small square per module, and the name and date beside it.
 
 ## Pages
 

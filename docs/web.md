@@ -19,7 +19,7 @@ with About, Press and GitHub.
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's output, the attestation, server-sent events while a run is in progress | no |
 | `/search?mode=statement` | Asks whether a Lean statement has been proved already. `/search?q=` and the old filters lead to Explore | the empty form only |
-| `/{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: who it is, its numbers, pinned results, activity and recent events. Tabs at `/{handle}/results`, `/projects`, `/certificates`, `/followers` and `/following`; the citation at `cite.bib` and `cite.json`; the newest results at `feed.xml`; `.md` for agents. An owner is unclaimed until the person who signs in as it claims it. A handle that names a page of QED is at `/@{handle}` | the first page of the overview and of the results, projects and certificates tabs, when the profile has verified results |
+| `/{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: who it is, its numbers, pinned results, activity and recent events. Tabs at `/{handle}/results`, `/projects`, `/followers` and `/following`; the citation at `cite.bib` and `cite.json`; the newest results at `feed.xml`; `.md` for agents. An owner is unclaimed until the person who signs in as it claims it. A handle that names a page of QED is at `/@{handle}` | the first page of the overview and of the results and projects tabs, when the profile has verified results |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
 | `/home` | Leads to `/`, the home's address | no |
 | `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
@@ -28,7 +28,6 @@ with About, Press and GitHub.
 | `/{handle}/{project}?release={id}`, `/{handle}/{project}/{name}?release={id}` | A published QED revision, and a theorem's proof connections in it; without `release`, the latest. The old `/r/{id}` and `/r/{id}/theorems/{name}` move here (308); the source stays at `/r/{id}/source.json` | yes |
 | `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
 | `/about`, `/press` | What QED checks and what it does not; press material | yes |
-| `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |
 | `/data/theorems.jsonl`, `/data/log.jsonl` | Every listed theorem; the attestation chain | |
 | `/log/key.pem`, `/log/keys/{file}` | The public keys that sign the chain's heads | |
 

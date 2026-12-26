@@ -192,13 +192,7 @@ async fn the_site_the_api_and_mcp() {
     // llms.txt names every section an agent may need (AGENTS.md, Search and agents), and each
     // link answers.
     let llms = a.get("/llms.txt").await.body;
-    for section in [
-        "/explore?q=prime",
-        "/connect.md",
-        "/about.md",
-        "/learn/lean-4-from-scratch",
-        "/press",
-    ] {
+    for section in ["/explore?q=prime", "/connect.md", "/about.md", "/press"] {
         assert!(
             llms.contains(&format!("https://qedsquare.com{section}")),
             "llms.txt lacks {section}"
@@ -272,6 +266,29 @@ async fn the_site_the_api_and_mcp() {
         let r = a.get(path).await;
         assert_eq!(r.status, StatusCode::OK, "{path} answered {}", r.status);
     }
+    // The course's old addresses are no pages of QED: plain 404s that frame nothing, in no
+    // sitemap and not in llms.txt.
+    for path in [
+        "/learn",
+        "/learn/lean-4-from-scratch",
+        "/learn/1.2",
+        "/learn/lean-4-from-scratch/1.2",
+        "/learn/lean-4-from-scratch/1.2/1",
+        "/learn/lean-4-from-scratch/certificate",
+        "/certificates/C7K3M9P2",
+    ] {
+        let r = a.get(path).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{path} answered {}",
+            r.status
+        );
+        let policy = r.headers["content-security-policy"].to_str().unwrap_or("");
+        assert!(!policy.contains("frame-src"), "{path} allows frames");
+    }
+    assert!(!a.get("/sitemaps/pages.xml").await.body.contains("/learn"));
+    assert!(!llms.contains("/learn"), "llms.txt names /learn");
     // One browser colour (design.md, Colour tokens): the manifest's, every page's theme-color
     // and the stylesheet's page colour agree, so the chrome does not change between pages.
     let r = a.get("/site.webmanifest").await;

@@ -1886,8 +1886,9 @@ that use it. Names are built from their parts the way the export parser builds t
 non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches and links as the export
 writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
 
-**What a course draft records besides.** The job of a course draft on `/learn` (owner
-`agent:qed-learn`) asks for two more things, and `analyze` records them from the export:
+**What a course draft records besides.** The job of a course draft (owner `agent:qed-learn`),
+which the site sent while the course was on `/learn` (ADR 0014), asks for two more things, and
+`analyze` records them from the export:
 
 - each listed declaration's `closure_sha256`, the closure hash above;
 - the module graph (`module_graphs`): every constant the run's own modules add, auxiliary and
@@ -2248,8 +2249,8 @@ waits without using an attempt ("Waiting for room").
 
 ### Interactive checks
 
-A person waits at the screen for some runs: a course check, and a draft sent from the
-workspace, the API or the MCP server. Their verify jobs are interactive: a priority below zero.
+A person waits at the screen for some runs: a draft sent from the workspace, the API or the MCP
+server, and until 20 Dec 2026 a course check. Their verify jobs are interactive: a priority below zero.
 Batch work is queued at zero or more, from 50 for an operator's `submit-project` to 300 for a
 sweep job; the registry's at 100. `prioritize-batch` takes 0 to 1000. Course checks were queued at
 300 until 19 Dec 2026, behind every ready registry job. With about three runs at once and 25
@@ -2276,8 +2277,7 @@ can still hold back others' jobs past their share, which are first in, first out
 trade-off of two bands over fair queueing per sender. The site's rate limits bound how fast a
 sender fills the bands: an account's new drafts an hour, 20 by default and counted from their rows
 (`drafts_per_hour`, `crate::account_limits::draft`), its MCP requests a minute, 300 by default, or
-300 a minute per address without a token (`ratelimit::MCP`), and per address 60 course checks and
-20 new guests an hour (`CHECKS` and `GUESTS` in `pages/learn.rs`). An account's limits are in
+300 a minute per address without a token (`ratelimit::MCP`). An account's limits are in
 `account_limits` (docs/operations.md, "Limits per account").
 
 When the same draft is sent again before its verdict, pass or fail, any queued verify job of it is
@@ -2302,8 +2302,8 @@ one batch job to end. With a room of one run, checks and batch work alternate. N
 empty for checks: one idle slot of about three would cost the registry a third of its runs.
 The tests in `crates/qed-core/src/db/jobs/interactive_tests.rs` claim a check before 1,000 older
 batch jobs, give it the next free slot when every slot runs batch work, and run a stream of checks
-against a room of one and of three runs. Tests in `db/native.rs` and `qed-web/tests/learn.rs`
-check that one owner's or one learner's many jobs wait behind another sender's first. Room may be
+against a room of one and of three runs. Tests in `db/native.rs` check that one owner's many
+jobs wait behind another sender's first. Room may be
 held for checks on the owner's decision ("Room held for checks"); none is by default.
 
 ### Waking a claim and following a check
@@ -2323,25 +2323,22 @@ that does not answer within 5 s is dropped and made again, and the gauge shows 0
 
 **Results.** A second trigger notifies `qed_check` with a candidate's id when the state of a private
 candidate, of its interactive verify job, or of a step of its private run changes. The site holds one
-listener per process (`crates/qed-web/src/live.rs`). `GET /learn/{course}/checks/{id}/events` and
-`GET /api/v1/native/drafts/{id}/events` send the check or the draft as server-sent events: what the
-JSON answers, at once and again when it changes, until the verdict, for 30 minutes at most. Each
-stream reads the check with the JSON's query and privacy when its candidates are announced, every 2
-s while it is queued and every 5 s otherwise. A stranger gets the JSON's 404, and responses are
-`private, no-store`. The learn page follows a check this way and asks every few seconds where it
-cannot.
+listener per process (`crates/qed-web/src/live.rs`). `GET /api/v1/native/drafts/{id}/events` sends
+the draft as server-sent events: what the JSON answers, at once and again when it changes, until
+the verdict, for 30 minutes at most. Each stream reads the draft with the JSON's query and privacy
+when its candidates are announced, every 2 s while it is queued and every 5 s otherwise. A
+stranger gets the JSON's 404, and responses are `private, no-store`.
 
 Streams are bounded, since each reads the database for up to 30 minutes after one request
 (`crates/qed-web/src/live.rs`):
 
-- a learner or an account holds at most 4 streams, as many as the checks it may have in flight; one
+- an account holds at most 4 streams, as many as the checks it may have in flight; one
   more answers 429 (`too_many_streams`);
 - a process holds at most 256: they all read every 2 s at worst, 128 reads a second of a few
   milliseconds each, which keeps one or two of the site's 16 connections busy. One more answers 503;
-- opening a course check's stream counts against the address's 600 reads a minute, as the API's
-  streams do;
+- opening a stream counts against the address's 600 reads a minute;
 - every tenth read asks again whether whoever opened the stream still may: a revoked or expired
-  token, an ended session or a guest who is gone ends the stream;
+  token or an ended session ends the stream;
 - a draft that is new or parked ends its stream, since it changes only when its owner sends it
   again or a sweep queues it;
 - a process that stops ends its streams at once and opens no more, so a rollout does not wait for
@@ -2355,8 +2352,7 @@ A refused or ended stream leaves the page or client to poll, and each refusal se
 part of the room, claimed six checks a median of 8.7 to 9.2 ms after their commit, in three runs
 (`app.rs`, `a_free_run_takes_a_check_within_milliseconds`); before, a check waited for the next
 look, up to 2 s (1.98 s measured). A draft's stream announced its run 2.4 ms after the commit and
-its verdict 2.6 ms after; a course check's stream its claim 21 ms after
-(`crates/qed-web/tests/live_check.rs`).
+its verdict 2.6 ms after (`crates/qed-web/tests/live_check.rs`).
 
 ### Room held for checks
 

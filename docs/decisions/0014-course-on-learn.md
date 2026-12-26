@@ -1,6 +1,7 @@
 # ADR 0014: The course on /learn
 
-Status: accepted (the owner's request of 6 Dec 2026 to build the course on qedsquare.com).
+Status: accepted (the owner's request of 6 Dec 2026 to build the course on qedsquare.com);
+withdrawn 20 Dec 2026, when the owner took the course off qedsquare.com (below).
 
 ## Context
 
@@ -141,3 +142,25 @@ check.
 *Open.* Nothing known in these rules. A follow-up hardening of the verifier: fault on any
 constant of an export that does not come from the toolchain and is not described in the run's
 modules or packages.
+
+## Withdrawal, 20 Dec 2026
+
+The owner decided that the course is no longer hosted on qedsquare.com. Its exercises open in the
+Lean playground from links below the videos. The site no longer serves `/learn` or
+`/certificates/{id}`: those addresses answer the site's 404, and they are in no sitemap and not in
+`llms.txt`. An episode's old preview image gets the site's own card, as any unknown picture does.
+The pages, their templates, styles and script, the profile's
+Certificates tab, the course file, its scripts and `docs/learn.md` were removed. No page
+allows a YouTube frame now: every page sends the same content security policy.
+
+What stays, on purpose:
+
+- The tables of migration 0314 and its follow-ups (`learners`, `learner_*`, `certificates`) and
+  their rows, with the web role's grants on them (`db::roles`). Schema changes are additive, and
+  what happens to the stored rows is the owner's decision. No certificate could be issued through the site: `certificate.open` was false in every
+  version of the course file.
+- The reserved names `learn` and `certificates`, so that no profile takes those addresses.
+- The engine's support for course checks: `qed_core::db::learn`, `qed_core::learn_rules`, the
+  queue's learner share, the `course` flag of a verify job, and the closure hashes and module graphs
+  that `qed-verify` records for it. Nothing queues such a job now. Removing them changes the queue
+  and the verifier, so it is a change of its own.

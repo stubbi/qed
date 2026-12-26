@@ -70,7 +70,6 @@ pub struct ProfilePage {
 pub(super) async fn page(st: &Shared, who: &Who, headers: &HeaderMap) -> PageResult {
     let own = super::is_own(st, who, headers).await;
     let side = super::side(st, who, own).await?;
-    let badges = super::badges(st, who).await;
     let s = &who.summary;
     let stat = |n: i64, label| Stat {
         n,
@@ -133,7 +132,7 @@ pub(super) async fn page(st: &Shared, who: &Who, headers: &HeaderMap) -> PageRes
     let page = ProfilePage {
         meta,
         chrome: Chrome::new(st, "profile"),
-        tabs: super::tab_links(who, super::Sub::Overview, badges.len()),
+        tabs: super::tab_links(who, super::Sub::Overview),
         stats,
         last_checked: s
             .last_checked

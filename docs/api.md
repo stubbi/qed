@@ -560,8 +560,8 @@ It gives counts and times only and names no private run.
   that starts lets them go, ADR 0058) and `delayed` (in a backoff), in all and for
   each cost class, with `oldest_ready_since`, since when the oldest ready job of the class has
   been due. `interactive` gives `ready` and `oldest_ready_since` for the verify jobs a person waits
-  for: course checks and drafts, whose priority is below zero. The rest is batch work. Checks of
-  submitted exports are jobs of another kind (`export_check` in `queue.jobs`) and are not in it.
+  for: drafts, whose priority is below zero. The rest is batch work. Checks of submitted exports
+  are jobs of another kind (`export_check` in `queue.jobs`) and are not in it.
 - `worker_starts` counts the worker processes that started in the last hour and day, with the
   time of each in `first_seen`. No table records a start: a worker counts from its first claim in
   the last day whose job still names it. Only the last day's claims are read, so a worker running

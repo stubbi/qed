@@ -133,52 +133,21 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-/// `/sitemaps/pages.xml`: home, Explore, the docs pages and the course. Profiles are in
+/// `/sitemaps/pages.xml`: home, Explore and the docs pages. Profiles are in
 /// `/sitemaps/profiles-{n}.xml`.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
-    let mut urls: Vec<(String, Option<String>)> = [
+    let mut s = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for p in [
         "/",
         "/explore",
         "/about",
         "/press",
         "/connect",
         "/toolchains",
-    ]
-    .iter()
-    .map(|p| (st.cfg.url(p), None))
-    .collect();
-    // The course, and the episodes whose video is out with their tasks; the others are
-    // placeholders.
-    let course = &st.course;
-    urls.push((st.cfg.url(&format!("/learn/{}", course.slug)), None));
-    for e in course.episodes.iter().filter(|e| e.released()) {
-        urls.push((
-            st.cfg
-                .url(&format!("/learn/{}/{}", course.slug, util::seg(&e.code))),
-            e.published.clone(),
-        ));
-        // Each task's own page is indexed with its episode.
-        for n in 1..=e.tasks.len() {
-            urls.push((
-                st.cfg.url(&format!(
-                    "/learn/{}/{}/{n}",
-                    course.slug,
-                    util::seg(&e.code)
-                )),
-                e.published.clone(),
-            ));
-        }
-    }
-    let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
-    );
-    for (u, m) in urls {
-        s.push_str(&format!(
-            "<url><loc>{}</loc>{}</url>\n",
-            xml(&u),
-            m.map(|m| format!("<lastmod>{m}</lastmod>"))
-                .unwrap_or_default()
-        ));
+    ] {
+        s.push_str(&format!("<url><loc>{}</loc></url>\n", xml(&st.cfg.url(p))));
     }
     s.push_str("</urlset>\n");
     text(s, "application/xml; charset=utf-8", 600)
@@ -472,7 +441,6 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [About]({o}/about.md): what a verification checks and what it does not\n\
          - [Lean versions]({o}/toolchains): the Lean releases QED checks, the kernels that decide each verdict, and the releases people asked for; as JSON at {o}/api/v1/toolchains\n\n\
          ## Optional\n\n\
-         - [Lean 4 from Scratch]({o}/learn/lean-4-from-scratch): a free Lean 4 course in episodes, with tasks QED checks\n\
          - [Press]({o}/press): official logos and media kit\n\
          - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\
          - [Sitemap]({o}/sitemap.xml)\n",

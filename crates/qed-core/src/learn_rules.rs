@@ -1,10 +1,10 @@
 //! What QED must find in a course task's checked file before the task counts as solved.
 //!
-//! The course definition (`web/courses/*.json`, read by `qed-web`) states these requirements
-//! per task. They live in the domain crate, beside the verification records they are judged
-//! against, so every service reads one definition. Nothing here judges what a statement means:
-//! where a task asks for the learner's own statement, Lean must prove it equivalent to the
-//! course's ([`Equivalent`]).
+//! The course definition (`web/courses/*.json`, read by `qed-web` until the course left the site,
+//! ADR 0014) stated these requirements per task. They live in the domain crate, beside the
+//! verification records they are judged against, so every service reads one definition. Nothing
+//! here judges what a statement means: where a task asks for the learner's own statement, Lean
+//! must prove it equivalent to the course's ([`Equivalent`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -579,7 +579,7 @@ fn self_reference(mine: &Decl, graph: Option<&ModuleGraph>) -> Option<Outcome> {
 }
 
 /// The constant that holds the course's proposition, and the theorem that relates it to the
-/// learner's (`Course::file` in qed-web).
+/// learner's (the course's checked file, ADR 0014).
 const STATEMENT: &str = "qed_statement";
 const SAME: &str = "qed_same";
 
@@ -703,7 +703,7 @@ fn declarations_in(text: &str) -> usize {
 }
 
 /// A line of the checked file as the learner wrote it: the course names each `example` at a
-/// line start `theorem qed_example_{k}` (`Course::file`), and a task fixes the line as the
+/// line start `theorem qed_example_{k}` (ADR 0014), and a task fixes the line as the
 /// video writes it.
 fn as_written(line: &str) -> std::borrow::Cow<'_, str> {
     let named = line.strip_prefix("theorem qed_example_").and_then(|rest| {

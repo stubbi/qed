@@ -786,10 +786,10 @@ pub struct VerifyQueue {
     pub interactive: InteractiveReady,
 }
 
-/// The verify jobs due now that a person waits for: course checks, and drafts sent from the
-/// workspace, the API or the MCP server. They have a priority below zero; the rest is batch work,
-/// which can be parked while these run. Checks of submitted exports are jobs of another kind and
-/// are not counted here; `queue.jobs` counts them as `export_check`.
+/// The verify jobs due now that a person waits for: drafts sent from the workspace, the API or
+/// the MCP server. They have a priority below zero; the rest is batch work, which can be parked
+/// while these run. Checks of submitted exports are jobs of another kind and are not counted here;
+/// `queue.jobs` counts them as `export_check`.
 #[derive(Serialize, JsonSchema)]
 pub struct InteractiveReady {
     pub ready: i64,
