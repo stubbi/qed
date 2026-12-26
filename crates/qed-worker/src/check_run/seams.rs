@@ -29,6 +29,8 @@ use uuid::Uuid;
 /// read, and the trusted analysis of decisions 2 to 4.
 #[derive(Debug, Clone)]
 pub struct Read {
+    pub(super) resolved: Option<std::sync::Arc<super::imports::Resolved>>,
+    pub entries: Vec<qed_core::registry_entries::Entry>,
     /// The canonical export (`qed.canonical-export/v1`), written in the run's directory.
     pub canonical: PathBuf,
     pub canonical_sha256: String,
@@ -99,6 +101,7 @@ pub trait Reader: Send + Sync {
 
 /// One attempt's counted kernels.
 pub struct KernelJob<'a> {
+    pub claim: Option<qed_core::db::slot_leases::Claim>,
     pub request: &'a Request,
     pub read: &'a Read,
     /// The CPU each counted kernel may use.
@@ -152,6 +155,13 @@ pub trait Kernels: Send + Sync {
     /// Whether an attempt could start now: a slot free for the request's closure, or room in the
     /// lane for a cold one (decision 5).
     async fn ready(&self, request: &Request) -> bool;
+    async fn ready_for(&self, request: &Request, _: &Read, _: Uuid) -> bool {
+        self.ready(request).await
+    }
+    /// [`Kernels::ready_for`] asked again for a check that waits: it is not new demand.
+    async fn still_ready_for(&self, request: &Request, read: &Read, run: Uuid) -> bool {
+        self.ready_for(request, read, run).await
+    }
     /// Run each counted kernel once, each with `job.limit` of CPU.
     async fn run(&self, job: KernelJob<'_>) -> Attempted;
     /// Release what the path holds for the run in `work` once its attempts are over.

@@ -230,6 +230,8 @@ pub struct QueueHealth {
     pub last_head_at: Option<DateTime<Utc>>,
     /// Queued verify jobs of each cost class that has one, by when they can be claimed.
     pub verify: Vec<VerifyClass>,
+    /// The verify jobs among them that a person waits for.
+    pub interactive: InteractiveReady,
     /// Runs of every visibility, by how they ended.
     pub runs: Runs,
     pub worker_starts: WorkerStarts,
@@ -249,6 +251,15 @@ pub struct VerifyClass {
     pub delayed: i64,
     /// Since when the oldest ready job has been due: its `run_after`, or its creation if later, as
     /// the worker's queue metrics count it.
+    pub oldest_ready_since: Option<DateTime<Utc>>,
+}
+
+/// The verify jobs due now that a person waits for: those at a priority below zero
+/// ([`crate::db::jobs::INTERACTIVE_PRIORITY`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, FromRow, Serialize)]
+pub struct InteractiveReady {
+    pub ready: i64,
+    /// As [`VerifyClass::oldest_ready_since`].
     pub oldest_ready_since: Option<DateTime<Utc>>,
 }
 
@@ -310,6 +321,13 @@ const VERIFY_SQL: &str = "select j.cost_class,
      left join library_replay_holds h on h.job_id = j.id and h.until = j.run_after
      where j.state = 'queued' and j.kind = 'verify'
      group by j.cost_class order by j.cost_class";
+
+/// The interactive verify jobs due now, along `jobs_interactive_ready` (migration 0441): its cost
+/// follows these few jobs and not the batch backlog.
+const INTERACTIVE_SQL: &str = "select count(*) as ready,
+            min(greatest(created_at, run_after)) as oldest_ready_since
+     from jobs
+     where state = 'queued' and kind = 'verify' and priority < 0 and run_after <= now()";
 
 /// Runs that ended in the last day, by result, from `runs_finished`, with the runs under way and
 /// the end of the last run with a result. A publication has no run of its own, so nothing is
@@ -402,6 +420,7 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
     let seen: Vec<SeenWorker> = sqlx::query_as(WORKERS_SQL).fetch_all(pool).await?;
     let (workers, worker_starts) = workers_and_starts(&seen);
     let verify: Vec<VerifyClass> = sqlx::query_as(VERIFY_SQL).fetch_all(pool).await?;
+    let interactive: InteractiveReady = sqlx::query_as(INTERACTIVE_SQL).fetch_one(pool).await?;
     let r: RunRow = sqlx::query_as(RUNS_SQL).fetch_one(pool).await?;
     let runs = Runs {
         last_hour: RunCounts {
@@ -456,6 +475,7 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
         verifications_last_day,
         last_head_at,
         verify,
+        interactive,
         runs,
         worker_starts,
     })

@@ -233,6 +233,59 @@ async fn queued_verify_jobs_are_ready_held_or_delayed() {
     assert!((599..=601).contains(&mins_ago(xl)), "{xl}");
 }
 
+/// Only verify jobs below priority zero that are due count as interactive, and beside 100,000 queued
+/// batch jobs the count reads them alone.
+#[tokio::test]
+async fn ready_interactive_jobs_are_counted_without_the_batch_backlog() {
+    let Some(pool) = testdb::pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    assert_eq!(
+        queue(&pool).await.unwrap().interactive,
+        InteractiveReady::default()
+    );
+    sqlx::query(
+        "insert into jobs (kind, state, cost_class, priority, run_after, created_at)
+         select 'verify', 'queued', 'S', 100, now() - interval '1 day', now() - interval '1 day'
+         from generate_series(1, 100000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Two are due, one of them past its sender's share. The others are due later, run, have ended,
+    // are batch work or are of another kind.
+    sqlx::query(
+        "insert into jobs (kind, state, cost_class, priority, run_after, created_at)
+         select kind, state, 'S', priority, now() + make_interval(mins => due),
+                now() - interval '2 hours'
+         from (values ('verify', 'queued', -100, -10), ('verify', 'queued', -50, -40),
+                      ('verify', 'queued', -100, 5), ('verify', 'running', -100, -90),
+                      ('verify', 'done', -100, -90), ('verify', 'queued', 0, -90),
+                      ('export_check', 'queued', -100, -90)) j (kind, state, priority, due)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("analyze jobs").execute(&pool).await.unwrap();
+
+    let interactive = queue(&pool).await.unwrap().interactive;
+    assert_eq!(interactive.ready, 2);
+    let oldest = (Utc::now() - interactive.oldest_ready_since.unwrap()).num_minutes();
+    assert!((39..=41).contains(&oldest), "{oldest}");
+
+    let plan: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, buffers, format json) {INTERACTIVE_SQL}"
+    ))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    let blocks =
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap();
+    assert!(blocks < 100, "{blocks} blocks: {plan:#}");
+}
+
 /// A job claimed by `worker` `mins_ago` minutes ago, in `state`.
 async fn claimed(pool: &PgPool, worker: Option<&str>, state: &str, mins_ago: i32) {
     sqlx::query(

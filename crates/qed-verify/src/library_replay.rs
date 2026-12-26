@@ -160,58 +160,7 @@ fn name_of(dir: &Path, d: &Path, stem: &str) -> Result<String, String> {
     })
 }
 
-/// A module name that Lean's `String.toName` reads back as `components`: a component that is
-/// not a plain identifier goes in `«»`. Formal Conjectures has modules such as
-/// `FormalConjectures.ErdosProblems.«1»` and `FormalConjectures.Arxiv.«0805.3777».TensorRank`;
-/// unescaped, `1` would be read as a number and `0805.3777` as two components. Refuses a
-/// component with any character but ASCII letters, digits, `_`, `'`, `.` and `-`.
-pub fn escaped(components: &[String]) -> Result<String, String> {
-    if components.is_empty() {
-        return Err("an empty name".into());
-    }
-    let mut out = Vec::with_capacity(components.len());
-    for c in components {
-        let plain = c
-            .chars()
-            .next()
-            .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
-            && c.chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'');
-        if plain {
-            out.push(c.clone());
-        } else if !c.is_empty()
-            && c != "."
-            && c != ".."
-            && c.chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'' | '.' | '-'))
-        {
-            out.push(format!("«{c}»"));
-        } else {
-            return Err(format!(
-                "the part {c:?} has a character QED does not pass on"
-            ));
-        }
-    }
-    Ok(out.join("."))
-}
-
-/// A module name's components, split as Lean's `String.toName` splits it: at each dot outside
-/// `«»`, with the `«»` removed.
-pub fn components(name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for ch in name.chars() {
-        match ch {
-            '«' if !quoted => quoted = true,
-            '»' if quoted => quoted = false,
-            '.' if !quoted => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
-        }
-    }
-    out.push(cur);
-    out
-}
+pub use qed_core::library_replay::{components, escaped};
 
 /// Split `modules` into roots of at most `max` modules each, in the order of their names'
 /// components. Every module is in exactly one root. A module that has more than `max` modules

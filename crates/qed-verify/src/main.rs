@@ -216,6 +216,9 @@ enum Cmd {
         #[arg(long)]
         whole: Option<PathBuf>,
     },
+    /// The library index of a pinned image (ADR 0057, Work 2; docs/library-index.md).
+    #[command(subcommand)]
+    LibraryIndex(LibraryIndexCmd),
     /// Print the inductive block of a constant of an export, member by member (a diagnostic).
     #[command(hide = true)]
     ExportBlock {
@@ -295,6 +298,9 @@ enum Cmd {
         /// For a kernel slot: `one-shot` (the kernel's own binary on a self-contained export).
         #[arg(long, default_value = "one-shot")]
         mode: String,
+        /// Operator-selected export kernel settings. Only for a resident slot.
+        #[arg(long)]
+        resident: Option<String>,
         /// The digest of the import closure the slot loaded before its lease, if any. A request
         /// naming another closure, or none, is refused.
         #[arg(long)]
@@ -342,6 +348,30 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum LibraryIndexCmd {
+    /// Print the parts an index of the environment's library is built in, as JSON lines.
+    Plan {
+        #[arg(long)]
+        env: PathBuf,
+        #[arg(long, default_value_t = qed_verify::library_index::PART_BYTES)]
+        max_bytes: u64,
+        #[arg(long, default_value_t = qed_verify::library_index::PART_MODULES)]
+        max_modules: usize,
+    },
+    /// Read the output of `qed-index` for the given modules with QED's bounded reader, and print
+    /// what it holds, per module, as JSON lines.
+    Read {
+        #[arg(long)]
+        index: PathBuf,
+        /// The Lean build the output must name.
+        #[arg(long)]
+        githash: Option<String>,
+        #[arg(required = true)]
+        modules: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum WitnessCmd {
     /// Make an ed25519 key. Prints the public key and key id; register them with QED.
     Keygen {
@@ -375,10 +405,56 @@ fn sandbox_of(s: &str) -> anyhow::Result<Sandbox> {
     }
 }
 
+// A reader must never see a partially written seal, even if an outer deadline
+// interrupts diagnostics. The temporary file lives on the destination filesystem.
+fn publish(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+// Both run modes publish before cleanup. Check the directory that will contain
+// the atomic rename, resolving symlinks and parent components.
+fn check_destination(out: &Path, work: &Path, keep: bool) -> anyhow::Result<()> {
+    if !keep {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        anyhow::ensure!(
+            !parent.canonicalize()?.starts_with(work.canonicalize()?),
+            "--out would be removed with --work; use a separate output directory or --keep"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn output_survives_work_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    for root in [&work, &alias] {
+        assert!(check_destination(&root.join("seal.json"), &work, false).is_err());
+        assert!(check_destination(&root.join("seal.json"), &work, true).is_ok());
+    }
+    let out = dir.path().join("record.json");
+    check_destination(&out, &work, false).unwrap();
+    publish(&out, b"sealed").unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+    assert_eq!(std::fs::read(out).unwrap(), b"sealed");
+}
+
 async fn run(
     args: &RunArgs,
     runner: &str,
     operated_by: &str,
+    write_seal: impl FnOnce(&pipeline::RunOutput) -> anyhow::Result<()>,
 ) -> anyhow::Result<pipeline::RunOutput> {
     let env = Environment::load(&args.env)?;
     let (reference, reference_sha256) = Reference::load(&env.reference)?;
@@ -402,6 +478,7 @@ async fn run(
         None => PathBuf::from("/var/tmp").join(format!("qed-run-{run_id}")),
     };
     std::fs::create_dir_all(&work)?;
+    check_destination(&args.out, &work, args.keep)?;
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let child;
     let analyzer = match args.analysis {
@@ -437,10 +514,40 @@ async fn run(
         modules: None,
     };
     let out = match &spec {
-        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
+        Spec::Pair(p) => pipeline::run_pair_for_seal(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
         Spec::Source(s) => pipeline::run_source(&ctx, s, false).await,
     };
+    let out = async {
+        let out = out?;
+        write_seal(&out)?;
+        if let Spec::Pair(spec) = &spec
+            && out.attestation.claim.result == qed_core::run::RunResult::Pass
+            && out
+                .attestation
+                .run
+                .limits
+                .contains_key("post_seal_step_timeout_s")
+        {
+            eprintln!(
+                "sealed {} before diagnostics",
+                out.attestation.attestation_sha256
+            );
+            let mut path = args.out.as_os_str().to_owned();
+            path.push(".advisory.json");
+            let report = pipeline::advisory::diagnose(&ctx, spec, &out)
+                .await
+                .and_then(|report| publish(Path::new(&path), &serde_json::to_vec_pretty(&report)?));
+            if let Err(e) = report {
+                eprintln!(
+                    "advisory report unavailable for {}: {e}",
+                    out.attestation.attestation_sha256
+                );
+            }
+        }
+        Ok(out)
+    }
+    .await;
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -478,6 +585,7 @@ fn main() -> anyhow::Result<()> {
         kernel,
         binary,
         mode,
+        resident,
         closure,
     } = &cli.cmd
     {
@@ -486,7 +594,7 @@ fn main() -> anyhow::Result<()> {
             "one-shot" => qed_verify::slot::KernelMode::OneShot,
             "resident" => qed_verify::slot::KernelMode::Resident,
             other => {
-                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot");
+                eprintln!("qed-slot: no kernel mode {other:?}; use one-shot or resident");
                 std::process::exit(qed_verify::slot::frame::FAULT_EXIT);
             }
         };
@@ -495,6 +603,7 @@ fn main() -> anyhow::Result<()> {
             kernel: kernel.clone(),
             binary: binary.clone(),
             mode,
+            resident: resident.clone(),
             closure: closure.clone(),
         }));
     }
@@ -711,13 +820,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Run(args) => {
-            let out = run(&args, "qed", "qed").await?;
+            let out = run(&args, "qed", "qed", |out| {
+                publish(
+                    &args.out.with_extension("declarations.json"),
+                    &serde_json::to_vec_pretty(&out.declarations)?,
+                )?;
+                publish(&args.out, &serde_json::to_vec_pretty(&out.attestation)?)
+            })
+            .await?;
             let a = &out.attestation;
-            std::fs::write(&args.out, serde_json::to_vec_pretty(a)?)?;
-            std::fs::write(
-                args.out.with_extension("declarations.json"),
-                serde_json::to_vec_pretty(&out.declarations)?,
-            )?;
             println!(
                 "{} {} {}",
                 a.claim.result.as_str(),
@@ -878,6 +989,53 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 println!("{line}");
             }
         }
+        Cmd::LibraryIndex(LibraryIndexCmd::Plan {
+            env,
+            max_bytes,
+            max_modules,
+        }) => {
+            use qed_verify::library_index;
+            let env = Environment::read(&env)?;
+            let modules = library_index::library(&env).map_err(|e| anyhow::anyhow!(e))?;
+            for part in library_index::plan(&modules, max_bytes, max_modules) {
+                println!("{}", serde_json::to_string(&part)?);
+            }
+        }
+        Cmd::LibraryIndex(LibraryIndexCmd::Read {
+            index,
+            githash,
+            modules,
+        }) => {
+            use qed_verify::library_index;
+            let t = std::time::Instant::now();
+            let read = library_index::read(&index, &modules, githash.as_deref())?;
+            let uses = qed_core::library_index::use_counts(&read);
+            for m in &read {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "module": m.name,
+                        "imports": m.imports.len(),
+                        "constants": m.constants,
+                        "declarations": m.declarations.len(),
+                        "syntax": m.syntax.len(),
+                        "left_out": m.left_out,
+                        "dropped": m.dropped,
+                        "truncated": m.truncated,
+                        "errors": m.errors,
+                        "bytes": m.bytes,
+                        "longest_line": m.longest_line,
+                    })
+                );
+            }
+            eprintln!(
+                "read {} modules, {} declarations, {} cited names in {:.2}s",
+                read.len(),
+                read.iter().map(|m| m.declarations.len()).sum::<usize>(),
+                uses.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
         Cmd::DeltaCheck {
             table,
             delta,
@@ -990,6 +1148,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 lean_githash: header.lean.githash.clone(),
                 registry_imports,
                 registry,
+                sealed_registry: None,
                 statements: Vec::new(),
                 target: target.map(|name| delta::Target {
                     name,
@@ -1046,22 +1205,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!("a witness key is 32 bytes"))?;
             let key = ed25519_dalek::SigningKey::from_bytes(&seed);
             let kid = qed_core::log::key_id(&key.verifying_key());
-            let out = run(&args, &kid, "witness").await?;
-            let payload = qed_core::witness::WitnessRun {
-                schema: qed_core::witness::SCHEMA.into(),
-                witness: kid,
-                subject_sha256: out.attestation.subject.digest()?,
-                declarations: out.declaration_hashes(),
-                attestation: out.attestation,
-                submitted_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            };
-            let signed = qed_core::witness::sign(&key, payload)?;
-            std::fs::write(&args.out, serde_json::to_vec_pretty(&signed)?)?;
-            println!(
-                "{} {}",
-                signed.payload.attestation.claim.result.as_str(),
-                signed.payload.attestation.attestation_sha256
-            );
+            run(&args, &kid, "witness", |out| {
+                let payload = qed_core::witness::WitnessRun {
+                    schema: qed_core::witness::SCHEMA.into(),
+                    witness: kid.clone(),
+                    subject_sha256: out.attestation.subject.digest()?,
+                    declarations: out.declaration_hashes(),
+                    attestation: out.attestation.clone(),
+                    submitted_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                };
+                let signed = qed_core::witness::sign(&key, payload)?;
+                publish(&args.out, &serde_json::to_vec_pretty(&signed)?)?;
+                println!(
+                    "{} {}",
+                    signed.payload.attestation.claim.result.as_str(),
+                    signed.payload.attestation.attestation_sha256
+                );
+                Ok(())
+            })
+            .await?;
         }
     }
     Ok(())

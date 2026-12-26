@@ -31,7 +31,7 @@ use qed_core::blob::BlobStore;
 use qed_core::db::checks as db;
 use qed_core::db::export_checks::{CreateError, Created};
 use qed_core::db::registry_entries as registry;
-use qed_core::export_check::{self as kind, Serving, Stored, Via, Visibility};
+use qed_core::export_check::{self as kind, Accounts, Serving, Stored, Via, Visibility};
 use qed_core::registry_entries::{self as closure_rules, Scope, Sizes};
 use qed_source::check::{
     self as rules, CheckRequest, ExportSummary, MAX_EXPORT_BYTES, Refusal, Scanner,
@@ -280,6 +280,33 @@ impl Checks {
         self.store.is_some() && self.serving.serves(environment)
     }
 
+    /// Only advertise environments open to ordinary accounts.
+    pub fn advertised(&self) -> bool {
+        self.any()
+            && self
+                .serving
+                .environments()
+                .any(|env| !self.serving.private_trial(env))
+    }
+
+    /// What every account may send, in words, for the texts that name the check tools.
+    pub fn accepts(&self) -> Option<String> {
+        self.serving.accounts().map(|a| {
+            format!(
+                "In v4.33.1-fc-9097e2f9 every account can check standalone Lean 4.33.1 modules that {}, with {}. Each check is fresh and private. Use no target, statements or registry imports.",
+                a.imports_text(),
+                a.sizes_text()
+            )
+        })
+    }
+
+    /// Whether accounts may send exports that the MCP tool does not take inline.
+    pub fn over_inline(&self) -> bool {
+        self.serving
+            .accounts()
+            .is_some_and(|a| a.export_bytes() > MCP_EXPORT_BYTES as u64)
+    }
+
     /// Whether QED takes checks in any environment.
     pub fn any(&self) -> bool {
         self.store.is_some() && !self.serving.is_off()
@@ -464,6 +491,19 @@ fn unauthenticated() -> ApiError {
 /// one account's.
 async fn limits_of(state: &AppState, owner: Uuid) -> AccountLimits {
     qed_core::db::account_limits::effective_or_default(&state.db, owner).await
+}
+
+fn account_checks_scope(accounts: Accounts) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_export",
+        format!(
+            "Direct verification accepts standalone Lean 4.33.1 modules that {}, with {}.",
+            accounts.imports_text(),
+            accounts.sizes_text()
+        ),
+        "Change the module's imports or split it, then export it again. Leave out targets, statements and registry imports. Use source submission for other modules.",
+    )
 }
 
 /// Count one check request of `owner` against its check requests a minute. Reads and uploads count
@@ -745,6 +785,9 @@ pub async fn get_export(
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
     read(&st)?;
+    if owner.readable(&st).is_empty() {
+        return Err(off(None));
+    }
     sha_param(&sha256)?;
     match db::export(&st.db, owner.id, &sha256).await? {
         Some(e) => Ok(no_store(StatusCode::OK, export_reply(e))),
@@ -762,7 +805,7 @@ pub async fn put_export(
     Path(sha256): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if !st.checks.any() {
+    if !st.checks.any() || owner.readable(&st).is_empty() {
         return Err(off(None));
     }
     sha_param(&sha256)?;
@@ -777,6 +820,20 @@ pub async fn put_export(
         .and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > MAX_EXPORT_BYTES) {
         return Err(refused(rules::too_large()));
+    }
+    if let Some(accounts) = st.checks.serving.accounts() {
+        if declared.is_none_or(|n| n > accounts.export_bytes()) {
+            return Err(account_checks_scope(accounts));
+        }
+        let decision = st
+            .limiter
+            .hit(per_minute("direct-uploads", 12), &owner.id.to_string());
+        if !decision.allowed {
+            return Err(ApiError::account_limited(
+                &decision,
+                "direct uploads a minute",
+            ));
+        }
     }
     let left = budget(&st, owner.id, declared.unwrap_or(0)).await?;
     let slot = slot(&st, owner.id, declared).await?;
@@ -835,6 +892,11 @@ async fn take(
             ));
         }
     };
+    if let Some(accounts) = st.checks.serving.accounts()
+        && !accounts.takes_export(summary.bytes, summary.declarations, &summary.imports)
+    {
+        return Err(Failed::Refused(account_checks_scope(accounts)));
+    }
     if summary.sha256 != sha256 {
         return Err(Failed::Refused(ApiError::bad_request(
             format!(
@@ -886,6 +948,20 @@ pub async fn upload_inline(
     export: &str,
 ) -> Result<ExportSummary, ApiError> {
     gate(st, owner, environment)?;
+    if let Some(accounts) = st.checks.serving.accounts() {
+        if export.len() as u64 > accounts.export_bytes() {
+            return Err(account_checks_scope(accounts));
+        }
+        let decision = st
+            .limiter
+            .hit(per_minute("direct-uploads", 12), &owner.id.to_string());
+        if !decision.allowed {
+            return Err(ApiError::account_limited(
+                &decision,
+                "direct uploads a minute",
+            ));
+        }
+    }
     if export.len() > MCP_EXPORT_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -907,6 +983,11 @@ pub async fn upload_inline(
     let mut scanner = Scanner::new();
     scanner.feed(export.as_bytes()).map_err(refused)?;
     let summary = scanner.finish().map_err(refused)?;
+    if let Some(accounts) = st.checks.serving.accounts()
+        && !accounts.takes_export(summary.bytes, summary.declarations, &summary.imports)
+    {
+        return Err(account_checks_scope(accounts));
+    }
     let Some(store) = st.checks.store.as_ref() else {
         return Err(off(None));
     };
@@ -929,7 +1010,11 @@ pub async fn check_reply(st: &AppState, owner: &Owner, id: Uuid) -> Result<Check
     read(st)?;
     let check = db::get(&st.db, owner.id, id)
         .await?
-        .filter(|c| owner.granted(&c.environment) && st.checks.enabled(&c.environment))
+        .filter(|c| {
+            owner.granted(&c.environment)
+                && st.checks.serving.admits_owner(&c.environment, owner.id)
+                && st.checks.enabled(&c.environment)
+        })
         .ok_or_else(missing)?;
     Ok(reply(check))
 }
@@ -1087,12 +1172,30 @@ pub async fn admissible(
     owner: &Owner,
     request: &CheckRequest,
 ) -> Result<ExportSummary, ApiError> {
-    request.validate().map_err(refused)?;
+    request
+        .validate_for_owner(kind::qualification_owner(owner.id, &request.environment))
+        .map_err(refused)?;
     gate(st, owner, &request.environment)?;
+    if st.checks.serving.private_trial(&request.environment)
+        && (!request.fields.fresh || request.fields.visibility != rules::Visibility::Private)
+    {
+        return Err(off(Some(&request.environment)));
+    }
     owns(st, owner.id, &request.fields.namespace).await?;
     let export = db::export(&st.db, owner.id, &request.export_sha256)
         .await?
         .ok_or_else(|| not_uploaded(&request.export_sha256))?;
+    if let Some(accounts) = st.checks.serving.accounts()
+        && (!accounts.takes_export(export.bytes, export.declarations, &export.imports)
+            || request.fields.visibility != rules::Visibility::Private
+            || !request.fields.imports.is_empty()
+            || request.fields.target.is_some()
+            || !request.fields.statements.is_empty()
+            || request.fields.kernel_time != rules::KernelTime::Check
+            || request.fields.source.len() > accounts.source_bytes())
+    {
+        return Err(account_checks_scope(accounts));
+    }
     // The record and the reuse key name the module the export's header names, so the request may
     // not name another.
     if request.fields.module != export.module {
@@ -1128,6 +1231,9 @@ pub async fn admissible_batch(
         let qed_source::verification::Input::Export(spec) = &item.input else {
             continue;
         };
+        if let Some(accounts) = st.checks.serving.accounts() {
+            return Err(account_checks_scope(accounts));
+        }
         let request = spec.request(&item.environment);
         admissible(st, &owner, &request).await.map_err(|mut e| {
             e.message = format!("Item {}: {}", item.key, e.message);
@@ -1161,7 +1267,7 @@ impl Owner {
         st.checks
             .serving
             .environments()
-            .filter(|env| self.granted(env))
+            .filter(|env| self.granted(env) && st.checks.serving.admits_owner(env, self.id))
             .map(str::to_owned)
             .collect()
     }
@@ -1174,7 +1280,10 @@ impl Owner {
 }
 
 fn gate(st: &AppState, owner: &Owner, environment: &str) -> Result<(), ApiError> {
-    if st.checks.enabled(environment) && owner.granted(environment) {
+    if st.checks.enabled(environment)
+        && owner.granted(environment)
+        && st.checks.serving.admits_owner(environment, owner.id)
+    {
         Ok(())
     } else {
         Err(off(Some(environment)))
@@ -1241,6 +1350,20 @@ async fn target_in_scope(
     let scope = Scope::of(Visibility::Private.as_str(), owner);
     match registry::find_entry(&st.db, scope, hash).await? {
         Some(entry) if entry.statement => Ok(()),
+        Some(entry)
+            if request.fields.visibility == rules::Visibility::Private
+                && request.fields.fresh
+                && request.fields.style.unwrap_or_default() == rules::Style::Statement
+                && !request.fields.imports.is_empty()
+                && entry.module.environment == request.environment
+                && !entry.copy
+                && entry.kind == closure_rules::EntryKind::Definition
+                && entry.constants.len() == 1
+                && kind::reduction_name(&entry.module.lean_module, &entry.constants[0].name)
+                && kind::qualification_owner(owner, &request.environment) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(refused(Refusal {
             code: "target_not_statement",
             message: format!("The entry {hash} is no statement entry."),
@@ -1354,10 +1477,35 @@ async fn intake(
     via: Via,
 ) -> Result<(kind::Request, OwnedSemaphorePermit), ApiError> {
     check_request(st, owner.id).await?;
+    if let Some(accounts) = st.checks.serving.accounts() {
+        if via == Via::Batch {
+            return Err(account_checks_scope(accounts));
+        }
+        let account = st
+            .limiter
+            .hit(per_minute("direct-checks", 6), &owner.id.to_string());
+        if !account.allowed {
+            return Err(ApiError::account_limited(
+                &account,
+                "direct checks a minute",
+            ));
+        }
+        let site = st.limiter.hit(per_minute("direct-site", 12), "all");
+        if !site.allowed {
+            return Err(ApiError::unavailable(
+                "The verification service is busy.",
+                "Retry in one minute.",
+            ));
+        }
+    }
     let export = admissible(st, owner, request).await?;
     let source = source_of(&request.fields.source);
     let slot = st.checks.reserve_source().map_err(not_created)?;
-    Ok((db::request(owner.id, request, &export, source, via), slot))
+    let mut made = db::request(owner.id, request, &export, source, via);
+    if st.checks.serving.account_checks() {
+        made.fresh = true;
+    }
+    Ok((made, slot))
 }
 
 /// Make the checks of a batch's pending check items, after the batch was recorded or sent again.
@@ -1660,6 +1808,7 @@ pub async fn events(
             if !owner_of(&st.db, &token)
                 .await?
                 .is_some_and(|o| o.id == owner_id && o.granted(&check.environment))
+                || !st.checks.serving.admits_owner(&check.environment, owner_id)
                 || !st.checks.enabled(&check.environment)
             {
                 return Ok(None);

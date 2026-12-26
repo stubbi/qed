@@ -16,8 +16,8 @@ use qed_core::db::export_checks::{self as db, Created};
 use qed_core::db::jobs;
 use qed_core::export_check::rules::{Ended, Limit};
 use qed_core::export_check::{
-    JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via, Visibility,
-    budget,
+    Accounts, JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via,
+    Visibility, budget,
 };
 use qed_core::run::{StepKind, StepRecord, StepVerdict};
 use serde_json::Value;
@@ -101,6 +101,8 @@ pub(crate) fn read_of(work: &Path) -> Read {
     let canonical = work.join("canonical");
     std::fs::write(&canonical, b"canonical lines\n").unwrap();
     Read {
+        resolved: None,
+        entries: Vec::new(),
         canonical,
         canonical_sha256: qed_core::sha256_hex(b"canonical lines\n"),
         canonical_bytes: 16,
@@ -177,6 +179,10 @@ struct FakeKernels {
     names: Mutex<Option<Vec<&'static str>>>,
     /// The next run finds no room in the cluster.
     no_room: Mutex<Option<crate::room::NoRoom>>,
+    /// How many more looks find it not ready.
+    waits: Mutex<usize>,
+    /// How often a check asked for it, and looked again.
+    asked: Mutex<(usize, usize)>,
 }
 
 impl FakeKernels {
@@ -188,7 +194,16 @@ impl FakeKernels {
             during: Mutex::new(None),
             names: Mutex::new(None),
             no_room: Mutex::new(None),
+            waits: Mutex::new(0),
+            asked: Mutex::new((0, 0)),
         })
+    }
+    fn ready_after(self: Arc<Self>, looks: usize) -> Arc<Self> {
+        *self.waits.lock().unwrap() = looks;
+        self
+    }
+    fn asked(&self) -> (usize, usize) {
+        *self.asked.lock().unwrap()
     }
     fn limits(&self) -> Vec<Limit> {
         self.calls.lock().unwrap().clone()
@@ -199,6 +214,16 @@ impl FakeKernels {
 impl Kernels for FakeKernels {
     async fn ready(&self, _: &Request) -> bool {
         self.ready
+    }
+    async fn ready_for(&self, _: &Request, _: &Read, _: Uuid) -> bool {
+        self.asked.lock().unwrap().0 += 1;
+        self.ready && *self.waits.lock().unwrap() == 0
+    }
+    async fn still_ready_for(&self, _: &Request, _: &Read, _: Uuid) -> bool {
+        self.asked.lock().unwrap().1 += 1;
+        let mut waits = self.waits.lock().unwrap();
+        *waits = waits.saturating_sub(1);
+        self.ready && *waits == 0
     }
     async fn run(&self, job: KernelJob<'_>) -> Attempted {
         assert!(
@@ -225,6 +250,11 @@ impl Kernels for FakeKernels {
                     .map_or(["leanchecker", "lean4lean"][i % 2], |n| n[i]);
                 step.name = format!("kernel:{name}");
                 step.kind = StepKind::Kernel;
+                if !job.read.entries.is_empty() {
+                    step.image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a1".repeat(32));
+                    step.outputs
+                        .insert("parser".into(), super::builds::fixture(name).1.into());
+                }
                 step.cpu_ms = ended.cpu_ms;
                 step.exit_code = ended.exit_code;
                 step.reason = String::new();
@@ -410,7 +440,18 @@ impl Setup {
             work_root: work,
             serving: self.serving.clone(),
             blobs: self.blobs.clone(),
-            environments: BTreeMap::from([(ENV.to_string(), environment())]),
+            environments: BTreeMap::from([(ENV.to_string(), {
+                let mut record = environment();
+                for (tool, (name, binary)) in record
+                    .tools
+                    .iter_mut()
+                    .zip(self.counted.lock().unwrap().iter())
+                {
+                    tool.name.clone_from(name);
+                    tool.sha256.clone_from(binary);
+                }
+                record
+            })]),
             counted: BTreeMap::from([(ENV.to_string(), self.counted.lock().unwrap().clone())]),
             given: self.given.clone(),
             room_wait_secs: 3600,
@@ -1479,4 +1520,412 @@ async fn a_worker_without_a_cluster_does_not_spin_waiting_for_room() {
     tokio::time::timeout(Duration::from_millis(200), room_read(&mut rooms))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn private_direct_export_registers_under_its_owner_without_a_candidate() {
+    use qed_core::registry_entries::Scope;
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]; 2])
+    );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        add_test_entry(r);
+    });
+    let r = s.request().await;
+    assert!(r.candidate.is_none());
+    let id = s.check(&r).await;
+    let (a, _) = s.attestation(id).await;
+    let facts = qed_core::registry_entries::RunFacts::of(&a).unwrap();
+    assert_eq!(facts.kernels.len(), 2);
+    for (scope, visible) in [
+        (Scope::Owner(s.owner), true),
+        (Scope::Owner(Uuid::new_v4()), false),
+        (Scope::Public, false),
+    ] {
+        let found =
+            qed_core::db::registry_entries::find_module(&s.pool, scope, &facts.module_sha256)
+                .await
+                .unwrap();
+        assert_eq!(found.is_some(), visible);
+    }
+
+    let conflict = s.check(&s.request().await).await;
+    let end = s.ended(conflict).await;
+    assert_eq!(end.outcome.as_deref(), Some("refused"));
+    assert_eq!(end.code.as_deref(), Some("name_taken"));
+    assert_eq!(s.steps.limits().len(), 1);
+    assert!(end.verification_id.is_none());
+    assert_eq!(
+        count(&s.pool, "select count(*) from verifications").await,
+        1
+    );
+    assert_eq!(
+        count(&s.pool, "select count(*) from registry_modules").await,
+        1
+    );
+}
+
+fn add_test_entry(r: &mut Read) {
+    use qed_core::registry_entries::{Constant, ConstantKind, Entry, EntryKind};
+    let c = &r.declarations[0];
+    let e = Entry {
+        environment: ENV.into(),
+        kind: EntryKind::Theorem,
+        levels: vec![],
+        constants: vec![Constant {
+            name: c.name.clone(),
+            kind: ConstantKind::Theorem,
+            type_sha256: "42".repeat(32),
+            value_sha256: Some("43".repeat(32)),
+            statement_sha256: Some(c.statement_sha256.clone()),
+        }],
+        lines: format!("{{\"digest\":\"{}\"}}\n", r.canonical_sha256),
+        form: r.form.clone(),
+        library: vec![],
+        entries: vec![],
+        closure_sha256: c.closure_sha256.clone(),
+        axioms: c.axioms.clone(),
+        statement: r.claim.conditional,
+        copy: false,
+    };
+    r.declarations[0].entry_sha256 = e.key();
+    r.entries.push(e);
+}
+
+fn make_challenge(r: &mut Read) {
+    r.target_sha256 = None;
+    r.declarations[0].axioms = vec!["sorryAx".into()];
+    r.claim = ReadClaim {
+        axioms: r.declarations[0].axioms.clone(),
+        conditional: true,
+        ..Default::default()
+    };
+    add_test_entry(r);
+}
+
+#[test]
+fn statements_cannot_be_substituted_or_sealed_as_proofs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut read = read_of(dir.path());
+    make_challenge(&mut read);
+    let mut req = request_in(ENV);
+    req.fresh = true;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    assert!(super::entries::statements_match(&req, &read));
+    for change in [
+        (|r: &mut Read| r.claim.theorem = Some("OMA.solution".into())) as fn(&mut Read),
+        |r| r.claim.conditional = false,
+        |r| r.entries[0].statement = false,
+        |r| r.declarations[0].name = "another".into(),
+        |r| r.entries[0].copy = true,
+        |r| r.claim.axioms.push("another".into()),
+        |r| r.declarations[0].axioms.clear(),
+        |r| r.entries.clear(),
+    ] {
+        let mut bad = read.clone();
+        change(&mut bad);
+        assert!(!super::entries::statements_match(&req, &bad));
+    }
+}
+
+#[tokio::test]
+async fn private_challenge_keeps_its_placeholder_in_the_sealed_evidence() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(20)]])
+    );
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.steps.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(make_challenge);
+    let mut req = s.request().await;
+    req.subject = Asks::Challenge {
+        statements: vec!["OMA.solution".into()],
+    };
+    req.fresh = true;
+    let id = s.check(&req).await;
+    let evidence = qed_core::db::checks::evidence::get(&s.pool, s.owner, id, &[ENV.into()])
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = &evidence.attestation["claim"];
+    assert_eq!(claim["result"], "pass");
+    assert_eq!(claim["conditional"], true);
+    assert_eq!(claim["axioms"][0], "sorryAx");
+    assert!(claim["theorem"].is_null());
+    assert_eq!(
+        count(
+            &s.pool,
+            "select count(*) from registry_entries where statement"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn inconsistent_request_owner_faults_before_reading_private_data() {
+    let s = setup_or_skip!(
+        FakeKernels::new(false, vec![]),
+        FakeKernels::new(true, vec![])
+    );
+    let req = s.request().await;
+    let Created::Started { id, .. } = db::create(&s.pool, &s.serving, &req).await.unwrap() else {
+        panic!("missing check")
+    };
+    sqlx::query("update export_checks set request=jsonb_set(request,'{owner}',to_jsonb($1::uuid)) where id=$2")
+        .bind(Uuid::new_v4()).bind(id).execute(&s.pool).await.unwrap();
+    let job = s.claim().await;
+    s.checker().run(&job).await.unwrap();
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(count(&s.pool, "select count(*) from runs").await, 0);
+}
+
+#[tokio::test]
+async fn account_checks_never_fall_back_to_one_shot_pods() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-init-v1"))
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into()];
+        r.target_sha256 = None;
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    let id = s.check(&req).await;
+    assert_eq!(s.ended(id).await.outcome.as_deref(), Some("fault"));
+    assert_eq!(s.slots.limits(), vec![Limit::Check]);
+    assert!(s.steps.limits().is_empty());
+    assert_eq!(s.slots.asked(), (1, 0), "one check is one demand");
+}
+
+/// A check that waits for its pair looks many times, and is one demand all the same.
+#[tokio::test]
+async fn an_account_check_that_waits_asks_for_its_pair_once() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![faulted(), accepted(10)]]).ready_after(3),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-init-v1"))
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into()];
+        r.target_sha256 = None;
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    s.check(&req).await;
+    assert_eq!(s.slots.asked(), (1, 3));
+    assert_eq!(s.slots.limits(), vec![Limit::Check]);
+}
+
+/// Each mode runs the closures it names and refuses every other before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_runs_only_the_closures_its_mode_names() {
+    for (mode, imports, runs) in [
+        ("accounts-init-v1", &["Init", "Mathlib"][..], false),
+        ("accounts-library-v1", &["Init", "Mathlib.Tactic"], false),
+        ("accounts-library-v1", &["Mathlib"], false),
+        ("accounts-library-v1", &["Init", "Mathlib"], true),
+    ] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV]).fc_access(None, Some(mode)).unwrap();
+        *s.reader.1.lock().unwrap() = Some(match (mode, imports) {
+            (_, ["Init", "Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            (_, ["Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            _ => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib.Tactic".into()];
+                r.target_sha256 = None;
+            },
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let outcome = s.ended(id).await.outcome;
+        if runs {
+            assert_eq!(outcome.as_deref(), Some("pass"), "{mode} {imports:?}");
+        } else {
+            assert_eq!(outcome.as_deref(), Some("refused"), "{mode} {imports:?}");
+            assert_eq!(s.slots.asked(), (0, 0), "{mode} {imports:?}");
+        }
+        assert!(s.steps.limits().is_empty());
+    }
+}
+
+/// An account check registers nothing, so the registry's size limit does not refuse it: entries
+/// repeat what they share, and those of a small export can be over that limit.
+#[tokio::test]
+async fn an_account_check_is_not_held_to_the_registry_size() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-library-v1"))
+        .unwrap();
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.slots.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    // The account owns the namespace of the request.
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into(), "Mathlib".into()];
+        r.target_sha256 = None;
+        add_test_entry(r);
+        let line = r.entries[0].lines.clone();
+        r.entries[0].lines = line.repeat((17 << 20) / line.len() + 1);
+        r.declarations[0].entry_sha256 = r.entries[0].key();
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    let id = s.check(&req).await;
+    let ended = s.ended(id).await;
+    assert_eq!(ended.outcome.as_deref(), Some("pass"), "{:?}", ended.reason);
+    for table in ["registry_modules", "registry_entries"] {
+        assert_eq!(
+            count(&s.pool, &format!("select count(*) from {table}")).await,
+            0
+        );
+    }
+    assert_eq!(s.slots.asked(), (1, 0));
+}
+
+/// What a direct account check says at a limit is something its service accepts.
+#[tokio::test]
+async fn an_account_check_at_a_limit_never_advises_the_batch_path() {
+    for (end, code) in [(timed_out(), "kernel_time_limit"), (faulted(), "fault")] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(900), end]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(|r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("fault"));
+        assert_eq!(ended.code.as_deref(), Some(code));
+        let next = ended.next_step.unwrap();
+        assert!(next.contains("Split the module"), "{next}");
+        let all = format!("{next} {}", ended.reason.unwrap_or_default());
+        assert!(!all.contains("batch"), "{all}");
+        assert!(s.steps.limits().is_empty());
+    }
+}
+
+/// Just over each size limit of its mode a check is refused before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_over_its_modes_sizes_is_refused() {
+    let over: [fn(&mut Read); 2] = [
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            r.canonical_bytes = Accounts::Library.canonical_bytes() + 1;
+        },
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            let one = r.declarations[0].clone();
+            r.declarations = vec![one; Accounts::Library.declarations() as usize + 1];
+        },
+    ];
+    for change in over {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(change);
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("refused"));
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some("Unsupported standalone module.")
+        );
+        assert_eq!(s.slots.asked(), (0, 0));
+    }
 }

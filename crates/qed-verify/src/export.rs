@@ -406,6 +406,20 @@ impl Export {
         limits: Limits,
         delta_limits: Option<DeltaLimits>,
     ) -> Result<Export, ExportError> {
+        let mut e = Self::decode(r, limits, delta_limits)?;
+        let budget = delta_limits.map_or(u64::MAX, |d| d.max_walk);
+        e.find_refs(budget)?;
+        e.hash_closures();
+        Ok(e)
+    }
+
+    // A stored canonical unit can mention declarations outside its own lines. It has no
+    // externs. Only parse_with can return an Export to a caller, after reference analysis.
+    fn decode<R: Read>(
+        r: R,
+        limits: Limits,
+        delta_limits: Option<DeltaLimits>,
+    ) -> Result<Export, ExportError> {
         let mut reader = BufReader::with_capacity(1 << 20, r);
         let mut file_hash = Sha256::new();
         let mut total: u64 = 0;
@@ -780,7 +794,7 @@ impl Export {
                 msg: "empty export".into(),
             });
         };
-        let mut e = Export {
+        let e = Export {
             meta,
             names,
             name_parts,
@@ -800,10 +814,77 @@ impl Export {
             name_ids: std::sync::OnceLock::new(),
             walked: 0,
         };
-        let budget = delta_limits.map_or(u64::MAX, |d| d.max_walk);
-        e.find_refs(budget)?;
-        e.hash_closures();
         Ok(e)
+    }
+
+    /// Recover binder kinds from a sealed unit. Only theorems and named propositions have a target hash. Never return an unanalyzed export.
+    pub(crate) fn registry_target(
+        entry: &qed_core::registry_entries::Entry,
+        version: &str,
+        githash: &str,
+    ) -> Result<(String, Option<String>, Kind), String> {
+        use crate::{canonical, delta};
+        let [constant] = entry.constants.as_slice() else {
+            return Err("expected one registry constant".into());
+        };
+        let x = Self::decode(
+            entry.lines.as_bytes(),
+            Limits {
+                max_bytes: delta::MAX_EXPORT_BYTES,
+                max_line_bytes: delta::MAX_LINE_BYTES,
+            },
+            Some(DeltaLimits {
+                max_name_bytes: delta::MAX_NAME_BYTES,
+                max_walk: delta::MAX_WALK,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+        let [c] = x.consts.as_slice() else {
+            return Err("expected one canonical declaration".into());
+        };
+        let statement = match (c.kind, constant.kind) {
+            (Kind::Thm, qed_core::registry_entries::ConstantKind::Theorem) => Some(
+                constant
+                    .statement_sha256
+                    .clone()
+                    .ok_or("missing statement hash")?,
+            ),
+            (Kind::Def, qed_core::registry_entries::ConstantKind::Definition)
+                if c.hints.is_some()
+                    && !c.is_unsafe
+                    && c.safety == "safe"
+                    && crate::analysis::is_prop_sort(&x, c) =>
+            {
+                // `H : Prop` names a proposition. A solution must prove H, never Prop.
+                let closure: Hash = hex::decode(&entry.closure_sha256)
+                    .map_err(|_| "invalid entry closure")?
+                    .try_into()
+                    .map_err(|_| "invalid closure length")?;
+                let ty = x.const_expr_hash(&c.name, &c.level_params);
+                Some(hx(&Self::resolved_statement(
+                    &c.level_params,
+                    ty,
+                    [(&c.name, closure)],
+                )))
+            }
+            (Kind::Def, qed_core::registry_entries::ConstantKind::Definition)
+                if c.hints.is_some() && c.safety == "safe" && !c.is_unsafe =>
+            {
+                None
+            }
+            _ => return Err("unsupported registry target".into()),
+        };
+        if c.name != constant.name
+            || c.level_params != entry.levels
+            || hx(&x.type_hash(c)) != constant.type_sha256
+            || x.value_hash(c).map(|v| hx(&v)) != constant.value_sha256
+            || x.max_depth() > delta::MAX_DEPTH
+            || canonical::write(&x, &[canonical::Unit::Decl(0)], version, githash).bytes
+                != entry.lines.as_bytes()
+        {
+            return Err("canonical target differs from registry or toolchain".into());
+        }
+        Ok((x.binder_kinds(0), statement, c.kind))
     }
 
     /// How many expression nodes the walks for references visited, over all constants.
@@ -971,6 +1052,23 @@ impl Export {
     }
 
     fn statement_hash_of(&self, lps: &[String], ty: Hash, refs: &[usize]) -> Hash {
+        let mut sorted: Vec<&usize> = refs.iter().collect();
+        sorted.sort_by(|a, b| self.consts[**a].name.cmp(&self.consts[**b].name));
+        Self::resolved_statement(
+            lps,
+            ty,
+            sorted
+                .into_iter()
+                .map(|&r| (&self.consts[r].name, self.a().closure[r])),
+        )
+    }
+
+    /// The caller orders resolved declarations by name.
+    fn resolved_statement<'a>(
+        lps: &[String],
+        ty: Hash,
+        refs: impl IntoIterator<Item = (&'a String, Hash)>,
+    ) -> Hash {
         let mut s = Sha256::new();
         s.update(b"qed-statement/v1");
         s.update((lps.len() as u64).to_be_bytes());
@@ -978,11 +1076,9 @@ impl Export {
             s.update(lp(l.as_bytes()));
         }
         s.update(ty);
-        let mut sorted: Vec<&usize> = refs.iter().collect();
-        sorted.sort_by(|a, b| self.consts[**a].name.cmp(&self.consts[**b].name));
-        for r in sorted {
-            s.update(lp(self.consts[*r].name.as_bytes()));
-            s.update(self.a().closure[*r]);
+        for (name, closure) in refs {
+            s.update(lp(name.as_bytes()));
+            s.update(closure);
         }
         s.finalize().into()
     }

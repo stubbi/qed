@@ -52,6 +52,106 @@ pub const DEFAULT_IN_FLIGHT_CAP: i32 = 4;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Serving {
     environments: BTreeSet<String>,
+    fc_trial: Option<BTreeSet<Uuid>>,
+    fc_accounts: Option<Accounts>,
+}
+
+/// What every account may send for a direct check, as `QED_FC_ACCESS` says: which imports, and how
+/// large. The site, the worker and the texts all read it here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accounts {
+    /// `accounts-init-v1`: small modules that import only `Init`.
+    Init,
+    /// `accounts-library-v1`: also modules whose one import is `Mathlib`.
+    Library,
+}
+
+impl Accounts {
+    fn parse(mode: &str) -> Option<Accounts> {
+        match mode {
+            "accounts-init-v1" => Some(Accounts::Init),
+            "accounts-library-v1" => Some(Accounts::Library),
+            _ => None,
+        }
+    }
+
+    /// The library imports it takes, in the order Lean writes them. Each has a warm pair of
+    /// kernels of its own that imported exactly these before the check came.
+    pub fn import_sets(self) -> &'static [&'static [&'static str]] {
+        match self {
+            Accounts::Init => &[&["Init"]],
+            Accounts::Library => &[&["Init"], &["Init", "Mathlib"]],
+        }
+    }
+
+    /// Whether a module with these imports is taken. Lean can write a module twice (`Init` for a
+    /// file that names it), which adds nothing.
+    pub fn takes_imports<S: AsRef<str>>(self, imports: &[S]) -> bool {
+        let mut once: Vec<&str> = Vec::new();
+        for m in imports.iter().map(AsRef::as_ref) {
+            if !once.contains(&m) {
+                once.push(m);
+            }
+        }
+        imports.len() <= 2 * once.len() && self.import_sets().contains(&once.as_slice())
+    }
+
+    /// The most bytes of an export.
+    pub fn export_bytes(self) -> u64 {
+        match self {
+            Accounts::Init => 128 << 10,
+            Accounts::Library => 8 << 20,
+        }
+    }
+
+    /// The most bytes of the canonical form that QED's reader makes of it.
+    pub fn canonical_bytes(self) -> u64 {
+        match self {
+            Accounts::Init => 1 << 20,
+            Accounts::Library => 12 << 20,
+        }
+    }
+
+    /// The most new declarations.
+    pub fn declarations(self) -> u64 {
+        match self {
+            Accounts::Init => 16,
+            Accounts::Library => 2048,
+        }
+    }
+
+    /// The most bytes of source.
+    pub fn source_bytes(self) -> usize {
+        match self {
+            Accounts::Init => 64 << 10,
+            Accounts::Library => 256 << 10,
+        }
+    }
+
+    /// Whether an export of this size with these imports is taken.
+    pub fn takes_export<S: AsRef<str>>(self, bytes: u64, declarations: u64, imports: &[S]) -> bool {
+        bytes <= self.export_bytes()
+            && (1..=self.declarations()).contains(&declarations)
+            && self.takes_imports(imports)
+    }
+
+    /// The modules it takes, in words, after "standalone Lean 4.33.1 modules that".
+    pub fn imports_text(self) -> &'static str {
+        match self {
+            Accounts::Init => "import only Init",
+            Accounts::Library => "import nothing or only Mathlib, by the one line import Mathlib",
+        }
+    }
+
+    /// The sizes it takes, in words.
+    pub fn sizes_text(self) -> &'static str {
+        match self {
+            Accounts::Init => "1 to 16 declarations, up to 128 KiB of export and 64 KiB of source",
+            Accounts::Library => {
+                "1 to 2,048 declarations, up to 8 MiB of export and 256 KiB of source"
+            }
+        }
+    }
 }
 
 impl Serving {
@@ -61,7 +161,10 @@ impl Serving {
     /// `QED_EXPORT_CHECKS`: a value that is not UTF-8 stops the process at start instead of
     /// turning the path off.
     pub fn from_env() -> anyhow::Result<Serving> {
-        Serving::from_var(std::env::var(Serving::VAR))
+        Serving::from_var(std::env::var(Serving::VAR))?.fc_access(
+            std::env::var("QED_FC_QUALIFICATION_OWNERS").ok().as_deref(),
+            std::env::var("QED_FC_ACCESS").ok().as_deref(),
+        )
     }
 
     /// [`Serving::from_env`] of what `std::env::var` returned.
@@ -94,14 +197,96 @@ impl Serving {
             );
             environments.insert(id.to_string());
         }
-        Ok(Serving { environments })
+        Ok(Serving {
+            environments,
+            fc_trial: None,
+            fc_accounts: None,
+        })
     }
 
     /// The setting for exactly these environments.
     pub fn only<I: IntoIterator<Item = S>, S: Into<String>>(environments: I) -> Serving {
         Serving {
             environments: environments.into_iter().map(Into::into).collect(),
+            fc_trial: None,
+            fc_accounts: None,
         }
+    }
+
+    /// A separate, explicit opt-in. Removing an allowlist alone never opens access.
+    pub fn fc_access(mut self, owners: Option<&str>, mode: Option<&str>) -> anyhow::Result<Self> {
+        if let Some(mode) = mode {
+            let accounts = Accounts::parse(mode);
+            anyhow::ensure!(
+                accounts.is_some()
+                    && owners.is_none()
+                    && self.environments.len() == 1
+                    && self.serves(qed_source::check::FC_ENVIRONMENT)
+                    && self.fc_trial.is_none(),
+                "QED_FC_ACCESS requires accounts-init-v1 or accounts-library-v1, only the FC environment, and no qualification owners"
+            );
+            self.fc_accounts = accounts;
+            return Ok(self);
+        }
+        self.restrict_fc(owners)
+    }
+
+    pub fn account_checks(&self) -> bool {
+        self.fc_accounts.is_some()
+    }
+
+    /// What accounts may send, when every account may send direct checks.
+    pub fn accounts(&self) -> Option<Accounts> {
+        self.fc_accounts
+    }
+
+    /// Production FC intake is private until the public rollout. A missing
+    /// or malformed owner list must never enable unrestricted FC checking.
+    pub fn restrict_fc(mut self, owners: Option<&str>) -> anyhow::Result<Self> {
+        if self.serves(qed_source::check::FC_ENVIRONMENT) {
+            let ids = owners
+                .unwrap_or_default()
+                .split(',')
+                .map(Uuid::parse_str)
+                .collect::<Result<Vec<_>, _>>()?;
+            anyhow::ensure!(
+                (1..=2).contains(&ids.len()) && !ids.iter().any(Uuid::is_nil),
+                "FC trial needs one or two approved account IDs"
+            );
+            self.fc_trial = Some(ids.into_iter().collect());
+        }
+        Ok(self)
+    }
+
+    pub fn private_trial(&self, environment: &str) -> bool {
+        environment == qed_source::check::FC_ENVIRONMENT && self.fc_trial.is_some()
+    }
+
+    pub fn admits_owner(&self, environment: &str, owner: Uuid) -> bool {
+        self.serves(environment)
+            && (!self.account_checks() || !owner.is_nil())
+            && (!self.private_trial(environment)
+                || self
+                    .fc_trial
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&owner)))
+    }
+
+    pub fn admits(&self, request: &Request) -> bool {
+        self.fc_accounts.is_none_or(|accounts| {
+            matches!(request.via, Via::Rest | Via::Mcp | Via::Cli)
+                && matches!(request.subject, Subject::Module)
+                && request.imports.is_empty()
+                && request.candidate.is_none()
+                && request.kernel_time == KernelTime::Check
+                && request.export.bytes <= accounts.export_bytes()
+                && request
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.bytes <= accounts.source_bytes() as u64)
+        }) && self.admits_owner(&request.environment, request.owner)
+            && (!(self.account_checks() || self.private_trial(&request.environment))
+                || (request.visibility == Visibility::Private && request.fresh))
     }
 
     /// Whether this path serves `environment`.
@@ -294,7 +479,240 @@ pub struct Request {
     pub via: Via,
 }
 
+/// Qualification only. Both intake and worker must independently enable
+/// the same private test identities. This never changes the public target rule.
+pub fn qualification_owner(owner: Uuid, environment: &str) -> bool {
+    environment == qed_source::check::FC_ENVIRONMENT
+        && std::env::var("QED_FC_QUALIFICATION_OWNERS").is_ok_and(|list| permitted(&list, owner))
+}
+
+#[test]
+fn fc_runtime_is_private_and_needs_named_owners() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let serving = Serving::only([fc, "v4.36.0-core"]);
+    for bad in [
+        None,
+        Some(""),
+        Some("*"),
+        Some("00000000-0000-0000-0000-000000000000"),
+    ] {
+        assert!(serving.clone().restrict_fc(bad).is_err());
+    }
+    let trial = serving.restrict_fc(Some(&a.to_string())).unwrap();
+    assert!(trial.admits_owner(fc, a));
+    assert!(!trial.admits_owner(fc, b));
+    assert!(!trial.admits_owner("v4.33.1-core", a));
+    assert!(trial.admits_owner("v4.36.0-core", b));
+    let mut r = tests::sample_request();
+    r.owner = a;
+    r.fresh = true;
+    r.visibility = Visibility::Private;
+    assert!(trial.admits(&r));
+    r.fresh = false;
+    assert!(!trial.admits(&r));
+    r.fresh = true;
+    r.visibility = Visibility::Public;
+    assert!(!trial.admits(&r));
+    r.visibility = Visibility::Private;
+    r.owner = b;
+    assert!(!trial.admits(&r));
+}
+
+#[test]
+fn account_checks_requires_explicit_mode_and_only_fresh_private_rest_modules() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let mode = Some("accounts-init-v1");
+    assert!(Serving::only([fc]).fc_access(None, None).is_err());
+    assert!(Serving::only([fc]).fc_access(None, Some("on")).is_err());
+    assert!(Serving::only([fc]).fc_access(Some("*"), mode).is_err());
+    assert!(
+        Serving::only([fc, "v4.36.0-core"])
+            .fc_access(None, mode)
+            .is_err()
+    );
+    let serving = Serving::only([fc]).fc_access(None, mode).unwrap();
+    let mut r = tests::sample_request();
+    r.owner = Uuid::from_u128(42);
+    r.visibility = Visibility::Private;
+    r.via = Via::Rest;
+    r.kernel_time = KernelTime::Check;
+    r.fresh = true;
+    r.imports.clear();
+    assert!(!serving.admits(&r));
+    r.subject = Subject::Module;
+    assert!(serving.admits(&r));
+    r.owner = Uuid::from_u128(43);
+    assert!(serving.admits(&r));
+    for via in [Via::Mcp, Via::Cli] {
+        assert!(serving.admits(&Request { via, ..r.clone() }));
+    }
+    for denied in [
+        Request {
+            owner: Uuid::nil(),
+            ..r.clone()
+        },
+        Request {
+            fresh: false,
+            ..r.clone()
+        },
+        Request {
+            visibility: Visibility::Public,
+            ..r.clone()
+        },
+        Request {
+            via: Via::Batch,
+            ..r.clone()
+        },
+        Request {
+            kernel_time: KernelTime::Batch,
+            ..r.clone()
+        },
+        Request {
+            imports: tests::sample_request().imports,
+            ..r.clone()
+        },
+        Request {
+            source: None,
+            ..r.clone()
+        },
+    ] {
+        assert!(!serving.admits(&denied));
+    }
+    r.export.bytes = Accounts::Init.export_bytes() + 1;
+    assert!(!serving.admits(&r));
+}
+
+#[test]
+fn library_mode_adds_only_the_whole_of_mathlib_and_larger_modules() {
+    let fc = qed_source::check::FC_ENVIRONMENT;
+    let on = |mode| Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
+    let (init, library) = (on("accounts-init-v1"), on("accounts-library-v1"));
+    assert_eq!(init.accounts(), Some(Accounts::Init));
+    assert_eq!(library.accounts(), Some(Accounts::Library));
+    let taken = |a: Accounts, imports: &[&str]| a.takes_imports(imports);
+    for imports in [&["Init"][..], &["Init", "Init"]] {
+        assert!(taken(Accounts::Init, imports) && taken(Accounts::Library, imports));
+    }
+    assert!(taken(Accounts::Library, &["Init", "Mathlib"]));
+    assert!(!taken(Accounts::Init, &["Init", "Mathlib"]));
+    // The order and the exact list are the closure's: no other list stands in for one.
+    for imports in [
+        &[][..],
+        &["Mathlib"],
+        &["Mathlib", "Init"],
+        &["Init", "Mathlib.Tactic"],
+        &["Init", "Mathlib", "Mathlib.Tactic"],
+        &["Init", "Init", "Init"],
+    ] {
+        assert!(!taken(Accounts::Library, imports), "{imports:?}");
+    }
+    for a in [Accounts::Init, Accounts::Library] {
+        assert!(a.takes_export(a.export_bytes(), a.declarations(), &["Init"]));
+        assert!(!a.takes_export(a.export_bytes() + 1, 1, &["Init"]));
+        assert!(!a.takes_export(1, a.declarations() + 1, &["Init"]));
+        assert!(!a.takes_export(1, 0, &["Init"]));
+    }
+    // Everything else about a request is the same rule in both modes.
+    let mut r = tests::sample_request();
+    r.owner = Uuid::from_u128(42);
+    r.visibility = Visibility::Private;
+    r.via = Via::Rest;
+    r.kernel_time = KernelTime::Check;
+    r.fresh = true;
+    r.imports.clear();
+    r.subject = Subject::Module;
+    r.export.bytes = Accounts::Library.export_bytes();
+    assert!(library.admits(&r) && !init.admits(&r));
+    r.export.bytes += 1;
+    assert!(!library.admits(&r));
+    r.export.bytes = 1;
+    r.visibility = Visibility::Public;
+    assert!(!library.admits(&r));
+}
+
+fn permitted(list: &str, owner: Uuid) -> bool {
+    let Some(owners) = list
+        .split(',')
+        .map(|s| Uuid::parse_str(s).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    owners.len() <= 2 && !owners.iter().any(Uuid::is_nil) && owners.contains(&owner)
+}
+
+/// Recognize a catalogue name only. The bounded reader must still verify
+/// canonical syntax, safety, Sort 0, the entry key and the sealed closure.
+pub fn reduction_name(module: &str, name: &str) -> bool {
+    let Some(id) = module.strip_prefix("OMAReductions.R_") else {
+        return false;
+    };
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    let Some(index) = name.strip_prefix(&format!("OMA.R_{id}.H")) else {
+        return false;
+    };
+    !index.is_empty() && !index.starts_with('0') && index.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[test]
+fn qualification_identities_and_proposition_names_are_exact() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    assert!(permitted(&format!("{a},{b}"), a));
+    for list in [
+        String::new(),
+        b.to_string(),
+        format!("{a},*"),
+        format!("{a},{b},{b}"),
+        format!("{a},{}", Uuid::nil()),
+    ] {
+        assert!(!permitted(&list, a));
+    }
+    let m = "OMAReductions.R_abc_R1";
+    assert!(reduction_name(m, "OMA.R_abc_R1.H23"));
+    for n in [
+        "OMA.R_abc_R1.H",
+        "OMA.R_abc_R1.H0",
+        "OMA.R_abc_R1.H01",
+        "OMA.R_abc_R1.H1.extra",
+        "OMA.R_other.H1",
+    ] {
+        assert!(!reduction_name(m, n));
+    }
+}
+
 impl Request {
+    pub fn source_limit(&self) -> usize {
+        qed_source::check::source_limit(
+            &self.environment,
+            self.visibility == Visibility::Private,
+            self.fresh,
+            qualification_owner(self.owner, &self.environment),
+        )
+    }
+
+    /// Only an owner-scoped, fresh check can register a challenge. No statement
+    /// is evidence for a theorem, including another statement in the same file.
+    pub fn private_challenge(&self) -> Option<std::collections::BTreeSet<&str>> {
+        let Subject::Challenge { statements } = &self.subject else {
+            return None;
+        };
+        let names: std::collections::BTreeSet<_> = statements.iter().map(String::as_str).collect();
+        (self.environment == "v4.33.1-fc-9097e2f9"
+            && self.fresh
+            && self.candidate.is_none()
+            && self.visibility == Visibility::Private
+            && !self.namespace.is_empty()
+            && !names.is_empty()
+            && !names.contains("")
+            && names.len() == statements.len())
+        .then_some(names)
+    }
+
     /// The path a check of this request tries first: the batch path for a batch item, the lane
     /// otherwise (decision 1). The worker moves a check that a slot cannot take at once to the
     /// batch path ([`rules::first`]).

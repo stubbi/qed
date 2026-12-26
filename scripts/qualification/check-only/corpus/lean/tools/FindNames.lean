@@ -32,9 +32,10 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"{n}\t{(privateToUserName? n).getD n}"
       return 0
     | none => return 1
-  | ["sorry", m] =>
-    let env ← importModules #[{ module := m.toName }] {}
-    let some idx := env.getModuleIdx? m.toName | return 1
+  | "sorry" :: parts@(_ :: _) =>
+    let m := parts.foldl Name.str Name.anonymous
+    let env ← importModules #[{ module := m }] {}
+    let some idx := env.getModuleIdx? m | return 1
     let mut found : Array Name := #[]
     for (n, ci) in env.constants.map₁.toList do
       if env.getModuleIdxFor? n == some idx && !n.isInternal then

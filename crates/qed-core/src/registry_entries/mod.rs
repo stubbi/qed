@@ -273,7 +273,7 @@ impl Entry {
         }
         if let Some(r) = self.library.iter().find(|r| {
             !is_sha256(&r.closure_sha256)
-                || !is_lean_module(&r.module)
+                || !is_library_module(&r.module)
                 || r.name.is_empty()
                 || r.name.len() > MAX_CONSTANT_BYTES
         }) {
@@ -614,6 +614,15 @@ pub fn is_lean_module(name: &str) -> bool {
                 && p.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
         })
+}
+
+/// Keep submitted names plain. Libraries also use quoted file components.
+pub(crate) fn is_library_module(name: &str) -> bool {
+    use crate::library_replay::{components, escaped};
+    is_lean_module(name)
+        || (name.len() <= MAX_NAME_BYTES
+            && name.contains('«')
+            && escaped(&components(name)).as_deref() == Ok(name))
 }
 
 /// The account a namespace belongs to, or why the name is not a namespace. A namespace is the

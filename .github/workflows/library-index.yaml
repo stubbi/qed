@@ -1,0 +1,84 @@
+# Builds qed-index, the library indexer of ADR 0057 (Work 2, deploy/lean/index/QedIndex.lean), and
+# checks it on the fixture of crates/qed-verify/tests/fixtures/library-index: what it leaves out,
+# its module graph, keys, attributes, citations and syntax, and that QED's bounded reader takes its
+# output (scripts/library-index-check.sh). It runs on a push to any branch that changes the
+# indexer, its reader or the fixture. It gates nothing: it has no pull_request trigger and the merge
+# train does not read it.
+name: Library index
+
+on:
+  push:
+    paths:
+      - .github/workflows/library-index.yaml
+      - deploy/lean/index/**
+      - deploy/lean/build-index.sh
+      - crates/qed-verify/tests/fixtures/library-index/**
+      - crates/qed-core/src/library_index.rs
+      - crates/qed-core/src/library_index/**
+      - crates/qed-core/src/search/**
+      - crates/qed-verify/src/library_index.rs
+      - scripts/library-index-check.sh
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # The pins of deploy/verify/Dockerfile.
+  LEAN_VERSION: 4.33.1
+  LEAN_SHA256: 890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235
+
+jobs:
+  fixture:
+    name: index of the fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Lean
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "${LEAN_SHA256}  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean" --strip-components=1
+          echo "$RUNNER_TEMP/lean/bin" >>"$GITHUB_PATH"
+
+      - name: Build qed-index
+        run: |
+          sh deploy/lean/build-index.sh "$RUNNER_TEMP/qed-index"
+          echo "$RUNNER_TEMP/qed-index/bin" >>"$GITHUB_PATH"
+
+      - name: Index the fixture
+        run: scripts/library-index-check.sh "$RUNNER_TEMP/library-index-check"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Build qed-verify
+        run: |
+          cargo build --locked --release -p qed-verify
+          echo "$PWD/target/release" >>"$GITHUB_PATH"
+
+      - name: Read the index with QED's reader
+        run: scripts/library-index-check.sh "$RUNNER_TEMP/library-index-read"
+
+      - name: Keep the output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: library-index-fixture
+          path: ${{ runner.temp }}/library-index-check/index.ndjson

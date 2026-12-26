@@ -252,7 +252,11 @@ pub(super) async fn locked_owner(
 }
 
 pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
-    batch.validate()?;
+    // Check structure and aggregate bounds before taking a connection. Defer only
+    // the owner-specific exception to the authenticated grant below.
+    let extended = batch.items.iter().any(|i| matches!(&i.input,
+        qed_source::verification::Input::Export(spec) if spec.fields.source.len() > qed_source::check::MAX_SOURCE_BYTES));
+    batch.validate_for_owner(extended)?;
     let request_id = Uuid::parse_str(&batch.request_id).map_err(|e| anyhow::anyhow!(e))?;
     let bytes = serde_json::to_vec(batch).map_err(anyhow::Error::from)?;
     let digest = crate::sha256_hex(&bytes);
@@ -271,6 +275,11 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
     client_lock(&mut tx, owner).await?;
     let client: Client = sqlx::query_as("select c.owner_id, c.environments from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.owner_id = $2 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
         .bind(&token_sha256).bind(owner).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
+    if extended
+        && !crate::export_check::qualification_owner(owner, qed_source::check::FC_ENVIRONMENT)
+    {
+        batch.validate()?;
+    }
     // A replay must not disclose an earlier batch outside the current grant.
     if batch
         .items

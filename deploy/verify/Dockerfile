@@ -78,6 +78,9 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
 # It is not a kernel, and no environment descriptor selects it.
 RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-view-report.sh /opt/qed-view-report/v4.33.1; \
     sha256sum /opt/qed-view-report/v4.33.1/bin/qed-view-report
+# The library indexer of ADR 0057, Work 2 (docs/library-index.md), for the exact v4.33.1 pin. It is
+# not a kernel: it writes search data, which no verdict reads.
+RUN PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-index.sh /opt/qed-index/v4.33.1
 # qed-lean4lean is lean4lean's Main.lean with QED's module lookup, one import for several modules
 # and the rule for a name a module's imports have (deploy/lean/replay). Its replay is a copy of
 # replayFromImports from Lean4Lean/Replay.lean, so the build first checks that this file is the one
@@ -133,6 +136,38 @@ RUN for env in /opt/qed/environments/env-v*-core.json; do \
       --release leanprover/lean4:v4.33.1 --distribution-sha256 "${LEAN_4_33_1_SHA256}" \
       --os linux --architecture amd64 --out /opt/qed/environments/toolchain-v4.33.1.json
 
+# Recreate the FC name table from the pinned library on the build host. Only
+# the table reaches /opt/qed. The library stays a read-only input mount.
+FROM ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef AS fc_library
+FROM environments AS fc_table
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /tmp
+RUN --network=none --mount=type=bind,from=fc_library,source=/opt/env/v4.33.1-fc-9097e2f9/lib/lean,target=/input/lean <<'TABLE'
+set -euo pipefail
+export LC_ALL=C HOME=/tmp LEAN_PATH=/input/lean LEAN_SYSROOT=/opt/lean/v4.33.1 LEAN_ABORT_ON_PANIC=1
+export PATH=/opt/qed-export/v4.33.1/bin:/opt/lean/v4.33.1/bin:/usr/local/bin:/usr/bin:/bin
+# Same public module order and quoting as scripts/qualification/name-table/build.py.
+find /input/lean -type f -name '*.olean' -printf '%P\n' | awk -F/ '
+{
+  sub(/[.]olean$/, "", $NF)
+  for(i=1;i<=NF;i++){
+    if ($i !~ /^[A-Za-z0-9_\047.-]+$/) exit 1
+    printf "%s", (i==1 ? "" : ".")
+    printf "%s", ($i ~ /^[A-Za-z_][A-Za-z0-9_\047]*$/ ? $i : "«" $i "»")
+  }
+  print ""
+}' | sort -u > /tmp/roots
+mapfile -t roots < /tmp/roots
+test "${#roots[@]}" = 10877
+image=ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
+env_id=v4.33.1-fc-9097e2f9
+mkdir -p /opt/qed/name-tables
+qed-export --library Init Std Lean Lake "${roots[@]}" |
+  qed-verify name-table --environment "$env_id" --image "$image" --out table
+echo 'f9f1ddd2fb148c85488fd707b68a21b0a413949e97f6e988e08ea546847703fc  table' | sha256sum --check
+install -m 0444 table "/opt/qed/name-tables/$env_id.bin"
+TABLE
+
 FROM debian
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts. bubblewrap
@@ -158,12 +193,14 @@ COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
 COPY --from=lean /opt/qed-export-input/v4.33.1/bin/qed-leanchecker-export /opt/qed-export/v4.33.1/bin/qed-leanchecker-export
 COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-export/v4.33.1/bin/qed-view-report
+COPY --from=lean /opt/qed-index/v4.33.1/bin/qed-index /opt/qed-export/v4.33.1/bin/qed-index
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export /opt/lean4lean/v4.33.1/bin/qed-lean4lean-export
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=environments /opt/qed/environments /opt/qed/environments
+COPY --from=fc_table /opt/qed/name-tables /opt/qed/name-tables
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify
 USER 65534:65534

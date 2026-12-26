@@ -32,29 +32,52 @@ impl Given for Approved {
 }
 
 pub(super) struct Mounted {
+    resolver: Option<super::imports::Resolver>,
     analyzer: Arc<Analyzer>,
     tables: BTreeMap<String, Table>,
 }
 
-struct Table {
-    path: PathBuf,
-    sha256: String,
-    image: String,
+pub(super) struct Table {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+    pub(super) image: String,
     version: String,
     githash: String,
 }
 
 impl Mounted {
+    /// The digest `QED_EXPORT_NAME_TABLES` pins for `environment`'s table.
+    pub(super) fn table_sha256(&self, environment: &str) -> Option<&str> {
+        self.tables.get(environment).map(|t| t.sha256.as_str())
+    }
+
     pub fn new(
         analyzer: Arc<Analyzer>,
         environments: &BTreeMap<String, EnvironmentRecord>,
         serving: &qed_core::export_check::Serving,
+        pool: sqlx::PgPool,
+        counted: &BTreeMap<String, Vec<(String, String)>>,
     ) -> anyhow::Result<Self> {
         let pins = std::env::var("QED_EXPORT_NAME_TABLES")
             .context("export checks need QED_EXPORT_NAME_TABLES")?;
         let tables = tables(&pins, environments).context("invalid QED_EXPORT_NAME_TABLES")?;
         check_mounts(&tables, serving)?;
-        Ok(Self { analyzer, tables })
+        let fc = super::entries::FC;
+        let resolver = if serving.serves(fc) {
+            Some(super::imports::Resolver::new(
+                pool,
+                tables.get(fc).context("missing FC table")?,
+                environments.get(fc).context("missing FC environment")?,
+                counted.get(fc).context("missing FC profile")?,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            analyzer,
+            tables,
+            resolver,
+        })
     }
 }
 
@@ -148,7 +171,12 @@ fn request(
     if !req.imports.is_empty() {
         return Err(unsupported());
     }
+    let mut statements = Vec::new();
     let target = match &req.subject {
+        Subject::Challenge { statements: names } if req.private_challenge().is_some() => {
+            statements.clone_from(names);
+            None
+        }
         Subject::Module => None,
         Subject::Pair {
             target: Target::Library { name },
@@ -174,11 +202,15 @@ fn request(
         lean_githash: table.githash.clone(),
         registry_imports: BTreeMap::new(),
         registry: Vec::new(),
-        statements: Vec::new(),
+        sealed_registry: None,
+        statements,
         target,
         namespace: BTreeMap::new(),
         canonical_out: Some(work.join("canonical.export")),
-        entries_out: None,
+        entries_out: (req.environment == super::entries::FC
+            && req.visibility == qed_core::export_check::Visibility::Private
+            && !req.namespace.is_empty())
+        .then(|| work.join("entries.ndjson")),
     })
 }
 
@@ -194,7 +226,34 @@ impl Reader for Mounted {
             .tables
             .get(&req.environment)
             .ok_or_else(|| ReadError::Fault("no pinned name table for this environment".into()))?;
-        let ask = request(req, table, export, work)?;
+        let (ask, loaded) = if req.imports.is_empty() {
+            (request(req, table, export, work)?, None)
+        } else {
+            let resolver = self
+                .resolver
+                .as_ref()
+                .ok_or_else(|| ReadError::Fault("no registry resolver".into()))?;
+            let modules = resolver.load(req).await?;
+            let mut base = req.clone();
+            base.imports.clear();
+            base.subject = Subject::Module;
+            let mut ask = request(&base, table, export, work)?;
+            let req = req.clone();
+            let work = work.to_owned();
+            let data = modules.clone();
+            let ask = tokio::task::spawn_blocking(move || {
+                super::imports::prepare(&req, &mut ask, &work, &data)?;
+                Ok::<_, anyhow::Error>(ask)
+            })
+            .await
+            .map_err(|e| ReadError::Fault(e.to_string()))?
+            .map_err(|_| ReadError::Refused {
+                code: "target_unknown".into(),
+                message: "The supplied imports do not resolve to an eligible statement.".into(),
+                next_step: "Use a statement entry in the supplied challenge.".into(),
+            })?;
+            (ask, Some(modules))
+        };
         let started_at = steps::now();
         // Only Analyzer::delta authenticates the table and applies the child's CPU and memory
         // limits. It refuses to run in process even with QED_ANALYSIS=in-process.
@@ -211,9 +270,25 @@ impl Reader for Mounted {
             Outcome::Read(r) => *r,
         };
         let req = req.clone();
-        tokio::task::spawn_blocking(move || checked(&req, ask, reading, started_at, usage))
-            .await
-            .map_err(|e| ReadError::Fault(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let resolved = if let Some(modules) = loaded {
+                let header = super::closure_input::imports(&reading, &req.imports, &modules)
+                    .map_err(|e| ReadError::Fault(e.to_string()))?;
+                Some((modules, header))
+            } else {
+                None
+            };
+            let mut read = checked(&req, ask, reading, started_at, usage)?;
+            if let Some((modules, header)) = resolved {
+                read.resolved = Some(Arc::new(
+                    super::imports::bind(&req, &read, header, &modules)
+                        .map_err(|e| ReadError::Fault(e.to_string()))?,
+                ));
+            }
+            Ok(read)
+        })
+        .await
+        .map_err(|e| ReadError::Fault(e.to_string()))?
     }
 }
 
@@ -233,7 +308,8 @@ fn checked(
         || r.export_bytes != req.export.bytes
         || r.export_bytes > delta::MAX_EXPORT_BYTES
         || r.name_table_sha256 != ask.name_table_sha256
-        || !r.registry_modules.is_empty()
+        || r.registry_modules.is_empty() != req.imports.is_empty()
+        || ask.sealed_registry.is_some() != !req.imports.is_empty()
         || r.library_imports.len() > delta::MAX_IMPORTS
     {
         return Err(ReadError::Fault(
@@ -257,6 +333,7 @@ fn checked(
 }
 
 fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> anyhow::Result<Read> {
+    let entries = super::entries::verified(&ask, &r)?;
     let canonical = ask.canonical_out.context("missing canonical output")?;
     ensure!(
         r.canonical.form == qed_verify::canonical::FORM
@@ -265,8 +342,9 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
             && file_sha256(&canonical)? == r.canonical.sha256,
         "canonical export differs"
     );
-    let (declarations, digest) = listed(&r)?;
+    let (declarations, digest) = listed(&r, &ask.statements)?;
     let mut claim = ReadClaim {
+        conditional: !ask.statements.is_empty(),
         axioms: declarations
             .iter()
             .flat_map(|d| d.axioms.iter().cloned())
@@ -308,12 +386,21 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
         }
         _ => anyhow::bail!("unresolved or unexpected target"),
     }
+    // Native exports may name Init twice. Preserve the order used by kernel_input.
+    let mut seen = BTreeSet::new();
+    let library_modules = r
+        .library_imports
+        .into_iter()
+        .filter(|m| seen.insert(m.clone()))
+        .collect();
     Ok(Read {
+        resolved: None,
+        entries,
         canonical,
         canonical_sha256: r.canonical.sha256,
         canonical_bytes: r.canonical.bytes,
         form: r.canonical.form,
-        library_modules: r.library_imports,
+        library_modules,
         image: ask.image,
         name_table_sha256: r.name_table_sha256,
         target_sha256: r.target_sha256,
@@ -345,8 +432,12 @@ fn linked(ask: DeltaRequest, r: Reading, started_at: String, usage: Usage) -> an
 
 /// Entry summaries and declarations have the same order. One inductive entry can cover several
 /// names. The trailing copies already in the library are absent from the canonical export.
-fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
+fn listed(
+    r: &Reading,
+    statements: &[String],
+) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
     let mut declarations = Vec::new();
+    let mut requested: BTreeSet<_> = statements.iter().collect();
     let mut hashes = Vec::new();
     let mut seen = BTreeSet::new();
     let mut declared = r.declarations.iter();
@@ -364,7 +455,8 @@ fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
                     && seen.insert(name)
                     && d.entry == Some(index as u32)
                     && !d.left_out
-                    && !d.statement_entry
+                    && d.statement_entry == requested.remove(name)
+                    && (!d.statement_entry || (!d.copy && d.kind == "theorem"))
                     && is_sha256(&d.type_sha256)
                     && is_sha256(&d.statement_sha256)
                     && is_sha256(&d.closure_sha256),
@@ -388,7 +480,8 @@ fn listed(r: &Reading) -> anyhow::Result<(Vec<Declared>, DeclarationsDigest)> {
         }
     }
     ensure!(
-        r.canonical.declarations == declarations.len() as u64
+        requested.is_empty()
+            && r.canonical.declarations == declarations.len() as u64
             && declared.all(|d| d.copy
                 && d.left_out
                 && d.entry.is_none()

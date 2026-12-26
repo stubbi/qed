@@ -58,6 +58,7 @@ COHORT_SALT = "adr-0056-qualification"
 COHORT_COMMIT = "44812125158ab5f428fa97e5b8f7c693a711495a"
 # qed_source::check::MAX_SOURCE_BYTES. An over-limit pair cannot qualify.
 MAX_SOURCE_BYTES = 256 << 10
+FC_QUALIFICATION_BYTES = 512 << 10
 OUTCOMES = ("pass", "fail", "refused", "fault")
 # The counted kernels of each environment's profile, by step name: "both counted kernels" of ADR
 # 0056, named as the run records them (crates/qed-core/src/db/record.rs on feat/check-run). The
@@ -83,7 +84,15 @@ def log(*a):
 
 
 def load_steps(path=LOCAL_STEPS):
-    return json.loads(Path(path).read_text())
+    steps = json.loads(Path(path).read_text())
+    if Path(path).resolve() == Path(LOCAL_STEPS).resolve() and os.environ.get("QED_GATE_TABLE"):
+        for need in ("reader", "kernels", "roundtrip", "request"):
+            steps["capabilities"][need]["ready"] = True
+        steps["commands"]["roundtrip"]["argv"] = [
+            sys.executable, str(Path(__file__).with_name("roundtrip.py"))]
+        steps["commands"]["kernel_request"] = {
+            "argv": steps["commands"]["roundtrip"]["argv"], "cases": ["parser/rule-1-respelled-line"]}
+    return steps
 
 
 def ready_needs(mode, steps, env=os.environ):
@@ -144,9 +153,15 @@ def plan(cases, index, mode, steps, env=os.environ):
                 out.append(f"{n}: {w}")
         if mode == "local":
             cmd = command_of(c)
+            supported = steps["commands"].get(cmd, {}).get("cases")
+            if supported is not None and cid not in supported:
+                out.append(f"local command {cmd} does not yet support {cid}")
             if not steps["commands"].get(cmd, {}).get("argv"):
                 w = steps["commands"].get(cmd, {}).get("waits_for", [])
                 out.append(f"local command {cmd}: " + ("waits for " + ", ".join(w) if w else "not set"))
+        for name in (c.get("fuzz") or {}).get("from", []):
+            if index.get("cases", {}).get(name, {}).get("status") != "made":
+                out.append(f"missing parser fixture {name}")
         e = c.get("export", {})
         src = by_id.get(e["same_as"], {}).get("id") if "same_as" in e else cid
         rec = index.get("cases", {}).get(src or "", {})
@@ -484,18 +499,19 @@ def cmd_prepare(args):
     out = Path(args.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     tc = corpus.Toolchain(args.image, Path(args.work), args.env_dir)
-    use_delta = tc.has_delta()
+    if not tc.has_delta():
+        raise SystemExit("Cohort preparation requires native qed-export --delta")
     shard, of = (int(x) for x in args.shard.split("/"))
     pairs = [p for k, p in enumerate(co["pairs"]) if k % of == shard]
-    made = {"schema": "qed.check-only-prepared/v1", "made_by": "qed-export --delta" if use_delta
-            else "cut from qed-export's closure export", "pairs": {}, "modules": {}}
+    made = {"schema": "qed.check-only-prepared/v1", "made_by": "qed-export --delta",
+             "pairs": {}, "modules": {}}
 
     def one(p):
         sources = {m: cohort_source(repo, co["modules"][m]["path"]) for m in p["challenge"]}
         sources["QedSubmission"] = cohort_source(repo, p["proof"])
         root = "p-" + hashlib.sha256(p["proof"].encode()).hexdigest()[:16]
         res = corpus.compile_unit(tc, unit=p["proof"], sources=sources, root=root,
-                                  use_delta=use_delta)
+                                  use_delta=True)
         rec = {"modules": {}}
         for mod, (d, raw, err, why) in res.items():
             if err:
@@ -534,6 +550,8 @@ class LocalBackend:
 
     def run(self, command, request):
         argv = self.steps["commands"][command]["argv"]
+        if command in ("roundtrip", "kernel_request"):
+            request = {**request, "timeout_s": self.timeout}
         t0 = time.monotonic()
         try:
             p = subprocess.run(argv, input=json.dumps(request).encode(), capture_output=True,
@@ -541,6 +559,9 @@ class LocalBackend:
         except subprocess.TimeoutExpired:
             return {"outcome": None, "error": f"no result in {self.timeout} s"}
         wall = int((time.monotonic() - t0) * 1000)
+        if p.returncode:
+            return {"outcome": None, "error": f"exit {p.returncode}: "
+                    + p.stderr.decode(errors="replace")[-600:]}
         try:
             res = json.loads(p.stdout.decode())
         except ValueError:
@@ -762,9 +783,29 @@ def display_source(request):
         if request["case"].startswith(("cohort/", "cohort-module/")):
             raise ValueError("the prepared module has no Lean source")
         return "-- Synthetic qualification export without a Lean source.\n"
-    if len(source.encode()) > MAX_SOURCE_BYTES:
-        raise ValueError(f"source_too_large: at most {MAX_SOURCE_BYTES} bytes")
+    submit = request.get("submit") or {}
+    # Only the server can decide whether the authenticated owner is approved.
+    extended = (request["case"].startswith(("cohort/", "cohort-module/"))
+                and submit.get("environment") == ENVIRONMENT and submit.get("visibility") == "private"
+                and submit.get("fresh") is True)
+    limit = FC_QUALIFICATION_BYTES if extended else MAX_SOURCE_BYTES
+    if len(source.encode()) > limit:
+        raise ValueError(f"source_too_large: at most {limit} bytes")
     return source
+
+
+def server_intervals(status):
+    """Database clock only. The first worker claim sets started_at, even after a retry."""
+    from datetime import datetime, timedelta
+    try:
+        created, started, ended_at = (datetime.fromisoformat(status[k].replace("Z", "+00:00"))
+                                      for k in ("created_at", "started_at", "ended_at"))
+        if any(t.tzinfo is None for t in (created, started, ended_at)) or not created <= started <= ended_at:
+            return {}
+        return {"queue_ms": (started - created) // timedelta(milliseconds=1),
+                "start_to_end_ms": (ended_at - started) // timedelta(milliseconds=1)}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return {}
 
 
 class ApiBackend:
@@ -828,13 +869,14 @@ class ApiBackend:
             if request.get("path") == "batch":
                 return self.batch(request, t0)
             sha, refused = self.upload(self.api, request["export"])
+            upload_ms = int((time.monotonic() - t0) * 1000)
             if refused:
                 return {**refused, "at": "upload",
                         "timing": {"answer_ms": int((time.monotonic() - t0) * 1000)}}
             body = {"environment": request["submit"].get("environment") or self.environment,
                     **self.fields(request, sha)}
             # Decision 10 times the check request. The client already uploaded the export.
-            t0 = time.monotonic()
+            before_upload, t0 = t0, time.monotonic()
             code, reply, _ = self.api.request("POST", "/api/v1/checks", body,
                                               headers={"Idempotency-Key": str(uuid.uuid4())})
             if code >= 400:
@@ -848,7 +890,11 @@ class ApiBackend:
                 path, path + "/events" if reply.get("events_url") else None, t0)
             if status.get("id") != reply["id"]:
                 raise ValueError("status is for another check")
-            return self.result(self.api, request, status, counted_ms, sealed_ms, how)
+            result = self.result(self.api, request, status, counted_ms, sealed_ms, how)
+            result["timing"].update(upload_ms=upload_ms, **server_intervals(status))
+            if counted_ms is not None:
+                result["timing"]["upload_to_counted_ms"] = int((t0 - before_upload) * 1000) + counted_ms
+            return result
 
     def unknown_reference(self, body, original):
         """Repeat the refused import with an unknown hash. Only the echoed hash may differ."""
@@ -1015,6 +1061,9 @@ def registered_entries(status, result, environment):
             statements.add(entry["names"][0])
     if statements != set(result["attestation"]["subject"]["asks"].get("statements", [])):
         raise ValueError("registered statements differ from the requested challenge")
+    result["definitions"] = sorted(e["names"][0] for e in status["entries"]
+                                   if e.get("kind") == "definition" and e["statement"] is False
+                                   and len(e["names"]) == 1)
     result["statements"] = sorted(statements)
     return by_name
 
@@ -1224,12 +1273,23 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
                    "kernel_request": c.get("kernel_request"), "fuzz": c.get("fuzz"),
                    "world": c.get("world") or e.get("world"), "load": c.get("load"),
                    "source": c.get("source"), "expect": c["expect"]}
+        if mode == "local" and (request["kernel_request"] or request["fuzz"]):
+            request["image"] = index.get("image")
         if request["kernel_request"]:
             request["kernel_request"] = {
                 **request["kernel_request"],
+                "export_sha256": rec.get("sha256"),
                 "registry_module_exports": [str(Path(corpus_dir) / index["cases"][m]["file"])
                                             for m in request["kernel_request"].get("registry_modules", [])
                                             if index["cases"].get(m, {}).get("file")]}
+        if request["fuzz"] and mode == "local":
+            exports = {}
+            for name in request["fuzz"]["from"]:
+                item = index["cases"].get(name, {})
+                if item.get("status") == "made":
+                    exports[name] = {"file": str(Path(corpus_dir) / item["file"]),
+                                     "sha256": item["sha256"]}
+            request["fuzz"] = {**request["fuzz"], "exports": exports}
         request["source_text"] = source_of(origin_export)
         res = safe_run(backend, command_of(c), request)
         if mode == "local" or "sent" not in res:
@@ -1240,7 +1300,31 @@ def run_corpus(backend, cases, index, corpus_dir, mode, steps, args, write):
     return results
 
 
-def cohort_target(baseline, modules):
+def reduction_target(name, owner, directory, item):
+    """Match a catalogue reduction hypothesis to its named safe definition of type Sort 0."""
+    if (not directory or not item or not owner or not re.fullmatch(r"OMAReductions\.R_[A-Za-z0-9_]+", owner)
+            or not re.fullmatch(re.escape("OMA." + owner.split(".")[1]) + r"\.H[1-9][0-9]*", name)):
+        return False
+    sha = item.get("sha256")
+    if not digest(sha) or item.get("file") != f"{sha}.ndjson":
+        return False
+    path = Path(directory) / item["file"]
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as f:
+        raw = f.read((16 << 20) + 1)
+    if len(raw) > 16 << 20 or len(raw) != item.get("bytes") or corpus.sha256(raw) != sha:
+        return False
+    delta = corpus.Closure(raw.decode())
+    found = [d["def"] for d in delta.decls if "def" in d
+             and corpus.show_name(delta.parts(d["def"]["name"])) == name]
+    if len(found) != 1 or found[0].get("safety") != "safe":
+        return False
+    root = found[0]["type"]
+    return delta.exprs[root] == {"ie": root, "sort": 0} and type(delta.exprs[root]["sort"]) is int
+
+
+def cohort_target(baseline, modules, directory=None, item=None):
     """A missing catalogue entry must never silently become a library target."""
     name = name_of(baseline.get("target"))
     if not name:
@@ -1248,8 +1332,13 @@ def cohort_target(baseline, modules):
     owner = baseline.get("target_module")
     if not modules and (not owner or owner.split(".")[0] not in OMA_LIBS):
         return {"library": name}
-    matches = [r["entries"][name] for mod, r in modules.items()
-               if (not owner or owner == mod) and name in r.get("statements", []) and name in r["entries"]]
+    try:
+        matches = [r["entries"][name] for mod, r in modules.items()
+                   if (not owner or owner == mod) and name in r["entries"]
+                   and (name in r.get("statements", []) or
+                        (name in r.get("definitions", []) and reduction_target(name, owner, directory, item)))]
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError, OverflowError) as err:
+        raise LookupError(f"cannot resolve the prepared target for {name}") from err
     if len(matches) != 1:
         raise LookupError(f"no unique statement entry for {name}")
     return {"entry": matches[0]}
@@ -1266,7 +1355,7 @@ def load_prepared(directory):
     return {"pairs": pairs}
 
 
-def prepared_source(directory, item):
+def prepared_source(directory, item, environment):
     """Verify the prepared files before using them. Bound reads even with a bad manifest."""
     sha, src = item.get("sha256"), item.get("source_sha256")
     if not digest(sha) or not digest(src) or item.get("file") != f"{sha}.ndjson":
@@ -1274,10 +1363,11 @@ def prepared_source(directory, item):
     path = Path(directory) / f"{src}.lean"
     if path.is_symlink() or not path.is_file():
         raise ValueError("the prepared source file is missing")
+    limit = FC_QUALIFICATION_BYTES if environment == ENVIRONMENT else MAX_SOURCE_BYTES
     with path.open("rb") as f:
-        source = f.read(MAX_SOURCE_BYTES + 1)
-    if len(source) > MAX_SOURCE_BYTES:
-        raise ValueError(f"source_too_large: {path.stat().st_size} bytes, limit {MAX_SOURCE_BYTES}")
+        source = f.read(limit + 1)
+    if len(source) > limit:
+        raise ValueError(f"source_too_large: {path.stat().st_size} bytes, limit {limit}")
     if len(source) != item.get("source_bytes") or corpus.sha256(source) != src:
         raise ValueError("prepared source changed since compilation")
     export = Path(directory) / item["file"]
@@ -1333,7 +1423,7 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
         if args.mode == "api":
             try:
                 for mod in [*pair["challenge"], "QedSubmission"]:
-                    sources[mod] = prepared_source(prepared_dir, rec["modules"][mod])
+                    sources[mod] = prepared_source(prepared_dir, rec["modules"][mod], args.environment)
             except (KeyError, OSError, ValueError) as err:
                 return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
                         "why_not": [f"{mod}: {err}"], "baseline": pair["baseline"]}
@@ -1354,7 +1444,8 @@ def run_cohort(backend, prepared, cohort, prepared_dir, args, write):
                 if header is None:
                     raise LookupError("missing solution import header")
                 imports = {m: h for m, h in imports.items() if m in header}
-                target = cohort_target(pair["baseline"], modules)
+                owner = pair["baseline"].get("target_module")
+                target = cohort_target(pair["baseline"], modules, prepared_dir, rec["modules"].get(owner))
             except LookupError as err:
                 return {"kind": "cohort", "proof": pair["proof"], "path": path, "ran": False,
                         "why_not": [str(err)], "baseline": pair["baseline"]}
@@ -2031,7 +2122,8 @@ def check_cohort_record(row, meta, subject, modules, args, prepared):
         name = "QedSubmission"
         namespace += "/" + corpus.sha256(proof.encode())
         dependencies = {m: modules[m] for m in pair["challenge"]}
-        target = cohort_target(pair["baseline"], dependencies)
+        owner = pair["baseline"].get("target_module")
+        target = cohort_target(pair["baseline"], dependencies, args.prepared, prepared.get((None, owner)))
         if subject["asks"] != asked_for({"target": target}):
             raise ValueError(f"{proof}: different expected theorem or target")
         if row["result"]["outcome"] == "pass":
@@ -2056,7 +2148,7 @@ def check_cohort_record(row, meta, subject, modules, args, prepared):
     # A submitted source is display text. What QED checked is the separate declaration export.
     item = prepared.get((row.get("proof"), name))
     if (not item or subject["submitted"] != {"sha256": item["sha256"], "bytes": item["bytes"]}
-            or prepared_source(args.prepared, item) != source
+            or prepared_source(args.prepared, item, args.environment) != source
             or sorted(item.get("statements", [])) != sorted(subject["asks"].get("statements", []))):
         raise ValueError(f"{name}: no matching prepared export for this source")
     direct = {m for m in lean_header_imports(source) if m.split(".")[0] in OMA_LIBS}
@@ -2194,6 +2286,46 @@ def cmd_report(args):
     return 0 if report["gate"]["passed"] else (1 if args.strict else 0)
 
 
+def warm_placements(steps, kernels):
+    """Match both counted steps to distinct single-use slots serving identical kernel input."""
+    pools = {k["name"]: k["slot"] for k in kernels}
+    if len(set(pools.values())) != len(kernels):
+        return None
+    identities, inputs = set(), set()
+    for step in steps:
+        if step.get("kind") != "kernel" or step.get("counts") is not True:
+            continue
+        outputs = step.get("outputs")
+        if not isinstance(outputs, dict) or outputs.get("reused"):
+            return None
+        slot, digest = outputs.get("slot"), outputs.get("input_sha256")
+        pool = pools[step["name"]]
+        sandbox = step.get("sandbox")
+        if (not isinstance(slot, dict) or slot.get("role") != "kernel"
+                or not re.fullmatch(r"[a-f0-9]{16}", pool) or pool != slot.get("pool")
+                or not isinstance(sandbox, str) or not re.fullmatch(r"slot:\S+", sandbox)
+                or slot.get("sandbox") != sandbox or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            return None
+        inputs.add(digest)
+        lease, pod, generation = (slot.get(key) for key in ("lease", "pod", "generation"))
+        if (not isinstance(pod, str) or not pod.strip() or not isinstance(lease, str)
+                or type(generation) is not int or generation <= 0
+                or any(type(slot.get(k)) is not int or slot[k] < 0
+                       for k in ("ready_ms", "attach_ms", "exit_to_watch_ms"))):
+            return None
+        try:
+            parsed = uuid.UUID(lease)
+        except ValueError:
+            return None
+        if not parsed.int or str(parsed) != lease:
+            return None
+        identities.update({("lease", lease), ("pod", pod), ("generation", generation)})
+    if len(inputs) != 1 or len(identities) != 3 * len(kernels):
+        return None
+    return identities
+
+
 def lane_measurement(result, environment):
     """Keep the observed times for inspection. Only a fresh check in ready slots qualifies.
     A fallback's final steps omit the cost of the earlier attempt."""
@@ -2220,10 +2352,13 @@ def lane_measurement(result, environment):
         if (verdict, kernel.get("end"), code == 0) not in (
                 ("ok", "accepted", True), ("rejected", "rejected", False)):
             return {"why": "a counted kernel's attempt and step disagree"}
+    placements = warm_placements(att["steps"], kernels)
+    if placements is None or result.get("cache_hit") or ec.get("reused"):
+        return {"why": "missing, reused or inconsistent warm kernel placements"}
     timing = result.get("timing") or {}
     counted, sealed = timing.get("counted_ms"), timing.get("sealed_ms")
     how = timing.get("counted_seen_by")
-    sample = {}
+    sample = {"placements": placements}
     delivery = ec.get("counted_result")
     if (type(counted) is int and type(sealed) is int and 0 < counted <= sealed
             and how in ("events", "poll")
@@ -2346,7 +2481,7 @@ def judge_all(recs, metas, cases, classes, index, args):
     proofs = Counter(r["proof"] for r in lane)
     checks = Counter(r["result"].get("check_id") for r in lane)
     runs = Counter(r["result"].get("run_id") for r in lane)
-    samples, excluded = [], {}
+    samples, excluded, used = [], {}, set()
     for r in lane:
         proof, result = r["proof"], r["result"]
         check, run = result.get("check_id"), result.get("run_id")
@@ -2357,6 +2492,11 @@ def judge_all(recs, metas, cases, classes, index, args):
         if sample.get("why"):
             excluded[proof] = sample["why"]
             continue
+        identities = sample.pop("placements")
+        if used.intersection(identities):
+            excluded[proof] = "single-use slot evidence repeated across checks"
+            continue
+        used.update(identities)
         samples.append(sample)
         missing = [k for k in ("counted_ms", "cpu_ms") if sample.get(k) is None]
         if missing:

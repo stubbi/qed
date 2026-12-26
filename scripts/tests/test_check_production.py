@@ -312,6 +312,88 @@ class ProductionCheck(unittest.TestCase):
         self.assertFails(self.check(1, PARKED_CLASSES=""), "2 verify jobs are ready")
         self.assertPasses(self.check(1, PARKED_CLASSES="L,XL"), "runs in the last hour")
 
+    # PARKED_BATCH=on: batch work is parked on purpose, and only interactive verify jobs are judged.
+
+    def parked_batch(self, ready=0, ready_minutes=None, ended=5 * 3600, claimed=5 * 3600, running=0):
+        """Serve 9,907 batch jobs ready for days beside `ready` interactive ones, the oldest ready
+        for `ready_minutes`; a run last ended and the worker last claimed so many seconds ago."""
+
+        def change(body, now):
+            oldest = None if ready_minutes is None else iso(now - ready_minutes * 60)
+            body["queue"]["verify"] = {
+                "ready": 9907 + ready,
+                "held": 0,
+                "delayed": 0,
+                "classes": [verify_class("S", ready=9907 + ready, oldest_ready_since=iso(now - 3 * 86400))],
+                "interactive": {"ready": ready, "oldest_ready_since": oldest},
+            }
+            body["runs"].update(last_finished_at=iso(now - ended), running=running)
+            body["workers"][0]["last_locked_at"] = iso(now - claimed)
+
+        self.with_status(change)
+
+    def test_parked_batch_work_is_no_stall_and_needs_no_claim(self):
+        self.record(self.released)
+        self.parked_batch()
+        result = self.check(300, PARKED_BATCH="on")
+        self.assertPasses(result, "Only interactive verify jobs are judged: 0 ready.")
+        self.assertIn("verify jobs: 9907 ready", result.stdout)
+        for env in ({}, {"PARKED_BATCH": "off"}):
+            result = self.check(300, **env)
+            self.assertFails(result, "9907 verify jobs are ready")
+            self.assertIn("no worker ID for advertised revision 1111111", result.stdout)
+            self.assertNotIn("PARKED_BATCH", result.stdout)
+
+    def test_a_check_that_just_came_is_no_stall_while_batch_work_is_parked(self):
+        self.record(self.released)
+        self.parked_batch(ready=2, ready_minutes=59)
+        self.assertPasses(self.check(300, PARKED_BATCH="on"), "judged: 2 ready")
+
+    def test_fails_when_checks_wait_an_hour_while_batch_work_is_parked(self):
+        self.record(self.released)
+        self.parked_batch(ready=2, ready_minutes=61, claimed=60)
+        result = self.check(300, PARKED_BATCH="on")
+        self.assertFails(result, "2 interactive verify jobs are ready, the oldest since")
+        self.assertIn("over 1 hour ago", result.stdout)
+        self.assertNotIn("no worker ID", result.stdout)
+        # Runs end, but the advertised worker takes none of the work.
+        self.parked_batch(ready=2, ready_minutes=61, ended=60)
+        result = self.check(300, PARKED_BATCH="on")
+        self.assertFails(result, "no worker ID for advertised revision 1111111")
+        self.assertNotIn("interactive verify jobs are ready", result.stdout)
+        # Checks wait, and others end and are claimed.
+        self.parked_batch(ready=2, ready_minutes=61, ended=60, claimed=60)
+        self.assertPasses(self.check(300, PARKED_BATCH="on"), "worker revision 1111111 claimed work")
+
+    def test_does_not_judge_a_release_without_interactive_counts_while_batch_work_is_parked(self):
+        self.record(self.released)
+        self.with_status(self.stalled)
+        # Without a minute of grace the last claim is too old, were it judged.
+        result = self.check(300, PARKED_BATCH="on", LAG_MINUTES="0")
+        self.assertPasses(result, "This release does not count interactive verify jobs")
+        self.assertIn("main's latest release", result.stdout)
+
+    def test_rejects_malformed_interactive_counts_while_batch_work_is_parked(self):
+        self.record(self.released)
+        for ready, ready_minutes in [(-1, None), ("two", 5), (2, None)]:
+            with self.subTest(ready=ready):
+                self.parked_batch()
+                served = self.status
+
+                def status(now):
+                    body = served(now)
+                    body["queue"]["verify"]["interactive"] = {
+                        "ready": ready,
+                        "oldest_ready_since": ready_minutes and iso(now - ready_minutes * 60),
+                    }
+                    return body
+
+                self.status = status
+                self.assertFails(self.check(300, PARKED_BATCH="on"), "malformed run or verify-class counts")
+
+    def test_refuses_an_unknown_parked_batch(self):
+        self.assertEqual(self.check(1, PARKED_BATCH="yes").returncode, 2)
+
     def test_worker_starts_are_data_and_not_judged(self):
         # Every release starts a new worker; QedWorkerRestarting in stubbi/cloud reads restarts.
         self.with_status(

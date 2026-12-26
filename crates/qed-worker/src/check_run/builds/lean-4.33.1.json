@@ -1,0 +1,33 @@
+{
+  "build": {
+    "schema": "qed.kernel-build/v1",
+    "kernel": "lean-4.33.1",
+    "platform": "linux/amd64",
+    "toolchain": {
+      "lean": "v4.33.1",
+      "revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+      "archive_sha256": "890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235"
+    },
+    "build_image": "ghcr.io/stubbi/qed-mirror/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "recipe_sha256": "fd0389368a7f669c7d9cca6bbcc5188b126bcd4bf81588eb5e3f1363efa479d9",
+    "inputs": {
+      "deploy/lean/export-input/build.sh": "4aa772527715b2ff1dbff58f8e04df619e19b3323dd9068c5d789840746756ee",
+      "deploy/lean/export-input/leanchecker/QedCanonicalDump.lean": "c2e58322baecf045a4f6f9578caa5898e48a91ab874f667f3c0ada8989155dd5",
+      "deploy/lean/export-input/leanchecker/QedLeancheckerExport.lean": "51269ef69ece90f49ab6f68b3f28ca7276eb8a7b8f6da358d84e9f53161b5d22",
+      "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean": "40a11f3cf440055568f1cfc6b6ecae073bf392d35b44c50e66757109b65fa3e1",
+      "deploy/lean/replay/QedModules.lean": "b5e4d50750e944a1b1ebbdd5df0c8051e83293fadc219841218177f881c833b3"
+    },
+    "export_input": {
+      "argv": [
+        "/opt/qed-export/v4.33.1/bin/qed-leanchecker-export"
+      ],
+      "parser": {
+        "source": "stubbi/qed",
+        "path": "deploy/lean/export-input/leanchecker/QedLeancheckerForm.lean",
+        "sha256": "40a11f3cf440055568f1cfc6b6ecae073bf392d35b44c50e66757109b65fa3e1"
+      }
+    }
+  },
+  "binary_sha256": "4c76bf11aa51135bfe5a466cca2a99e6f86e6e9fb865fdddbd681750a065f516",
+  "identity_sha256": "8cde213f88f8fdb66a680590092162d40a5e6cb492f9bff1fc976ba7a3dd7487"
+}

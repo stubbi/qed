@@ -29,9 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Production's pins on 19 Dec 2026, as ADR 0056 Work 1 measured with them: the verifier of
-  # main-20261219182439-4d90a21 and the Formal Conjectures library.
-  VERIFY: ghcr.io/stubbi/qed-verify@sha256:daebbc88276eb7ba85f46fa8c3080ddc2d3c2d1156d653d0f7b057cbdfc9628d
+  # Production's pins on 20 Dec 2026, for this qualification run: the verifier of
+  # main-20261220193319-c9fb6c4 and the Formal Conjectures library.
+  VERIFY: ghcr.io/stubbi/qed-verify@sha256:50c2afc31b81549751261019fdadb0c141e902e2d928662ce3d2648953fefe13
   ENVIMG: ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef
   ENVID: v4.33.1-fc-9097e2f9
 
@@ -77,7 +77,7 @@ jobs:
             tiers=synthetic,core,library
             library=(--env-dir "/mnt/b/env/$ENVID")
           fi
-          python3 scripts/qualification/check-only/corpus.py build --image "$VERIFY" "${library[@]}" \
+          python3 scripts/qualification/check-only/corpus.py build --require-delta --image "$VERIFY" "${library[@]}" \
             --tiers "$tiers" --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/corpus" --jobs 4
       - name: Which classes can run
         if: ${{ !cancelled() }}

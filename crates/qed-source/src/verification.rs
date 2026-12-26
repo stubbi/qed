@@ -331,6 +331,10 @@ impl Batch {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_for_owner(false)
+    }
+
+    pub fn validate_for_owner(&self, qualification: bool) -> Result<()> {
         ensure!(self.schema == SCHEMA, "expected {SCHEMA}");
         ensure!(
             uuid(&self.request_id),
@@ -355,7 +359,7 @@ impl Batch {
             );
             bytes = bytes.saturating_add(
                 item.input
-                    .validate()
+                    .validate(&item.environment, qualification)
                     .with_context(|| format!("item {}", item.key))?,
             );
             ensure!(
@@ -432,7 +436,7 @@ impl Module {
 }
 
 impl Input {
-    fn validate(&self) -> Result<usize> {
+    fn validate(&self, environment: &str, qualification: bool) -> Result<usize> {
         match self {
             Self::Source { revision } => Ok(serde_json::to_vec(revision)?.len()),
             Self::Pair {
@@ -499,8 +503,13 @@ impl Input {
                 Ok(bytes)
             }
             Self::Export(spec) => {
-                spec.validate()
-                    .map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
+                crate::check::CheckSpec::validate_parts(
+                    &spec.export_sha256,
+                    &spec.fields,
+                    environment,
+                    qualification,
+                )
+                .map_err(|r| anyhow::anyhow!("{} ({})", r.message, r.code))?;
                 Ok(spec.fields.source.len())
             }
             Self::Project {
@@ -568,6 +577,14 @@ mod tests {
         let big: Batch =
             serde_json::from_value(item("x".repeat(crate::check::MAX_SOURCE_BYTES + 1))).unwrap();
         assert!(format!("{:#}", big.validate().unwrap_err()).contains("source_too_large"));
+        assert!(big.validate_for_owner(true).is_err());
+        let mut large = item("a".repeat(crate::check::FC_QUALIFICATION_BYTES));
+        large["items"][0]["input"]["fresh"] = serde_json::json!(true);
+        let mut large: Batch = serde_json::from_value(large).unwrap();
+        large.validate_for_owner(true).unwrap();
+        assert!(large.validate().is_err());
+        large.items[0].environment = "v4.36.0-core".into();
+        assert!(large.validate_for_owner(true).is_err());
         let mut olean = item("s".into());
         olean["items"][0]["input"]["olean"] = serde_json::json!("AAAA");
         let olean: Batch = serde_json::from_value(olean).unwrap();

@@ -265,6 +265,7 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         keep_exports_up_to: 0,
         analysis_in_child: true,
         analysis_memory_bytes: qed_verify::pipeline::analyze::DEFAULT_MEMORY_BYTES,
+        fc_post_seal: false,
         analyses_at_once: qed_verify::pipeline::analyze::DEFAULT_AT_ONCE,
         module_cache_secs,
         pisa_url: None,

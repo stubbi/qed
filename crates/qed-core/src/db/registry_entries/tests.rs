@@ -1218,9 +1218,18 @@ async fn a_may_accept_record_takes_back_everything_whose_closure_held_it() {
         )
         .await;
     let mut tx = fx.pool.begin().await.unwrap();
-    record_run_imports(&mut tx, pair_run, &[y.id])
-        .await
-        .unwrap();
+    record_sealed_imports(
+        &mut tx,
+        pair_run,
+        a,
+        E,
+        &[crate::export_check::Import {
+            module: "Lib.Y".into(),
+            hash: y.module_sha256.clone(),
+        }],
+    )
+    .await
+    .unwrap();
     record_run_imports(&mut tx, beside_run, &[w.id])
         .await
         .unwrap();
@@ -2044,4 +2053,58 @@ async fn a_name_too_long_to_index_is_refused_by_name() {
         matches!(r, Err(RecordError::Invalid(ref w)) if w.contains("1024 bytes")),
         "{r:?}"
     );
+}
+
+#[tokio::test]
+async fn current_imports_require_scope_counting_and_this_verifiers_trusted_check() {
+    let fx = fixture!();
+    let a = fx
+        .add(draft(
+            fx.alice,
+            "private",
+            "alice/drafts",
+            "Draft.A",
+            "A.secret",
+        ))
+        .await;
+    let b = fx
+        .add(draft(fx.alice, "private", "alice/drafts", "Draft.B", "B.secret").on(&[&a]))
+        .await;
+    let roots = [crate::export_check::Import {
+        module: "Draft.B".into(),
+        hash: b.module_sha256.clone(),
+    }];
+    let same = table(IMAGE, 'c');
+    let l = link(E, &[], &same);
+    let v = verifier();
+    let fetch = |owner| current_imports(&fx.pool, owner, &roots, export(1), &l, &[], &v);
+    fn send<T: Send>(t: T) -> T {
+        t
+    }
+    let CurrentImports::Ready(modules) = send(fetch(fx.alice)).await.unwrap() else {
+        panic!("missing current checks")
+    };
+    assert_eq!(modules.len(), 2);
+    assert!(matches!(
+        fetch(fx.bob).await,
+        Err(IntakeError::UnknownModule(_))
+    ));
+    let mut alias = roots.clone();
+    alias[0].module = "Other".into();
+    assert!(matches!(
+        current_imports(&fx.pool, fx.alice, &alias, export(1), &l, &[], &v).await,
+        Err(IntakeError::UnknownModule(_))
+    ));
+    assert!(
+        matches!(current_imports(&fx.pool,fx.alice,&roots,export(1),&l,&[],&h('3')).await.unwrap(),CurrentImports::Recheck(due) if due.len()==2)
+    );
+    let defect = Defect {
+        id: "blocked".into(),
+        effect: Effect::MayAccept,
+        affects: [E.to_owned()].into(),
+    };
+    assert!(matches!(
+        current_imports(&fx.pool, fx.alice, &roots, export(1), &l, &[defect], &v).await,
+        Err(IntakeError::NotCounted(_))
+    ));
 }

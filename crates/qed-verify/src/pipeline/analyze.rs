@@ -32,7 +32,7 @@ use super::{
     read_export, record_pair_verdict, restrict, signal_name,
 };
 use crate::analysis::{self, Finding, PairVerdict};
-use crate::delta::{self, DeltaRequest, InMemoryRegistry};
+use crate::delta::{self, DeltaRequest};
 use crate::env::Reference;
 use crate::export::{Export, Limits};
 use crate::spec::PairStyle;
@@ -774,10 +774,7 @@ fn answer_one(
     let answer = match asked {
         Asked::Pair(request) => Answer::Pair(Box::new(pair(&request, &turn))),
         Asked::Restrict(request) => Answer::Restrict(request.run(&turn)),
-        Asked::Delta(request) => Answer::Delta(Box::new(delta::read(
-            &request,
-            &InMemoryRegistry::new(request.registry.clone()),
-        ))),
+        Asked::Delta(request) => Answer::Delta(Box::new(delta::read_child(&request))),
     };
     let usage = Usage {
         wall_ms: ms(started.elapsed()),
@@ -921,6 +918,7 @@ mod tests {
             lean_githash: "abc".into(),
             registry_imports: BTreeMap::new(),
             registry: vec![],
+            sealed_registry: None,
             statements: vec![],
             target: None,
             namespace: BTreeMap::new(),

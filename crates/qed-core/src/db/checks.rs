@@ -508,7 +508,7 @@ async fn store_source(
         .source
         .as_ref()
         .filter(|s| {
-            (1..=qed_source::check::MAX_SOURCE_BYTES).contains(&text.len())
+            (1..=request.source_limit()).contains(&text.len())
                 && text.len() as u64 == s.bytes
                 && crate::sha256_hex(text.as_bytes()) == s.sha256
         })

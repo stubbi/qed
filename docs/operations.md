@@ -225,7 +225,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_WORKER_ID` | `worker-<commit prefix>-<random>` on releases, `worker-<random>` otherwise | Lease owner name, unique per replica. On a release the first 12 hex digits of the build commit in `GET /api/v1/status` under `workers[].name` show which build last took work at `last_locked_at`. An older worker can appear for a day after it stops. A claim does not prove the worker is still ready. |
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
-| `QED_EXPORT_CHECKS` | none (off) | Environments, comma-separated ids, in which the worker records registry entries and registry modules from checked exports (ADR 0056, decision 6; "Registry entries" in verification.md). While it names none, nothing is written to the `registry_*` tables of `0450_registry_entries.sql` and every registry lookup finds nothing. On the site it also opens the check intake (`PUT /api/v1/exports/{sha256}`, `POST /api/v1/checks`, batch items of `kind: "export"`, the MCP tool `check_export`) in those environments, with the blob store of `QED_ARTIFACTS_BUCKET` or `QED_BLOB_DIR`; without a blob store the site keeps it off and logs why. While it names none, every request of that kind answers `export_checks_off`, the reads too, the MCP server does not list `check_export` and `get_check`, and nothing is recorded. While it names one, each site process sweeps hourly the uploads no check used for 7 days (`check_exports` rows; the bytes stay in the store), and idempotency keys, source rows (`check_sources`) and upload charges (`check_upload_charges`) older than that. Per account: `check_requests_per_minute`, `upload_bytes_per_day` and `export_uploads_at_once` in `account_limits` (600, 1 GiB and 1 by default; raise `export_uploads_at_once` with `update account_limits`, or insert the account's row, until `qed-worker limits` sets it). An upload waits up to 5 s for a slot, takes at most 120 s and sends at least 256 KiB in every 5 s; one stopped for its time or pace is charged its declared length (16 MiB without one). `QED_EXPORT_UPLOADS` uploads at once per site process (2 by default; docs/web.md), an account at most one less. A stopping site process waits up to 10 s for the checks it is making and recording. Leave it unset until ADR 0056's qualification gate passes for the environment. |
+| `QED_EXPORT_CHECKS` | none (off) | Environments, comma-separated ids, in which the worker records registry entries and registry modules from checked exports (ADR 0056, decision 6; "Registry entries" in verification.md). While it names none, nothing is written to the `registry_*` tables of `0450_registry_entries.sql` and every registry lookup finds nothing. On the site it also opens the check intake (`PUT /api/v1/exports/{sha256}`, `POST /api/v1/checks`, batch items of `kind: "export"`, the MCP tool `check_export`) in those environments, with the blob store of `QED_ARTIFACTS_BUCKET` or `QED_BLOB_DIR`; without a blob store the site keeps it off and logs why. While it names none, every request of that kind answers `export_checks_off`, the reads too, the MCP server does not list `check_export` and `get_check`, and nothing is recorded. While it names one, each site process sweeps hourly the uploads no check used for 7 days (`check_exports` rows; the bytes stay in the store), and idempotency keys, source rows (`check_sources`) and upload charges (`check_upload_charges`) older than that. Per account: `check_requests_per_minute`, `upload_bytes_per_day` and `export_uploads_at_once` in `account_limits` (600, 1 GiB and 1 by default; raise `export_uploads_at_once` with `update account_limits`, or insert the account's row, until `qed-worker limits` sets it). An upload waits up to 5 s for a slot, takes at most 120 s and sends at least 256 KiB in every 5 s; one stopped for its time or pace is charged its declared length (16 MiB without one). `QED_EXPORT_UPLOADS` uploads at once per site process (2 by default; docs/web.md), an account at most one less. A stopping site process waits up to 10 s for the checks it is making and recording. Outside the private FC trial and standalone account checks, leave it unset until ADR 0056's qualification gate passes for the environment. |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
 | `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>] [path=<directory>] [licence=<SPDX id>] [name=<Name>]`. The cost class defaults to `M`. `path=` names the Lake project's directory (ADR 0009). `licence=` is recorded on a project that has none yet. `name=Mathlib` lists the repository under the registered project `mathlib`, shown as `Mathlib`. In lower case the name must follow ADR 0004's rule for registered names (a-z, 0-9 and `-`, no ending of `-` and 12 hex digits), and it cannot be combined with `path=`. A repository that already has a project keeps it, so give the name on its first line. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
@@ -241,8 +241,10 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_ELASTIC_SMALL_CLASSES` | unset (off) | Opt-in `on`: the same positive class counts become reservations in one worker-local task pool. Only S verify jobs may borrow idle slots. The global verify cap is the smaller of the summed class count and measured room; no class is unparked. See Scheduling in verification.md before changing this setting |
 | `QED_MAX_RUNS` | unset (the quotas decide) | The most verify runs at once across workers, batch and interactive together, 1 to 256, whatever room the `qed-verify` quotas leave. A library replay root counts as one of them. Slots are no runs and do not count against it; slots leave room for this many runs, each at its full need, and need it: with slots on and this unset the worker does not start. Set it when the quota is raised for slots, so that the runs stay within the node budget (stubbi/cloud#435). See "Waiting for room" in verification.md |
 | `QED_INTERACTIVE_RESERVED_RUNS` | `0` | Runs held for checks a person waits for (ADR 0055, decision 1), 0 to 32, across workers: drafts sent from the workspace, the API or MCP. Batch verify work leases the room less this many runs, a batch run taken up after a stop (ADR 0053) included; checks may take any free run. A held run stays empty while no check waits, so each costs batch work a run unless the `qed-verify` quota grows by a run with it. 0 holds none: checks borrow free slots as before. See "Room held for checks" in verification.md |
-| `QED_EXPORT_CHECKS` | unset (off) | Environment ids, separated by commas, in which QED checks submitted exports instead of compiling (ADR 0056). Unset or empty names none: the intake refuses every such request with `export_checks_off` and the worker starts no check loop. Name an environment only once ADR 0056's qualification gate passed for it and its reader, slots and kernels' export input are in the build. See "Checks of submitted exports" in verification.md |
+| `QED_EXPORT_CHECKS` | unset (off) | Environment ids, separated by commas, in which QED checks submitted exports instead of compiling (ADR 0056). Unset or empty names none: the intake refuses every such request with `export_checks_off` and the worker starts no check loop. Except for standalone account checks, name an environment only once ADR 0056's qualification gate passed for it and its reader, slots and kernels' export input are in the build. See "Checks of submitted exports" in verification.md |
+| `QED_FC_QUALIFICATION_OWNERS` | unset | Required on web and worker when serving FC. Use the same one or two comma-separated account UUIDs. Only fresh private requests from these accounts run. Remove FC from the served environments before unsetting this list. |
 | `QED_EXPORT_NAME_TABLES` | unset | Worker only. Comma-separated `<environment-id>:<image-sha256>:<table-sha256>` pins. Both digests are 64 lowercase hex digits. Mount each reviewed table at `/opt/qed/name-tables/<environment-id>.bin` on an immutable read-only volume for the worker's entire lifetime. Replace by rolling out a new worker. The worker checks file identity before reading and caches its digest by path, size and modification time. When export checks are enabled, startup checks every served table against its pin before taking jobs. A missing table, a digest mismatch or a malformed or repeated pin stops startup. With export checks disabled the setting is ignored. This setting does not enable checks. |
+| `QED_FC_WARM_IMPORTS` | unset (off) | Worker setting for private qualification or standalone account checks. A JSON list of ordered public library module names, or an array of up to 512 such lists (96 KiB total, 16 KiB per list). Only exact matches request pools. With FC listed in `QED_SLOT_ENVIRONMENTS` and positive slot share, every eligible private trial request tries resident pools. Ordinary runs retain their configured sample. Requires the FC export profile, an independently pinned table, matching environment and verifier images, FC slot sampling and a 30 s CPU limit. Leave unset outside controlled qualification or the standalone account service. |
 | `QED_EXPORT_CHECK_RUNS` | `4` | Checks of submitted exports one worker runs at once, 1 to 64; checks that ask for `kernel_time: "batch"` take at most a quarter of them, at least one. Each running check counts as a verify run in the room the worker leases. Only read while `QED_EXPORT_CHECKS` names an environment |
 | `QED_STEP_MEMORY_BY_ENVIRONMENT` | the measured table | What each step of a standalone source that imports nothing requests, by environment and role: `<environment>:<build\|export\|kernel>=<memory>,…` (512Mi to 64Gi each) replaces the measured table in `crates/qed-worker/src/step_memory.rs` (1Gi for each role in `v4.36.0-core` and `v4.33.1-core`; a request below `QED_STEP_MEMORY_MIN` is raised to it), `off` turns it off. Other runs, roles and environments keep `QED_STEP_MEMORY`. A step over its request runs once more at `QED_STEP_MEMORY`, then faults. See "Step memory by environment" in verification.md |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it until the run's record is written. A job whose worker was killed is queued again once its lease runs out; the first 20 times use no attempt (`jobs::MAX_INTERRUPTIONS`) |
@@ -255,6 +257,7 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_METRICS` | none (off) | `/metrics` and both worker probes, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_ANALYSIS` | `child` | Where a pair's exports are parsed: `child`, a child process of the worker's own binary (see "Memory"), or `in-process`, in the worker, one pair at a time |
+| `QED_FC_POST_SEAL` | 0 | Set to 1 after migration 0476 and a full handover to compatible workers. Seal ordinary FC statement pairs before the optional readers. See ADR 0060. Set to 0 and drain diagnostic reservations before rolling back to older workers. |
 | `QED_ANALYSIS_MEMORY_MIB` | 1024 | Address space of each analysis child, 256 to 1048576. A child that runs out faults its run's `analyze` step, or the export kernel steps when it was writing their files |
 | `QED_ANALYSES_AT_ONCE` | 1 | Analysis children at once. Raise it only when this many times `QED_ANALYSIS_MEMORY_MIB` fits in the container's memory limit beside the worker's own (see "Memory") |
 | `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing and recording its compiled modules for reuse, including database waits, after its verdict is recorded |
@@ -280,13 +283,14 @@ on code older than 0457 still serves, update the three columns with it.
 | `QED_PAIR_GROUP_STEP_SECS` | `600` | A member command's limit in a batch pod, 60 to 1800; a member's limit is the lesser of this and its own. A member that reaches it before its own runs its pair again alone with the full limits. A batch pod may take the sum of its members' limits, 15 s each beyond them and 300 s for its start |
 | `QED_SLOT_ENVIRONMENTS` | empty (off) | Comma-separated environment ids whose kernel steps ready slots may serve (ADR 0055, Work 4; verification.md, "Slots"). Empty, or `QED_SLOT_SHARE` at 0, makes no slot pod: every step runs as a Job, as before. With slots on, `QED_MAX_RUNS` must be set. An empty `QED_SLOT_*` setting counts as unset. Kubernetes only |
 | `QED_SLOT_SHARE` | `0` | Percentage of runs, 0 to 100, picked by a hash of the run id, whose steps slots may serve. Raise it in steps while the slot metrics stay clean |
-| `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time) |
-| `QED_SLOT_MAX` | `12` | Slot pods, ready and busy, the worker holds, up to 64. Each counts against the `qed-verify` quota as a pod with `QED_SLOT_CPU` and `QED_SLOT_MEMORY`; the room for runs counts them as taken |
-| `QED_SLOT_MEMORY`, `QED_SLOT_CPU` | `1Gi`, `500m` | A slot pod's memory, requested at the limit, and CPU request (limit 2). A command that reaches the memory runs again as a Job; a step that asks for more (an advisory kernel's export memory) runs as a Job without trying a slot |
+| `QED_SLOT_READY` | `1` | Ready slots a pool in use keeps at least, up to 16. A pool keeps more when steps arrive faster than it refills (the rate over 5 minutes times the refill time). The account checks' pair keeps at least two in each pool ("Standalone verification for all accounts") |
+| `QED_SLOT_MAX` | `12` | Slot pods, ready and busy, the worker holds, up to 64. Each counts against the `qed-verify` quota as a pod that requests `QED_SLOT_CPU` and `QED_SLOT_MEMORY`, and a memory limit of at most `QED_SLOT_LIBRARY_MEMORY`; the room for runs counts them as taken |
+| `QED_SLOT_LIBRARY_MEMORY` | `QED_SLOT_MEMORY` | The memory limit of a slot that imports more of the library than `Init` before its request comes, at least `QED_SLOT_MEMORY`, which it still requests. The room for runs then counts each new slot at this limit |
+| `QED_SLOT_MEMORY`, `QED_SLOT_CPU` | `1Gi`, `500m` | A slot pod's memory request, which is its limit too unless `QED_SLOT_LIBRARY_MEMORY` raises that, and its CPU request (limit 2). A command that reaches the memory runs again as a Job; a step that asks for more (an advisory kernel's export memory) runs as a Job without trying a slot |
 | `QED_SLOT_INPUT_MIB` | `64` | The most a step's inputs may weigh in a slot, 1 to 256 MiB; a heavier step runs as a Job. The worker sends inputs one 1 MiB frame at a time and holds at most 64 MiB of slot inputs at once |
 | `QED_SLOT_STEP_SECS`, `QED_SLOT_CPU_SECS` | `60`, `30` | Wall and CPU seconds a slot's command may take (ADR 0056: 30 s of kernel CPU). A command that reaches either runs again as a Job with the step's own limits |
 | `QED_SLOT_MAX_AGE_SECS` | `600` | A ready slot older than this, at least 60, is deleted and replaced |
-| `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot |
+| `QED_SLOT_IDLE_SECS` | `900` | A pool no step asked of for this long keeps no ready slot, except the account checks' pair, which never idles |
 | `QED_SLOT_PENDING_SECS` | `120` | Seconds the worker waits for its own slot pod to finish preparation, 10 to 600. It deletes the pod on timeout and makes another. A different worker waits the full 600 s before deleting a pending pod, since the pod's `activeDeadlineSeconds` only counts from its start |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>[,<pair-input-sha256>…]` matches exact pairs in the pinned library: one, or a cohort of up to 128, comma-separated, with optional spaces after a comma. Nothing else gets the fast path while it is set (ADR 0047). `env:<environment-id>:<library-image-sha256>` matches every pair run in that environment with that admitted library image, and no project, source or other environment (ADR 0047). `all` only after documented qualification. The settings that name this one follow its `canary:` or `env:` scope. A scope whose library is not in `QED_ENVIRONMENT_IMAGES` is logged at start and sets `qed_fast_path_inactive`. Older kernels always replay per module. |
 | `QED_LIBRARY_REPLAY`, `QED_LIBRARY_REPLAY_MEMORY`, `QED_LIBRARY_REPLAY_RUNS` | unset | Retired with the library replay (ADR 0058): QED no longer replays library images, so they change nothing. A worker that finds one set to anything but empty or `off` logs a warning naming it and starts as usual. Remove them from the deployment. |
@@ -697,7 +701,11 @@ limit, and starts with reason `killed`, mean the limit is too low.
   `OOMKilled`); one job far ahead of the others may itself be what kills its worker.
 - **No run ends.** `GET /api/v1/status` counts runs of every visibility (`runs`), the queued verify
   jobs by readiness and cost class (`queue.verify`) and the worker starts (`worker_starts`). Jobs
-  ready for over two hours with no run ending in two hours fail the Production check. A run that
+  ready for over two hours with no run ending in two hours fail the Production check. While batch
+  work is parked on purpose (`PARKED_BATCH: 'on'` in `production-check.yaml`), it judges only the
+  verify jobs a person waits for (`queue.verify.interactive`), after one hour. Any run that ends in
+  that hour, also a check of a submitted export, hides a stall of the others, and a draft the sweep
+  queues again after a fault is batch work, which waits and is not judged. A run that
   faults counts as ended, so a worker whose every run faults does not look stalled here;
   QedVerificationFaultsRising in stubbi/cloud covers that. Many `abandoned` runs with several
   worker starts mean the worker restarts before its runs end: each restart abandons the runs under
@@ -751,6 +759,10 @@ limit, and starts with reason `killed`, mean the limit is too low.
   of the N MiB it may use" is the out-of-memory killer at the step's limit (`outputs`:
   `out_of_memory_limit_bytes`). A step that asked for its measured need, below `QED_STEP_MEMORY`,
   has already run once more with `QED_STEP_MEMORY` (`earlier_attempt_out_of_memory_bytes`).
+  In the 10Gi step and 20Gi run configuration, a new attempt of an ordinary
+  v4.33.1-fc-9097e2f9 pair after a solution build memory fault requests 16Gi
+  for its unsized builds. The run still shares 20Gi. Replay and export keep
+  their limits. No writable step runs twice in the same directory.
   Where that keeps happening, set
   `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY`. Where a step at `QED_STEP_MEMORY` runs out, raise
   `QED_STEP_MEMORY` toward the namespace's LimitRange, and `QED_RUN_MEMORY` with it. A time limit
@@ -858,3 +870,72 @@ Each step gets a separate runsc sandbox using its pod's command, user, working d
 volume mounts. `collect` runs in the test process against in-memory staging. The harness
 uses loopback only, including for fetch steps. Kubelet, admission, Cilium, pod resource limits
 and the OCI seccomp profile remain outside this test.
+
+## Standalone verification for all accounts
+
+Set QED_FC_ACCESS to one of the two modes below on web and worker with QED_EXPORT_CHECKS
+set only to `v4.33.1-fc-9097e2f9`. Unset QED_FC_QUALIFICATION_OWNERS on both.
+Pin the reproduced name table and the reviewed verifier. The worker needs
+the FC slot environment, QED_FC_WARM_IMPORTS set to exactly the mode's lists,
+and one check at a time (QED_EXPORT_CHECK_RUNS=1). Removing the settings from
+both deployments disables the service. Remove them before reverting images.
+
+| Mode | Imports | `QED_FC_WARM_IMPORTS` | Export | New declarations | Source |
+|---|---|---|---|---|---|
+| `accounts-init-v1` | only `Init` | `["Init"]` | 128 KiB | 1 to 16 | 64 KiB |
+| `accounts-library-v1` | only `Init`, or `Init` and `Mathlib` | `[["Init"],["Init","Mathlib"]]` | 8 MiB | 1 to 2,048 | 256 KiB |
+
+Set `accounts-library-v1` only after QED's owner approved it (ADR 0056). A slot
+that imported Mathlib holds about 0.65 GiB once ready, so 1Gi is a fair request.
+Set `QED_SLOT_LIBRARY_MEMORY`, its limit, to 4Gi: the worker refuses to start with
+less. The first slot on a node reads
+the library from disk, and about 3.4 GiB of page cache is charged to it: at 1Gi
+and 2Gi such slots were killed or too slow to use. A few proofs also need more
+than 2 GiB (measured 25 December 2026 on GitHub runners, branch
+`bench/warm-mathlib`). A slot over its limit gives no verdict. Slots with `Init`
+keep `QED_SLOT_MEMORY`; no large export that imports only `Init` was measured.
+
+For 28 Mathlib proofs within the 8 MiB the slower kernel answered in 1.3 s at the
+median, and 22 took under 3 s. Two reached the 30 s limit, which gives no pass.
+Size does not predict it: one of the two was 0.6 MB. QED's reader also refuses a
+module whose declarations share so much that its entries pass 64 MiB together.
+
+Change to the wider mode on the worker first, and on web once no older worker
+runs. Change back on web first. A worker in the narrower mode refuses what a web
+process in the wider one accepted. The worker takes one check at a time, so a
+check that waits up to 45 seconds for its pair holds the checks behind it.
+
+Accept REST, CLI and MCP for every authenticated account under existing
+environment grants. One web process admits at most six new direct checks a
+minute per account, twelve in total, and twelve direct uploads per account.
+HTTP uploads need Content-Length. Each request must name a namespace of
+its own account. The table gives the largest export and source. Only
+standalone modules with exactly the mode's library imports are supported: a
+narrower import such as `Mathlib.Tactic` is refused. Each request gets a fresh
+private verdict about the export. Registry entries and public listings are
+outside this operation. A worker waits up to 45 seconds for two warm
+slots: on 26 December 2026 a slot with Mathlib took about 28 seconds to replace
+in production, so of several checks sent at once the later ones wait for theirs.
+A miss or fault gives no pass. Retry later or submit source.
+
+In these modes the worker keeps the two pools of each import list warm from its
+start: two ready slots each, whatever `QED_SLOT_IDLE_SECS` says. New slots go to
+these pools first, and to the one that has fewest. A waiting check counts once
+at most, however often it looks. Slots are replaced before
+`QED_SLOT_MAX_AGE_SECS` retires them: beside the old ones while
+`QED_SLOT_MAX` and the quota leave room, and otherwise one at a time, which
+leaves each pool at least one ready slot. That takes a `QED_SLOT_MAX` of four
+or more for each import list: with less, a pool is empty while its only slot is
+replaced. `accounts-library-v1` refuses to start below 8, and needs more than 8
+if other environments use slots. Slots of other pools that fail to start do not hold these back. When runs need the
+room, ready slots of other pools go first, then these.
+
+The four slots of one import list request 2 CPU and 4Gi at the defaults for as long as the worker
+runs. On a node of 22 GiB one 10 GiB step fits beside them, not two. That holds
+for both lists too, which request 8Gi. The limits of the Mathlib slots add up to
+more than such a node has left, and a node short of memory ends slots, over their
+request, before steps. The cluster autoscaler
+removes no node that holds a slot, since a slot is a bare pod. So every slot
+prefers the node with the most slots. While that node has room, those elsewhere
+move there as they are replaced, and a node that a burst of work started can go
+again.
