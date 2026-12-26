@@ -11,9 +11,22 @@
     {%- if let Some(message) = error %}
     <p class="ws-error" role="alert">{{ message }}</p>
     {%- endif %}
+    {%- if let Some(reused) = reused %}
+    <section class="ws-section" aria-labelledby="reused">
+      <h2 id="reused">Answered from an earlier verification</h2>
+      <p>QED verified this exact revision under its current verifier on <time datetime="{{ reused.iso }}">{{ reused.day }}</time>, and answered this draft from that verification. Nothing ran for this draft.</p>
+      <p class="ws-hint">Verification <code>{{ reused.verification }}</code> · attestation <code>{{ reused.attestation }}</code></p>
+      <p class="ws-hint">To publish this revision, run it again: a release needs a run of this draft's own.</p>
+      <form action="/workspace/drafts/{{ draft.id }}/fresh" method="post">
+        <button type="submit">Run it again</button>
+      </form>
+    </section>
+    {%- endif %}
     <section class="ws-section" aria-labelledby="steps">
       <h2 id="steps">Steps</h2>
-      {%- if steps.is_empty() %}
+      {%- if steps.is_empty() && reused.is_some() %}
+      <p class="ws-hint">No steps: nothing ran for this draft.</p>
+      {%- else if steps.is_empty() %}
       <p class="ws-hint">Waiting for a worker.</p>
       {%- else %}
       <ol class="ws-steps">
@@ -28,7 +41,7 @@
       <h2 id="published">Published</h2>
       <p><a class="ws-go" href="{{ release }}">Open the release</a></p>
     </section>
-    {%- else if draft.state == "verified" %}
+    {%- else if draft.state == "verified" && reused.is_none() %}
     {%- if let Some(verification) = draft.verification_id %}
     <section class="ws-section" aria-labelledby="publish">
       <h2 id="publish">Publish</h2>

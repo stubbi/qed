@@ -34,6 +34,11 @@ pub async fn pool() -> Option<PgPool> {
 
 /// An environment `room-test` whose toolchain is never run.
 fn environment(root: &Path) -> crate::config::Environments {
+    environments(root, "room-test", "test")
+}
+
+/// The environment `id` of `toolchain` under `root`, whose toolchain is never run.
+pub fn environments(root: &Path, id: &str, toolchain_pin: &str) -> crate::config::Environments {
     let env = root.join("environments");
     let toolchain = root.join("toolchain");
     std::fs::create_dir_all(&env).unwrap();
@@ -43,12 +48,14 @@ fn environment(root: &Path) -> crate::config::Environments {
     let reference = env.join("reference.json");
     std::fs::write(
         &reference,
-        r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
+        format!(
+            r#"{{"toolchain":"{toolchain_pin}","lean_githash":"","export_sha256":"","constants":{{}}}}"#
+        ),
     )
     .unwrap();
     std::fs::write(
-        env.join("env-room-test.json"),
-        json!({"id": "room-test", "toolchain": "test", "toolchain_dir": toolchain,
+        env.join(format!("env-{id}.json")),
+        json!({"id": id, "toolchain": toolchain_pin, "toolchain_dir": toolchain,
             "exporter": toolchain.join("bin/lean"), "reference": reference,
             "kernel_profile": "test", "kernels": []})
         .to_string(),
@@ -117,6 +124,7 @@ pub fn app(
     })
     .unwrap();
     App {
+        route_lease: None,
         pool: pool.clone(),
         config,
         environments: environment(root),

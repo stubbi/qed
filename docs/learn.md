@@ -226,6 +226,11 @@ A task verified before QED recorded closure hashes has a reference without a mod
 next check of the task queues that reference again, once, and the check waits for it. The worker
 writes a graph row for every course run, an empty one marked cut when the run made none.
 
+The same file sent again, by any learner, shares its course draft and its verdict. A verdict made
+under another verifier than the current one does not answer: the next check of such a file, or of
+the task's reference, queues it again, once per verifier, and the check waits for it
+(docs/verification.md, "Identical inputs"). Every release of the worker is a new verifier.
+
 ## Certificates
 
 A certificate's page shows, in order: the certificate, the final project, the record, and every

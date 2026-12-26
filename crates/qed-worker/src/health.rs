@@ -438,11 +438,12 @@ impl Health {
 
 /// The worker's side loops, which start again after a panic ([`respawning`]): the label of
 /// `qed_worker_task_panics_total` beside `job` and `loop`. `signing` is housekeeping's signing pass.
-pub const SIDE_LOOPS: [&str; 5] = [
+pub const SIDE_LOOPS: [&str; 6] = [
     "metrics",
     "registry-publication",
     "registry-retry",
     "trust",
+    "cache-routes",
     "signing",
 ];
 

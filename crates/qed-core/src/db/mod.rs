@@ -18,6 +18,7 @@ pub mod discussions;
 pub mod export_checks;
 pub mod follows;
 pub mod indexnow;
+pub mod input_cache;
 pub mod jobs;
 pub mod learn;
 pub mod library_index;
