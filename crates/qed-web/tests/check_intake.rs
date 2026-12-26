@@ -2430,3 +2430,68 @@ async fn ordinary_accounts_check_their_own_init_exports_without_an_allowlist() {
     assert_eq!(count(&db.pool, "export_checks").await, 2);
     db.drop().await;
 }
+
+/// `accounts-library-v1` takes `import Mathlib` beside `Init`; `accounts-init-v1` does not, and
+/// neither takes another module. The texts name what the mode takes.
+#[tokio::test]
+async fn library_mode_takes_mathlib_and_init_mode_does_not() {
+    let fc = "v4.33.1-fc-9097e2f9";
+    for (mode, import, taken) in [
+        ("accounts-init-v1", "Mathlib", false),
+        ("accounts-library-v1", "Mathlib.Tactic", false),
+        ("accounts-library-v1", "Mathlib", true),
+        ("accounts-library-v1", "Init", true),
+    ] {
+        let Some(db) = fresh_db().await else {
+            return;
+        };
+        let site = site_with(&db.pool, true, |c| {
+            c.serving = Serving::only([fc]).fc_access(None, Some(mode)).unwrap();
+        })
+        .await;
+        sqlx::query("insert into environments (id,toolchain) values ($1,'leanprover/lean4:v4.33.1') on conflict do nothing").bind(fc).execute(&db.pool).await.unwrap();
+        let (alice, _) = token(&db.pool, "alice", "a").await;
+        let listed = mcp(
+            &site.app,
+            &alice,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .to_string();
+        let library = mode == "accounts-library-v1";
+        assert_eq!(listed.contains("import only Init"), !library);
+        assert_eq!(listed.contains("up to 8 MiB of export"), library);
+        assert_eq!(listed.contains("at most 1 MiB of export inline"), library);
+        let bytes = export("t").replace("Challenge", import).into_bytes();
+        let digest = sha(&bytes);
+        let upload = site
+            .app
+            .req_bytes(
+                "PUT",
+                &format!("/api/v1/exports/{digest}"),
+                &[
+                    ("authorization", &alice),
+                    ("content-length", &bytes.len().to_string()),
+                ],
+                bytes,
+            )
+            .await;
+        if !taken {
+            assert_eq!(
+                upload.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{mode} {import}"
+            );
+            assert_eq!(code(&upload), "unsupported_export");
+            db.drop().await;
+            continue;
+        }
+        assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.body);
+        let mut req = check(&digest, "alice/proof");
+        req["environment"] = json!(fc);
+        let reply = post(&site.app, &alice, &req).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(count(&db.pool, "export_checks").await, 1);
+        db.drop().await;
+    }
+}

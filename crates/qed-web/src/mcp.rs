@@ -285,6 +285,20 @@ pub fn tools_for(st: &AppState) -> Vec<Tool> {
     tools()
         .into_iter()
         .filter(|t| on || !CHECK_TOOLS.contains(&t.name.as_ref()))
+        .map(|mut t| {
+            if t.name == "check_export"
+                && let Some(accepts) = st.checks.accepts()
+                && let Some(d) = t.description.take()
+            {
+                let inline = if st.checks.over_inline() {
+                    " This tool takes at most 1 MiB of export inline: upload a larger one with PUT /api/v1/exports/{sha256} and pass export_sha256."
+                } else {
+                    ""
+                };
+                t.description = Some(format!("{d} {accepts}{inline}").into());
+            }
+            t
+        })
         .collect()
 }
 
@@ -439,7 +453,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Read a private draft")),
         Tool::new(
             "check_export",
-            "Check Lean declarations you compiled yourself. For v4.33.1-fc-9097e2f9 send a standalone Lean 4.33.1 module importing only Init, 1 to 16 declarations, up to 128 KiB of export and 64 KiB of source. Each check is fresh and private. Use no target, statements or registry imports. Send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_check_verification with the check id if it has its own seal.",
+            "Check Lean declarations you compiled yourself. Send the delta export of your module (lake env qed-export --delta Module) and its source. QED's counted kernels check the exact declarations of the export; QED does not compile the source. Search QED first (search_theorems, find_statement): a proof already listed needs no check. Off unless QED takes checks in the environment (export_checks_off). Requires a QED access token in the HTTP Authorization header. The answer is the check; call get_check until its state is ended, then get_check_verification with the check id if it has its own seal.",
             input::<CheckExportArgs>(),
         )
         .with_title("Check a compiled export")

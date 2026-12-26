@@ -1404,6 +1404,38 @@ async fn resident_rechecks_and_take_do_not_inflate_demand() {
     assert_eq!(slots.pools()[&spec.id()].asked.len(), 1);
 }
 
+/// A step reaches the pool of its closure at that closure's memory: with none ready it says so,
+/// and a pool at any other memory is another pool.
+#[tokio::test]
+async fn a_library_step_reaches_its_larger_pool() {
+    let settings = Settings {
+        library_memory: "2Gi".into(),
+        ..settings()
+    };
+    let slots = roomy(Slots::new(
+        settings,
+        pod_settings(),
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+        4,
+    ));
+    let p = plan("true");
+    for (closure, memory, other) in [
+        (vec!["Init"], "1Gi", "2Gi"),
+        (vec!["Init", "Mathlib"], "2Gi", "1Gi"),
+    ] {
+        let mut spec = slots.pool_of(&p);
+        spec.resident_table = Some("b".repeat(64));
+        spec.closure = closure.into_iter().map(String::from).collect();
+        spec.memory = memory.into();
+        let end = slots.run_in(&slot_claim(), &p, spec.clone()).await;
+        assert!(matches!(end, Err(Unserved::NotTried("none ready"))));
+        spec.memory = other.into();
+        let end = slots.run_in(&slot_claim(), &p, spec).await;
+        assert!(matches!(end, Err(Unserved::NotTried("pool mismatch"))));
+    }
+}
+
 /// Every slot prefers a node that holds slots, by the label all slots carry.
 #[test]
 fn slots_gather_on_one_node() {
@@ -1639,4 +1671,44 @@ async fn a_kept_pool_replaces_a_slot_before_its_age_retires_it() {
     refill_until(&slots, || cluster.deleted().len() == first.len()).await;
     assert_eq!(slots.ready_in(&spec), KEPT_READY);
     assert!(first.iter().all(|p| cluster.deleted().contains(p)));
+}
+
+/// A slot that imports Mathlib has a memory limit of its own setting and the same request, and the
+/// room for runs counts every slot at the larger limit.
+#[test]
+fn a_library_slot_has_its_own_memory() {
+    let read = |library: Option<&'static str>| {
+        Settings::from_vars(&move |k: &str| match k {
+            "QED_SLOT_MEMORY" => Some("1Gi".to_string()),
+            "QED_SLOT_LIBRARY_MEMORY" => library.map(String::from),
+            _ => None,
+        })
+    };
+    let (init, mathlib) = (
+        vec!["Init".to_string()],
+        vec!["Init".into(), "Mathlib".into()],
+    );
+    let s = read(Some("2Gi")).unwrap();
+    assert_eq!((s.memory_for(&[]), s.memory_for(&init)), ("1Gi", "1Gi"));
+    assert_eq!(s.memory_for(&mathlib), "2Gi");
+    let need = |s: &Settings, k: &str| s.need()[k];
+    assert_eq!(need(&s, "limits.memory"), 2 << 30);
+    assert_eq!(need(&s, "requests.memory"), 1 << 30);
+    assert_eq!(need(&s, "memory"), 1 << 30);
+    let mut spec = slots(
+        Arc::new(FakeSlots::default()),
+        Arc::new(MemoryLeases::default()),
+    )
+    .pool_of(&plan("true"));
+    spec.memory = s.memory_for(&mathlib).into();
+    let made = pod(&s, &pod_settings(), &spec, "qed-slot-1", "o").unwrap();
+    let made = serde_json::to_value(made).unwrap();
+    let resources = &made["spec"]["containers"][0]["resources"];
+    assert_eq!(resources["requests"]["memory"], "1Gi");
+    assert_eq!(resources["limits"]["memory"], "2Gi");
+    let s = read(None).unwrap();
+    assert_eq!(s.memory_for(&mathlib), "1Gi");
+    assert_eq!(need(&s, "limits.memory"), 1 << 30);
+    assert!(read(Some("512Mi")).is_err());
+    assert!(read(Some("lots")).is_err());
 }

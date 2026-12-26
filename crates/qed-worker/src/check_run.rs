@@ -475,7 +475,9 @@ impl Checker {
             let refusal = Refusal::axiom_not_allowed(&beyond);
             return self.end(claim, check, first, End::refused(&refusal)).await;
         }
-        if !read.entries.is_empty() {
+        // An account check registers nothing, and its own limits hold below. An entry repeats the
+        // terms it shares with others, so a small export can have large entries.
+        if !read.entries.is_empty() && !self.serving.account_checks() {
             use qed_core::registry_entries::{Limits, Sizes};
             if let Err(limit) = Limits::INITIAL.check(Sizes::of_entries(&read.entries))
                 && let Some(end) = entries::refusal(&limit.into())
@@ -525,12 +527,13 @@ impl Checker {
         }
         // Account verification never creates a one-shot pod. Demand both resident
         // pools before opening a run, so a busy pool cannot leave a partial run.
-        let account_checks = self.serving.account_checks();
-        if account_checks {
-            if read.library_modules != ["Init"]
+        let accounts = self.serving.accounts();
+        let account_checks = accounts.is_some();
+        if let Some(accounts) = accounts {
+            if !accounts.takes_imports(&read.library_modules)
                 || read.resolved.is_some()
-                || read.canonical_bytes > 1 << 20
-                || !(1..=16).contains(&read.declarations.len())
+                || read.canonical_bytes > accounts.canonical_bytes()
+                || !(1..=accounts.declarations()).contains(&(read.declarations.len() as u64))
             {
                 return self
                     .end(
@@ -540,8 +543,11 @@ impl Checker {
                         End::refused(&Refusal {
                             code: Code::Refused,
                             message: "Unsupported standalone module.".into(),
-                            next_step: "Submit a small standalone proof importing only Init."
-                                .into(),
+                            next_step: format!(
+                                "Submit standalone modules that {}, with {}.",
+                                accounts.imports_text(),
+                                accounts.sizes_text()
+                            ),
                             renews_at: None,
                             defect: None,
                         }),
@@ -643,7 +649,10 @@ impl Checker {
                         break;
                     }
                     Next::Retry(_) if account_checks => {
-                        code = Some((Code::Fault,"The verification service could not finish in warm slots. Retry in a minute.".into()));
+                        code = Some((
+                            Code::Fault,
+                            "The verification service could not finish in warm slots.".into(),
+                        ));
                         kernels = done;
                         break;
                     }
@@ -830,8 +839,19 @@ impl Checker {
         };
         let (code, next_step) = match (&code, result) {
             (Some((Code::KernelTimeLimit, _)), RunResult::Fault) => {
-                (Some(Code::KernelTimeLimit), Some(time_limit_next_step(req)))
+                let next = if account_checks {
+                    ACCOUNT_LIMIT_NEXT_STEP.into()
+                } else {
+                    time_limit_next_step(req)
+                };
+                (Some(Code::KernelTimeLimit), Some(next))
             }
+            (_, RunResult::Fault) if account_checks => (
+                Some(Code::Fault),
+                Some(format!(
+                    "This is no verdict. Send it again in a minute. If it happens again: {ACCOUNT_LIMIT_NEXT_STEP}"
+                )),
+            ),
             (_, RunResult::Fault) => (
                 Some(Code::Fault),
                 Some("Send it again. A check that faults is no verdict.".to_string()),
@@ -1193,6 +1213,10 @@ fn fault(code: Code, reason: String) -> End {
         verification_id: None,
     }
 }
+
+/// What helps a direct account check that its warm slots could not finish.
+const ACCOUNT_LIMIT_NEXT_STEP: &str =
+    "Split the module into smaller ones, or submit the source instead of the export.";
 
 fn time_limit_next_step(req: &Request) -> String {
     match req.kernel_time {

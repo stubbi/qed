@@ -107,6 +107,12 @@ pub struct Settings {
     pub max: usize,
     /// `QED_SLOT_MEMORY`: a slot's memory request and limit. 1Gi by default.
     pub memory: String,
+    /// `QED_SLOT_LIBRARY_MEMORY`: the memory limit of a slot that imports more of the library than
+    /// `Init` before its request comes. It still requests `QED_SLOT_MEMORY`: such a slot holds
+    /// about 0.65 GiB once ready, and needs the rest while a node reads the library for the first
+    /// time (the page cache is charged to it) and for a proof that takes much memory.
+    /// `QED_SLOT_MEMORY` by default, and never less.
+    pub library_memory: String,
     /// `QED_SLOT_CPU`: a slot's CPU request; its limit is 2. 500m by default.
     pub cpu: String,
     /// `QED_SLOT_STEP_SECS`: wall seconds a slot's command may take. 60 by default.
@@ -137,6 +143,7 @@ impl Default for Settings {
             ready: 1,
             max: 12,
             memory: "1Gi".into(),
+            library_memory: "1Gi".into(),
             cpu: "500m".into(),
             wall_secs: 60,
             cpu_secs: 30,
@@ -173,12 +180,14 @@ impl Settings {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        let memory = var("QED_SLOT_MEMORY").unwrap_or(d.memory);
         let settings = Settings {
             environments,
             share: number("QED_SLOT_SHARE", 0, 100)? as u8,
             ready: number("QED_SLOT_READY", d.ready as u64, 16)? as usize,
             max: number("QED_SLOT_MAX", d.max as u64, 64)? as usize,
-            memory: var("QED_SLOT_MEMORY").unwrap_or(d.memory),
+            library_memory: var("QED_SLOT_LIBRARY_MEMORY").unwrap_or_else(|| memory.clone()),
+            memory,
             cpu: var("QED_SLOT_CPU").unwrap_or(d.cpu),
             wall_secs: number("QED_SLOT_STEP_SECS", d.wall_secs, 3600)?.max(1),
             cpu_secs: number("QED_SLOT_CPU_SECS", d.cpu_secs, 3600)?.max(1),
@@ -197,8 +206,20 @@ impl Settings {
             settings.deadline_secs(),
             MAX_DEADLINE_SECS - DEADLINE_MARGIN_SECS,
         );
-        crate::kube::spec::memory_bytes(&settings.memory)
+        let least = crate::kube::spec::memory_bytes(&settings.memory)
             .map_err(|e| anyhow::anyhow!("QED_SLOT_MEMORY is {:?}: {e}", settings.memory))?;
+        let library = crate::kube::spec::memory_bytes(&settings.library_memory).map_err(|e| {
+            anyhow::anyhow!(
+                "QED_SLOT_LIBRARY_MEMORY is {:?}: {e}",
+                settings.library_memory
+            )
+        })?;
+        anyhow::ensure!(
+            library >= least,
+            "QED_SLOT_LIBRARY_MEMORY ({}) is less than QED_SLOT_MEMORY ({})",
+            settings.library_memory,
+            settings.memory
+        );
         anyhow::ensure!(
             crate::kube::cluster::amount("cpu", &settings.cpu).is_some(),
             "QED_SLOT_CPU is {:?}, which is not an amount of CPU",
@@ -237,16 +258,27 @@ impl Settings {
         })
     }
 
-    /// What one slot holds against the quotas.
+    /// The memory limit of a slot that imports `closure` before its request comes.
+    pub fn memory_for(&self, closure: &[String]) -> &str {
+        if closure.iter().all(|m| m == "Init") {
+            &self.memory
+        } else {
+            &self.library_memory
+        }
+    }
+
+    /// The most one slot holds against the quotas. A new slot of any kind needs room for the
+    /// largest limit. A change of kinds between two readings of the room is counted at the next.
     fn need(&self) -> BTreeMap<String, i64> {
-        let memory = crate::kube::spec::memory_bytes(&self.memory).unwrap_or(1 << 30) as i64;
+        let bytes = |m: &str| crate::kube::spec::memory_bytes(m).unwrap_or(1 << 30) as i64;
+        let memory = bytes(&self.memory);
         let cpu = crate::kube::cluster::amount("cpu", &self.cpu).unwrap_or(500);
         BTreeMap::from([
             ("pods".into(), 1),
             ("count/pods".into(), 1),
             ("requests.memory".into(), memory),
             ("memory".into(), memory),
-            ("limits.memory".into(), memory),
+            ("limits.memory".into(), bytes(&self.library_memory)),
             ("requests.cpu".into(), cpu),
             ("cpu".into(), cpu),
         ])
@@ -431,7 +463,7 @@ pub fn pod(
             "stdin": true,
             "stdinOnce": true,
             "tty": false,
-            "resources": {"requests": {"cpu": spec.cpu, "memory": spec.memory},
+            "resources": {"requests": {"cpu": spec.cpu, "memory": settings.memory},
                           "limits": {"cpu": "2", "memory": spec.memory}},
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
                 "privileged": false, "runAsNonRoot": true, "capabilities": {"drop": ["ALL"]},
@@ -887,6 +919,7 @@ impl Slots {
         let mut expected = self.pool_of(plan);
         expected.resident_table = spec.resident_table.clone();
         expected.closure = spec.closure.clone();
+        expected.memory = self.settings.memory_for(&expected.closure).to_owned();
         if expected != spec || spec.resident_table.is_some() != !spec.closure.is_empty() {
             return Err(Unserved::NotTried("pool mismatch"));
         }

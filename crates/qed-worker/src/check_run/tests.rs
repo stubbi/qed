@@ -16,8 +16,8 @@ use qed_core::db::export_checks::{self as db, Created};
 use qed_core::db::jobs;
 use qed_core::export_check::rules::{Ended, Limit};
 use qed_core::export_check::{
-    JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via, Visibility,
-    budget,
+    Accounts, JOB_KIND, KernelTime, Request, Serving, Stored, Subject as Asks, Target, Via,
+    Visibility, budget,
 };
 use qed_core::run::{StepKind, StepRecord, StepVerdict};
 use serde_json::Value;
@@ -1754,4 +1754,178 @@ async fn an_account_check_that_waits_asks_for_its_pair_once() {
     s.check(&req).await;
     assert_eq!(s.slots.asked(), (1, 3));
     assert_eq!(s.slots.limits(), vec![Limit::Check]);
+}
+
+/// Each mode runs the closures it names and refuses every other before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_runs_only_the_closures_its_mode_names() {
+    for (mode, imports, runs) in [
+        ("accounts-init-v1", &["Init", "Mathlib"][..], false),
+        ("accounts-library-v1", &["Init", "Mathlib.Tactic"], false),
+        ("accounts-library-v1", &["Mathlib"], false),
+        ("accounts-library-v1", &["Init", "Mathlib"], true),
+    ] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV]).fc_access(None, Some(mode)).unwrap();
+        *s.reader.1.lock().unwrap() = Some(match (mode, imports) {
+            (_, ["Init", "Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            (_, ["Mathlib"]) => |r: &mut Read| {
+                r.library_modules = vec!["Mathlib".into()];
+                r.target_sha256 = None;
+            },
+            _ => |r: &mut Read| {
+                r.library_modules = vec!["Init".into(), "Mathlib.Tactic".into()];
+                r.target_sha256 = None;
+            },
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let outcome = s.ended(id).await.outcome;
+        if runs {
+            assert_eq!(outcome.as_deref(), Some("pass"), "{mode} {imports:?}");
+        } else {
+            assert_eq!(outcome.as_deref(), Some("refused"), "{mode} {imports:?}");
+            assert_eq!(s.slots.asked(), (0, 0), "{mode} {imports:?}");
+        }
+        assert!(s.steps.limits().is_empty());
+    }
+}
+
+/// An account check registers nothing, so the registry's size limit does not refuse it: entries
+/// repeat what they share, and those of a small export can be over that limit.
+#[tokio::test]
+async fn an_account_check_is_not_held_to_the_registry_size() {
+    let mut s = setup_or_skip!(
+        FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+        FakeKernels::new(true, vec![])
+    );
+    s.serving = Serving::only([ENV])
+        .fc_access(None, Some("accounts-library-v1"))
+        .unwrap();
+    let names = ["lean-4.33.1", "lean4lean-4.33.1"];
+    *s.slots.names.lock().unwrap() = Some(names.to_vec());
+    *s.counted.lock().unwrap() = names
+        .into_iter()
+        .map(|n| (n.to_string(), super::builds::fixture(n).0))
+        .collect();
+    // The account owns the namespace of the request.
+    sqlx::query("update identities set handle='qed:lefttosolve' where id=$1")
+        .bind(s.owner)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    *s.reader.1.lock().unwrap() = Some(|r| {
+        r.library_modules = vec!["Init".into(), "Mathlib".into()];
+        r.target_sha256 = None;
+        add_test_entry(r);
+        let line = r.entries[0].lines.clone();
+        r.entries[0].lines = line.repeat((17 << 20) / line.len() + 1);
+        r.declarations[0].entry_sha256 = r.entries[0].key();
+    });
+    let mut req = s.request().await;
+    req.subject = Asks::Module;
+    req.fresh = true;
+    req.source = Some(Stored {
+        sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+        bytes: 6,
+    });
+    let id = s.check(&req).await;
+    let ended = s.ended(id).await;
+    assert_eq!(ended.outcome.as_deref(), Some("pass"), "{:?}", ended.reason);
+    for table in ["registry_modules", "registry_entries"] {
+        assert_eq!(
+            count(&s.pool, &format!("select count(*) from {table}")).await,
+            0
+        );
+    }
+    assert_eq!(s.slots.asked(), (1, 0));
+}
+
+/// What a direct account check says at a limit is something its service accepts.
+#[tokio::test]
+async fn an_account_check_at_a_limit_never_advises_the_batch_path() {
+    for (end, code) in [(timed_out(), "kernel_time_limit"), (faulted(), "fault")] {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(900), end]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(|r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+        });
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("fault"));
+        assert_eq!(ended.code.as_deref(), Some(code));
+        let next = ended.next_step.unwrap();
+        assert!(next.contains("Split the module"), "{next}");
+        let all = format!("{next} {}", ended.reason.unwrap_or_default());
+        assert!(!all.contains("batch"), "{all}");
+        assert!(s.steps.limits().is_empty());
+    }
+}
+
+/// Just over each size limit of its mode a check is refused before it asks for a slot.
+#[tokio::test]
+async fn an_account_check_over_its_modes_sizes_is_refused() {
+    let over: [fn(&mut Read); 2] = [
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            r.canonical_bytes = Accounts::Library.canonical_bytes() + 1;
+        },
+        |r| {
+            r.library_modules = vec!["Init".into(), "Mathlib".into()];
+            r.target_sha256 = None;
+            let one = r.declarations[0].clone();
+            r.declarations = vec![one; Accounts::Library.declarations() as usize + 1];
+        },
+    ];
+    for change in over {
+        let mut s = setup_or_skip!(
+            FakeKernels::new(true, vec![vec![accepted(10), accepted(10)]]),
+            FakeKernels::new(true, vec![])
+        );
+        s.serving = Serving::only([ENV])
+            .fc_access(None, Some("accounts-library-v1"))
+            .unwrap();
+        *s.reader.1.lock().unwrap() = Some(change);
+        let mut req = s.request().await;
+        req.subject = Asks::Module;
+        req.fresh = true;
+        req.source = Some(Stored {
+            sha256: s.blobs.put(b"source".to_vec()).await.unwrap(),
+            bytes: 6,
+        });
+        let id = s.check(&req).await;
+        let ended = s.ended(id).await;
+        assert_eq!(ended.outcome.as_deref(), Some("refused"));
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some("Unsupported standalone module.")
+        );
+        assert_eq!(s.slots.asked(), (0, 0));
+    }
 }

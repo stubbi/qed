@@ -45,7 +45,9 @@ Amended on 25 Dec 2026. The owner asked for warm pods and sub-second checks for 
 standalone account check runs only in a warm pair and has no other path (ADR 0056), so with
 `QED_FC_ACCESS=accounts-init-v1` the worker keeps two ready slots of each counted kernel from its
 start. This is standing ready room, which decision 1 leaves at 0 by default: it stays 0 for every
-other pool. The cost is 2 CPU and 4Gi requested while the worker runs.
+other pool. The cost is 2 CPU and 4Gi requested while the worker runs. The proposed mode
+`accounts-library-v1` (ADR 0056) keeps a second pair, for Mathlib: 2 CPU and 4Gi more
+requested, with a higher limit (`QED_SLOT_LIBRARY_MEMORY`).
 
 ## Context
 
