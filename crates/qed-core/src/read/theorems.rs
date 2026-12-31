@@ -776,7 +776,7 @@ pub async fn related(
     if let Some(module) = module {
         let sql = format!(
             "{LINK_SELECT} where d.module = $1 and t.id <> $2 and t.status in {LISTED_SQL} and t.visibility = 'public'
-             order by similarity(t.name, $3) desc, t.name limit $4"
+             order by public.similarity(t.name, $3) desc, t.name limit $4"
         );
         out = sqlx::query_as(&sql)
             .bind(module)

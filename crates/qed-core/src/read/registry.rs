@@ -202,8 +202,8 @@ pub async fn project_suggestions(
     sqlx::query_scalar(
         "select slug from projects
          where visibility = 'public'
-           and (similarity(slug, $1) > 0.2 or similarity(lower(name), lower($1)) > 0.2)
-         order by greatest(similarity(slug, $1), similarity(lower(name), lower($1))) desc, slug
+           and (public.similarity(slug, $1) > 0.2 or public.similarity(lower(name), lower($1)) > 0.2)
+         order by greatest(public.similarity(slug, $1), public.similarity(lower(name), lower($1))) desc, slug
          limit $2",
     )
     .bind(slug)

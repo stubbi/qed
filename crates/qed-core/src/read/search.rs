@@ -378,7 +378,7 @@ pub(super) fn push_scored(
             .push_bind(tsq.to_string())
             .push(")) * 4");
     }
-    b.push(" + similarity(m.name, ")
+    b.push(" + public.similarity(m.name, ")
         .push_bind(q.to_string())
         .push(") * 2 + (case when m.name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
@@ -524,8 +524,8 @@ pub async fn search_lanes(
 /// typed is never corrected.
 const CORRECT_SQL: &str = "select t.term, (
         select w.word from web_search_words w
-        where w.word % t.term
-        order by w.word <-> t.term, w.n desc, w.word limit 1) as near
+        where w.word operator(public.%) t.term
+        order by w.word operator(public.<->) t.term, w.n desc, w.word limit 1) as near
     from unnest($1::text[]) t(term)
     where not exists (
         select 1 from web_search_words v

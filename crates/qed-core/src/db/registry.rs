@@ -593,6 +593,7 @@ mod tests {
             return;
         };
         let pool = crate::db::testdb::bare_pool_at(&url).await;
+        let migrations = crate::db::testdb::migration_pool(&pool).await;
         // Reproduce the actual old migration set instead of removing a column
         // from today's schema (later migrations may legitimately depend on it).
         let mut old = sqlx::migrate!("../../migrations");
@@ -602,8 +603,9 @@ mod tests {
                 .cloned()
                 .collect(),
         );
-        old.run(&pool).await.unwrap();
-        crate::db::migrate(&pool).await.unwrap();
+        old.run(&migrations).await.unwrap();
+        crate::db::migrate(&migrations).await.unwrap();
+        migrations.close().await;
         let n: i64 = sqlx::query_scalar(
             "select count(*) from information_schema.columns where table_name = 'projects' and column_name = 'repo_key' and table_schema = current_schema()",
         )

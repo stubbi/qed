@@ -176,6 +176,74 @@ pub async fn create_trgm(pool: &PgPool) -> anyhow::Result<()> {
 pub(crate) mod testdb {
     use super::*;
 
+    /// Schemas older than this are left over from interrupted test runs and swept on set-up.
+    const SCHEMA_MAX_AGE: u64 = 60 * 60;
+
+    fn unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after 1970")
+            .as_secs()
+    }
+
+    /// When a test schema was made, from its `t_<unix_secs>_<uuid>` name.
+    fn schema_created_at(name: &str) -> Option<u64> {
+        let (secs, id) = name.strip_prefix("t_")?.split_once('_')?;
+        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        secs.parse().ok()
+    }
+
+    async fn sweep_old_schemas(admin: &PgPool) {
+        let cutoff = unix_secs().saturating_sub(SCHEMA_MAX_AGE);
+        let Ok(names) = sqlx::query_scalar::<_, String>(
+            "select nspname from pg_namespace where nspname like 't\\_%'",
+        )
+        .fetch_all(admin)
+        .await
+        else {
+            return;
+        };
+        for name in names {
+            if schema_created_at(&name).is_some_and(|created| created < cutoff) {
+                let _ = sqlx::query(&format!("drop schema if exists {name} cascade"))
+                    .execute(admin)
+                    .await;
+            }
+        }
+    }
+
+    async fn setup_schema(url: &str) -> String {
+        let admin = connect(url, 2, 60_000)
+            .await
+            .expect("DATABASE_URL is set, so the database must answer");
+        create_trgm(&admin).await.expect("create pg_trgm");
+        sweep_old_schemas(&admin).await;
+        let schema = format!("t_{}_{}", unix_secs(), uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("create schema {schema}"))
+            .execute(&admin)
+            .await
+            .expect("create the test's schema");
+        schema
+    }
+
+    fn schema_url(url: &str, schema: &str, public: bool) -> String {
+        let search_path = if public {
+            format!("{schema},public")
+        } else {
+            schema.to_string()
+        };
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}options=-csearch_path%3D{search_path}")
+    }
+
+    async fn connect_schema(url: &str, schema: &str, public: bool) -> PgPool {
+        connect(&schema_url(url, schema, public), 4, 60_000)
+            .await
+            .expect("connect to the test's schema")
+    }
+
     /// A pool on a fresh schema of the database at `DATABASE_URL`, or `None` when it is not set
     /// (the test is skipped). A database that does not answer, or a migration that fails, fails the
     /// test instead of skipping it.
@@ -186,32 +254,48 @@ pub(crate) mod testdb {
 
     /// A pool on a fresh schema of the database at `url`, with every migration applied.
     pub async fn pool_at(url: &str) -> PgPool {
-        let pool = bare_pool_at(url).await;
-        migrate(&pool)
+        let schema = setup_schema(url).await;
+        let migrations = connect_schema(url, &schema, true).await;
+        migrate(&migrations)
             .await
             .expect("the migrations apply to a fresh schema");
-        pool
+        migrations.close().await;
+        connect_schema(url, &schema, false).await
     }
 
     /// A pool on a fresh schema of the database at `url`, with no migration applied.
     pub async fn bare_pool_at(url: &str) -> PgPool {
-        let admin = connect(url, 2, 60_000)
+        let schema = setup_schema(url).await;
+        connect_schema(url, &schema, false).await
+    }
+
+    /// A pool on the schema of `pool` with `public` on the search path, for migrations whose
+    /// trigram indexes name the extension's operator classes without a schema.
+    pub(crate) async fn migration_pool(pool: &PgPool) -> PgPool {
+        let schema: String = sqlx::query_scalar("select current_schema()")
+            .fetch_one(pool)
             .await
-            .expect("DATABASE_URL is set, so the database must answer");
-        create_trgm(&admin).await.expect("create pg_trgm");
-        let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("create schema {schema}"))
-            .execute(&admin)
+            .expect("the test's schema");
+        let options = (*pool.connect_options())
+            .clone()
+            .options([("search_path", format!("{schema},public"))]);
+        PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
             .await
-            .expect("create the test's schema");
-        let url2 = if url.contains('?') {
-            format!("{url}&options=-csearch_path%3D{schema},public")
-        } else {
-            format!("{url}?options=-csearch_path%3D{schema},public")
-        };
-        connect(&url2, 4, 60_000)
-            .await
-            .expect("connect to the test's schema")
+            .expect("connect for migrations")
+    }
+
+    fn database_url(url: &str, name: &str) -> String {
+        let mut u = url.to_string();
+        let path_start = u.find("://").map(|i| i + 3).unwrap_or(0);
+        let slash = u[path_start..]
+            .find('/')
+            .map(|i| i + path_start)
+            .expect("a database in the URL");
+        let end = u[slash..].find('?').map(|i| i + slash).unwrap_or(u.len());
+        u.replace_range(slash..end, &format!("/{name}"));
+        u
     }
 
     #[test]
@@ -267,7 +351,9 @@ pub(crate) mod testdb {
             "{msg}"
         );
 
-        migrate(&pool).await.unwrap();
+        let migrations = migration_pool(&pool).await;
+        migrate(&migrations).await.unwrap();
+        migrations.close().await;
         wait_for_schema(&pool, std::time::Duration::ZERO)
             .await
             .expect("a migrated database is ready");
@@ -314,6 +400,89 @@ pub(crate) mod testdb {
             .expect("a newer schema is ready");
     }
 
+    #[tokio::test]
+    async fn schemas_older_than_an_hour_are_swept() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let admin = connect(&url, 1, 60_000).await.expect("connect");
+        let now = unix_secs();
+        let old = format!(
+            "t_{}_{}",
+            now - 2 * SCHEMA_MAX_AGE,
+            uuid::Uuid::new_v4().simple()
+        );
+        let recent = format!("t_{}_{}", now, uuid::Uuid::new_v4().simple());
+        for schema in [&old, &recent] {
+            sqlx::query(&format!("create schema {schema}"))
+                .execute(&admin)
+                .await
+                .expect("create a schema");
+        }
+        let pool = bare_pool_at(&url).await;
+        let own: String = sqlx::query_scalar("select current_schema()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let left: Vec<String> =
+            sqlx::query_scalar("select nspname from pg_namespace where nspname = any($1)")
+                .bind(vec![old.clone(), recent.clone()])
+                .fetch_all(&admin)
+                .await
+                .unwrap();
+        pool.close().await;
+        for schema in [&recent, &own] {
+            let _ = sqlx::query(&format!("drop schema if exists {schema} cascade"))
+                .execute(&admin)
+                .await;
+        }
+        assert!(!left.contains(&old), "old schema {old} was kept");
+        assert!(left.contains(&recent), "recent schema {recent} was swept");
+    }
+
+    #[tokio::test]
+    async fn a_migrated_public_schema_is_not_seen_by_a_fresh_test_schema() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let admin = connect(&url, 1, 60_000).await.expect("connect");
+        let name = format!("qed_public_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("create database {name}"))
+            .execute(&admin)
+            .await
+            .expect("create a database");
+        let u = database_url(&url, &name);
+        let public = connect(&u, 1, 60_000).await.expect("connect");
+        migrate(&public).await.expect("migrate public");
+        public.close().await;
+
+        let pool = bare_pool_at(&u).await;
+        let search_path: String = sqlx::query_scalar("show search_path")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let schema: String = sqlx::query_scalar("select current_schema()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ready = wait_for_schema(&pool, std::time::Duration::ZERO).await;
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)"))
+            .execute(&admin)
+            .await
+            .expect("drop the database");
+
+        assert_eq!(search_path, schema, "the test's search_path reads public");
+        let e = ready.expect_err("a fresh test schema is not migrated");
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("lacks migrations 1, 2, 3, 4, 5, 6, 101"),
+            "{msg}"
+        );
+    }
+
     /// Tests set up their schemas in parallel, the first ones on a database that has no pg_trgm
     /// yet, as in CI. Run on a new database, so that the extension is missing.
     #[tokio::test]
@@ -328,14 +497,7 @@ pub(crate) mod testdb {
             .execute(&admin)
             .await
             .expect("create a database");
-        let mut u = url.clone();
-        let path_start = u.find("://").map(|i| i + 3).unwrap_or(0);
-        let slash = u[path_start..]
-            .find('/')
-            .map(|i| i + path_start)
-            .expect("a database in the URL");
-        let end = u[slash..].find('?').map(|i| i + slash).unwrap_or(u.len());
-        u.replace_range(slash..end, &format!("/{name}"));
+        let u = database_url(&url, &name);
         let tasks: Vec<_> = (0..16)
             .map(|_| {
                 let u = u.clone();
